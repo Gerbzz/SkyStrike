@@ -157,10 +157,10 @@ pub fn verify_state_dir_security(path: &Path) -> Result<(), ProviderError> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
-        use windows::Win32::Foundation::{CloseHandle, GENERIC_READ};
+        use windows::Win32::Foundation::{CloseHandle, GENERIC_READ, HLOCAL, LocalFree};
         use windows::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
         use windows::Win32::Security::{
-            DACL_SECURITY_INFORMATION, LocalFree, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
+            DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR,
         };
         use windows::Win32::Storage::FileSystem::{
             CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE, FILE_SHARE_READ,
@@ -204,7 +204,7 @@ pub fn verify_state_dir_security(path: &Path) -> Result<(), ProviderError> {
         unsafe {
             let _ = CloseHandle(handle);
             if !sd.0.is_null() {
-                let _ = LocalFree(Some(windows::Win32::Foundation::HLOCAL(sd.0)));
+                let _ = LocalFree(Some(HLOCAL(sd.0)));
             }
         }
         if err != windows::Win32::Foundation::ERROR_SUCCESS {

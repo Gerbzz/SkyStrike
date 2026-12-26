@@ -1,5 +1,5 @@
 use base64::Engine;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::SinkExt;
 use serde_json::{Value, json};
 use skyproto::transport::HttpKeepAlivePool;
 use tokio_tungstenite::tungstenite::Message;
@@ -216,7 +216,6 @@ impl StreamingProviderClient {
             .await
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
         let _ = ws.flush().await;
-        let _ = StreamExt::size_hint(&ws);
         Ok(ws)
     }
 }
