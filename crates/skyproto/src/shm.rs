@@ -49,7 +49,6 @@ mod platform {
     pub(super) struct MappedRegion {
         handle: HANDLE,
         view: MEMORY_MAPPED_VIEW_ADDRESS,
-        len: usize,
     }
 
     // SAFETY: SPSC synchronization is governed by cache-line-aligned atomic head/tail cursors
@@ -82,7 +81,7 @@ mod platform {
                     return Err(ProtoError::Ipc(format!("MapViewOfFile({name}) failed")));
                 }
 
-                Ok((Self { handle, view, len }, !already_existed))
+                Ok((Self { handle, view }, !already_existed))
             }
         }
 
@@ -98,16 +97,12 @@ mod platform {
                     let _ = CloseHandle(handle);
                     return Err(ProtoError::Ipc(format!("MapViewOfFile({name}) failed")));
                 }
-                Ok(Self { handle, view, len })
+                Ok(Self { handle, view })
             }
         }
 
         pub(super) fn as_ptr(&self) -> *mut u8 {
             self.view.Value.cast::<u8>()
-        }
-
-        pub(super) fn len(&self) -> usize {
-            self.len
         }
     }
 
@@ -211,10 +206,6 @@ mod platform {
         pub(super) fn as_ptr(&self) -> *mut u8 {
             self.slab.data.as_ptr() as *mut u8
         }
-
-        pub(super) fn len(&self) -> usize {
-            self.slab.data.len()
-        }
     }
 
     pub(super) fn wait_atomic_u32(atom: &AtomicU32, expected: u32, timeout_ms: u32) {
@@ -286,12 +277,17 @@ impl ShmRingBuffer {
         unsafe { &*(self.region.as_ptr() as *const ShmRingControl) }
     }
 
-    fn data_slice_mut(&self) -> &mut [u8] {
+    /// Writes bytes directly into the SPSC data ring at `offset` within `data_capacity`.
+    fn write_data_bytes(&self, offset: usize, bytes: &[u8]) {
+        assert!(offset + bytes.len() <= self.data_capacity);
+        // SAFETY: SPSC invariant guarantees only the single producer writes into free offsets
+        // `[head .. tail + data_capacity)` prior to advancing `head` with `Release`.
         unsafe {
-            std::slice::from_raw_parts_mut(
-                self.region.as_ptr().add(CONTROL_BYTES),
-                self.data_capacity,
-            )
+            std::ptr::copy_nonoverlapping(
+                bytes.as_ptr(),
+                self.region.as_ptr().add(CONTROL_BYTES + offset),
+                bytes.len(),
+            );
         }
     }
 
@@ -342,22 +338,18 @@ impl ShmRingBuffer {
             return Ok(false);
         }
 
-        let buf = self.data_slice_mut();
-        if skip_pad > 0 {
+        let write_target = if skip_pad > 0 {
             if skip_pad >= 4 {
-                buf[write_pos..write_pos + 4].copy_from_slice(&WRAP_SENTINEL.to_le_bytes());
+                self.write_data_bytes(write_pos, &WRAP_SENTINEL.to_le_bytes());
             }
-            let next_pos = 0usize;
-            let len_u32 = payload.len() as u32;
-            buf[next_pos..next_pos + 4].copy_from_slice(&len_u32.to_le_bytes());
-            buf[next_pos + 4..next_pos + 8].copy_from_slice(&[0u8; 4]);
-            buf[next_pos + 8..next_pos + 8 + payload.len()].copy_from_slice(payload);
+            0usize
         } else {
-            let len_u32 = payload.len() as u32;
-            buf[write_pos..write_pos + 4].copy_from_slice(&len_u32.to_le_bytes());
-            buf[write_pos + 4..write_pos + 8].copy_from_slice(&[0u8; 4]);
-            buf[write_pos + 8..write_pos + 8 + payload.len()].copy_from_slice(payload);
-        }
+            write_pos
+        };
+        let len_u32 = payload.len() as u32;
+        self.write_data_bytes(write_target, &len_u32.to_le_bytes());
+        self.write_data_bytes(write_target + 4, &[0u8; 4]);
+        self.write_data_bytes(write_target + 8, payload);
 
         ctrl.head
             .value
