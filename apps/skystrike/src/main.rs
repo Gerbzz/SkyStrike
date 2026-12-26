@@ -130,7 +130,7 @@ fn main() -> eframe::Result {
                 capture_out,
                 private_target,
                 initial_mode,
-                enable_overlay,
+                enable_native_overlay: enable_overlay,
             };
 
             eframe::run_native(
