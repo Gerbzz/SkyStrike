@@ -57,7 +57,7 @@ mod win_pipe {
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
-        OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+        FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
     };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
     use windows::Win32::System::Pipes::{
@@ -149,6 +149,7 @@ mod win_pipe {
 
         pub fn disconnect(&mut self) {
             unsafe {
+                let _ = FlushFileBuffers(self.handle);
                 let _ = DisconnectNamedPipe(self.handle);
             }
         }
@@ -362,9 +363,9 @@ mod tests {
         })
         .unwrap();
         server.write_message(&reply, 1100).unwrap();
+        let resp = handle.join().unwrap();
         server.disconnect();
 
-        let resp = handle.join().unwrap();
         assert_eq!(
             resp,
             ControlResponse::Pong {

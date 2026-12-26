@@ -3131,18 +3131,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "regex"
-version = "1.13.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9807af0e638c12e753aa1b4e601791bf2a8f71274023c8bbeec12fc149950857"
-dependencies = [
- "aho-corasick",
- "memchr",
- "regex-automata",
- "regex-syntax",
-]
-
-[[package]]
 name = "regex-automata"
 version = "0.4.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3533,11 +3521,9 @@ dependencies = [
 name = "skystrike-core"
 version = "0.1.0"
 dependencies = [
- "regex",
  "regex-automata",
  "serde",
  "serde_json",
- "skyproto",
  "thiserror 2.0.24",
 ]
 
@@ -3545,7 +3531,6 @@ dependencies = [
 name = "skystrike-providers"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "base64 0.22.1",
  "futures-util",
  "reqwest",
@@ -3587,12 +3572,10 @@ name = "skystrike-voice"
 version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
- "parking_lot",
  "reqwest",
  "serde",
  "serde_json",
  "skyproto",
- "skystrike-core",
  "thiserror 2.0.24",
  "tokio",
  "tracing",
@@ -3603,10 +3586,8 @@ dependencies = [
 name = "skystrike-win"
 version = "0.1.0"
 dependencies = [
- "async-trait",
  "bytes",
  "half",
- "parking_lot",
  "serde",
  "serde_json",
  "skyproto",

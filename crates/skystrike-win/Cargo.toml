@@ -7,10 +7,8 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-async-trait.workspace = true
 bytes.workspace = true
 half.workspace = true
-parking_lot.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 skyproto.workspace = true

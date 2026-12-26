@@ -7,9 +7,7 @@ license.workspace = true
 rust-version.workspace = true
 
 [dependencies]
-regex.workspace = true
 regex-automata.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-skyproto.workspace = true
 thiserror.workspace = true

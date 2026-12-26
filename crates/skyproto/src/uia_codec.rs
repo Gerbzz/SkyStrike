@@ -268,11 +268,15 @@ mod tests {
             node(2, UiaRole::Button, "Forward", [45, 0, 85, 30]),
             node(3, UiaRole::Button, "Reload", [90, 0, 130, 30]),
             node(4, UiaRole::Button, "Home", [135, 0, 175, 30]),
+            node(6, UiaRole::Button, "Settings", [180, 0, 240, 30]),
+            node(7, UiaRole::Button, "Share", [245, 0, 295, 30]),
+            node(8, UiaRole::Button, "Help", [300, 0, 350, 30]),
+            node(9, UiaRole::Button, "Profile", [355, 0, 415, 30]),
         ];
         let mut curr = prev.clone();
-        curr[1].bounds = [50, 0, 90, 30]; // Mod
-        curr.remove(2); // Del Reload
-        curr.push(node(5, UiaRole::Link, "Docs", [20, 200, 100, 220])); // Add
+        curr[1].bounds = [50, 0, 90, 30]; // Mod (1/8)
+        curr.remove(2); // Del Reload (2/8)
+        curr.push(node(5, UiaRole::Link, "Docs", [20, 200, 100, 220])); // Add (3/8 = 37.5% <= 60%)
 
         let packet = build_uia_delta_packet(&prev, &curr, 12, 0x1234);
         assert!(!packet.full_sync);
