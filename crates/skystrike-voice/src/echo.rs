@@ -183,7 +183,9 @@ impl PlaybackMatch {
 
 fn decimate(samples: &[i16]) -> Vec<i64> {
     samples
-        .chunks_exact(STRIDE)
+        .as_chunks::<STRIDE>()
+        .0
+        .iter()
         .map(|c| c.iter().map(|&x| i64::from(x)).sum())
         .collect()
 }
@@ -263,7 +265,7 @@ impl TranscriptEcho {
 
         for (_, reply_stems) in &self.recent_replies {
             let lcs = lcs_len(&heard_stems, reply_stems);
-            let min_needed = reply_stems.len().min(6).max(4);
+            let min_needed = reply_stems.len().clamp(4, 6);
             let cover = (lcs as f64) / (heard_stems.len() as f64);
             if heard_stems.len() >= min_needed && cover >= 0.80 {
                 return true;

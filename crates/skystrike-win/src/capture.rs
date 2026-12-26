@@ -768,7 +768,7 @@ pub(crate) fn encode_bgra_jpeg_wic(
         let px_count = (out_w as usize) * (out_h as usize);
         bgr_buf.clear();
         bgr_buf.reserve(px_count * 3);
-        for px in scaled.chunks_exact(4).take(px_count) {
+        for px in scaled.as_chunks::<4>().0.iter().take(px_count) {
             bgr_buf.push(px[0]);
             bgr_buf.push(px[1]);
             bgr_buf.push(px[2]);

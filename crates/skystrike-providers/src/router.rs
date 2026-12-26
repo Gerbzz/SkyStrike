@@ -159,12 +159,11 @@ pub fn take_provider_environment(env: &mut BTreeMap<String, String>) -> BTreeMap
     let keys: Vec<String> = env.keys().cloned().collect();
     for key in keys {
         let upper = key.to_ascii_uppercase();
-        if known.contains(upper.as_str()) || upper.ends_with("_API_KEY") {
-            if let Some(val) = env.remove(&key) {
-                if known.contains(upper.as_str()) {
-                    extracted.insert(upper, val);
-                }
-            }
+        if (known.contains(upper.as_str()) || upper.ends_with("_API_KEY"))
+            && let Some(val) = env.remove(&key)
+            && known.contains(upper.as_str())
+        {
+            extracted.insert(upper, val);
         }
     }
     extracted

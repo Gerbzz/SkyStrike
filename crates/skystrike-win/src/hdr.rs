@@ -24,7 +24,12 @@ impl SdrLookup {
     /// Converts one row of `RGBA16F` (8 bytes/px) into `BGRA8` (4 bytes/px).
     pub fn convert_row(&self, rgba16f: &[u8], bgra8: &mut [u8]) {
         let channel = |lo: u8, hi: u8| self.0[usize::from(u16::from_le_bytes([lo, hi]))];
-        for (src, dst) in rgba16f.chunks_exact(8).zip(bgra8.chunks_exact_mut(4)) {
+        for (src, dst) in rgba16f
+            .as_chunks::<8>()
+            .0
+            .iter()
+            .zip(bgra8.as_chunks_mut::<4>().0.iter_mut())
+        {
             dst[0] = channel(src[4], src[5]); // B
             dst[1] = channel(src[2], src[3]); // G
             dst[2] = channel(src[0], src[1]); // R

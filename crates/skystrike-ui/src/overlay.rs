@@ -286,7 +286,12 @@ pub fn rgba_to_bgra_band(
         }
         let src = &rgba[row_off..row_off + stride];
         let dst = &mut bgra_out[row_off..row_off + stride];
-        for (s, d) in src.chunks_exact(4).zip(dst.chunks_exact_mut(4)) {
+        for (s, d) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+        {
             d[0] = s[2];
             d[1] = s[1];
             d[2] = s[0];
@@ -1221,7 +1226,13 @@ mod tests {
         }];
         let pixmap = render_annotations_pixmap(640, 360, &annotations, &badges, true, true, "RUN")
             .expect("pixmap");
-        let non_zero_pixels = pixmap.data().chunks_exact(4).filter(|p| p[3] > 0).count();
+        let non_zero_pixels = pixmap
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|p| p[3] > 0)
+            .count();
         assert!(
             non_zero_pixels > 500,
             "rendered pixel count was {non_zero_pixels}"
