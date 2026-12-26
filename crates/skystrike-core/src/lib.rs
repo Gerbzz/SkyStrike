@@ -12,6 +12,6 @@ pub mod uia_diff;
 pub mod workflows;
 
 pub use types::{
-    ActionCommand, AgentMode, CapturedFrame, CoordinateSpace, MediaAction, SnapDirection,
-    UiElement, WindowInfo,
+    ActionCommand, AgentMode, CapturedFrame, CoordinateSpace, MediaAction, MouseButton,
+    SnapDirection, UiElement, WindowInfo,
 };

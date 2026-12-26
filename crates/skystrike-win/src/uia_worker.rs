@@ -430,9 +430,9 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
             let automation: IUIAutomation =
                 unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
                     .map_err(|e| format!("CoCreateInstance(CUIAutomation): {e}"))?;
-            let cache_req: IUIAutomationCacheRequest = automation
-                .CreateCacheRequest()
-                .map_err(|e| format!("CreateCacheRequest: {e}"))?;
+            let cache_req: IUIAutomationCacheRequest =
+                unsafe { automation.CreateCacheRequest() }
+                    .map_err(|e| format!("CreateCacheRequest: {e}"))?;
             unsafe {
                 // Deliberately excludes UIA_ValueValuePropertyId from bulk cache.
                 let _ = cache_req.AddProperty(UIA_NamePropertyId);

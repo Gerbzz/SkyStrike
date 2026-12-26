@@ -213,11 +213,12 @@ impl SafetyHookState {
         let mods: Vec<u16> = self
             .held_modifiers
             .lock()
-            .map(|mut g| g.iter().copied().collect::<Vec<_>>())
+            .map(|mut g| {
+                let drained = g.iter().copied().collect::<Vec<_>>();
+                g.clear();
+                drained
+            })
             .unwrap_or_default();
-        if let Ok(mut g) = self.held_modifiers.lock() {
-            g.clear();
-        }
         let drag = self.drag_origin.lock().ok().and_then(|mut g| g.take());
 
         #[cfg(windows)]
