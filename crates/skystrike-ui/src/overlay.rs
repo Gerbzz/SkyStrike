@@ -1096,7 +1096,8 @@ mod win_layered {
             ),
         };
 
-        rgba_to_bgra_band(rgba, dib.as_bytes_mut(), dib.width, top_row, bottom_row);
+        let dib_width = dib.width;
+        rgba_to_bgra_band(rgba, dib.as_bytes_mut(), dib_width, top_row, bottom_row);
         *prev_rgba = Some(rgba.to_vec());
 
         let pt_dst = POINT {

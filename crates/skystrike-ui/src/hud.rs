@@ -211,7 +211,10 @@ impl SkyStrikeApp {
         let sample_elements = default_sample_elements();
         let numbers = NumbersIndex::build(&sample_elements, 1920, 1080);
         let badges = numbers.badges;
-        let uia_delta_preview = compute_uia_delta(&[], &sample_elements).join("\n");
+        let mut next_elements = sample_elements.clone();
+        next_elements[1].name = "Deploy Now".into();
+        let uia_delta_preview = compute_uia_delta(&sample_elements, &next_elements, 32)
+            .unwrap_or_else(|| "Full sync".into());
 
         let mode = config.initial_mode.unwrap_or(AgentMode::Drive);
         let permission = PermissionMode::Auto;
@@ -372,13 +375,13 @@ impl SkyStrikeApp {
             .collect();
         match compile_workflow(&self.workflow_name, &lines) {
             Ok(tpl) => {
-                let mut pairs = Vec::new();
+                let mut inputs = std::collections::HashMap::new();
                 for line in self.workflow_fields.lines() {
                     if let Some((k, v)) = line.split_once('=') {
-                        pairs.push((k.trim().to_string(), v.trim().to_string()));
+                        inputs.insert(k.trim().to_string(), v.trim().to_string());
                     }
                 }
-                match bind_workflow(&tpl, &pairs, &self.sample_elements) {
+                match bind_workflow(&tpl, &inputs) {
                     Ok(bound) => {
                         self.workflow_output = bound
                             .iter()
@@ -500,7 +503,7 @@ impl eframe::App for SkyStrikeApp {
             match action {
                 crate::overlay::OverlayAction::StopClicked => {
                     self.safety_hooks
-                        .abort_with(skystrike_win::hooks::AbortReason::CancelButton);
+                        .abort_with(skystrike_win::hooks::AbortReason::StopRequested);
                     self.status_line = "STOP triggered from overlay pill".into();
                 }
                 crate::overlay::OverlayAction::ConfirmClicked => {
@@ -524,7 +527,7 @@ impl eframe::App for SkyStrikeApp {
                     .inner_margin(Margin::symmetric(14, 8))
                     .stroke(Stroke::new(1.0, p.border)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if let Some(tex) = &self.brand_tex {
                         ui.add(egui::Image::new(tex).fit_to_exact_size(Vec2::splat(22.0)));
@@ -604,7 +607,7 @@ impl eframe::App for SkyStrikeApp {
                     .inner_margin(Margin::symmetric(14, 5))
                     .stroke(Stroke::new(1.0, p.border)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     let dot_color = if self.safety_hooks.is_aborted() {
                         p.error_text
@@ -645,7 +648,7 @@ impl eframe::App for SkyStrikeApp {
                     .inner_margin(Margin::symmetric(10, 12))
                     .stroke(Stroke::new(1.0, p.border)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 ui.label(
                     RichText::new("SUBSYSTEMS")
                         .small()
@@ -691,7 +694,7 @@ impl eframe::App for SkyStrikeApp {
                 .min_size(Vec2::new(174.0, 30.0));
                 if ui.add(stop_btn).clicked() {
                     self.safety_hooks
-                        .abort_with(skystrike_win::hooks::AbortReason::CancelButton);
+                        .abort_with(skystrike_win::hooks::AbortReason::StopRequested);
                     self.status_line = "Emergency stop armed".into();
                 }
             });
@@ -703,7 +706,7 @@ impl eframe::App for SkyStrikeApp {
                     .fill(p.canvas)
                     .inner_margin(Margin::same(16)),
             )
-            .show_inside(ui, |ui| {
+            .show(ui, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| match self.view {
                     StudioView::Workspace => self.render_workspace_view(ui, p),
                     StudioView::SkyProto => self.render_skyproto_view(ui, p),
@@ -1195,7 +1198,7 @@ impl SkyStrikeApp {
         ui.add_space(10.0);
         studio_card(ui, p, "Registered Tool Policy Decisions", |ui| {
             for tool in &self.sample_mcp_tools {
-                let res = check_mcp_tool_policy(tool, policy);
+                let res = check_mcp_tool_policy(tool, policy, false);
                 let (tag, col) = match res {
                     Ok(()) => ("PERMITTED", p.ok_dot),
                     Err(skystrike_providers::ProviderError::ConfirmationRequired(_)) => {
