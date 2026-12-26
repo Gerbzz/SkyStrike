@@ -73,8 +73,8 @@ pub fn redact_password_rects(bgra: &mut [u8], width: u32, height: u32, rects: &[
         for y in y0..y1 {
             let start = y * row_bytes + x0 * 4;
             let end = y * row_bytes + x1 * 4;
-            for px in bgra[start..end].chunks_exact_mut(4) {
-                px.copy_from_slice(&BLACK_PX);
+            for px in bgra[start..end].as_chunks_mut::<4>().0 {
+                *px = BLACK_PX;
             }
         }
     }
