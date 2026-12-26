@@ -87,7 +87,7 @@ pub const LIGHT: Palette = Palette {
     text: Color32::from_rgb(0x11, 0x18, 0x27),
     text_secondary: Color32::from_rgb(0x33, 0x41, 0x55),
     weak_text: Color32::from_rgb(0x47, 0x55, 0x69),
-    accent: Color32::from_rgb(0xEA, 0x58, 0x0C),
+    accent: Color32::from_rgb(0xC2, 0x41, 0x0C),
     accent_ink: Color32::WHITE,
     accent_text: Color32::from_rgb(0x9A, 0x34, 0x12),
     accent_soft: Color32::from_rgba_unmultiplied_const(0xEA, 0x58, 0x0C, 28),

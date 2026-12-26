@@ -1480,9 +1480,10 @@ mod tests {
             app.set_theme(theme);
             for &view in StudioView::ALL {
                 app.set_view(view);
-                let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
                     eframe::App::ui(&mut app, ui, &mut frame);
                 });
+                out.textures_delta.clear();
             }
         }
         assert!(!app.safety_decisions.is_empty());
