@@ -376,19 +376,28 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_blocks_destructive_powershell_invocation() {
-        let (_, safe_blocked) = evaluate_dry_run(
+    fn dry_run_blocks_and_gates_risky_commands() {
+        let (safe_items, safe_blocked) = evaluate_dry_run(
             "wait 50\nclick 100 100",
             AgentMode::Drive,
             PermissionMode::Auto,
         );
         assert!(!safe_blocked);
+        assert_eq!(safe_items[0]["decision"], "allow");
 
-        let (_, evil_blocked) = evaluate_dry_run(
+        let (ps_items, ps_blocked) = evaluate_dry_run(
             "type powershell -EncodedCommand AAA",
             AgentMode::Drive,
             PermissionMode::Auto,
         );
-        assert!(evil_blocked);
+        assert!(!ps_blocked);
+        assert_eq!(ps_items[0]["decision"], "confirm");
+
+        let (_, js_blocked) = evaluate_dry_run(
+            "open javascript:alert(1)",
+            AgentMode::Drive,
+            PermissionMode::Auto,
+        );
+        assert!(js_blocked);
     }
 }
