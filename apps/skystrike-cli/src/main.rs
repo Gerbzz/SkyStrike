@@ -394,7 +394,7 @@ mod tests {
         assert_eq!(ps_items[0]["decision"], "confirm");
 
         let (_, js_blocked) = evaluate_dry_run(
-            "open javascript:alert(1)",
+            "open_url javascript:alert(1)",
             AgentMode::Drive,
             PermissionMode::Auto,
         );
