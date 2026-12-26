@@ -192,9 +192,13 @@ mod tests {
         let err = parse_args([
             "skystrike.exe".into(),
             "--private".into(),
-            "bad\\target".into(),
+            "WindowsTerminal.exe".into(),
         ])
         .unwrap_err();
-        assert!(!err.is_empty());
+        assert!(err.contains("WindowsTerminal"));
+
+        let empty_err =
+            parse_args(["skystrike.exe".into(), "--private".into(), "   ".into()]).unwrap_err();
+        assert!(!empty_err.is_empty());
     }
 }
