@@ -1,0 +1,33 @@
+[package]
+name = "skystrike-ui"
+description = "PWDS 2026 Dark-Studio eframe/egui HUD and Win32 per-monitor tiny-skia UpdateLayeredWindowIndirect click-through overlay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+image.workspace = true
+parking_lot.workspace = true
+rfd.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+skyproto.workspace = true
+skystrike-core.workspace = true
+skystrike-providers.workspace = true
+skystrike-voice.workspace = true
+skystrike-win.workspace = true
+thiserror.workspace = true
+tiny-skia.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+] }

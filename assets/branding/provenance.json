@@ -1,0 +1,101 @@
+{
+  "app": "SkyStrike",
+  "asset": "assets/branding/SkyStrike.png",
+  "method": "Approved v2 Nano Banana 512x512 RGBA tile handoff from brand-logos-v2 with matching 7-size ICO (16, 24, 32, 48, 64, 128, 256) and 128x128 raw RGBA derivative.",
+  "dimensions": [
+    512,
+    512
+  ],
+  "mode": "RGBA",
+  "sha256": "99a861fd43b93641ba6f7a60cff1fbf89026232fc9d5572d6d392676058255e6",
+  "decoded_rgba_sha256": "e019c0b12c011d2ff0a9d11a30abbf45553366bc8bc34154b815d19d287df7ce",
+  "alpha_bbox": [
+    16,
+    16,
+    496,
+    496
+  ],
+  "transparent_corners": true,
+  "ico": {
+    "asset": "assets/branding/SkyStrike.ico",
+    "sha256": "883310844c941bee57fa8c83fb5cb0f469b1131170796139114825da48297352",
+    "sizes": [
+      16,
+      24,
+      32,
+      48,
+      64,
+      128,
+      256
+    ],
+    "frames": {
+      "16": {
+        "size": [
+          16,
+          16
+        ],
+        "png_sha256": "a178ae6725618bc7cc46b82fd110898d2286e0b314e484832e1068bff5f19f02",
+        "rgba_sha256": "15e055ba6040c77a85650893b272e350a217f69b9799bd297f45ef40a0e6d5c2"
+      },
+      "24": {
+        "size": [
+          24,
+          24
+        ],
+        "png_sha256": "3c7c130401b51ac883f414d2b4235bc9c0d896fb18c704e3d38a6465932be43d",
+        "rgba_sha256": "7435a990083ace34d3a17761b2932296d2b0ece8ab6ffb7e1ff4a15b70c5a220"
+      },
+      "32": {
+        "size": [
+          32,
+          32
+        ],
+        "png_sha256": "9704ba2a8b221e30471a5d11b42201d89556493e24aab641aa3a0e8187e8f4ea",
+        "rgba_sha256": "3deec1c02158aeecc82c2fd141bc2cb2103d870e032b90fb060c78cfd1bf599d"
+      },
+      "48": {
+        "size": [
+          48,
+          48
+        ],
+        "png_sha256": "a85d3cb5cf1a02ea62964ffa0aaf647b39f54b4357016967a3d6585943559e26",
+        "rgba_sha256": "23a6c27a572a4da8ababe8c6589e39842a70c9c9404516a2c0ac947c16757164"
+      },
+      "64": {
+        "size": [
+          64,
+          64
+        ],
+        "png_sha256": "b98e2ceeda217603042c132e06673225b847335a41445f0a55e44c228dd69ad0",
+        "rgba_sha256": "a7a85eb0399e7f895621120d557e25622b569b916e9b79b1223daa1ac723ea75"
+      },
+      "128": {
+        "size": [
+          128,
+          128
+        ],
+        "png_sha256": "48c65c187d59f148b1e90bd10cd94e0aa2a2178b3037ec32e1b8528bf6c052fb",
+        "rgba_sha256": "a5c1b33aceb5a2dbc2add4ac69fbf20c38cc3a03b6085d36dce02848caf1be8b"
+      },
+      "256": {
+        "size": [
+          256,
+          256
+        ],
+        "png_sha256": "cbe9b0f6335767f3fe3eb32ce54b7090aab58b6cc1ee68c8cffc0827ed28ad9e",
+        "rgba_sha256": "df8bb9e31adc34cedc36cc9fd717c0947447cbcacce22327b7dd58c897fe2dbe"
+      }
+    }
+  },
+  "rgba_128": {
+    "asset": "assets/branding/SkyStrike-128.rgba",
+    "dimensions": [
+      128,
+      128
+    ],
+    "bytes": 65536,
+    "sha256": "a5c1b33aceb5a2dbc2add4ac69fbf20c38cc3a03b6085d36dce02848caf1be8b"
+  },
+  "pwds_logo_sha256": "b4c19554261c06efca0ee81879bc9cccafbef7fde84e92328354324e39670c18",
+  "pwds_logo_orange_svg_sha256": "7f7558be300ef8b39929b0de7a9f06e324b1ec542703af8115ffbb5acdc6bbae"
+}

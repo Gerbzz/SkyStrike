@@ -1,0 +1,36 @@
+//! `skystrike-win`: Native Windows 11 perception, redaction, UIA prefetch, and safety-hook engine.
+//!
+//! Combines:
+//! - [`capture`]: `IDXGIOutputDuplication` pre-copy `GetFrameDirtyRects` 0-ms idle skip,
+//!   persistent staging texture, [`hdr`] scRGB FP16 HDR->SDR LUT, pre-JPEG `#000000`
+//!   password-manager & UIA `IsPassword + 4px` redaction, and verified `WDA_EXCLUDEFROMCAPTURE`.
+//! - [`wgc`]: Windows Graphics Capture (`--private APP`) `(pid, start_time)` multi-HWND composite.
+//! - [`uia_worker`]: Persistent Job-Object `--uia-worker` (`1,100 ms` watchdog) +
+//!   `SetWinEventHook(WINEVENT_OUTOFCONTEXT)` speculative UIA graph prefetching into `skyproto` SHM.
+//! - [`input`]: Adaptive 32-UTF16 batched `SendInput` (`15 ms/char` fallback on `RichEditD2DPT`),
+//!   `ClipCursor` 1x1 dual-pointer coexistence, UIPI `TokenIntegrityLevel` check, and Background delivery.
+//! - [`hooks`]: `THREAD_PRIORITY_HIGHEST` LL hooks (`<=400 ms` `Esc×2`, `let_go_records`, physical `F8`).
+
+pub mod capture;
+pub mod hdr;
+pub mod hooks;
+pub mod input;
+pub mod uia_worker;
+pub mod wgc;
+
+use thiserror::Error;
+
+/// Errors returned by Windows capture, UIA, input, or hook primitives.
+#[derive(Debug, Error)]
+pub enum WinError {
+    #[error("Windows operation failed: {0}")]
+    Os(String),
+    #[error("UIPI elevation block: {0}")]
+    UipiBlocked(String),
+    #[error("privacy check blocked: {0}")]
+    PrivacyBlocked(String),
+    #[error("UIA worker timed out after {0} ms")]
+    UiaTimeout(u64),
+    #[error("aborted: {0}")]
+    Aborted(String),
+}

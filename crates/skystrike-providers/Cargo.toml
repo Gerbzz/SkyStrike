@@ -1,0 +1,30 @@
+[package]
+name = "skystrike-providers"
+description = "9-route BYOK key-prefix router, DPAPI Credential Manager vault, hardened codex app-server runner, OpenAI Realtime/Gemini Live/SSE streaming, and guarded MCP client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+futures-util.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+skyproto.workspace = true
+skystrike-core.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Credentials",
+    "Win32_Storage_FileSystem",
+] }

@@ -1,0 +1,757 @@
+use thiserror::Error;
+
+use crate::types::{ActionCommand, CoordinateSpace, MouseButton};
+
+pub const MAX_TYPE_CHARS: usize = 2_000;
+pub const MAX_WAIT_MS: u64 = 30_000;
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum DslError {
+    #[error("empty command line")]
+    Empty,
+    #[error("unknown command: {0}")]
+    UnknownCommand(String),
+    #[error("invalid arguments for {0}: {1}")]
+    InvalidArgs(String, String),
+}
+
+/// Canonicalizes common modifier/key aliases across planner outputs.
+pub fn canonical_key_name(key: &str) -> String {
+    let lower = key.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "control" | "ctl" => "ctrl".into(),
+        "command" | "cmd" | "meta" | "super" => "win".into(),
+        "option" | "opt" | "menu" => "alt".into(),
+        "ret" | "return" => "enter".into(),
+        "escape" => "esc".into(),
+        "bksp" => "backspace".into(),
+        "forwarddelete" | "delete" => "del".into(),
+        "pgup" | "page_up" => "pageup".into(),
+        "pgdn" | "page_down" => "pagedown".into(),
+        "arrowleft" => "left".into(),
+        "arrowright" => "right".into(),
+        "arrowup" => "up".into(),
+        "arrowdown" => "down".into(),
+        "spacebar" => "space".into(),
+        _ => lower,
+    }
+}
+
+/// Normalizes a `+`-separated key chord (e.g. `control+shift+return` -> `ctrl+shift+enter`).
+pub fn normalize_combo(raw: &str) -> Result<String, DslError> {
+    let cleaned = raw
+        .trim()
+        .trim_matches(|c| matches!(c, '"' | '\'' | '`'))
+        .trim();
+    if cleaned.is_empty() {
+        return Err(DslError::InvalidArgs(
+            "press".into(),
+            "empty key combo".into(),
+        ));
+    }
+    if cleaned.ends_with("++") {
+        let prefix = cleaned.trim_end_matches('+');
+        let mut parts: Vec<String> = prefix
+            .split('+')
+            .map(canonical_key_name)
+            .filter(|s| !s.is_empty())
+            .collect();
+        parts.push("plus".into());
+        return Ok(parts.join("+"));
+    }
+    let parts: Vec<String> = cleaned
+        .split('+')
+        .map(canonical_key_name)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return Err(DslError::InvalidArgs("press".into(), raw.to_string()));
+    }
+    Ok(parts.join("+"))
+}
+
+/// Streaming 1-command-per-line DSL parser that skips `<think>...</think>` blocks and markdown
+/// code fences, supports `pixels` & `norm1000` coordinate spaces, and emits parsed actions
+/// immediately on `\n` while the LLM is still streaming tokens.
+#[derive(Debug, Default)]
+pub struct LineParser {
+    buffer: String,
+    in_think: bool,
+    in_fence: bool,
+    coords: CoordinateSpace,
+    frame_size: (u32, u32),
+}
+
+impl LineParser {
+    pub fn new(coords: CoordinateSpace, frame_width: u32, frame_height: u32) -> Self {
+        Self {
+            buffer: String::new(),
+            in_think: false,
+            in_fence: false,
+            coords,
+            frame_size: (frame_width.max(1), frame_height.max(1)),
+        }
+    }
+
+    pub fn set_coordinate_space(&mut self, coords: CoordinateSpace, width: u32, height: u32) {
+        self.coords = coords;
+        self.frame_size = (width.max(1), height.max(1));
+    }
+
+    /// Feeds a streamed text delta and returns every complete command line terminated by `\n`.
+    pub fn feed_chunk(&mut self, chunk: &str) -> Vec<Result<ActionCommand, DslError>> {
+        self.buffer.push_str(chunk);
+        let mut out = Vec::new();
+        while let Some(pos) = self.buffer.find('\n') {
+            let line = self.buffer[..pos].trim_end_matches('\r').to_string();
+            self.buffer.drain(..=pos);
+            if let Some(res) = self.process_line(&line) {
+                out.push(res);
+            }
+        }
+        out
+    }
+
+    /// Flushes any remaining trailing line without a final newline when the stream ends.
+    pub fn finish(&mut self) -> Vec<Result<ActionCommand, DslError>> {
+        let rem = std::mem::take(&mut self.buffer);
+        let trimmed = rem.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        self.process_line(trimmed).into_iter().collect()
+    }
+
+    fn process_line(&mut self, raw: &str) -> Option<Result<ActionCommand, DslError>> {
+        let mut line = raw.trim();
+        if line.is_empty() {
+            return None;
+        }
+
+        // Handle `<think>` blocks spanning single or multiple lines.
+        if self.in_think {
+            if let Some(end_idx) = line.find("</think>") {
+                self.in_think = false;
+                line = line[end_idx + "</think>".len()..].trim();
+                if line.is_empty() {
+                    return None;
+                }
+            } else {
+                return None;
+            }
+        }
+        while let Some(start_idx) = line.find("<think>") {
+            let before = line[..start_idx].trim();
+            let after = &line[start_idx + "<think>".len()..];
+            if let Some(end_rel) = after.find("</think>") {
+                let tail = after[end_rel + "</think>".len()..].trim();
+                if !before.is_empty() {
+                    line = before;
+                    break;
+                }
+                line = tail;
+                if line.is_empty() {
+                    return None;
+                }
+            } else {
+                self.in_think = true;
+                if before.is_empty() {
+                    return None;
+                }
+                line = before;
+                break;
+            }
+        }
+
+        // Toggle fenced code blocks (``` or ```dsl) without rejecting valid commands inside them.
+        if line.starts_with("```") {
+            self.in_fence = !self.in_fence;
+            return None;
+        }
+
+        // Strip common bullet / numbering prefixes or inline backticks emitted by models.
+        let cleaned = strip_list_prefix(line).trim_matches('`').trim();
+        if cleaned.is_empty()
+            || cleaned.starts_with("//")
+            || cleaned.starts_with('#') && !cleaned[1..].starts_with(|c: char| c.is_ascii_digit())
+        {
+            return None;
+        }
+
+        Some(parse_action_line_in_space(
+            cleaned,
+            self.coords,
+            self.frame_size.0,
+            self.frame_size.1,
+        ))
+    }
+}
+
+fn strip_list_prefix(s: &str) -> &str {
+    let trimmed = s.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+    {
+        return rest.trim();
+    }
+    if let Some((num, rest)) = trimmed.split_once(". ")
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+    {
+        return rest.trim();
+    }
+    trimmed
+}
+
+/// Parses a single command line using [`CoordinateSpace::Pixels`].
+pub fn parse_action_line(line: &str) -> Result<ActionCommand, DslError> {
+    parse_action_line_in_space(line, CoordinateSpace::Pixels, 1, 1)
+}
+
+/// Parses a single command line and maps coordinates from `coords` into pixels for `(frame_w, frame_h)`.
+pub fn parse_action_line_in_space(
+    line: &str,
+    coords: CoordinateSpace,
+    frame_w: u32,
+    frame_h: u32,
+) -> Result<ActionCommand, DslError> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err(DslError::Empty);
+    }
+
+    let mut parts = trimmed.splitn(2, char::is_whitespace);
+    let verb = parts.next().unwrap_or_default().to_ascii_lowercase();
+    let rest = parts.next().unwrap_or_default().trim();
+
+    let map_pt = |x: i32, y: i32| coords.to_pixels(x, y, frame_w, frame_h);
+
+    match verb.as_str() {
+        "click" => {
+            if let Some(id) = try_parse_element_id(rest) {
+                return Ok(ActionCommand::ClickElement { id });
+            }
+            let (raw_x, raw_y, button, count) = parse_click_args("click", rest)?;
+            let (x, y) = map_pt(raw_x, raw_y);
+            if count == 2 && button == MouseButton::Left {
+                Ok(ActionCommand::DoubleClick { x, y })
+            } else if count == 1 && button == MouseButton::Right {
+                Ok(ActionCommand::RightClick { x, y })
+            } else {
+                Ok(ActionCommand::Click {
+                    x,
+                    y,
+                    button,
+                    count,
+                })
+            }
+        }
+        "click_el" | "press_el" => {
+            let id = try_parse_element_id(rest)
+                .ok_or_else(|| DslError::InvalidArgs(verb.clone(), rest.to_string()))?;
+            Ok(ActionCommand::ClickElement { id })
+        }
+        "double" | "double_click" => {
+            let (rx, ry) = parse_xy(&verb, rest)?;
+            let (x, y) = map_pt(rx, ry);
+            Ok(ActionCommand::DoubleClick { x, y })
+        }
+        "right" | "right_click" => {
+            let (rx, ry) = parse_xy(&verb, rest)?;
+            let (x, y) = map_pt(rx, ry);
+            Ok(ActionCommand::RightClick { x, y })
+        }
+        "drag" => {
+            let (rx1, ry1, rx2, ry2) = parse_four_ints("drag", rest)?;
+            let (x1, y1) = map_pt(rx1, ry1);
+            let (x2, y2) = map_pt(rx2, ry2);
+            Ok(ActionCommand::Drag { x1, y1, x2, y2 })
+        }
+        "move" => {
+            let (rx, ry) = parse_xy("move", rest)?;
+            let (x, y) = map_pt(rx, ry);
+            Ok(ActionCommand::Move { x, y })
+        }
+        "scroll" => {
+            let tokens: Vec<&str> = strip_trailing_markup(rest)
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|t| !t.is_empty())
+                .collect();
+            match tokens.as_slice() {
+                [dx_s, dy_s] => {
+                    let dx = parse_i32("scroll", dx_s)?;
+                    let dy = parse_i32("scroll", dy_s)?;
+                    Ok(ActionCommand::Scroll {
+                        x: None,
+                        y: None,
+                        dx,
+                        dy,
+                    })
+                }
+                [x_s, y_s, dx_s, dy_s] => {
+                    let rx = parse_i32("scroll", x_s)?;
+                    let ry = parse_i32("scroll", y_s)?;
+                    let (x, y) = map_pt(rx, ry);
+                    let dx = parse_i32("scroll", dx_s)?;
+                    let dy = parse_i32("scroll", dy_s)?;
+                    Ok(ActionCommand::Scroll {
+                        x: Some(x),
+                        y: Some(y),
+                        dx,
+                        dy,
+                    })
+                }
+                _ => Err(DslError::InvalidArgs("scroll".into(), rest.to_string())),
+            }
+        }
+        "type" => {
+            let mut split = rest.splitn(2, char::is_whitespace);
+            if let (Some(first), Some(tail)) = (split.next(), split.next())
+                && let Some(id) = try_parse_element_id(first)
+            {
+                let text = unquote(tail);
+                if text.chars().count() > MAX_TYPE_CHARS {
+                    return Err(DslError::InvalidArgs("type".into(), "text too long".into()));
+                }
+                return Ok(ActionCommand::TypeElement { id, text });
+            }
+            if try_parse_element_id(rest).is_some() {
+                return Err(DslError::InvalidArgs(
+                    "type".into(),
+                    "missing text for element".into(),
+                ));
+            }
+            let text = unquote(rest);
+            if text.is_empty() {
+                return Err(DslError::InvalidArgs("type".into(), "empty text".into()));
+            }
+            if text.chars().count() > MAX_TYPE_CHARS {
+                return Err(DslError::InvalidArgs("type".into(), "text too long".into()));
+            }
+            if text.eq_ignore_ascii_case("{ENTER}") {
+                return Ok(ActionCommand::Press {
+                    combo: "enter".into(),
+                });
+            }
+            Ok(ActionCommand::Type { text })
+        }
+        "type_el" => {
+            let mut split = rest.splitn(2, char::is_whitespace);
+            let id = split
+                .next()
+                .and_then(try_parse_element_id)
+                .ok_or_else(|| DslError::InvalidArgs("type_el".into(), rest.to_string()))?;
+            let text = split.next().map(unquote).unwrap_or_default();
+            Ok(ActionCommand::TypeElement { id, text })
+        }
+        "press" | "hotkey" => {
+            if let Some(id) = try_parse_element_id(rest) {
+                return Ok(ActionCommand::ClickElement { id });
+            }
+            let combo = normalize_combo(rest)?;
+            Ok(ActionCommand::Press { combo })
+        }
+        "wait" => {
+            let ms = rest
+                .trim()
+                .parse::<u64>()
+                .map_err(|_| DslError::InvalidArgs("wait".into(), rest.to_string()))?
+                .min(MAX_WAIT_MS);
+            Ok(ActionCommand::Wait { ms })
+        }
+        "zoom" => {
+            let tokens: Vec<&str> = strip_trailing_markup(rest)
+                .split(|c: char| c.is_whitespace() || c == ',')
+                .filter(|t| !t.is_empty())
+                .collect();
+            match tokens.as_slice() {
+                [x_s, y_s] => {
+                    let (x, y) = map_pt(parse_i32("zoom", x_s)?, parse_i32("zoom", y_s)?);
+                    Ok(ActionCommand::Zoom {
+                        x,
+                        y,
+                        w: 320,
+                        h: 240,
+                    })
+                }
+                [x_s, y_s, w_s, h_s] => {
+                    let (x, y) = map_pt(parse_i32("zoom", x_s)?, parse_i32("zoom", y_s)?);
+                    let w = parse_i32("zoom", w_s)?.max(32) as u32;
+                    let h = parse_i32("zoom", h_s)?.max(32) as u32;
+                    Ok(ActionCommand::Zoom { x, y, w, h })
+                }
+                _ => Err(DslError::InvalidArgs("zoom".into(), rest.to_string())),
+            }
+        }
+        "look" => Ok(ActionCommand::Look {
+            reason: unquote(rest),
+        }),
+        "say" => Ok(ActionCommand::Say {
+            text: unquote(rest),
+        }),
+        "done" => Ok(ActionCommand::Done {
+            summary: unquote(rest),
+        }),
+        "ask" => Ok(ActionCommand::AskUser {
+            question: unquote(rest),
+        }),
+        "open" | "launch" | "launch_app" => {
+            let target = unquote(rest);
+            if target.is_empty() {
+                return Err(DslError::InvalidArgs(verb, "missing target".into()));
+            }
+            if target.starts_with("https://") || target.starts_with("http://") {
+                Ok(ActionCommand::OpenUrl { url: target })
+            } else {
+                Ok(ActionCommand::LaunchApp { target })
+            }
+        }
+        "open_url" => {
+            let url = unquote(rest);
+            if url.is_empty() {
+                return Err(DslError::InvalidArgs(
+                    "open_url".into(),
+                    "missing URL".into(),
+                ));
+            }
+            Ok(ActionCommand::OpenUrl { url })
+        }
+        "focus" => {
+            let title = unquote(rest);
+            if title.is_empty() {
+                return Err(DslError::InvalidArgs(
+                    "focus".into(),
+                    "missing title".into(),
+                ));
+            }
+            Ok(ActionCommand::FocusWindow { title })
+        }
+        "close" => {
+            let title = unquote(rest);
+            if title.is_empty() {
+                return Err(DslError::InvalidArgs(
+                    "close".into(),
+                    "missing title".into(),
+                ));
+            }
+            Ok(ActionCommand::CloseWindow { title })
+        }
+        "invoke" => {
+            let name = unquote(rest);
+            if name.is_empty() {
+                return Err(DslError::InvalidArgs(
+                    "invoke".into(),
+                    "missing name".into(),
+                ));
+            }
+            Ok(ActionCommand::InvokeElement { name })
+        }
+        "run_ps" => {
+            let script = unquote(rest);
+            if script.is_empty() {
+                return Err(DslError::InvalidArgs(
+                    "run_ps".into(),
+                    "missing script".into(),
+                ));
+            }
+            Ok(ActionCommand::RunPowershellSafe { script })
+        }
+        "expect_window" => {
+            let (title, timeout_ms) = parse_expect_args("expect_window", rest)?;
+            Ok(ActionCommand::ExpectWindow { title, timeout_ms })
+        }
+        "expect_text" => {
+            let (text, timeout_ms) = parse_expect_args("expect_text", rest)?;
+            Ok(ActionCommand::ExpectText { text, timeout_ms })
+        }
+        "expect_gone" => {
+            let (text, timeout_ms) = parse_expect_args("expect_gone", rest)?;
+            Ok(ActionCommand::ExpectGone { text, timeout_ms })
+        }
+        "expect_change" => {
+            let ms = if rest.trim().is_empty() {
+                1200
+            } else {
+                rest.trim()
+                    .parse::<u64>()
+                    .map_err(|_| DslError::InvalidArgs("expect_change".into(), rest.to_string()))?
+                    .clamp(100, 5000)
+            };
+            Ok(ActionCommand::ExpectChange { timeout_ms: ms })
+        }
+        _ => Err(DslError::UnknownCommand(verb)),
+    }
+}
+
+fn strip_trailing_markup(token: &str) -> &str {
+    let trimmed = token.trim();
+    if let Some(idx) = trimmed.rfind("[/")
+        && trimmed.ends_with(']')
+    {
+        return trimmed[..idx].trim();
+    }
+    trimmed
+}
+
+fn try_parse_element_id(token: &str) -> Option<usize> {
+    let trimmed = strip_trailing_markup(token);
+    let num = trimmed.strip_prefix('#')?;
+    let id = num.parse::<usize>().ok()?;
+    (id > 0).then_some(id)
+}
+
+fn parse_i32(verb: &str, token: &str) -> Result<i32, DslError> {
+    let clean = token.trim_matches(|c| c == ',' || c == '(' || c == ')');
+    if let Ok(v) = clean.parse::<i32>() {
+        return Ok(v);
+    }
+    let f = clean
+        .parse::<f64>()
+        .map_err(|_| DslError::InvalidArgs(verb.into(), token.to_string()))?;
+    if !(i32::MIN as f64..=i32::MAX as f64).contains(&f) {
+        return Err(DslError::InvalidArgs(verb.into(), token.to_string()));
+    }
+    Ok(f.round_ties_even() as i32)
+}
+
+fn parse_xy(verb: &str, rest: &str) -> Result<(i32, i32), DslError> {
+    let cleaned = strip_trailing_markup(rest);
+    let coords: Vec<&str> = cleaned
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if coords.len() != 2 {
+        return Err(DslError::InvalidArgs(verb.into(), rest.to_string()));
+    }
+    Ok((parse_i32(verb, coords[0])?, parse_i32(verb, coords[1])?))
+}
+
+fn parse_click_args(verb: &str, rest: &str) -> Result<(i32, i32, MouseButton, u8), DslError> {
+    let cleaned = strip_trailing_markup(rest);
+    let tokens: Vec<&str> = cleaned
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if tokens.len() < 2 {
+        return Err(DslError::InvalidArgs(verb.into(), rest.to_string()));
+    }
+    let x = parse_i32(verb, tokens[0])?;
+    let y = parse_i32(verb, tokens[1])?;
+    let mut button = MouseButton::Left;
+    let mut count = 1u8;
+    for tok in &tokens[2..] {
+        let lower = tok.to_ascii_lowercase();
+        match lower.as_str() {
+            "left" => button = MouseButton::Left,
+            "right" => button = MouseButton::Right,
+            "middle" => button = MouseButton::Middle,
+            "x2" | "double" => count = 2,
+            "x3" | "triple" => count = 3,
+            _ => {
+                if let Some(num) = lower.strip_prefix('x').and_then(|s| s.parse::<u8>().ok()) {
+                    count = num.clamp(1, 3);
+                }
+            }
+        }
+    }
+    Ok((x, y, button, count))
+}
+
+fn parse_four_ints(verb: &str, rest: &str) -> Result<(i32, i32, i32, i32), DslError> {
+    let cleaned = strip_trailing_markup(rest);
+    let coords: Vec<&str> = cleaned
+        .split(|c: char| c.is_whitespace() || c == ',')
+        .filter(|t| !t.is_empty())
+        .collect();
+    if coords.len() != 4 {
+        return Err(DslError::InvalidArgs(verb.into(), rest.to_string()));
+    }
+    Ok((
+        parse_i32(verb, coords[0])?,
+        parse_i32(verb, coords[1])?,
+        parse_i32(verb, coords[2])?,
+        parse_i32(verb, coords[3])?,
+    ))
+}
+
+fn parse_expect_args(verb: &str, rest: &str) -> Result<(String, u64), DslError> {
+    let trimmed = rest.trim();
+    if trimmed.is_empty() {
+        return Err(DslError::InvalidArgs(verb.into(), "missing target".into()));
+    }
+    let (target_raw, timeout_ms) = if let Some(after_open) = trimmed.strip_prefix('"') {
+        let mut escaped = false;
+        let mut end_idx = None;
+        for (i, ch) in after_open.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                end_idx = Some(i);
+                break;
+            }
+        }
+        if let Some(end) = end_idx {
+            let quoted = &trimmed[..end + 2];
+            let tail = trimmed[end + 2..].trim();
+            let ms = if tail.is_empty() {
+                1500
+            } else {
+                tail.parse::<u64>()
+                    .map_err(|_| DslError::InvalidArgs(verb.into(), rest.to_string()))?
+                    .clamp(100, 5000)
+            };
+            (quoted, ms)
+        } else {
+            (trimmed, 1500)
+        }
+    } else {
+        (trimmed, 1500)
+    };
+    let target = unquote(target_raw);
+    if target.is_empty() {
+        return Err(DslError::InvalidArgs(verb.into(), "empty target".into()));
+    }
+    Ok((target, timeout_ms))
+}
+
+fn unquote(s: &str) -> String {
+    let trimmed = s.trim();
+    if trimmed.len() >= 2
+        && ((trimmed.starts_with('"') && trimmed.ends_with('"'))
+            || (trimmed.starts_with('\'') && trimmed.ends_with('\'')))
+    {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if !inner.contains('\\') {
+            return inner.to_string();
+        }
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\'') => out.push('\''),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn streaming_parser_skips_think_and_fences_and_maps_norm1000() {
+        let mut parser = LineParser::new(CoordinateSpace::Norm1000, 2000, 1000);
+        assert!(parser.feed_chunk("<think>\nplanning step 1\n").is_empty());
+        assert!(
+            parser
+                .feed_chunk("still thinking</think>\n```dsl\n")
+                .is_empty()
+        );
+
+        let first = parser.feed_chunk("click 500 250\n");
+        assert_eq!(
+            first,
+            vec![Ok(ActionCommand::Click {
+                x: 1000,
+                y: 250,
+                button: MouseButton::Left,
+                count: 1
+            })]
+        );
+
+        let batch = parser.feed_chunk("double 100 200\nright 300 400\ndrag 100 100 500 500\n");
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0], Ok(ActionCommand::DoubleClick { x: 200, y: 200 }));
+        assert_eq!(batch[1], Ok(ActionCommand::RightClick { x: 600, y: 400 }));
+        assert_eq!(
+            batch[2],
+            Ok(ActionCommand::Drag {
+                x1: 200,
+                y1: 100,
+                x2: 1000,
+                y2: 500
+            })
+        );
+
+        let rest =
+            parser.feed_chunk("zoom 250 500\nlook \"verify button\"\nsay \"Clicking now\"\n```\n");
+        assert_eq!(rest.len(), 3);
+        assert_eq!(
+            rest[0],
+            Ok(ActionCommand::Zoom {
+                x: 500,
+                y: 500,
+                w: 320,
+                h: 240
+            })
+        );
+        assert_eq!(
+            rest[1],
+            Ok(ActionCommand::Look {
+                reason: "verify button".into()
+            })
+        );
+        assert_eq!(
+            rest[2],
+            Ok(ActionCommand::Say {
+                text: "Clicking now".into()
+            })
+        );
+        let tail = parser.feed_chunk("done \"Completed\"");
+        assert!(tail.is_empty());
+        assert_eq!(
+            parser.finish(),
+            vec![Ok(ActionCommand::Done {
+                summary: "Completed".into()
+            })]
+        );
+    }
+
+    #[test]
+    fn parses_all_required_verbs_and_key_aliases() {
+        assert_eq!(
+            parse_action_line("press control+shift+return").unwrap(),
+            ActionCommand::Press {
+                combo: "ctrl+shift+enter".into()
+            }
+        );
+        assert_eq!(
+            parse_action_line("press #7").unwrap(),
+            ActionCommand::ClickElement { id: 7 }
+        );
+        assert_eq!(
+            parse_action_line("scroll 10 20 0 -360").unwrap(),
+            ActionCommand::Scroll {
+                x: Some(10),
+                y: Some(20),
+                dx: 0,
+                dy: -360
+            }
+        );
+        assert_eq!(
+            parse_action_line("wait 50000").unwrap(),
+            ActionCommand::Wait { ms: 30_000 }
+        );
+    }
+}

@@ -1,0 +1,24 @@
+[package]
+name = "skystrike"
+description = "SkyStrike desktop agent (GUI HUD, layered ink overlay, --uia-worker, and --capture proof renderer)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "skystrike"
+path = "src/main.rs"
+
+[dependencies]
+eframe.workspace = true
+egui.workspace = true
+serde_json.workspace = true
+skyproto.workspace = true
+skystrike-core.workspace = true
+skystrike-providers.workspace = true
+skystrike-ui.workspace = true
+skystrike-voice.workspace = true
+skystrike-win.workspace = true
+tokio.workspace = true
+tracing.workspace = true

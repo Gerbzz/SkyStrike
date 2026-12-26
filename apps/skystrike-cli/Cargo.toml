@@ -1,0 +1,21 @@
+[package]
+name = "skystrike-cli"
+description = "SkyStrike headless CLI for inspection, IPC/codec microbenchmarks, dry-run validation, UIPI checks, and SkyProto self-tests"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "skystrike-cli"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+serde_json.workspace = true
+skyproto.workspace = true
+skystrike-core.workspace = true
+skystrike-providers.workspace = true
+skystrike-voice.workspace = true
+skystrike-win.workspace = true
+tokio.workspace = true

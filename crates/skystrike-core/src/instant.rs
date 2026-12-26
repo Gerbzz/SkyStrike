@@ -1,0 +1,534 @@
+use std::sync::OnceLock;
+
+use regex_automata::meta::Regex;
+
+use crate::types::{ActionCommand, MouseButton};
+
+/// Repeat window (`15.0 s`) matching `freefall/instant.py` for `"again"` / `"a little more"`.
+pub const REPEAT_WINDOW_SECS: f64 = 15.0;
+/// Standard Windows notch delta (`120` per wheel notch).
+pub const NOTCH_DELTA: i32 = 120;
+const DEFAULT_NOTCHES: i32 = 3;
+const MAX_NOTCHES: i32 = 30;
+
+/// Context tracked across turns for zero-LLM fast-path resolution.
+#[derive(Debug, Clone, Default)]
+pub struct InstantContext {
+    pub active_app: Option<String>,
+    pub last_scroll: Option<(f64, i32, i32)>,
+    pub now_secs: f64,
+}
+
+struct InstantPatterns {
+    polite_prefix: Regex,
+    polite_suffix: Regex,
+    scroll: Regex,
+    page_scroll: Regex,
+    page_key: Regex,
+    another_page: Regex,
+    again: Regex,
+    tab_nav: Regex,
+    tab_num: Regex,
+    zoom: Regex,
+    click: Regex,
+    click_el: Regex,
+    press_chord: Regex,
+    type_cmd: Regex,
+    open_cmd: Regex,
+    stop: Regex,
+    undo: Regex,
+    redo: Regex,
+    shortcut: Regex,
+}
+
+fn patterns() -> &'static InstantPatterns {
+    static PATS: OnceLock<InstantPatterns> = OnceLock::new();
+    PATS.get_or_init(|| {
+        let rx = |pat: &str| Regex::new(pat).expect("valid static instant regex-automata pattern");
+        InstantPatterns {
+            polite_prefix: rx(
+                r"(?i)^(?:please\s+|hey\s+skystrike[,\s]+|skystrike[,\s]+|can\s+you\s+|could\s+you\s+)+",
+            ),
+            polite_suffix: rx(r"(?i)\s+please[.!]*$"),
+            scroll: rx(
+                r"(?i)^(?:scroll|desplazar|desplaza|faire\s+défiler|scrollen)\s+(up|down|arriba|abajo|haut|bas|hoch|runter)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?)?$",
+            ),
+            page_scroll: rx(
+                r"(?i)^(?:scroll|go|move)\s+(up|down)\s+(?:by\s+)?(?:(half)\s+(?:a\s+|of\s+a\s+)?|(a|one|two|three|four|five|\d{1,2})\s+(?:full\s+|whole\s+|entire\s+)?)(?:page|screen)s?$",
+            ),
+            page_key: rx(r"(?i)^page\s+(up|down)$"),
+            another_page: rx(r"(?i)^(?:another|one\s+more|next)\s+(?:full\s+)?(?:page|screen)$|^another(?:\s+one)?$"),
+            again: rx(
+                r"(?i)^(?:(again|once\s+more|one\s+more\s+time|keep\s+going|keep\s+scrolling|scroll\s+more|otra\s+vez|encore)|((?:a\s+)?(?:little|tiny|bit)(?:\s+bit)?\s+more|un\s+poco\s+m[aá]s))$",
+            ),
+            tab_nav: rx(
+                r"(?i)^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev|new|close|reopen)\s+tab$|^nueva\s+pesta[nñ]a$|^n[aä]chster\s+tab$|^nouvel\s+onglet$",
+            ),
+            tab_num: rx(r"(?i)^(?:(?:go|switch)\s+to\s+)?tab\s+([1-9])$"),
+            zoom: rx(r"(?i)^zoom\s+(in|out|reset)$|^acercar$|^alejar$|^heranzoomen$|^herauszoomen$"),
+            click: rx(r"(?i)^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$"),
+            click_el: rx(r"(?i)^click\s+#?([1-9]\d?)$"),
+            press_chord: rx(r"(?i)^(?:press|hit|hotkey)\s+([a-z0-9_+ -]{1,40})$"),
+            type_cmd: rx(r#"(?i)^type\s+"?(.+?)"?$"#),
+            open_cmd: rx(r"(?i)^(?:open|launch|switch\s+to|abrir|ouvrir|[oö]ffnen)\s+(?:the\s+|my\s+)?([a-z0-9 ._'&/-]{1,60})$"),
+            stop: rx(
+                r"(?i)^(?:stop|cancel|abort|never\s*mind|halt|parar|detener|arr[eê]ter|stopp|停止|やめて)$",
+            ),
+            undo: rx(r"(?i)^(?:undo(?:\s+(?:that|it|this))?|deshac(?:er|e)|annuler|r[uü]ckg[aä]ngig|元に戻す)$"),
+            redo: rx(r"(?i)^(?:redo(?:\s+(?:that|it|this))?|rehacer|r[eé]tablir|wiederherstellen)$"),
+            shortcut: rx(
+                r"(?i)^(?P<kind>find|find\s+(?:on|in)\s+(?:this\s+|the\s+)?page|go\s+back|back|go\s+forward|reload|refresh(?:\s+page)?|copy(?:\s+that)?|paste(?:\s+it)?|cut(?:\s+that)?|select\s+all|save(?:\s+file)?|mute|unmute)$",
+            ),
+        }
+    })
+}
+
+/// Ensures the precompiled `regex-automata` DFA/meta engine is initialized up front (`0 ms` runtime jitter).
+pub fn warmup_instant_grammar() {
+    let _ = patterns();
+}
+
+fn is_browser(app: Option<&str>) -> bool {
+    let Some(name) = app else {
+        return false;
+    };
+    let stem = name
+        .trim()
+        .to_ascii_lowercase()
+        .trim_end_matches(".exe")
+        .to_string();
+    matches!(
+        stem.as_str(),
+        "chrome" | "msedge" | "edge" | "firefox" | "brave" | "arc" | "vivaldi" | "opera" | "zen"
+    )
+}
+
+fn strip_polite(input: &str, pats: &InstantPatterns) -> String {
+    let mut s = input
+        .trim()
+        .trim_end_matches(['.', '!', '。', '！'])
+        .trim()
+        .to_string();
+    if let Some(m) = pats.polite_prefix.find(&s) {
+        s = s[m.end()..].trim().to_string();
+    }
+    if let Some(m) = pats.polite_suffix.find(&s) {
+        s = s[..m.start()].trim().to_string();
+    }
+    s
+}
+
+/// Precompiled `<10 µs` zero-LLM fast-path grammar (`instant.match`).
+///
+/// Covers multilingual `scroll`, `tab`, `zoom`, `press`, `type`, `open`, `click`,
+/// `undo`/`redo`, `stop`, and `again` without invoking any LLM or screenshot.
+pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> {
+    let raw = text.trim();
+    if raw.is_empty() || raw.ends_with('?') {
+        return None;
+    }
+
+    let pats = patterns();
+    let clean = strip_polite(raw, pats);
+    if clean.is_empty() {
+        return None;
+    }
+
+    if pats.stop.is_match(&clean) {
+        return Some(ActionCommand::Done {
+            summary: "Stopped.".into(),
+        });
+    }
+
+    if pats.undo.is_match(&clean) {
+        return Some(ActionCommand::Press {
+            combo: "ctrl+z".into(),
+        });
+    }
+
+    if pats.redo.is_match(&clean) {
+        return Some(ActionCommand::Press {
+            combo: "ctrl+y".into(),
+        });
+    }
+
+    let mut caps = pats.scroll.create_captures();
+    pats.scroll.captures(&clean, &mut caps);
+    if caps.is_match() {
+        let dir = caps
+            .get_group(1)
+            .map(|sp| clean[sp.range()].to_ascii_lowercase())?;
+        let notches = caps
+            .get_group(2)
+            .and_then(|sp| clean[sp.range()].parse::<i32>().ok())
+            .unwrap_or(DEFAULT_NOTCHES)
+            .clamp(1, MAX_NOTCHES);
+        let sign = match dir.as_str() {
+            "up" | "arriba" | "haut" | "hoch" => 1,
+            _ => -1,
+        };
+        return Some(ActionCommand::Scroll {
+            x: None,
+            y: None,
+            dx: 0,
+            dy: sign * notches * NOTCH_DELTA,
+        });
+    }
+
+    let mut caps = pats.page_scroll.create_captures();
+    pats.page_scroll.captures(&clean, &mut caps);
+    if caps.is_match() {
+        let dir = caps
+            .get_group(1)
+            .map(|sp| clean[sp.range()].to_ascii_lowercase())?;
+        let pages_x2 = if caps.get_group(2).is_some() {
+            1
+        } else if let Some(sp) = caps.get_group(3) {
+            match clean[sp.range()].to_ascii_lowercase().as_str() {
+                "a" | "one" => 2,
+                "two" => 4,
+                "three" => 6,
+                "four" => 8,
+                "five" => 10,
+                n => n.parse::<i32>().ok().unwrap_or(1).clamp(1, 10) * 2,
+            }
+        } else {
+            2
+        };
+        let sign = if dir == "up" { 1 } else { -1 };
+        // Approximate 1 page as 6 notches * 120 = 720 wheel units (half = 360).
+        return Some(ActionCommand::Scroll {
+            x: None,
+            y: None,
+            dx: 0,
+            dy: sign * pages_x2 * 3 * NOTCH_DELTA,
+        });
+    }
+
+    let mut caps = pats.page_key.create_captures();
+    pats.page_key.captures(&clean, &mut caps);
+    if caps.is_match() {
+        let dir = caps
+            .get_group(1)
+            .map(|sp| clean[sp.range()].to_ascii_lowercase())?;
+        return Some(ActionCommand::Press {
+            combo: if dir == "up" {
+                "pageup".into()
+            } else {
+                "pagedown".into()
+            },
+        });
+    }
+
+    if pats.another_page.is_match(&clean) {
+        if let Some((ts, dx, dy)) = ctx.last_scroll
+            && (ctx.now_secs - ts) <= REPEAT_WINDOW_SECS
+        {
+            return Some(ActionCommand::Scroll {
+                x: None,
+                y: None,
+                dx,
+                dy,
+            });
+        }
+        return Some(ActionCommand::Press {
+            combo: "pagedown".into(),
+        });
+    }
+
+    let mut caps = pats.again.create_captures();
+    pats.again.captures(&clean, &mut caps);
+    if caps.is_match()
+        && let Some((ts, dx, dy)) = ctx.last_scroll
+        && (ctx.now_secs - ts) <= REPEAT_WINDOW_SECS
+    {
+        let scale = if caps.get_group(2).is_some() {
+            0.5
+        } else {
+            1.0
+        };
+        return Some(ActionCommand::Scroll {
+            x: None,
+            y: None,
+            dx: ((dx as f64) * scale).round() as i32,
+            dy: ((dy as f64) * scale).round() as i32,
+        });
+    }
+
+    let mut caps = pats.tab_nav.create_captures();
+    pats.tab_nav.captures(&clean, &mut caps);
+    if caps.is_match() {
+        let combo = if let Some(sp) = caps.get_group(1) {
+            match clean[sp.range()].to_ascii_lowercase().as_str() {
+                "next" => "ctrl+tab",
+                "previous" | "prev" => "ctrl+shift+tab",
+                "new" => "ctrl+t",
+                "close" => "ctrl+w",
+                "reopen" => "ctrl+shift+t",
+                _ => "ctrl+tab",
+            }
+        } else if clean.to_ascii_lowercase().contains("pesta")
+            || clean.to_ascii_lowercase().contains("onglet")
+        {
+            "ctrl+t"
+        } else {
+            "ctrl+tab"
+        };
+        return Some(ActionCommand::Press {
+            combo: combo.into(),
+        });
+    }
+
+    let mut caps = pats.tab_num.create_captures();
+    pats.tab_num.captures(&clean, &mut caps);
+    if caps.is_match() {
+        let n = &clean[caps.get_group(1)?.range()];
+        return Some(ActionCommand::Press {
+            combo: format!("ctrl+{n}"),
+        });
+    }
+
+    let mut caps = pats.zoom.create_captures();
+    pats.zoom.captures(&clean, &mut caps);
+    if caps.is_match() {
+        let lower = clean.to_ascii_lowercase();
+        let combo = if let Some(sp) = caps.get_group(1) {
+            match clean[sp.range()].to_ascii_lowercase().as_str() {
+                "in" => "ctrl+equal",
+                "out" => "ctrl+minus",
+                _ => "ctrl+0",
+            }
+        } else if lower.contains("acercar") || lower.contains("heranzoomen") {
+            "ctrl+equal"
+        } else {
+            "ctrl+minus"
+        };
+        return Some(ActionCommand::Press {
+            combo: combo.into(),
+        });
+    }
+
+    let mut caps = pats.click_el.create_captures();
+    pats.click_el.captures(&clean, &mut caps);
+    if caps.is_match()
+        && let Ok(id) = clean[caps.get_group(1)?.range()].parse::<usize>()
+    {
+        return Some(ActionCommand::ClickElement { id });
+    }
+
+    let mut caps = pats.click.create_captures();
+    pats.click.captures(&clean, &mut caps);
+    if caps.is_match() {
+        return match caps
+            .get_group(1)
+            .map(|sp| clean[sp.range()].to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("double") => Some(ActionCommand::DoubleClick { x: 0, y: 0 }),
+            Some("right") => Some(ActionCommand::RightClick { x: 0, y: 0 }),
+            _ => Some(ActionCommand::Click {
+                x: 0,
+                y: 0,
+                button: MouseButton::Left,
+                count: 1,
+            }),
+        };
+    }
+
+    let mut caps = pats.press_chord.create_captures();
+    pats.press_chord.captures(&clean, &mut caps);
+    if caps.is_match() {
+        let raw_combo = &clean[caps.get_group(1)?.range()];
+        if let Ok(norm) = crate::parser::normalize_combo(&raw_combo.replace(' ', "+")) {
+            return Some(ActionCommand::Press { combo: norm });
+        }
+    }
+
+    let mut caps = pats.type_cmd.create_captures();
+    pats.type_cmd.captures(&clean, &mut caps);
+    if caps.is_match() {
+        let body = clean[caps.get_group(1)?.range()].trim();
+        let lower = body.to_ascii_lowercase();
+        if !lower.starts_with("a ") && !lower.starts_with("an ") && !lower.starts_with("the ") {
+            return Some(ActionCommand::Type {
+                text: body.to_string(),
+            });
+        }
+    }
+
+    let mut caps = pats.shortcut.create_captures();
+    pats.shortcut.captures(&clean, &mut caps);
+    if caps.is_match() {
+        let lower = clean.to_ascii_lowercase();
+        if lower.starts_with("find") {
+            return is_browser(ctx.active_app.as_deref()).then(|| ActionCommand::Press {
+                combo: "ctrl+f".into(),
+            });
+        }
+        if lower.contains("back") {
+            return is_browser(ctx.active_app.as_deref()).then(|| ActionCommand::Press {
+                combo: "alt+left".into(),
+            });
+        }
+        if lower.contains("forward") {
+            return is_browser(ctx.active_app.as_deref()).then(|| ActionCommand::Press {
+                combo: "alt+right".into(),
+            });
+        }
+        if lower.starts_with("reload") || lower.starts_with("refresh") {
+            return is_browser(ctx.active_app.as_deref()).then(|| ActionCommand::Press {
+                combo: "ctrl+r".into(),
+            });
+        }
+        if lower.starts_with("copy") {
+            return Some(ActionCommand::Press {
+                combo: "ctrl+c".into(),
+            });
+        }
+        if lower.starts_with("paste") {
+            return Some(ActionCommand::Press {
+                combo: "ctrl+v".into(),
+            });
+        }
+        if lower.starts_with("cut") {
+            return Some(ActionCommand::Press {
+                combo: "ctrl+x".into(),
+            });
+        }
+        if lower == "select all" {
+            return Some(ActionCommand::Press {
+                combo: "ctrl+a".into(),
+            });
+        }
+        if lower.starts_with("save") {
+            return Some(ActionCommand::Press {
+                combo: "ctrl+s".into(),
+            });
+        }
+        if lower == "mute" || lower == "unmute" {
+            return Some(ActionCommand::ToggleMute);
+        }
+    }
+
+    let mut caps = pats.open_cmd.create_captures();
+    pats.open_cmd.captures(&clean, &mut caps);
+    if caps.is_match() {
+        let target = clean[caps.get_group(1)?.range()]
+            .trim()
+            .trim_end_matches(" app")
+            .trim_end_matches(" folder")
+            .trim();
+        let lower = target.to_ascii_lowercase();
+        let disallowed = [
+            "and", "then", "into", "with", "for", "from", "tab", "window", "it", "this", "that",
+        ];
+        if !target.is_empty()
+            && target.split_whitespace().count() <= 4
+            && !target
+                .split_whitespace()
+                .any(|w| disallowed.contains(&w.to_ascii_lowercase().as_str()))
+        {
+            return match lower.as_str() {
+                "youtube" => Some(ActionCommand::OpenUrl {
+                    url: "https://www.youtube.com".into(),
+                }),
+                "gmail" | "mail" => Some(ActionCommand::OpenUrl {
+                    url: "https://mail.google.com".into(),
+                }),
+                "github" => Some(ActionCommand::OpenUrl {
+                    url: "https://github.com".into(),
+                }),
+                _ => Some(ActionCommand::LaunchApp {
+                    target: target.to_string(),
+                }),
+            };
+        }
+    }
+
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn matches_multilingual_shortcuts_and_repeat_window() {
+        warmup_instant_grammar();
+        let mut ctx = InstantContext {
+            active_app: Some("msedge.exe".into()),
+            last_scroll: Some((10.0, 0, -360)),
+            now_secs: 15.0,
+        };
+
+        assert_eq!(
+            match_instant("please scroll down 2", &ctx),
+            Some(ActionCommand::Scroll {
+                x: None,
+                y: None,
+                dx: 0,
+                dy: -240
+            })
+        );
+        assert_eq!(
+            match_instant("a little more", &ctx),
+            Some(ActionCommand::Scroll {
+                x: None,
+                y: None,
+                dx: 0,
+                dy: -180
+            })
+        );
+        ctx.now_secs = 30.0;
+        assert_eq!(match_instant("again", &ctx), None);
+
+        assert_eq!(
+            match_instant("nueva pestaña", &ctx),
+            Some(ActionCommand::Press {
+                combo: "ctrl+t".into()
+            })
+        );
+        assert_eq!(
+            match_instant("zoom in", &ctx),
+            Some(ActionCommand::Press {
+                combo: "ctrl+equal".into()
+            })
+        );
+        assert_eq!(
+            match_instant("click #4", &ctx),
+            Some(ActionCommand::ClickElement { id: 4 })
+        );
+        assert_eq!(
+            match_instant("停止", &ctx),
+            Some(ActionCommand::Done {
+                summary: "Stopped.".into()
+            })
+        );
+        assert_eq!(
+            match_instant("deshacer", &ctx),
+            Some(ActionCommand::Press {
+                combo: "ctrl+z".into()
+            })
+        );
+        assert_eq!(
+            match_instant("open Notepad", &ctx),
+            Some(ActionCommand::LaunchApp {
+                target: "Notepad".into()
+            })
+        );
+        // Browser-only shortcut is suppressed outside browsers.
+        ctx.active_app = Some("notepad.exe".into());
+        assert_eq!(match_instant("reload page", &ctx), None);
+    }
+
+    #[test]
+    fn skips_tasky_phrases_for_llm_planner() {
+        let ctx = InstantContext::default();
+        assert_eq!(
+            match_instant("open settings and enable dark mode", &ctx),
+            None
+        );
+        assert_eq!(match_instant("type a reply to Anna", &ctx), None);
+        assert_eq!(match_instant("what is on my screen?", &ctx), None);
+    }
+}
