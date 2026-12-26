@@ -130,13 +130,10 @@ impl LineParser {
 
         // Handle `<think>` blocks spanning single or multiple lines.
         if self.in_think {
-            if let Some(end_idx) = line.find("</think>") {
-                self.in_think = false;
-                line = line[end_idx + "</think>".len()..].trim();
-                if line.is_empty() {
-                    return None;
-                }
-            } else {
+            let end_idx = line.find("</think>")?;
+            self.in_think = false;
+            line = line[end_idx + "</think>".len()..].trim();
+            if line.is_empty() {
                 return None;
             }
         }

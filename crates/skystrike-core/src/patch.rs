@@ -53,8 +53,7 @@ pub fn patch_matches(
 
     let patch_pixels = (rect.w as usize) * (rect.h as usize);
     let limit = ((patch_pixels as f64 * MAX_CHANGED_FRACTION).ceil() as usize)
-        .max(MIN_CHANGED_FLOOR)
-        .min(MAX_CHANGED_CEIL);
+        .clamp(MIN_CHANGED_FLOOR, MAX_CHANGED_CEIL);
     let stride = (frame_w as usize) * 4;
     let mut changed = 0usize;
 
