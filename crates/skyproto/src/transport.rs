@@ -7,7 +7,7 @@ use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
 use quinn::{ClientConfig, Connection, Endpoint, RecvStream, SendStream, ServerConfig};
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use tokio::sync::Mutex;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -26,9 +26,14 @@ pub const HTTP_LOCAL_READ_TIMEOUT_SECS: u64 = 300;
 /// Background SSE drain ceiling (1,000 ms) so warm TLS sockets return to the pool.
 pub const SSE_DRAIN_MS: u64 = 1000;
 
+#[allow(deprecated)]
+fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// Install the `ring` crypto provider once across the process for `quinn` & `rustls`.
 pub fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = ring_provider().install_default();
 }
 
 /// 4-lane multiplexed `SkyProto` QUIC session over a single `quinn::Connection`.
@@ -165,14 +170,12 @@ pub fn bind_quic_server(
     key: PrivateKeyDer<'static>,
 ) -> Result<Endpoint, ProtoError> {
     ensure_crypto_provider();
-    let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| ProtoError::Transport(format!("TLS protocol config failed: {e}")))?
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .map_err(|e| ProtoError::Transport(format!("TLS cert config failed: {e}")))?;
+    let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ProtoError::Transport(format!("TLS protocol config failed: {e}")))?
+        .with_no_client_auth()
+        .with_single_cert(certs, key)
+        .map_err(|e| ProtoError::Transport(format!("TLS cert config failed: {e}")))?;
     tls_config.alpn_protocols = vec![b"skyproto-1".to_vec(), b"h3".to_vec()];
     tls_config.max_early_data_size = u32::MAX;
 
@@ -198,13 +201,11 @@ pub fn create_quic_client(
     trusted_roots: rustls::RootCertStore,
 ) -> Result<Endpoint, ProtoError> {
     ensure_crypto_provider();
-    let mut tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .map_err(|e| ProtoError::Transport(format!("TLS client config failed: {e}")))?
-    .with_root_certificates(trusted_roots)
-    .with_no_client_auth();
+    let mut tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| ProtoError::Transport(format!("TLS client config failed: {e}")))?
+        .with_root_certificates(trusted_roots)
+        .with_no_client_auth();
     tls_config.alpn_protocols = vec![b"skyproto-1".to_vec(), b"h3".to_vec()];
     tls_config.enable_early_data = true;
 
@@ -382,6 +383,9 @@ impl HttpKeepAlivePool {
     }
 }
 
+#[cfg(test)]
+use rustls::pki_types::{ServerName, UnixTime};
+
 /// Optional loopback TLS skip verifier used exclusively in unit tests.
 #[cfg(test)]
 #[derive(Debug)]
@@ -470,16 +474,14 @@ mod tests {
             SkyProtoQuicSession::recv_uni_frame(uni).await.unwrap()
         });
 
-        let mut tls_client = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .unwrap()
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(TestInsecureVerifier(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))))
-        .with_no_client_auth();
+        let mut tls_client = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(TestInsecureVerifier(Arc::new(
+                ring_provider(),
+            ))))
+            .with_no_client_auth();
         tls_client.alpn_protocols = vec![b"skyproto-1".to_vec()];
         let quic_client = QuicClientConfig::try_from(tls_client).unwrap();
         let mut client_ep =

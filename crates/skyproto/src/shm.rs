@@ -38,10 +38,10 @@ const CONTROL_BYTES: usize = std::mem::size_of::<ShmRingControl>();
 mod platform {
     use super::*;
     use std::ffi::c_void;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows::Win32::System::Memory::{
-        CreateFileMappingW, FILE_MAP_ALL_ACCESS, INVALID_HANDLE_VALUE, MEMORY_MAPPED_VIEW_ADDRESS,
-        MapViewOfFile, OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile,
+        CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
+        OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile,
     };
     use windows::Win32::System::Threading::{WaitOnAddress, WakeByAddressSingle};
     use windows::core::PCWSTR;
