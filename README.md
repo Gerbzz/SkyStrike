@@ -8,7 +8,7 @@ Type “Scroll down” in the composer and press **Run**. To speak, select **Ena
 
 Open the model control below the input to search, star a favorite or enter an exact model ID. **Instant only** runs local commands without a model. Use **Add provider** for subscription sign-in, API keys or a loopback server URL. **Refresh** rereads local CLI catalogs and queries available servers. The picker includes suggested models alongside discovered IDs. Account access is checked separately.
 
-On first launch, SkyStrike looks for a local Ollama model, signed-in ChatGPT Codex, signed-in Claude Code, Gemini CLI and a configured API provider, in that order. If none is available, it starts with **Instant only**. Your saved selection takes precedence on later launches.
+On first launch, SkyStrike looks for a local model (Ollama, LM Studio or vLLM), signed-in ChatGPT Codex, signed-in Claude Code, a configured API provider and finally Gemini CLI for chat and previews. If none is available, it starts with **Instant only**. Your saved selection takes precedence on later launches.
 
 Codex models come from `%USERPROFILE%\.codex\models_cache.json`. Review utilities appear only in search. Claude Code reads `%USERPROFILE%\.claude\cache\model-catalog`. Gemini CLI combines its installed bundle with suggestions including Neon, Carbon, Hydrogen and Helium. You can enter a custom ID before an updated catalog reaches your PC.
 

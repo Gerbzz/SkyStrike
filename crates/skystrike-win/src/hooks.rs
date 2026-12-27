@@ -71,6 +71,7 @@ pub fn classify_input_origin(injected: bool, extra: usize) -> InputOrigin {
 pub struct SafetyHookState {
     aborted: AtomicBool,
     user_takeover: AtomicBool,
+    takeover_generation: AtomicU64,
     agent_driving: AtomicBool,
     enter_down: AtomicBool,
     submit_release: AtomicBool,
@@ -92,7 +93,15 @@ pub struct SafetyHookState {
     last_esc_ms: AtomicU64,
     last_physical_mouse_pos: Mutex<Option<(i32, i32)>>,
     held_modifiers: Mutex<BTreeSet<u16>>,
-    drag_origin: Mutex<Option<(u8, i32, i32)>>,
+    drag_origin: Mutex<Option<DragOrigin>>,
+}
+
+#[derive(Debug)]
+struct DragOrigin {
+    button: u8,
+    x: i32,
+    y: i32,
+    takeover_generation: u64,
 }
 
 impl SafetyHookState {
@@ -111,6 +120,15 @@ impl SafetyHookState {
 
     pub fn is_user_takeover(&self) -> bool {
         self.user_takeover.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn takeover_generation(&self) -> u64 {
+        self.takeover_generation.load(Ordering::SeqCst)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn may_restore_pointer(&self, generation: u64) -> bool {
+        !self.is_user_takeover() && self.takeover_generation() == generation
     }
 
     /// Returns `true` when physical mouse movement (> threshold) or physical keyboard/click input
@@ -363,6 +381,7 @@ impl SafetyHookState {
         if !self.agent_driving.load(Ordering::SeqCst) {
             return false;
         }
+        self.takeover_generation.fetch_add(1, Ordering::SeqCst);
         self.user_takeover.store(true, Ordering::SeqCst);
         self.abort_gen.fetch_add(1, Ordering::SeqCst);
         true
@@ -439,9 +458,14 @@ impl SafetyHookState {
         }
     }
 
-    pub fn record_drag_origin(&self, button_mask: u8, x: i32, y: i32) {
+    pub(crate) fn record_drag_origin(&self, button: u8, x: i32, y: i32, takeover_generation: u64) {
         if let Ok(mut g) = self.drag_origin.lock() {
-            *g = Some((button_mask, x, y));
+            *g = Some(DragOrigin {
+                button,
+                x,
+                y,
+                takeover_generation,
+            });
         }
     }
 
@@ -451,8 +475,8 @@ impl SafetyHookState {
         }
     }
 
-    /// `let_go_records`: releases every synthetic held modifier and rolls back/releases any active
-    /// mouse drag at its recorded press origin so an aborted run leaves zero stuck keys/buttons.
+    /// Release all held inputs. Roll a failed drag back to its origin only
+    /// while SkyStrike still owns the pointer, even if the latch was consumed.
     pub fn let_go_records(&self) -> (Vec<u16>, Option<(u8, i32, i32)>) {
         let mods: Vec<u16> = self
             .held_modifiers
@@ -466,83 +490,71 @@ impl SafetyHookState {
         let drag = self.drag_origin.lock().ok().and_then(|mut g| g.take());
 
         #[cfg(windows)]
-        {
-            use windows::Win32::UI::Input::KeyboardAndMouse::{
-                INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-                MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-                MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT, SendInput, VIRTUAL_KEY,
-            };
-            use windows::Win32::UI::WindowsAndMessaging::{
-                GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-                SM_YVIRTUALSCREEN,
-            };
+        self.release_inputs(&mods, drag.as_ref(), |inputs| {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
+            unsafe { SendInput(inputs, size_of::<INPUT>() as i32) as usize }
+        });
+        (mods, drag.map(|d| (d.button, d.x, d.y)))
+    }
 
-            let mut inputs = Vec::new();
-            for &vk in &mods {
-                inputs.push(INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(vk),
-                            wScan: 0,
-                            dwFlags: KEYEVENTF_KEYUP,
-                            time: 0,
-                            dwExtraInfo: SKYSTRIKE_EXTRA_INFO,
-                        },
+    #[cfg(windows)]
+    fn release_inputs(
+        &self,
+        mods: &[u16],
+        drag: Option<&DragOrigin>,
+        mut send: impl FnMut(&[windows::Win32::UI::Input::KeyboardAndMouse::INPUT]) -> usize,
+    ) {
+        use crate::input::{absolute_move, mouse_event};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP,
+            MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTUP, VIRTUAL_KEY,
+        };
+        let mut inputs = Vec::new();
+        for &vk in mods {
+            inputs.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        dwFlags: KEYEVENTF_KEYUP,
+                        dwExtraInfo: SKYSTRIKE_EXTRA_INFO,
+                        ..Default::default()
                     },
-                });
+                },
+            });
+        }
+        let mut rollback = None;
+        if let Some(origin) = drag {
+            if self.may_restore_pointer(origin.takeover_generation) {
+                rollback = Some((inputs.len(), origin.takeover_generation));
+                inputs.push(absolute_move(origin.x, origin.y));
             }
-            if let Some((mask, px, py)) = drag {
-                let (vx, vy, vw, vh) = unsafe {
-                    (
-                        GetSystemMetrics(SM_XVIRTUALSCREEN),
-                        GetSystemMetrics(SM_YVIRTUALSCREEN),
-                        GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
-                        GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
-                    )
-                };
-                let (nx, ny) = crate::input::normalize_virtual_coord(px, py, vx, vy, vw, vh);
-                let mk_mouse = |flags| INPUT {
-                    r#type: INPUT_MOUSE,
-                    Anonymous: INPUT_0 {
-                        mi: MOUSEINPUT {
-                            dx: nx,
-                            dy: ny,
-                            mouseData: 0,
-                            dwFlags: flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-                            time: 0,
-                            dwExtraInfo: SKYSTRIKE_EXTRA_INFO,
-                        },
-                    },
-                };
-                inputs.push(mk_mouse(MOUSEEVENTF_MOVE));
-                if (mask & 1) != 0 {
-                    inputs.push(mk_mouse(MOUSEEVENTF_LEFTUP));
-                }
-                if (mask & 2) != 0 {
-                    inputs.push(mk_mouse(MOUSEEVENTF_RIGHTUP));
-                }
-                if (mask & 4) != 0 {
-                    inputs.push(mk_mouse(MOUSEEVENTF_MIDDLEUP));
-                }
-            }
-            if !inputs.is_empty() {
-                let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize;
-                if sent != inputs.len() {
-                    // Retry each outstanding release separately. A rejected cursor move must
-                    // never suppress a subsequent mouse-up.
-                    for event in inputs.iter().skip(sent) {
-                        if unsafe {
-                            SendInput(std::slice::from_ref(event), size_of::<INPUT>() as i32)
-                        } != 1
-                        {
-                            tracing::error!("Windows rejected emergency input release");
-                        }
-                    }
+            for (bit, up) in [
+                (1, MOUSEEVENTF_LEFTUP),
+                (2, MOUSEEVENTF_RIGHTUP),
+                (4, MOUSEEVENTF_MIDDLEUP),
+            ] {
+                if origin.button & bit != 0 {
+                    inputs.push(mouse_event(up, 0));
                 }
             }
         }
-        (mods, drag)
+        if inputs.is_empty() {
+            return;
+        }
+        // A partial SendInput may race physical takeover. Recheck ownership
+        // before retrying the move, but always retry outstanding releases.
+        let sent = send(&inputs);
+        for (index, event) in inputs.iter().enumerate().skip(sent) {
+            if rollback
+                .is_some_and(|(i, generation)| index == i && !self.may_restore_pointer(generation))
+            {
+                continue;
+            }
+            if send(std::slice::from_ref(event)) != 1 {
+                tracing::error!("Windows rejected emergency input release");
+            }
+        }
     }
 
     pub fn reset(&self) {
@@ -852,6 +864,49 @@ mod tests {
         assert_eq!(state.f8_approval_seq(), f8_0 + 2);
         assert_eq!(state.try_consume_fresh_f8(f8_0 + 1), Some(f8_0 + 2));
         assert!(!state.handle_physical_f8(InputOrigin::Physical, false));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn partial_drag_cleanup_retries_releases_without_moving_after_takeover() {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT_KEYBOARD, INPUT_MOUSE, KEYEVENTF_KEYUP, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE,
+        };
+        let state = SafetyHookState::new();
+        state.set_driving(true);
+        let drag = DragOrigin {
+            button: 1,
+            x: 20,
+            y: 30,
+            takeover_generation: state.takeover_generation(),
+        };
+        let mut calls = 0;
+        state.release_inputs(&[0x10, 0x11], Some(&drag), |events| {
+            calls += 1;
+            match calls {
+                1 => {
+                    assert_eq!(events.len(), 4);
+                    assert_eq!(events[2].r#type, INPUT_MOUSE);
+                    assert!(unsafe { events[2].Anonymous.mi.dwFlags }.contains(MOUSEEVENTF_MOVE));
+                    assert!(state.record_physical_input());
+                    assert!(state.take_physical_takeover());
+                }
+                2 => {
+                    assert_eq!(events[0].r#type, INPUT_KEYBOARD);
+                    assert_eq!(unsafe { events[0].Anonymous.ki.dwFlags }, KEYEVENTF_KEYUP);
+                }
+                3 => {
+                    assert_eq!(events[0].r#type, INPUT_MOUSE);
+                    assert_eq!(
+                        unsafe { events[0].Anonymous.mi.dwFlags },
+                        MOUSEEVENTF_LEFTUP
+                    );
+                }
+                _ => panic!("Unexpected cleanup retry"),
+            }
+            1
+        });
+        assert_eq!(calls, 3);
     }
 
     #[test]

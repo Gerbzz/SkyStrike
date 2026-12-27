@@ -3,6 +3,7 @@ use std::process::Stdio;
 use std::time::{Duration, Instant};
 
 use crate::cli_agents::{probe_ok, read_capped};
+use crate::cli_diagnostics::{auth_failure, error_diagnostic, process_diagnostic};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::io::AsyncWriteExt;
@@ -354,52 +355,8 @@ fn exec_args(model: &str) -> Result<Vec<String>, ProviderError> {
     Ok(args)
 }
 
-// Only error fields can describe a failed request. Agent messages, trace
-// payloads and timestamps can contain arbitrary strings including "login".
-fn error_diagnostic(event: &Value) -> Option<String> {
-    let error = if !event["error"].is_null() {
-        &event["error"]
-    } else if matches!(event["type"].as_str(), Some("error" | "turn.failed")) {
-        event
-    } else if event["item"]["type"] == "error" {
-        &event["item"]
-    } else {
-        return None;
-    };
-    if !error.is_object() {
-        return Some(error.to_string());
-    }
-    Some(
-        ["code", "status", "status_code", "message"]
-            .iter()
-            .filter_map(|key| error.get(key).map(Value::to_string))
-            .collect::<Vec<_>>()
-            .join(" "),
-    )
-}
-
 fn failed_exec(stdout: &[u8], stderr: &[u8]) -> ProviderError {
-    let mut diagnostics = Vec::new();
-    for line in String::from_utf8_lossy(stdout).lines() {
-        if let Ok(event) = serde_json::from_str::<Value>(line)
-            && let Some(message) = error_diagnostic(&event)
-        {
-            diagnostics.push(message);
-        }
-    }
-    for line in String::from_utf8_lossy(stderr).lines() {
-        if line.contains("tungstenite::protocol")
-            || line.split_whitespace().any(|word| word == "TRACE")
-        {
-            continue;
-        }
-        if let Ok(event) = serde_json::from_str::<Value>(line) {
-            diagnostics.extend(error_diagnostic(&event));
-        } else {
-            diagnostics.push(line.to_owned());
-        }
-    }
-    codex_failure(&diagnostics.join("\n"))
+    codex_failure(&process_diagnostic(stdout, stderr))
 }
 
 fn codex_failure(diagnostic: &str) -> ProviderError {
@@ -409,20 +366,7 @@ fn codex_failure(diagnostic: &str) -> ProviderError {
     {
         return ProviderError::Config("Choose a model available in this Codex account".into());
     }
-    if lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|word| matches!(word, "401" | "403" | "login"))
-        || [
-            "authenticat",
-            "unauthorized",
-            "sign in",
-            "log in",
-            "expired token",
-            "refresh token",
-        ]
-        .iter()
-        .any(|s| lower.contains(s))
-    {
+    if auth_failure(&lower) {
         ProviderError::Config("Sign in to ChatGPT with Codex".into())
     } else {
         // The CLI can echo the request or credentials. Never forward raw diagnostics.
@@ -790,6 +734,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_sign_in_needs_an_auth_diagnostic_or_contextual_status() {
+        for (message, auth) in crate::cli_diagnostics::AUTH_CASES {
+            let json = json!({"type":"turn.failed","error":{"message":message},"text":"HTTP 403 Forbidden"});
+            for err in [
+                failed_exec(json.to_string().as_bytes(), b""),
+                failed_exec(b"", message.as_bytes()),
+            ] {
+                assert_eq!(
+                    matches!(err, ProviderError::Config(msg) if msg.contains("Sign in")),
+                    *auth,
+                    "{message}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn nonzero_exec_ignores_auth_words_in_websocket_traces_and_agent_content() {
         let trace = br#"2026-12-27T16:10:30.401403Z TRACE tungstenite::protocol: Received message {"type":"response.completed","text":"401 login"}
 transport disconnected"#;
@@ -934,7 +895,10 @@ transport disconnected"#;
         );
         assert!(parse_exec_output(b"{}").is_err());
         assert!(
-            matches!(codex_failure("401: secret"),ProviderError::Config(msg) if !msg.contains("secret"))
+            matches!(codex_failure("HTTP 401: secret"),ProviderError::Config(msg) if !msg.contains("secret"))
+        );
+        assert!(
+            matches!(codex_failure("401: secret"),ProviderError::Transport(msg) if !msg.contains("secret"))
         );
     }
 

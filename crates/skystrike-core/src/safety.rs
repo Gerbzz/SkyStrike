@@ -56,7 +56,7 @@ fn deny_patterns() -> &'static DenyPatterns {
             high_shell: rx(r"(?i)\b(?:cmd\.exe|winget|msiexec|/bin/sh|/bin/bash)\b"),
             piped_fetch: rx(r"(?i)\b(?:curl|wget)\b[^\r\n]*\|\s*(?:sh|bash|/bin/sh|/bin/bash|pwsh|powershell)"),
             irreversible_phrase: rx(
-                r"(?i)\b(?:place\s+order|send|pay|buy|checkout|purchase|delete|transfer|submit|confirm|remove|authorize)\b",
+                r"(?i)\b(?:place\s+order|send|pay|payment|password|buy|checkout|purchase|delete|transfer|submit|confirm|remove|authorize)\b",
             ),
         }
     })
@@ -68,7 +68,7 @@ pub struct PendingConfirmation {
     pub id: u64,
     pub action: Action,
     pub window: Option<WindowIdentity>,
-    pub target: Option<UiElement>,
+    pub targets: ActionTargets,
     pub target_summary: String,
     pub reason: String,
     pub created_epoch_ms: u64,
@@ -102,7 +102,14 @@ impl SafetyGate {
         reason: String,
         current_f8_seq: u64,
     ) -> Option<&PendingConfirmation> {
-        self.arm(action, target_summary, reason, current_f8_seq, None, None)
+        self.arm(
+            action,
+            target_summary,
+            reason,
+            current_f8_seq,
+            ActionTargets::default(),
+            None,
+        )
     }
 
     /// Bind a UIA action to the control shown to the user. Re-read the same
@@ -127,29 +134,26 @@ impl SafetyGate {
         reason: String,
         current_f8_seq: u64,
     ) -> Option<&PendingConfirmation> {
-        let element = if matches!(
-            action,
-            Action::Press { .. } | Action::Type { .. } | Action::WindowSnap { .. }
-        ) {
-            verified_focus(focused_element?, elements)?
+        let targets = ActionTargets::for_review(&action, elements, focused_element)?;
+        let summary = if matches!(action, Action::Drag { .. }) {
+            let label = |el: &Option<UiElement>| {
+                el.as_ref()
+                    .map_or_else(|| "unidentified surface".to_owned(), |el| el.name.clone())
+            };
+            format!(
+                "{} → {}",
+                label(&targets.primary),
+                label(&targets.destination)
+            )
         } else {
-            action_element(&action, elements).ok()??
-        };
-        if element.runtime_id.is_empty() {
-            return None;
-        }
-        self.arm(
-            action,
+            let element = targets.primary.as_ref()?;
             if element.name.trim().is_empty() {
                 format!("Focused {}", element.control_type)
             } else {
                 element.name.clone()
-            },
-            reason,
-            current_f8_seq,
-            Some(element.clone()),
-            window,
-        )
+            }
+        };
+        self.arm(action, summary, reason, current_f8_seq, targets, window)
     }
 
     fn arm(
@@ -158,7 +162,7 @@ impl SafetyGate {
         target_summary: String,
         reason: String,
         current_f8_seq: u64,
-        target: Option<UiElement>,
+        targets: ActionTargets,
         window: Option<WindowIdentity>,
     ) -> Option<&PendingConfirmation> {
         if self.stopped || self.pending.is_some() {
@@ -168,7 +172,7 @@ impl SafetyGate {
         self.next_id = self.next_id.checked_add(1)?;
         let pending = PendingConfirmation {
             id: self.next_id,
-            target,
+            targets,
             window,
             action,
             target_summary,
@@ -211,18 +215,11 @@ impl SafetyGate {
         if pending.window != window {
             return None;
         }
-        if let Some(original) = &pending.target {
-            let current = if matches!(
-                pending.action,
-                Action::Press { .. } | Action::Type { .. } | Action::WindowSnap { .. }
-            ) {
-                verified_focus(focused_element?, elements)?
-            } else {
-                action_element(&pending.action, elements).ok()??
-            };
-            if current != original {
-                return None;
-            }
+        if (pending.targets.primary.is_some() || matches!(pending.action, Action::Drag { .. }))
+            && ActionTargets::for_review(&pending.action, elements, focused_element)?
+                != pending.targets
+        {
+            return None;
         }
         Some(pending)
     }
@@ -348,17 +345,30 @@ impl SafetyGate {
             return SafetyDecision::Block { reason };
         }
 
-        match action_element(cmd, elements) {
+        if mode == AgentMode::Background && is_coordinate_gesture(cmd) {
+            return SafetyDecision::Block {
+                reason: BACKGROUND_POINTER_HELP.into(),
+            };
+        }
+        let targets = match action_targets(cmd, elements) {
+            Ok(targets) => targets,
             Err(reason) => return SafetyDecision::Block { reason },
-            Ok(Some(el)) if el.runtime_id.is_empty() && mode != AgentMode::DryRun => {
+        };
+        for el in targets.primary.iter().chain(&targets.destination) {
+            if el.is_password || (el.runtime_id.is_empty() && mode != AgentMode::DryRun) {
                 return SafetyDecision::Block {
-                    reason: "Unverifiable UIA control identity".into(),
+                    reason: "Protected or unverifiable UIA control".into(),
                 };
             }
-            Ok(Some(el)) if is_irreversible_control(&el.name) => {
+            if is_irreversible_control(&el.name) {
                 return irreversible_decision(&el.name);
             }
-            _ => {}
+        }
+        if matches!(cmd, Action::Drag { .. }) && targets.needs_drag_review() {
+            return SafetyDecision::RequireConfirm {
+                tier: RiskTier::Tier3Critical,
+                reason: "The drag crosses an unidentified surface. Check both endpoints.".into(),
+            };
         }
 
         if mode != AgentMode::DryRun
@@ -477,6 +487,129 @@ fn irreversible_decision(name: &str) -> SafetyDecision {
     }
 }
 
+pub const BACKGROUND_POINTER_HELP: &str = "Background requires a numbered or identified UIA control. Choose a control or switch to Foreground (Drive) mode.";
+
+pub fn is_coordinate_gesture(cmd: &Action) -> bool {
+    matches!(
+        cmd,
+        Action::Click { .. }
+            | Action::DoubleClick { .. }
+            | Action::RightClick { .. }
+            | Action::Drag { .. }
+    )
+}
+
+/// Both endpoint identities survive the F8 round trip. A missing drag identity
+/// requires explicit review and visual verification at the injector.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ActionTargets {
+    pub primary: Option<UiElement>,
+    pub destination: Option<UiElement>,
+}
+
+impl ActionTargets {
+    pub fn needs_drag_review(&self) -> bool {
+        [&self.primary, &self.destination].into_iter().any(|point| {
+            point
+                .as_ref()
+                .is_none_or(|el| is_irreversible_control(&el.name))
+        })
+    }
+
+    fn for_review(cmd: &Action, elements: &[UiElement], focus: Option<&UiElement>) -> Option<Self> {
+        if matches!(
+            cmd,
+            Action::Press { .. } | Action::Type { .. } | Action::WindowSnap { .. }
+        ) {
+            return Some(Self {
+                primary: Some(verified_focus(focus?, elements)?.clone()),
+                destination: None,
+            });
+        }
+        let targets = action_targets(cmd, elements).ok()?;
+        if !matches!(cmd, Action::Drag { .. }) && targets.primary.as_ref()?.runtime_id.is_empty() {
+            return None;
+        }
+        Some(targets)
+    }
+}
+
+fn point_element(
+    elements: &[UiElement],
+    x: i32,
+    y: i32,
+    drag: bool,
+) -> Result<Option<UiElement>, String> {
+    let mut target = None;
+    for el in elements {
+        let [l, t, r, b] = el.bounds;
+        if !(l..r).contains(&x) || !(t..b).contains(&y) {
+            continue;
+        }
+        if el.is_password {
+            return Err("Pointer input on a password field is blocked".into());
+        }
+        // A window or canvas containing the point does not identify a drop control.
+        let discrete = matches!(
+            el.control_type.as_str(),
+            "Button"
+                | "SplitButton"
+                | "Edit"
+                | "Link"
+                | "Hyperlink"
+                | "Tab"
+                | "TabItem"
+                | "CheckBox"
+                | "RadioButton"
+                | "MenuItem"
+                | "Switch"
+                | "ListItem"
+                | "TreeItem"
+                | "ComboBox"
+        );
+        if !is_irreversible_control(&el.name) && !(drag && discrete && !el.name.trim().is_empty()) {
+            continue;
+        }
+        if !el.is_enabled || el.runtime_id.is_empty() || target.replace(el).is_some() {
+            return Err("Ambiguous or unverifiable pointer target".into());
+        }
+    }
+    Ok(target.cloned())
+}
+
+pub fn action_targets(cmd: &Action, elements: &[UiElement]) -> Result<ActionTargets, String> {
+    let (primary, destination) = match *cmd {
+        Action::Click { x, y, .. } | Action::DoubleClick { x, y } | Action::RightClick { x, y } => {
+            (point_element(elements, x, y, false)?, None)
+        }
+        Action::Drag { x1, y1, x2, y2 } => (
+            point_element(elements, x1, y1, true)?,
+            point_element(elements, x2, y2, true)?,
+        ),
+        _ => (action_element(cmd, elements)?.cloned(), None),
+    };
+    if let Some(element) = &primary
+        && matches!(
+            cmd,
+            Action::ClickElement { .. } | Action::TypeElement { .. }
+        )
+    {
+        // An approved label cannot also authorize a different sensitive
+        // control (or a redacted password field) covering its centre.
+        let (x, y) = element.center();
+        if point_element(elements, x, y, false)?
+            .as_ref()
+            .is_some_and(|hit| hit != element)
+        {
+            return Err("Another sensitive control overlaps the selected target".into());
+        }
+    }
+    Ok(ActionTargets {
+        primary,
+        destination,
+    })
+}
+
 /// Match the injector's exact-name precedence. Reject ambiguous fragments
 /// instead of silently choosing the first of multiple live controls.
 fn action_element<'a>(
@@ -509,20 +642,6 @@ fn action_element<'a>(
                 return Err("Ambiguous UI target. Choose a numbered control.".into());
             }
             index + 1
-        }
-        Action::Click { x, y, .. }
-        | Action::DoubleClick { x, y }
-        | Action::RightClick { x, y }
-        | Action::Drag { x1: x, y1: y, .. } => {
-            let mut matches = elements.iter().filter(|e| {
-                let [l, t, r, b] = e.bounds;
-                (l..r).contains(x) && (t..b).contains(y) && is_irreversible_control(&e.name)
-            });
-            let first = matches.next();
-            if matches.next().is_some() {
-                return Err("Ambiguous sensitive click target".into());
-            }
-            return Ok(first);
         }
         _ => return Ok(None),
     };
@@ -840,6 +959,130 @@ mod tests {
             is_selected: None,
             is_checked: None,
             is_expanded: None,
+        }
+    }
+
+    #[test]
+    fn background_coordinates_and_redacted_password_fields_are_blocked() {
+        let click = Action::Click {
+            x: 55,
+            y: 10,
+            button: crate::MouseButton::Left,
+            count: 1,
+        };
+        let mut protected = button("[REDACTED]", 0);
+        protected.is_password = true;
+        let elements = [protected, button("Open", 40)];
+        for cmd in [
+            click.clone(),
+            Action::DoubleClick { x: 55, y: 10 },
+            Action::RightClick { x: 55, y: 10 },
+            Action::Drag {
+                x1: 55,
+                y1: 45,
+                x2: 55,
+                y2: 10,
+            },
+        ] {
+            assert_eq!(
+                SafetyGate.evaluate_with_elements(
+                    AgentMode::Background,
+                    PermissionMode::Turbo,
+                    &cmd,
+                    &elements
+                ),
+                SafetyDecision::Block {
+                    reason: BACKGROUND_POINTER_HELP.into()
+                }
+            );
+            assert!(matches!(
+                SafetyGate.evaluate_with_elements(
+                    AgentMode::Drive,
+                    PermissionMode::Turbo,
+                    &cmd,
+                    &elements
+                ),
+                SafetyDecision::Block { .. }
+            ));
+        }
+        for id in [1, 2] {
+            assert_eq!(
+                SafetyGate.evaluate_with_elements(
+                    AgentMode::Background,
+                    PermissionMode::Auto,
+                    &Action::ClickElement { id },
+                    &elements
+                ) == SafetyDecision::Allow,
+                id == 2
+            );
+        }
+        let mut overlap = elements.clone();
+        overlap[0].bounds = overlap[1].bounds;
+        assert!(matches!(
+            SafetyGate.evaluate_with_elements(
+                AgentMode::Drive,
+                PermissionMode::Turbo,
+                &Action::ClickElement { id: 2 },
+                &overlap
+            ),
+            SafetyDecision::Block { .. }
+        ));
+    }
+
+    #[test]
+    fn drag_review_binds_both_ends_and_rejects_replacements() {
+        let cmd = Action::Drag {
+            x1: 55,
+            y1: 5,
+            x2: 55,
+            y2: 55,
+        };
+        for permission in [PermissionMode::Auto, PermissionMode::Turbo] {
+            for name in ["Delete", "Payment", ""] {
+                let els = [button("File", 0), button(name, 50)];
+                let mut gate = SafetyGate::default();
+                assert!(matches!(
+                    gate.evaluate_with_elements(AgentMode::Drive, permission, &cmd, &els),
+                    SafetyDecision::RequireConfirm {
+                        tier: RiskTier::Tier3Critical,
+                        ..
+                    }
+                ));
+                for idx in [0, 1] {
+                    let mut changed = els.clone();
+                    changed[idx].runtime_id.push(99);
+                    if changed[idx].name.is_empty() {
+                        changed[idx].name = "New control".into();
+                    }
+                    gate.arm_pending_with_elements(cmd.clone(), &els, "Review".into(), idx as u64)
+                        .unwrap();
+                    assert!(
+                        gate.approve_pending_with_f8_and_elements(idx as u64 + 1, &changed)
+                            .is_none()
+                    );
+                }
+                gate.arm_pending_with_elements(cmd.clone(), &els, "Review".into(), 2)
+                    .unwrap();
+                let approved = gate.approve_pending_with_f8_and_elements(3, &els).unwrap();
+                assert_eq!(approved.targets.primary, Some(els[0].clone()));
+                assert_eq!(
+                    approved
+                        .targets
+                        .destination
+                        .as_ref()
+                        .map(|e| e.name.as_str()),
+                    (!name.is_empty()).then_some(name)
+                );
+            }
+            assert_eq!(
+                SafetyGate.evaluate_with_elements(
+                    AgentMode::Drive,
+                    permission,
+                    &cmd,
+                    &[button("File", 0), button("Folder", 50)]
+                ),
+                SafetyDecision::Allow
+            );
         }
     }
 

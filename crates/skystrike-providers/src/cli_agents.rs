@@ -1,6 +1,7 @@
 //! Text-only subscription runners. Never invoke an npm shell shim with model input.
 use crate::{
     ModelVerificationState as Verification, ProviderError, ReasoningEffort, StreamCompletionResult,
+    cli_diagnostics::{auth_failure, error_diagnostic, process_diagnostic},
     router::ProviderRoute::{self, ClaudeCode, GeminiCli},
     streaming::{canonical_cli_model, probe_model_matches},
 };
@@ -501,20 +502,7 @@ fn failure(msg: &str) -> ProviderError {
                 .into(),
         );
     }
-    if [
-        "login",
-        "log in",
-        "sign in",
-        "auth",
-        "401",
-        "403",
-        "credentials",
-        "api key",
-        "api_key",
-    ]
-    .iter()
-    .any(|s| msg.contains(s))
-    {
+    if auth_failure(&msg) {
         ProviderError::Config("Sign in to the subscription CLI, then test again.".into())
     } else if ["not found", "unavailable", "model", "404"]
         .iter()
@@ -522,7 +510,7 @@ fn failure(msg: &str) -> ProviderError {
     {
         ProviderError::Config("Choose a model available on your subscription.".into())
     } else {
-        ProviderError::Transport("Subscription CLI failed. Check sign-in and CLI version.".into())
+        ProviderError::Transport("Subscription CLI failed to complete the turn.".into())
     }
 }
 
@@ -609,10 +597,8 @@ fn gemini_stream(bytes: &[u8]) -> Result<(String, Value, Value), ProviderError> 
             return Err(incomplete());
         }
         let mut event: Value = serde_json::from_str(line).map_err(|_| incomplete())?;
-        if (event["type"] == "error" || event["status"] == "error")
-            && line.to_ascii_lowercase().contains(GEMINI_UNSUPPORTED)
-        {
-            return Err(failure(line));
+        if let Some(diagnostic) = error_diagnostic(&event) {
+            return Err(failure(&diagnostic));
         }
         check_event(&event)?;
         if event
@@ -686,8 +672,8 @@ fn parse(
         gemini_stream(bytes)?
     } else {
         let mut value: Value = serde_json::from_slice(bytes).map_err(|_| incomplete())?;
-        if !value["error"].is_null() || value.get("is_error").is_some_and(|flag| flag != false) {
-            return Err(failure(&value.to_string()));
+        if let Some(diagnostic) = error_diagnostic(&value) {
+            return Err(failure(&diagnostic));
         }
         check_event(&value)?;
         if value["is_error"] != false
@@ -823,7 +809,7 @@ async fn run(
         };
         let out = child.stdout.take().expect("piped");
         let err = child.stderr.take().expect("piped");
-        let (_, stdout, mut stderr, status) = tokio::try_join!(
+        let (_, stdout, stderr, status) = tokio::try_join!(
             write,
             read_capped(out, 2 * 1024 * 1024),
             read_capped(err, 128 * 1024),
@@ -831,8 +817,7 @@ async fn run(
         )
         .map_err(io_error)?;
         if !status.success() {
-            stderr.extend_from_slice(&stdout);
-            return Err(failure(&String::from_utf8_lossy(&stderr)));
+            return Err(failure(&process_diagnostic(&stdout, &stderr)));
         }
         parse(route, model, &stdout, start)
     };
@@ -1112,6 +1097,46 @@ mod tests {
                 read(&GEMINI.replace(key, value)).is_err(),
                 "{key} => {value}"
             );
+        }
+    }
+
+    #[test]
+    fn claude_and_gemini_only_recommend_sign_in_for_auth_errors() {
+        for route in [ClaudeCode, GeminiCli] {
+            for (message, auth) in crate::cli_diagnostics::AUTH_CASES {
+                let json = serde_json::json!({
+                    "type":"result", "status":"error", "is_error":true,
+                    "error":{"message":message}, "result":"please sign in", "content":"HTTP 403 Forbidden"
+                }).to_string();
+                let stream =
+                    br#"{"type":"message","role":"assistant","content":"HTTP 401 Unauthorized"}"#;
+                for err in [
+                    parse(
+                        route,
+                        route.default_model(),
+                        json.as_bytes(),
+                        Instant::now(),
+                    )
+                    .unwrap_err(),
+                    failure(&process_diagnostic(json.as_bytes(), b"TRACE auth failed")),
+                    failure(&process_diagnostic(stream, message.as_bytes())),
+                ] {
+                    assert_eq!(
+                        matches!(err, ProviderError::Config(msg) if msg.contains("Sign in")),
+                        *auth,
+                        "{route:?} {message}"
+                    );
+                }
+            }
+            for json in [
+                r#"{"type":"error","error":{"code":401}}"#,
+                r#"{"is_error":true,"status_code":403}"#,
+            ] {
+                assert!(
+                    matches!(parse(route, route.default_model(), json.as_bytes(), Instant::now()),
+                    Err(ProviderError::Config(msg)) if msg.contains("Sign in"))
+                );
+            }
         }
     }
 

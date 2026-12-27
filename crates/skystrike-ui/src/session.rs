@@ -9,14 +9,14 @@ use std::time::{Duration, Instant};
 use crate::{overlay::OverlayAnnotation, theme::ThemeChoice};
 use skyproto::webrtc::run_webrtc_loopback_selftest;
 use skystrike_core::{
-    ActionCommand, AgentMode, MediaAction, SnapDirection, UiElement, WindowIdentity,
+    ActionCommand, AgentMode, MediaAction, MouseButton, SnapDirection, UiElement, WindowIdentity,
     instant::{InstantContext, is_cursor_click, is_stop_command, match_instant},
     numbers::{
         BADGE_HELP, BadgeTarget, NumberCommand, NumbersIndex, parse_number_command,
         resolve_numbered_target,
     },
     parser::{PlannerResponse, parse_action_line, parse_planner_response},
-    safety::{PermissionMode, SafetyDecision, SafetyGate, is_irreversible_control},
+    safety::{self, ActionTargets, PermissionMode, SafetyDecision, SafetyGate},
 };
 use skystrike_providers::{
     cli_agents::{
@@ -993,35 +993,52 @@ struct Discovery {
 impl Discovery {
     fn preferred(&self, settings: &UserSettings) -> Option<PinnedModel> {
         use ProviderRoute::*;
-        if let Some(model) = self.models.iter().find(|m| {
-            m.route == Ollama
-                && m.locality == ModelLocality::Local
-                && !m.model_id.to_ascii_lowercase().contains("embed")
-        }) {
+        if let Some(model) = self
+            .models
+            .iter()
+            .filter(|m| {
+                m.route.is_local()
+                    && m.locality == ModelLocality::Local
+                    && !m.model_id.to_ascii_lowercase().contains("embed")
+            })
+            .min_by_key(|m| match m.route {
+                Ollama => 0,
+                LmStudio => 1,
+                _ => 2,
+            })
+        {
             return Some(PinnedModel {
-                route: Ollama,
+                route: model.route,
                 model_id: model.model_id.clone(),
-                base_url: settings.catalog_base(Ollama),
+                base_url: settings.catalog_base(model.route),
             });
         }
         let route = if self.codex_signed_in {
             ChatGptCodex
         } else if self.claude_signed_in {
             ClaudeCode
-        } else if self.routes.contains(&GeminiCli) {
-            GeminiCli
         } else {
-            // An Azure key needs a deployment ID for this exact endpoint.
-            let provider = *self.routes.iter().find(|r| r.env_var_name().is_some())?;
-            if provider.requires_custom_base_url() {
-                return settings
-                    .custom_models
-                    .iter()
-                    .chain(&settings.pinned_models)
-                    .find(|pin| pin.route == provider && settings.in_catalog(pin))
-                    .cloned();
+            for &route in self.routes.iter().filter(|r| r.env_var_name().is_some()) {
+                if route.requires_custom_base_url() {
+                    // An Azure key needs a deployment ID for this exact endpoint.
+                    if let Some(pin) = settings
+                        .custom_models
+                        .iter()
+                        .chain(&settings.pinned_models)
+                        .find(|pin| pin.route == route && settings.in_catalog(pin))
+                    {
+                        return Some(pin.clone());
+                    }
+                    continue;
+                }
+                return Some(PinnedModel {
+                    route,
+                    model_id: route.default_model().to_owned(),
+                    base_url: settings.catalog_base(route),
+                });
             }
-            provider
+            // Gemini CLI cannot attest the serving model for live input.
+            self.routes.contains(&GeminiCli).then_some(GeminiCli)?
         };
         let model = self.models.iter().find(|m| {
             m.route == route
@@ -1257,7 +1274,7 @@ struct Pending {
     f8: u64,
     esc: u64,
     armed: Instant,
-    baseline: Option<PatchDigest>,
+    baselines: [Option<PatchDigest>; 2],
     approval: Option<(u64, Option<SnapshotRequest>)>,
 }
 
@@ -2625,9 +2642,7 @@ impl Session {
                     )),
                     Err(e) => {
                         let message = e.to_ascii_lowercase();
-                        let auth = ["401", "403", "sign in", "auth", "api key"]
-                            .iter()
-                            .any(|p| message.contains(p));
+                        let auth = skystrike_providers::auth_failure(&message);
                         let unavailable = [
                             "404",
                             "model unavailable",
@@ -2666,15 +2681,21 @@ impl Session {
                         };
                         if matches!(
                             cmd,
-                            ActionCommand::LaunchApp { .. } | ActionCommand::FocusWindow { .. }
+                            ActionCommand::LaunchApp { .. }
+                                | ActionCommand::FocusWindow { .. }
+                                | ActionCommand::OpenUrl { .. }
                         ) {
                             self.origin = None;
                             // The old window's numbered controls cannot name controls in the new one.
                             self.original_elements.clear();
-                            self.desktop.transition = Some((cmd, Instant::now()));
-                            self.s.status_message = "Waiting for the target window…".into();
-                            self.poll_transition();
-                            return;
+                            // ShellExecuteW supplies no browser identity. Only a verified
+                            // launch or focus can rebind subsequent input in this turn.
+                            if !matches!(cmd, ActionCommand::OpenUrl { .. }) {
+                                self.desktop.transition = Some((cmd, Instant::now()));
+                                self.s.status_message = "Waiting for the target window…".into();
+                                self.poll_transition();
+                                return;
+                            }
                         }
                         self.s.turn_log[0].commands_executed += 1;
                         let app = self
@@ -3494,6 +3515,43 @@ impl Session {
         self.advance();
     }
 
+    fn action_policy(&self, cmd: &ActionCommand) -> SafetyDecision {
+        let decision = self.desktop.gate.evaluate_in_app(
+            self.s.mode,
+            self.s.permission,
+            cmd,
+            &self.s.latest_ui_elements,
+            self.desktop.focused.as_ref(),
+            self.desktop
+                .target
+                .as_ref()
+                .map(|t| t.process_name.as_str()),
+        );
+        // The session has no PowerShell executor. Approval cannot enable it.
+        if matches!(cmd, ActionCommand::RunPowershellSafe { .. }) {
+            return SafetyDecision::Block {
+                reason: "PowerShell execution is disabled".into(),
+            };
+        }
+        decision
+    }
+
+    fn preview_action(&mut self, index: usize, cmd: &ActionCommand, decision: &SafetyDecision) {
+        self.s.pending_annotations.extend(annotation_for_command(
+            index,
+            cmd,
+            &self.s.latest_ui_elements,
+        ));
+        let operation = plain_action(cmd);
+        self.append(match decision {
+            SafetyDecision::RequireConfirm {
+                tier: safety::RiskTier::Tier3Critical,
+                ..
+            } => format!("Dry-Run: review required to {operation}"),
+            _ => format!("Dry-Run: would {operation}"),
+        });
+    }
+
     /// This transport cannot authorize actions. Render text and previews
     /// directly so a change of mode can never resume an unverified plan.
     fn gemini_preview(&mut self, reply: StreamCompletionResult) {
@@ -3521,14 +3579,18 @@ impl Session {
             }
             Ok(PlannerResponse::Actions(commands)) if self.s.mode == AgentMode::DryRun => {
                 for (index, cmd) in commands.iter().enumerate() {
-                    if extract_spoken_reply(cmd).is_none() {
-                        self.s.pending_annotations.extend(annotation_for_command(
-                            index,
-                            cmd,
-                            &self.s.latest_ui_elements,
-                        ));
-                        self.append(format!("Dry-Run: would {}", plain_action(cmd)));
+                    if extract_spoken_reply(cmd).is_some() {
+                        continue;
                     }
+                    let decision = self.action_policy(cmd);
+                    if let SafetyDecision::Block { reason } = decision {
+                        self.finish(
+                            format!("Gemini Dry-Run blocked by policy: {reason}. No input sent."),
+                            false,
+                        );
+                        return;
+                    }
+                    self.preview_action(index, cmd, &decision);
                 }
                 self.finish("Unverified Gemini preview. No input sent.".into(), true);
             }
@@ -3776,6 +3838,10 @@ impl Session {
                 return;
             }
             let private = self.s.mode == AgentMode::Background;
+            if private && safety::is_coordinate_gesture(&cmd) {
+                self.finish(safety::BACKGROUND_POINTER_HELP.into(), false);
+                return;
+            }
             let needs_target = private || !independent(&cmd);
             if fresh.is_none()
                 && self.s.mode == AgentMode::Drive
@@ -3804,17 +3870,7 @@ impl Session {
                 return;
             }
             let elements = &self.s.latest_ui_elements;
-            let decision = self.desktop.gate.evaluate_in_app(
-                self.s.mode,
-                self.s.permission,
-                &cmd,
-                elements,
-                self.desktop.focused.as_ref(),
-                self.desktop
-                    .target
-                    .as_ref()
-                    .map(|t| t.process_name.as_str()),
-            );
+            let decision = self.action_policy(&cmd);
             let element = target_element(&cmd, elements);
             let needs_element = matches!(
                 cmd,
@@ -3839,14 +3895,13 @@ impl Session {
                 self.plan.pop_front();
                 continue;
             }
-            let annotation =
-                annotation_for_command(self.s.turn_log[0].commands_executed, &cmd, elements);
             if self.s.mode == AgentMode::DryRun {
-                self.s.pending_annotations.extend(annotation);
-                self.append(format!("Dry-Run: would {}", plain_action(&cmd)));
+                self.preview_action(self.s.turn_log[0].commands_executed, &cmd, &decision);
                 self.plan.pop_front();
                 continue;
             }
+            let annotation =
+                annotation_for_command(self.s.turn_log[0].commands_executed, &cmd, elements);
             self.desktop.named = match &cmd {
                 CloseWindow { title } | FocusWindow { title } if !private => {
                     match resolve_named_window(title) {
@@ -3860,39 +3915,33 @@ impl Session {
                 _ => None,
             };
             let follow_up = fresh.is_some() && self.s.turn_log[0].commands_executed > 0;
-            if !matches_plan_target(&cmd, &self.original_elements, element, follow_up) {
+            if !matches_plan_target(&cmd, &self.original_elements, elements, follow_up) {
                 self.finish(DRIFT.into(), false);
                 return;
             }
-            let baseline = if let Some((x, y)) = point
-                && !private
-            {
-                if !point_on_target(x, y, self.origin) {
-                    self.finish(DRIFT.into(), false);
-                    return;
-                }
-                match capture_click_drift_patch(x, y) {
-                    Ok(patch) => Some(patch),
-                    Err(_) => {
-                        self.finish("Could not check the screen. No click sent.".into(), false);
+            let mut baselines = [None, None];
+            if !private {
+                for (slot, position) in baselines.iter_mut().zip([point, drop_point(&cmd)]) {
+                    let Some((x, y)) = position else { continue };
+                    if !point_on_target(x, y, self.origin) {
+                        self.finish(DRIFT.into(), false);
                         return;
                     }
+                    match capture_click_drift_patch(x, y) {
+                        Ok(patch) if !patch.redacted => *slot = Some(patch),
+                        _ => {
+                            self.finish(
+                                "Could not verify the screen. No pointer input sent.".into(),
+                                false,
+                            );
+                            return;
+                        }
+                    }
                 }
-            } else {
-                None
-            };
+            }
             self.s.pending_annotations.clear();
             self.s.pending_annotations.extend(annotation);
-            let reason = match decision {
-                SafetyDecision::RequireConfirm { reason, .. } => Some(reason),
-                _ => point.and_then(|(x, y)| {
-                    elements
-                        .iter()
-                        .find(|e| contains(e, x, y) && is_irreversible_control(&e.name))
-                        .map(|e| format!("Sensitive control: {}", e.name))
-                }),
-            };
-            if let Some(reason) = reason {
+            if let SafetyDecision::RequireConfirm { reason, .. } = decision {
                 let f8 = self.hooks.f8_approval_seq();
                 let operation = plain_action(&cmd);
                 let application = if needs_target {
@@ -3938,7 +3987,7 @@ impl Session {
                         f8: self.hooks.f8_approval_seq(),
                         esc: self.hooks.esc_press_seq(),
                         armed: Instant::now(),
-                        baseline,
+                        baselines,
                         approval: None,
                     });
                     self.s.status_message = "Waiting for physical F8".into();
@@ -3948,7 +3997,7 @@ impl Session {
                 }
                 return;
             }
-            self.execute(cmd, baseline, None);
+            self.execute(cmd, baselines, None);
             return;
         }
         if self.s.mode != AgentMode::DryRun || self.s.turn_log[0].action_summary.is_empty() {
@@ -4042,7 +4091,12 @@ impl Session {
             }
             return;
         }
-        let baseline = self.desktop.pending.take().and_then(|p| p.baseline);
+        let baselines = self
+            .desktop
+            .pending
+            .take()
+            .expect("pending approval")
+            .baselines;
         self.s.pending_confirmation = None;
         self.hooks.disarm_approval();
         let Some(p) = self.desktop.gate.approve_pending_with_f8_and_context(
@@ -4064,7 +4118,7 @@ impl Session {
             self.cancel_turn(NO_WINDOW);
             return;
         }
-        if baseline.is_some() && self.s.latest_ui_elements.is_empty() {
+        if baselines[0].is_some() && self.s.latest_ui_elements.is_empty() {
             self.cancel_turn(NO_WINDOW);
             return;
         }
@@ -4072,15 +4126,15 @@ impl Session {
             self.cancel_turn(DRIFT);
             return;
         }
-        let approved_point = p.target.filter(|_| click_point(&p.action, None).is_some());
-        self.execute(p.action, baseline, approved_point);
+        let approved = safety::is_coordinate_gesture(&p.action).then_some(p.targets);
+        self.execute(p.action, baselines, approved);
     }
 
     fn execute(
         &mut self,
         cmd: ActionCommand,
-        baseline: Option<PatchDigest>,
-        approved_point: Option<UiElement>,
+        baselines: [Option<PatchDigest>; 2],
+        approved: Option<ActionTargets>,
     ) {
         let (id, tx, hooks) = (self.turn, self.events.clone(), self.hooks.clone());
         if !self.check_binding() {
@@ -4101,14 +4155,16 @@ impl Session {
         self.task = Some(
             tokio::spawn(async move {
                 let run = async {
-                    if let Some(base) = &baseline {
+                    let points = [
+                        click_point(&cmd, target_element(&cmd, &elements)),
+                        drop_point(&cmd),
+                    ];
+                    for (base, point) in baselines.iter().zip(points) {
+                        let Some(base) = base else { continue };
                         let patch =
                             capture_target_patch(base.rect).map_err(|_| DRIFT.to_owned())?;
-                        if !base.matches_patch(&patch) {
-                            return Err(DRIFT.into());
-                        }
-                        if let Some((x, y)) = click_point(&cmd, target_element(&cmd, &elements))
-                            && !point_on_target(x, y, target)
+                        if !base.matches_patch(&patch)
+                            || !point.is_some_and(|(x, y)| point_on_target(x, y, target))
                         {
                             return Err(DRIFT.into());
                         }
@@ -4156,13 +4212,11 @@ impl Session {
                     if let Some(window) = target {
                         injector = injector.with_window(window);
                     }
-                    if let Some(el) = approved_point {
-                        injector = injector.with_approved_point(el);
+                    if let Some(points) = approved {
+                        injector = injector.with_approved_points(points);
                     }
                     #[cfg(windows)]
-                    if let Some(base) = baseline {
-                        injector = injector.with_click_baseline(base);
-                    }
+                    let mut injector = injector.with_click_baselines(baselines);
                     if private {
                         let binding = bound.filter(is_bound_window_still_valid).ok_or(DRIFT)?;
                         if Some(binding.identity()) != target {
@@ -4234,9 +4288,16 @@ fn parse_direct_commands(text: &str) -> Option<VecDeque<ActionCommand>> {
 fn matches_plan_target(
     cmd: &ActionCommand,
     original: &[UiElement],
-    current: Option<&UiElement>,
+    elements: &[UiElement],
     fresh_follow_up: bool,
 ) -> bool {
+    if matches!(cmd, ActionCommand::Drag { .. }) {
+        return matches!(
+            (safety::action_targets(cmd, original), safety::action_targets(cmd, elements)),
+            (Ok(planned), Ok(live)) if planned == live
+        );
+    }
+    let current = target_element(cmd, elements);
     let planned = target_element(cmd, original);
     // A menu or new window can expose a previously absent, explicitly named
     // control. Never reinterpret a numbered target or accept a partial match.
@@ -4261,10 +4322,6 @@ fn target_element<'a>(cmd: &ActionCommand, elements: &'a [UiElement]) -> Option<
         _ => None,
     }
 }
-fn contains(e: &UiElement, x: i32, y: i32) -> bool {
-    let [l, t, r, b] = e.bounds;
-    (l..r).contains(&x) && (t..b).contains(&y)
-}
 fn point_on_target(x: i32, y: i32, origin: Option<WindowIdentity>) -> bool {
     #[cfg(windows)]
     {
@@ -4281,6 +4338,13 @@ fn point_on_target(x: i32, y: i32, origin: Option<WindowIdentity>) -> bool {
         false
     }
 }
+fn drop_point(cmd: &ActionCommand) -> Option<(i32, i32)> {
+    match cmd {
+        ActionCommand::Drag { x2, y2, .. } => Some((*x2, *y2)),
+        _ => None,
+    }
+}
+
 fn click_point(cmd: &ActionCommand, el: Option<&UiElement>) -> Option<(i32, i32)> {
     use ActionCommand::*;
     match cmd {
@@ -4303,7 +4367,34 @@ pub(crate) fn attribution(input: &str, path: &str, ms: f64, voice: &str) -> Stri
     format!("{input} · {path}{elapsed} · {voice}")
 }
 
+fn click_gesture(button: MouseButton, count: u8, past: bool) -> String {
+    let verb = if past { "clicked" } else { "click" };
+    let button = match button {
+        MouseButton::Left => "",
+        MouseButton::Right => "right-",
+        MouseButton::Middle => "middle-",
+    };
+    let mut gesture = match (count, button) {
+        (0 | 1, _) => format!("{button}{verb}"),
+        (2, "") => format!("double-{verb}"),
+        _ => format!("{count}x {button}{verb}"),
+    };
+    if past {
+        gesture[..1].make_ascii_uppercase();
+    }
+    gesture
+}
+
 fn plain_action(cmd: &ActionCommand) -> String {
+    if let ActionCommand::Click {
+        x,
+        y,
+        button,
+        count,
+    } = cmd
+    {
+        return format!("{} ({x}, {y})", click_gesture(*button, *count, false));
+    }
     let text = humanize_command(cmd);
     for (past, verb) in [
         ("Scrolled", "scroll"),
@@ -4457,10 +4548,17 @@ pub fn humanize_command(cmd: &ActionCommand) -> String {
         ActionCommand::Scroll { dy, .. } if *dy < 0 => "Scrolled down".into(),
         ActionCommand::Scroll { dy, .. } if *dy > 0 => "Scrolled up".into(),
         ActionCommand::Scroll { .. } => "Scrolled".into(),
-        ActionCommand::Click { x, y, .. } => format!("Clicked ({x}, {y})"),
+        ActionCommand::Click {
+            x,
+            y,
+            button,
+            count,
+        } => format!("{} ({x}, {y})", click_gesture(*button, *count, true)),
         ActionCommand::DoubleClick { x, y } => format!("Double-clicked ({x}, {y})"),
         ActionCommand::RightClick { x, y } => format!("Right-clicked ({x}, {y})"),
-        ActionCommand::Drag { .. } => "Dragged selection".into(),
+        ActionCommand::Drag { x1, y1, x2, y2 } => {
+            format!("Dragged from ({x1}, {y1}) to ({x2}, {y2})")
+        }
         ActionCommand::ClickElement { id } => format!("Clicked item #{id}"),
         ActionCommand::TypeElement { id, text } => {
             format!("Typed \"{}\" into #{id}", truncate_preview(text, 28))
@@ -4770,7 +4868,7 @@ mod tests {
         let settings = UserSettings::default();
         let mut d = Discovery::default();
         assert!(d.preferred(&settings).is_none());
-        for r in [OpenAi, GeminiCli, ClaudeCode, ChatGptCodex] {
+        for r in [GeminiCli, OpenAi, ClaudeCode, ChatGptCodex] {
             d.routes.push(r);
             if r.is_subscription() && r != GeminiCli {
                 assert_ne!(d.preferred(&settings).unwrap().route, r);
@@ -4792,6 +4890,10 @@ mod tests {
         assert_eq!(d.preferred(&settings).unwrap().route, ChatGptCodex);
         d.models[0].model_id = "local:latest".into();
         assert_eq!(d.preferred(&settings).unwrap().model_id, "local:latest");
+        for local in [LmStudio, Vllm] {
+            d.models[0].route = local;
+            assert_eq!(d.preferred(&settings).unwrap().route, local);
+        }
         let mut session = actor();
         session.select(None, None, None);
         session.event(Event::Discovered(0, d));
@@ -5140,6 +5242,38 @@ mod tests {
     }
 
     #[test]
+    fn gemini_dry_run_reports_policy_blocks_without_queuing_actions() {
+        for (command, expected) in [
+            ("open_url http://example.com", "HTTPS"),
+            ("run_ps Remove-Item test", "PowerShell"),
+        ] {
+            let mut session = actor();
+            session.submit("say init", "Typed", 0.);
+            session.s.turn_log[0].action_summary.clear();
+            session.s.settings.active_model = verified(ProviderRoute::GeminiCli);
+            session.s.busy = true;
+            session.gemini_preview(StreamCompletionResult {
+                text: format!("<actions>{command}\nlaunch notepad</actions>"),
+                latency_ms: 14,
+                served_model: None,
+                completed_cleanly: false,
+            });
+            let summary = &session.s.turn_log[0].action_summary;
+            assert!(
+                summary.contains("blocked by policy") && summary.contains(expected),
+                "{summary}"
+            );
+            assert!(!summary.contains("would"));
+            assert!(
+                session.plan.is_empty()
+                    && session.task.is_none()
+                    && session.s.pending_annotations.is_empty()
+            );
+            assert_eq!(session.s.turn_log[0].commands_executed, 0);
+        }
+    }
+
+    #[test]
     fn gemini_stream_is_chat_and_preview_only_even_with_a_complete_action_envelope() {
         let plan = "<actions>launch notepad\ntype never send</actions>";
         for (mode, text, expected) in [
@@ -5324,7 +5458,7 @@ mod tests {
         session.desktop.pending = Some(Pending {
             f8,
             esc: hooks.esc_press_seq(),
-            baseline: None,
+            baselines: [None, None],
             armed: Instant::now(),
             approval: None,
         });
@@ -5718,8 +5852,8 @@ mod tests {
             name: "Save".into(),
         };
         let numbered = ActionCommand::ClickElement { id: 1 };
-        let current = target_element(&named, std::slice::from_ref(&item));
-        assert!(current.is_some());
+        let current = std::slice::from_ref(&item);
+        assert!(target_element(&named, current).is_some());
         assert!(matches_plan_target(&named, &[], current, true));
         assert!(!matches_plan_target(&named, &[], current, false));
         assert!(!matches_plan_target(&partial, &[], current, true));
@@ -5731,6 +5865,40 @@ mod tests {
             ..item.clone()
         };
         assert!(!matches_plan_target(&named, &[moved], current, true));
+    }
+
+    #[test]
+    fn drag_cannot_follow_a_replaced_source_or_destination_after_planning() {
+        let cmd = ActionCommand::Drag {
+            x1: 20,
+            y1: 20,
+            x2: 20,
+            y2: 120,
+        };
+        let source = UiElement {
+            runtime_id: vec![7, 1],
+            name: "Source".into(),
+            control_type: "ListItem".into(),
+            bounds: [0, 0, 100, 40],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        let destination = UiElement {
+            runtime_id: vec![7, 2],
+            name: "Folder".into(),
+            bounds: [0, 100, 100, 140],
+            ..source.clone()
+        };
+        let original = [source, destination];
+        assert!(matches_plan_target(&cmd, &original, &original, false));
+        for idx in [0, 1] {
+            let mut changed = original.clone();
+            changed[idx].runtime_id.push(4);
+            assert!(!matches_plan_target(&cmd, &original, &changed, true));
+        }
     }
 
     #[tokio::test]
@@ -5757,7 +5925,7 @@ mod tests {
             f8,
             esc: session.hooks.esc_press_seq(),
             armed: Instant::now(),
-            baseline: None,
+            baselines: [None, None],
             approval: None,
         });
         session
@@ -6551,6 +6719,32 @@ mod tests {
     }
 
     #[test]
+    fn click_previews_approvals_and_history_show_the_whole_gesture() {
+        for (button, count, operation, completed) in [
+            (MouseButton::Left, 1, "click", "Clicked"),
+            (MouseButton::Left, 2, "double-click", "Double-clicked"),
+            (MouseButton::Left, 3, "3x click", "3x clicked"),
+            (MouseButton::Right, 1, "right-click", "Right-clicked"),
+            (MouseButton::Right, 2, "2x right-click", "2x right-clicked"),
+            (
+                MouseButton::Middle,
+                3,
+                "3x middle-click",
+                "3x middle-clicked",
+            ),
+        ] {
+            let cmd = ActionCommand::Click {
+                x: 11,
+                y: 22,
+                button,
+                count,
+            };
+            assert_eq!(plain_action(&cmd), format!("{operation} (11, 22)"));
+            assert_eq!(humanize_command(&cmd), format!("{completed} (11, 22)"));
+        }
+    }
+
+    #[test]
     fn invalid_badge_numbers_never_reach_model_planning() {
         let mut session = actor();
         session.s.settings.active_model = verified(ProviderRoute::Ollama);
@@ -6558,6 +6752,12 @@ mod tests {
             "click 0",
             "click 49",
             "click -1",
+            "click - 1",
+            "click .5",
+            ".5",
+            "click one hundred and one",
+            "click zero",
+            "click fifty",
             "double click 100",
             "right click 0",
         ] {
@@ -6565,6 +6765,23 @@ mod tests {
             assert!(session.s.status_message.contains("1–48"), "{text}");
             assert!(!session.model_turn && !session.s.busy && session.task.is_none());
             assert!(session.plan.is_empty());
+        }
+    }
+
+    #[test]
+    fn digit_leading_labels_reach_planning_instead_of_badge_help() {
+        let mut session = actor();
+        for text in ["click 7zip", "click 1password", "click 3d viewer"] {
+            session.submit(text, "Typed", 0.);
+            assert_eq!(
+                session.s.turn_log[0].path_summary, "Local commands only",
+                "{text}"
+            );
+            assert!(
+                session.s.status_message.contains("Choose a model"),
+                "{text}"
+            );
+            assert!(session.plan.is_empty() && session.task.is_none());
         }
     }
 
@@ -6770,6 +6987,30 @@ mod tests {
             assert!(resolve_provider_api_key(&config, &session.keys).is_none());
             assert!(!session.s.allows(&config));
         }
+    }
+
+    #[test]
+    fn open_url_cannot_send_queued_text_to_the_previous_window() {
+        let mut session = actor();
+        session.submit("say init", "Typed", 0.);
+        session.s.mode = AgentMode::Drive;
+        session.s.busy = true;
+        session.origin = Some(WindowIdentity {
+            hwnd: 42,
+            pid: 22,
+            creation_time_100ns: 1,
+        });
+        session.plan = VecDeque::from([
+            parse_action_line("open_url https://example.com").unwrap(),
+            ActionCommand::Type {
+                text: "must not run".into(),
+            },
+        ]);
+        session.event(Event::Executed(session.turn, Ok(None)));
+        assert!(session.origin.is_none() && session.desktop.transition.is_none());
+        assert!(session.plan.is_empty() && session.task.is_none() && !session.s.busy);
+        assert_eq!(session.s.turn_log[0].commands_executed, 1);
+        assert!(session.s.status_message.contains(NO_WINDOW));
     }
 
     #[test]

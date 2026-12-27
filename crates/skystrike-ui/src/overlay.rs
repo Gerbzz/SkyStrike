@@ -1764,6 +1764,70 @@ mod tests {
     use super::*;
 
     #[test]
+    fn state_only_shm_change_cancels_a_pressed_badge() {
+        use skyproto::shm::UiaShmArena;
+        use skystrike_core::{UiElement, numbers::NumbersIndex};
+        use skystrike_win::uia_worker::{from_compact_nodes, to_compact_nodes};
+        let arena =
+            UiaShmArena::create_or_open(&format!("Local\\BadgeState-{}", std::process::id()))
+                .unwrap();
+        let mut el = UiElement {
+            runtime_id: vec![42, 7],
+            name: "Autosave".into(),
+            control_type: "CheckBox".into(),
+            bounds: [120, 80, 200, 130],
+            is_enabled: true,
+            is_password: false,
+            is_checked: Some(false),
+            is_selected: None,
+            is_expanded: None,
+        };
+        let publish = |el: &UiElement| {
+            let generation = arena
+                .publish_nodes(8, &to_compact_nodes(std::slice::from_ref(el)))
+                .unwrap();
+            let snapshot = arena.read_snapshot().unwrap();
+            let elements = from_compact_nodes(&snapshot.nodes);
+            assert_eq!(snapshot.generation, generation);
+            assert_eq!(elements, std::slice::from_ref(el));
+            NumbersIndex::build_in_virtual_desktop(&elements, 0, 0, 800, 600, generation)
+                .badge_target(1)
+                .unwrap()
+        };
+        let before = publish(&el);
+        let mut pressed = None;
+        let hit = OverlayAction::BadgeHit(1);
+        handle_overlay_button(
+            &mut pressed,
+            true,
+            hit.clone(),
+            std::slice::from_ref(&before),
+        );
+        assert_eq!(pressed.as_ref(), Some(&before));
+        assert!(!cancel_stale_press(&mut pressed, &[publish(&el)]));
+        el.is_checked = Some(true);
+        let after = publish(&el);
+        assert_eq!(after.snapshot_generation, before.snapshot_generation + 1);
+        assert!(cancel_stale_press(
+            &mut pressed,
+            std::slice::from_ref(&after)
+        ));
+        assert_eq!(
+            handle_overlay_button(&mut pressed, false, hit, &[after]),
+            OverlayAction::None
+        );
+        let mut generation = before.snapshot_generation + 1;
+        for value in [Some(false), Some(true), None] {
+            el.is_selected = value;
+            generation += 1;
+            assert_eq!(publish(&el).snapshot_generation, generation);
+            el.is_expanded = value;
+            generation += 1;
+            assert_eq!(publish(&el).snapshot_generation, generation);
+        }
+    }
+
+    #[test]
     fn matched_badge_release_submits_after_the_physical_hook_without_takeover() {
         use skystrike_core::{UiElement, numbers::NumbersIndex};
         use skystrike_win::hooks::SafetyHookState;

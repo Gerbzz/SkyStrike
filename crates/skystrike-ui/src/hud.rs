@@ -2364,7 +2364,10 @@ impl SkyStrikeApp {
         let item = ui
             .interact(select, id, Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let hint = pin_chip_label(pin, locality);
+        let mut hint = pin_chip_label(pin, locality);
+        if pin.route == ProviderRoute::GeminiCli {
+            hint.push_str(" · Chat & preview only");
+        }
         item.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &hint));
         let star = ui
             .interact(
@@ -2437,6 +2440,9 @@ impl SkyStrikeApp {
         };
         if suggested(s, pin) {
             second = format!("Suggested · {second}");
+        }
+        if pin.route == ProviderRoute::GeminiCli {
+            second = format!("Chat & preview only · {second}");
         }
         // Only an entirely visible Cloud row can grant sharing on selection.
         // Narrow, mixed and custom rows defer to the wrapped consent prompt.
@@ -4399,6 +4405,11 @@ mod tests {
                                 ]);
                             }
                             if demo == DemoState::Switcher {
+                                if size.x == 1280. {
+                                    assert!(visible(
+                                        "Chat & preview only · Suggested · gemini-4-neon · Gemini CLI · stdio://gemini-cli"
+                                    ));
+                                }
                                 expected.extend([
                                     "Favorites",
                                     "ChatGPT Codex",

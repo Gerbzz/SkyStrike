@@ -85,12 +85,7 @@ pub fn parse_number_command(input: &str) -> Option<NumberCommand> {
     .find_map(|prefix| clean.strip_prefix(prefix))
     {
         (rest, true)
-    } else if !clean.is_empty()
-        && clean
-            .trim_start_matches(['-', '+', '−'])
-            .bytes()
-            .all(|b| b.is_ascii_digit())
-    {
+    } else if numeric_target(&clean) {
         (clean.as_str(), false)
     } else {
         return None;
@@ -108,19 +103,32 @@ pub fn parse_number_command(input: &str) -> Option<NumberCommand> {
         });
     }
     // Keep explicit #ids, coordinate pairs and ordinary requests on their own paths.
-    let numeric = rest
-        .trim_start_matches(['-', '+', '−', '.'])
-        .starts_with(|c: char| c.is_ascii_digit())
-        && (!rest.contains(' ') || !rest.chars().any(char::is_alphabetic))
-        || crate::parser::looks_like_element(rest);
-    let number_words = rest.split([' ', '-']).all(|part| {
-        matches!(part, "zero" | "hundred" | "minus" | "negative")
-            || parse_badge_number(part).is_some()
-    });
-    if (numeric || number_words) && crate::parser::parse_action_line(&clean).is_err() {
+    let numeric = numeric_target(rest) || crate::parser::looks_like_element(rest);
+    if (numeric || spoken_numeric_target(rest)) && crate::parser::parse_action_line(&clean).is_err()
+    {
         return Some(NumberCommand::Invalid);
     }
     None
+}
+
+fn numeric_target(text: &str) -> bool {
+    // A digit-leading label such as "7zip" or "3D Viewer" belongs to UIA.
+    text.trim_start_matches(['-', '+', '−', '.', ' '])
+        .starts_with(|c: char| c.is_ascii_digit())
+        && !text.chars().any(char::is_alphabetic)
+}
+
+fn spoken_numeric_target(text: &str) -> bool {
+    let mut has_number = false;
+    for word in text.split([' ', '-']) {
+        match word {
+            "" | "minus" | "negative" | "plus" | "point" | "and" => continue,
+            "zero" | "hundred" | "thousand" | "million" => has_number = true,
+            _ if parse_badge_number(word).is_some() => has_number = true,
+            _ => return false,
+        }
+    }
+    has_number
 }
 
 fn parse_badge_number(s: &str) -> Option<usize> {
@@ -335,6 +343,13 @@ mod tests {
             "click 0",
             "click 49",
             "click -1",
+            "click - 1",
+            "click .5",
+            ".5",
+            "“.5”",
+            "click one hundred and one",
+            "click fifty",
+            "click zero",
             "click +2",
             "click 1.5",
             "click 9999999999999999999999999",
@@ -367,6 +382,10 @@ mod tests {
             "click -10,20",
             "click the second button",
             "click 2nd place in the results",
+            "click 7zip",
+            "click 1password",
+            "click 3d viewer",
+            "click plus",
         ] {
             assert_eq!(parse_number_command(text), None, "{text}");
         }

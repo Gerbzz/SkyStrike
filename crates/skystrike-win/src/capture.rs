@@ -39,6 +39,8 @@ pub struct PatchDigest {
     pub height: u32,
     pub bgra: Vec<u8>,
     pub hash: u64,
+    /// True even if every masked pixel was already black.
+    pub redacted: bool,
 }
 
 impl PatchDigest {
@@ -63,13 +65,16 @@ impl PatchDigest {
             height: rect.height,
             bgra,
             hash,
+            redacted: false,
         })
     }
 
-    /// Returns `true` when `other` matches this baseline within `skystrike_core::patch::patch_matches`
-    /// tolerance (`<= 0.3%` L1 RGB pixel drift).
+    /// Only unmasked patches may prove a match. A false result alone is
+    /// insufficient evidence for an ExpectChange postcondition.
     pub fn matches_patch(&self, other: &Self) -> bool {
-        if self.width == 0
+        if self.redacted
+            || other.redacted
+            || self.width == 0
             || self.height == 0
             || self.width != other.width
             || self.height != other.height
@@ -160,7 +165,7 @@ pub fn capture_target_patch(rect: CaptureRect) -> Result<PatchDigest, WinError> 
     {
         use windows::Win32::Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-            DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HGDIOBJ, ReleaseDC, SRCCOPY,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HGDIOBJ, ReleaseDC, SRCCOPY,
             SelectObject,
         };
 
@@ -212,8 +217,14 @@ pub fn capture_target_patch(rect: CaptureRect) -> Result<PatchDigest, WinError> 
             }
 
             let old_obj = SelectObject(mem_dc, HGDIOBJ(dib.0));
+            if old_obj.is_invalid() {
+                let _ = DeleteObject(HGDIOBJ(dib.0));
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return Err(WinError::Os("Could not select the capture bitmap".into()));
+            }
             let blit_res = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), rect.x, rect.y, SRCCOPY);
-            let bgra = if blit_res.is_ok() {
+            let bgra = if blit_res.is_ok() && GdiFlush().as_bool() {
                 let src = std::slice::from_raw_parts(bits as *const u8, byte_len);
                 let mut buf = src.to_vec();
                 for px in buf.as_chunks_mut::<4>().0 {
@@ -233,12 +244,11 @@ pub fn capture_target_patch(rect: CaptureRect) -> Result<PatchDigest, WinError> 
             let _ = ReleaseDC(None, screen_dc);
 
             let mut bgra = bgra?;
-            let local_pm: Vec<[i32; 4]> = visible_password_manager_rects_win()
-                .into_iter()
-                .map(|r| [r[0] - rect.x, r[1] - rect.y, r[2] - rect.x, r[3] - rect.y])
-                .collect();
-            redact_password_rects(&mut bgra, rect.width, rect.height, &local_pm);
-            PatchDigest::from_bgra(rect, bgra)
+            let masks = visible_password_manager_rects_win();
+            let redacted = redact_region(&mut bgra, rect, &masks);
+            let mut digest = PatchDigest::from_bgra(rect, bgra)?;
+            digest.redacted = redacted;
+            Ok(digest)
         }
     }
     #[cfg(not(windows))]
@@ -302,31 +312,57 @@ pub fn is_password_manager_window(exe_path: &str, title: &str) -> bool {
 /// Blacks out (`#000000`) every `[left, top, right, bottom]` rectangle inflated by `+4 px` in a
 /// `BGRA8888` frame buffer before any compression or network transmission.
 pub fn redact_password_rects(bgra: &mut [u8], width: u32, height: u32, rects: &[[i32; 4]]) {
+    redact_region(
+        bgra,
+        CaptureRect {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        },
+        rects,
+    );
+}
+
+/// Use the same padded intersection for blackout and for drift evidence.
+fn redact_region(bgra: &mut [u8], region: CaptureRect, rects: &[[i32; 4]]) -> bool {
+    let CaptureRect {
+        x,
+        y,
+        width,
+        height,
+    } = region;
     if width == 0 || height == 0 || rects.is_empty() {
-        return;
+        return false;
     }
     let expected = (width as usize)
         .saturating_mul(height as usize)
         .saturating_mul(4);
     if bgra.len() < expected {
-        return;
+        return false;
     }
     let w_i64 = width as i64;
     let h_i64 = height as i64;
     let row_bytes = (width as usize) * 4;
     const BLACK_PX: [u8; 4] = [0x00, 0x00, 0x00, 0xFF];
 
+    let mut redacted = false;
     for rect in rects {
         if rect[0] >= rect[2] || rect[1] >= rect[3] {
             continue;
         }
-        let x0 = (rect[0] as i64 - PASSWORD_REDACT_PADDING_PX).clamp(0, w_i64) as usize;
-        let y0 = (rect[1] as i64 - PASSWORD_REDACT_PADDING_PX).clamp(0, h_i64) as usize;
-        let x1 = (rect[2] as i64 + PASSWORD_REDACT_PADDING_PX).clamp(0, w_i64) as usize;
-        let y1 = (rect[3] as i64 + PASSWORD_REDACT_PADDING_PX).clamp(0, h_i64) as usize;
+        let x0 = (i64::from(rect[0]) - i64::from(x) - PASSWORD_REDACT_PADDING_PX).clamp(0, w_i64)
+            as usize;
+        let y0 = (i64::from(rect[1]) - i64::from(y) - PASSWORD_REDACT_PADDING_PX).clamp(0, h_i64)
+            as usize;
+        let x1 = (i64::from(rect[2]) - i64::from(x) + PASSWORD_REDACT_PADDING_PX).clamp(0, w_i64)
+            as usize;
+        let y1 = (i64::from(rect[3]) - i64::from(y) + PASSWORD_REDACT_PADDING_PX).clamp(0, h_i64)
+            as usize;
         if x0 >= x1 || y0 >= y1 {
             continue;
         }
+        redacted = true;
         for y in y0..y1 {
             let start = y * row_bytes + x0 * 4;
             let end = y * row_bytes + x1 * 4;
@@ -335,6 +371,7 @@ pub fn redact_password_rects(bgra: &mut [u8], width: u32, height: u32, rects: &[
             }
         }
     }
+    redacted
 }
 
 /// Pre-copy DXGI frame emission gate (`0 ms` idle skip when dirty_rects == 0 && move_rects == 0).
@@ -493,6 +530,7 @@ struct DxgiState {
     dirty_rects_raw: Vec<[i32; 4]>,
     hdr_raw_buf: Vec<u8>,
     bgra_buf: Vec<u8>,
+    frame_redactions: Vec<[i32; 4]>,
     scaled_buf: Vec<u8>,
     bgr_buf: Vec<u8>,
 }
@@ -576,7 +614,7 @@ impl DxgiScreenCapture {
                 let _ = self.capture_bgra_frame();
             }
             if let Some(state) = self.state.as_ref()
-                && let Some(digest) = extract_bgra_patch(
+                && let Some(mut digest) = extract_bgra_patch(
                     &state.bgra_buf,
                     state.width,
                     state.height,
@@ -584,6 +622,12 @@ impl DxgiScreenCapture {
                     rect,
                 )
             {
+                let local = CaptureRect {
+                    x: rect.x.saturating_sub(state.origin[0]),
+                    y: rect.y.saturating_sub(state.origin[1]),
+                    ..rect
+                };
+                digest.redacted = redact_region(&mut digest.bgra, local, &state.frame_redactions);
                 return Ok(digest);
             }
         }
@@ -668,6 +712,7 @@ impl DxgiScreenCapture {
                 dirty_rects_raw: Vec::new(),
                 hdr_raw_buf: Vec::new(),
                 bgra_buf: Vec::new(),
+                frame_redactions: Vec::new(),
                 scaled_buf: Vec::new(),
                 bgr_buf: Vec::new(),
             });
@@ -891,6 +936,7 @@ impl DxgiScreenCapture {
                 ]);
             }
             redact_password_rects(&mut state.bgra_buf, width, height, &local_redactions);
+            state.frame_redactions = local_redactions;
 
             let jpeg_bytes = encode_bgra_jpeg_wic(
                 &state.bgra_buf,
@@ -1123,6 +1169,25 @@ pub(crate) fn encode_bgra_jpeg_wic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn any_padded_blackout_invalidates_even_identical_black_pixels() {
+        let rect = CaptureRect {
+            x: -10,
+            y: 20,
+            width: 2,
+            height: 2,
+        };
+        let mut patch = PatchDigest::from_bgra(rect, [0, 0, 0, 255].repeat(4)).unwrap();
+        let clean = patch.clone();
+        assert!(!redact_region(&mut patch.bgra, rect, &[[-4, 20, 0, 21]]));
+        patch.redacted = redact_region(&mut patch.bgra, rect, &[[-5, 20, 0, 21]]);
+        assert!(patch.redacted);
+        assert_eq!(patch.bgra, clean.bgra);
+        assert!(!patch.matches_patch(&patch));
+        assert!(!patch.matches_patch(&clean));
+        assert!(!clean.matches_patch(&patch));
+    }
 
     #[test]
     fn password_manager_detection_and_4px_blackout() {

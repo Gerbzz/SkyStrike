@@ -13,7 +13,7 @@ SkyStrike is a native Windows desktop voice companion for people who want to ope
 ## First run
 
 - Type a request and press Enter or **Run**. Fresh installations start in **Dry-Run**. **Instant only** can preview commands such as “Scroll down” without an account or a download.
-- With no saved choice, SkyStrike prefers a local Ollama model, signed-in ChatGPT Codex, signed-in Claude Code, an installed Gemini CLI, then a configured API provider. Otherwise it starts with instant commands. Discovery preserves saved choices, including an explicit choice of **Instant only**.
+- With no saved choice, SkyStrike prefers a local model (Ollama, LM Studio or vLLM), signed-in ChatGPT Codex, signed-in Claude Code, a configured API provider, then Gemini CLI for chat and previews. Otherwise it starts with instant commands. Discovery preserves saved choices, including an explicit choice of **Instant only**.
 - **Enable local voice** is optional. The size reflects missing speech weights, ONNX Runtime and Silero VAD in decimal MB. A fresh Parakeet V3 installation needs about 493 MB. After approval, the button gives way to measured progress, then disappears when the engine loads. You can keep typing throughout.
 - Select **Text only** to opt out. **Settings → Voice & Models → Show voice setup** restores the offer without changing your model, voices or download approval. The microphone test and Windows voice previews are optional.
 - Settings persist in `%APPDATA%\PWDS\SkyStrike\settings.json`. Voice assets live under `%LOCALAPPDATA%\PWDS\SkyStrike`. API keys use Windows Credential Manager when available. A vault failure leaves a new key in memory for the session.
@@ -33,7 +33,7 @@ SkyStrike is a native Windows desktop voice companion for people who want to ope
 
 New installations start in **Dry-Run**. A preview sends no desktop input. Drive requires an explicit mode choice. The header shows the mode. The composer names the tracked target. The session retains the last non-SkyStrike window, checks its identity and refocuses it before sending input. Open Notepad can launch directly in Drive. Private or background actions require a valid bound target and never fall back to general foreground injection. Clear the private target in Safety before choosing unrestricted Drive.
 
-Numbers uses live Windows UI Automation controls. Missing or stale targets stop clicks. Sensitive actions such as clicking a numbered Send button require a fresh physical F8 press. Approval covers the displayed action once and expires after 30 seconds. Changes to the target or click patch block execution. Escape cancels the prompt. Physical takeover pauses Drive. Stop, spoken “Stop” and Esc twice cancel the turn, pending approvals and playback.
+Numbers uses live Windows UI Automation controls. Background clicks require a numbered or named control. Use Drive for coordinate gestures. Missing or stale targets stop clicks. Sensitive controls and drags with unidentified endpoints require a fresh physical F8 press. Approval covers the displayed action once and expires after 30 seconds. SkyStrike checks both ends of a drag and verifies the target again before each repeated click. Changed or masked target patches stop the gesture. Escape cancels the prompt. Physical takeover pauses Drive. Stop, spoken “Stop” and Esc twice cancel the turn, pending approvals and playback.
 
 ## Verification
 

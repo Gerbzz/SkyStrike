@@ -3,6 +3,8 @@
 //! streaming client, and guarded MCP JSON-RPC 2.0 stdio client.
 
 pub mod cli_agents;
+mod cli_diagnostics;
+pub use cli_diagnostics::auth_failure;
 pub mod codex;
 pub mod mcp;
 pub mod router;

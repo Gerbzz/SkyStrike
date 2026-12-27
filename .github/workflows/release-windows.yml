@@ -61,7 +61,7 @@ jobs:
         shell: pwsh
         run: cargo test --locked
 
-      - name: Verify physical takeover during a blocked UI Automation call
+      - name: Verify live UI Automation hit testing, checkbox state and blocked-call takeover
         shell: pwsh
         run: cargo test --locked -p skystrike-win --lib input::tests::active_uia_dispatch_honors_physical_takeover_in_under_200ms -- --ignored --exact --nocapture
 
@@ -69,6 +69,7 @@ jobs:
         shell: pwsh
         env:
           STRIKE_REQUIRE_ICON: "1"
+          SKYSTRIKE_TRACKED_CHANGES: "false"
         run: cargo build --locked --release
 
       - name: Verify PE headers and embedded icon resources

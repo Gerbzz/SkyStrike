@@ -104,7 +104,7 @@ fn is_browser(app: Option<&str>) -> bool {
 }
 
 pub(crate) fn trim_command(input: &str) -> &str {
-    input.trim_matches(|c: char| {
+    let punctuation = |c: char| {
         c.is_whitespace()
             || matches!(
                 c,
@@ -125,7 +125,17 @@ pub(crate) fn trim_command(input: &str) -> &str {
                     | '！'
                     | '？'
             )
-    })
+    };
+    let trimmed = input.trim_end_matches(punctuation);
+    let start = trimmed.trim_start_matches(punctuation);
+    // Keep the decimal point in a bare ".5" even inside quotes or a polite
+    // wrapper. Dropping it would turn malformed input into a valid badge.
+    let offset = trimmed.len() - start.len();
+    if start.starts_with(|c: char| c.is_ascii_digit()) && trimmed[..offset].ends_with('.') {
+        &trimmed[offset - 1..]
+    } else {
+        start
+    }
 }
 
 fn strip_polite(input: &str, pats: &InstantPatterns) -> String {

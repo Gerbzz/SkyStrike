@@ -8,7 +8,7 @@ pub enum AgentMode {
     Guide,
     /// Foreground active cursor/keyboard automation with hardware safety hooks.
     Drive,
-    /// Scoped `--private APP` background UIA/`PostMessageW` automation without stealing pointer.
+    /// Scoped `--private APP` background UIA automation without stealing the pointer.
     Background,
     /// Full planning & safety preview with zero OS side-effects.
     #[default]

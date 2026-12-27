@@ -78,15 +78,32 @@ impl UiaRole {
 
 /// Compact UIA node bitflags.
 pub mod node_flags {
-    pub const ENABLED: u8 = 1 << 0;
-    pub const PASSWORD: u8 = 1 << 1;
-    pub const OFFSCREEN: u8 = 1 << 2;
-    pub const FOCUSABLE: u8 = 1 << 3;
-    pub const EXPANDED: u8 = 1 << 4;
-    pub const SELECTED: u8 = 1 << 5;
-    pub const FOCUSED: u8 = 1 << 6;
+    pub const ENABLED: u16 = 1 << 0;
+    pub const PASSWORD: u16 = 1 << 1;
+    pub const OFFSCREEN: u16 = 1 << 2;
+    pub const FOCUSABLE: u16 = 1 << 3;
+    pub const EXPANDED: u16 = 1 << 4;
+    pub const SELECTED: u16 = 1 << 5;
+    pub const FOCUSED: u16 = 1 << 6;
     /// The capture lost names, bounds or part of its tree. Absence is unproven.
-    pub const INCOMPLETE: u8 = 1 << 7;
+    pub const INCOMPLETE: u16 = 1 << 7;
+    pub const CHECKED: u16 = 1 << 8;
+    // Preserve Some(false) separately from a missing or indeterminate state.
+    pub const CHECKED_KNOWN: u16 = 1 << 9;
+    pub const SELECTED_KNOWN: u16 = 1 << 10;
+    pub const EXPANDED_KNOWN: u16 = 1 << 11;
+
+    pub fn encode_state(state: Option<bool>, known: u16, positive: u16) -> u16 {
+        match state {
+            Some(true) => known | positive,
+            Some(false) => known,
+            None => 0,
+        }
+    }
+
+    pub fn decode_state(flags: u16, known: u16, positive: u16) -> Option<bool> {
+        (flags & (known | positive) != 0).then_some(flags & positive != 0)
+    }
 }
 
 /// Delta operation type in [`UiaDeltaPacket`].
@@ -105,7 +122,7 @@ pub struct UiaCompactNode {
     pub runtime_id: Vec<i32>,
     pub id: u16,
     pub role: UiaRole,
-    pub flags: u8,
+    pub flags: u16,
     pub bounds: [i16; 4],
     pub name: String,
 }

@@ -380,9 +380,9 @@ pub struct WinInputInjector {
     generation: u64,
     window: Option<WindowIdentity>,
     private_window: Option<BoundPrivateWindow>,
-    approved_point: Option<UiElement>,
+    approved_points: Option<safety::ActionTargets>,
     #[cfg(windows)]
-    click_baseline: Option<Arc<PatchDigest>>,
+    baselines: [Option<Arc<PatchDigest>>; 2],
     named_window: Option<BoundPrivateWindow>,
     focused_element: Option<UiElement>,
 }
@@ -398,9 +398,9 @@ impl WinInputInjector {
             safety,
             generation,
             window: None,
-            approved_point: None,
+            approved_points: None,
             #[cfg(windows)]
-            click_baseline: None,
+            baselines: [None, None],
             private_window: None,
             named_window: None,
             focused_element: None,
@@ -412,14 +412,14 @@ impl WinInputInjector {
         self
     }
 
-    pub fn with_approved_point(mut self, element: UiElement) -> Self {
-        self.approved_point = Some(element);
+    pub fn with_approved_points(mut self, targets: safety::ActionTargets) -> Self {
+        self.approved_points = Some(targets);
         self
     }
 
     #[cfg(windows)]
-    pub fn with_click_baseline(mut self, baseline: PatchDigest) -> Self {
-        self.click_baseline = Some(Arc::new(baseline));
+    pub fn with_click_baselines(mut self, patches: [Option<PatchDigest>; 2]) -> Self {
+        self.baselines = patches.map(|patch| patch.map(Arc::new));
         self
     }
 
@@ -535,6 +535,11 @@ impl WinInputInjector {
         }
 
         if background_mode || self.private_window.is_some() {
+            if safety::is_coordinate_gesture(cmd) {
+                return Err(WinError::PrivacyBlocked(
+                    safety::BACKGROUND_POINTER_HELP.into(),
+                ));
+            }
             let hwnd = validate_private_target_hwnd(target_hwnd)?;
             if !background_mode
                 || self
@@ -631,23 +636,27 @@ impl WinInputInjector {
                     WinError::Os("A uniquely verified keyboard focus is required".into())
                 })
         };
-        if let Some(el) = &self.approved_point {
-            let (ActionCommand::Click { x, y, .. }
-            | ActionCommand::DoubleClick { x, y }
-            | ActionCommand::RightClick { x, y }
-            | ActionCommand::Drag { x1: x, y1: y, .. }) = cmd
-            else {
-                return Err(WinError::Aborted("Unexpected click approval".into()));
+        let targets = if safety::is_coordinate_gesture(cmd) {
+            let live =
+                safety::action_targets(cmd, ui_elements).map_err(WinError::PrivacyBlocked)?;
+            let review = if matches!(cmd, ActionCommand::Drag { .. }) {
+                live.needs_drag_review()
+            } else {
+                live.primary.is_some()
             };
-            if background_mode {
+            if self
+                .approved_points
+                .as_ref()
+                .map_or(review, |approved| *approved != live)
+            {
                 return Err(WinError::PrivacyBlocked(
-                    "Use a numbered control for sensitive private clicks".into(),
+                    "Missing or changed pointer approval".into(),
                 ));
             }
-            self.dispatch_uia(hwnd, el, ControlOperation::VerifyPoint(*x, *y))
-                .await
-                .map_err(WinError::Os)?;
-        }
+            live
+        } else {
+            safety::ActionTargets::default()
+        };
         let result = match cmd {
             ActionCommand::InvokeElement { name } => {
                 let el = resolve_element_by_name(ui_elements, name).map_err(WinError::Os)?;
@@ -658,13 +667,6 @@ impl WinInputInjector {
                 if background_mode {
                     self.dispatch_uia(hwnd, el, ControlOperation::Invoke).await
                 } else {
-                    self.dispatch_uia(
-                        hwnd,
-                        el,
-                        ControlOperation::VerifyPoint(el.center().0, el.center().1),
-                    )
-                    .await
-                    .map_err(WinError::Os)?;
                     let (x, y) = el.center();
                     self.borrow_and_click(hwnd, x, y, MouseButton::Left, 1, Some(el))
                         .await
@@ -677,38 +679,12 @@ impl WinInputInjector {
                     self.dispatch_uia(hwnd, el, ControlOperation::SetValue(text.clone()))
                         .await
                 } else {
-                    self.dispatch_uia(
-                        hwnd,
-                        el,
-                        ControlOperation::VerifyPoint(el.center().0, el.center().1),
-                    )
-                    .await
-                    .map_err(WinError::Os)?;
                     let (x, y) = el.center();
                     self.borrow_and_click(hwnd, x, y, MouseButton::Left, 1, Some(el))
                         .await
                         .map_err(WinError::Os)?;
                     self.type_adaptive(hwnd, text, el).await
                 }
-            }
-            ActionCommand::Click {
-                x,
-                y,
-                button: MouseButton::Left,
-                count,
-            } if background_mode => {
-                for _ in 0..(*count).max(1) {
-                    self.ensure_safe().map_err(WinError::Aborted)?;
-                    post_background_click(self, hwnd, *x, *y).map_err(WinError::Os)?;
-                }
-                Ok(())
-            }
-            ActionCommand::DoubleClick { x, y } if background_mode => {
-                for _ in 0..2 {
-                    self.ensure_safe().map_err(WinError::Aborted)?;
-                    post_background_click(self, hwnd, *x, *y).map_err(WinError::Os)?;
-                }
-                Ok(())
             }
             ActionCommand::Type { text } if background_mode => {
                 let el = focus()?;
@@ -727,19 +703,12 @@ impl WinInputInjector {
                 button,
                 count,
             } => {
-                self.borrow_and_click(hwnd, *x, *y, *button, *count, self.approved_point.as_ref())
+                self.borrow_and_click(hwnd, *x, *y, *button, *count, targets.primary.as_ref())
                     .await
             }
             ActionCommand::DoubleClick { x, y } => {
-                self.borrow_and_click(
-                    hwnd,
-                    *x,
-                    *y,
-                    MouseButton::Left,
-                    2,
-                    self.approved_point.as_ref(),
-                )
-                .await
+                self.borrow_and_click(hwnd, *x, *y, MouseButton::Left, 2, targets.primary.as_ref())
+                    .await
             }
             ActionCommand::RightClick { x, y } => {
                 self.borrow_and_click(
@@ -748,7 +717,7 @@ impl WinInputInjector {
                     *y,
                     MouseButton::Right,
                     1,
-                    self.approved_point.as_ref(),
+                    targets.primary.as_ref(),
                 )
                 .await
             }
@@ -778,7 +747,7 @@ impl WinInputInjector {
             }
             ActionCommand::Move { x, y } => {
                 #[cfg(windows)]
-                let mut guard = PointerGuard::save(&self.safety).map_err(WinError::Os)?;
+                let mut guard = PointerGuard::save(self).map_err(WinError::Os)?;
                 self.move_pointer(hwnd, *x, *y).map_err(WinError::Os)?;
                 #[cfg(windows)]
                 {
@@ -787,7 +756,7 @@ impl WinInputInjector {
                 Ok(())
             }
             ActionCommand::Drag { x1, y1, x2, y2 } => {
-                self.drag_pointer(hwnd, *x1, *y1, *x2, *y2).await
+                self.drag_pointer(hwnd, *x1, *y1, *x2, *y2, &targets).await
             }
             ActionCommand::Scroll { x, y, dx, dy } => self.send_scroll(hwnd, *x, *y, *dx, *dy),
             _ => Err("Command requires coordinator handling".into()),
@@ -878,6 +847,11 @@ impl WinInputInjector {
             if matches!(cmd, ActionCommand::ExpectChange { .. }) && self.private_window.is_none() {
                 let current = self.target_patch(hwnd)?;
                 check()?;
+                if current.redacted {
+                    return Err(WinError::PrivacyBlocked(
+                        "Cannot verify change in a masked region".into(),
+                    ));
+                }
                 if let Some(previous) = &visual_baseline {
                     if current.rect != previous.rect {
                         return Err(WinError::Os("Window moved during change check".into()));
@@ -1069,27 +1043,32 @@ impl WinInputInjector {
         x: i32,
         y: i32,
         approved: Option<&'a UiElement>,
+        baseline: Option<&PatchDigest>,
+        require_pixels: bool,
     ) -> Result<PointerTarget<'a>, String> {
-        if let Some(el) = approved {
-            // The approved control has already passed VerifyPoint.
-            return Ok(PointerTarget::Approved(el));
-        }
         self.check_point(hwnd, x, y)?;
+        if baseline.is_some_and(|patch| patch.redacted) || (require_pixels && baseline.is_none()) {
+            return Err("Missing or masked approval baseline".into());
+        }
+        if let Some(el) = approved {
+            self.dispatch_uia(hwnd, el, ControlOperation::VerifyPoint(x, y))
+                .await?;
+        }
         let hit = self.coordinate_hit(hwnd, x, y).await?;
-        let baseline = if needs_patch(&hit)? {
+        let baseline = if needs_patch(&hit, approved)? || require_pixels {
             let patch = capture_click_drift_patch(x, y).map_err(|e| e.to_string())?;
-            if self
-                .click_baseline
-                .as_deref()
-                .is_some_and(|base| base != &patch)
-            {
-                return Err("Screen changed before pointer movement".into());
+            if patch.redacted || baseline.is_some_and(|base| base != &patch) {
+                return Err("Screen changed or was masked before pointer movement".into());
             }
             Some(patch)
         } else {
             None
         };
-        Ok(PointerTarget::Coordinate { hit, baseline })
+        Ok(PointerTarget {
+            approved,
+            hit,
+            baseline,
+        })
     }
 
     #[cfg(windows)]
@@ -1098,20 +1077,17 @@ impl WinInputInjector {
         hwnd: isize,
         x: i32,
         y: i32,
-        target: PointerTarget<'_>,
+        target: &PointerTarget<'_>,
     ) -> Result<(), String> {
-        match target {
-            PointerTarget::Approved(el) => {
-                self.dispatch_uia(hwnd, el, ControlOperation::VerifyPoint(x, y))
-                    .await?;
-            }
-            PointerTarget::Coordinate { hit, baseline } => {
-                let live = self.coordinate_hit(hwnd, x, y).await?;
-                verify_coordinate_hit(&hit, &live, baseline.as_ref(), |base| {
-                    capture_target_patch(base.rect).map_err(|e| e.to_string())
-                })?;
-            }
+        self.check_cursor(hwnd, Some((x, y)))?;
+        if let Some(el) = target.approved {
+            self.dispatch_uia(hwnd, el, ControlOperation::VerifyPoint(x, y))
+                .await?;
         }
+        let live = self.coordinate_hit(hwnd, x, y).await?;
+        verify_coordinate_hit(target, &live, |base| {
+            capture_target_patch(base.rect).map_err(|e| e.to_string())
+        })?;
         self.check_cursor(hwnd, Some((x, y)))
     }
 
@@ -1122,6 +1098,7 @@ impl WinInputInjector {
         y1: i32,
         x2: i32,
         y2: i32,
+        targets: &safety::ActionTargets,
     ) -> Result<(), String> {
         #[cfg(windows)]
         {
@@ -1131,12 +1108,29 @@ impl WinInputInjector {
             self.check_point(hwnd, x1, y1)?;
             self.check_point(hwnd, x2, y2)?;
             let target = self
-                .bind_before_move(hwnd, x1, y1, self.approved_point.as_ref())
+                .bind_before_move(
+                    hwnd,
+                    x1,
+                    y1,
+                    targets.primary.as_ref(),
+                    self.baselines[0].as_deref(),
+                    targets.primary.is_none(),
+                )
                 .await?;
-            let mut guard = PointerGuard::save(&self.safety)?;
+            let destination = self
+                .bind_before_move(
+                    hwnd,
+                    x2,
+                    y2,
+                    targets.destination.as_ref(),
+                    self.baselines[1].as_deref(),
+                    targets.destination.is_none(),
+                )
+                .await?;
+            let mut guard = PointerGuard::save(self)?;
             move_then_press(
                 || self.move_pointer(hwnd, x1, y1),
-                self.verify_after_move(hwnd, x1, y1, target),
+                self.verify_after_move(hwnd, x1, y1, &target),
                 || {
                     self.check_point(hwnd, x2, y2)?;
                     self.check_cursor(hwnd, Some((x1, y1)))?;
@@ -1144,7 +1138,8 @@ impl WinInputInjector {
                 },
             )
             .await?;
-            self.safety.record_drag_origin(1, x1, y1);
+            self.safety
+                .record_drag_origin(1, x1, y1, guard.takeover_generation);
             guard.dragging = true;
             for step in 1..=8 {
                 let interpolate = |a: i32, b: i32| {
@@ -1153,7 +1148,8 @@ impl WinInputInjector {
                 self.move_pointer(hwnd, interpolate(x1, x2), interpolate(y1, y2))?;
                 tokio::time::sleep(Duration::from_millis(8)).await;
             }
-            self.check_cursor(hwnd, Some((x2, y2)))?;
+            // A failed drop check leaves the held button with the rollback guard.
+            self.verify_after_move(hwnd, x2, y2, &destination).await?;
             send_exact(&[mouse_event(MOUSEEVENTF_LEFTUP, 0)])?;
             self.safety.clear_drag_origin();
             guard.dragging = false;
@@ -1163,7 +1159,7 @@ impl WinInputInjector {
         }
         #[cfg(not(windows))]
         {
-            let _ = (hwnd, x1, y1, x2, y2);
+            let _ = (hwnd, x1, y1, x2, y2, targets);
             Err("Input requires Windows".into())
         }
     }
@@ -1188,20 +1184,20 @@ impl WinInputInjector {
                 MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
                 MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
             };
-            let target = self.bind_before_move(hwnd, x, y, approved).await?;
-            let mut guard = PointerGuard::save(&self.safety)?;
-            move_then_press(
-                || self.move_pointer(hwnd, x, y),
-                self.verify_after_move(hwnd, x, y, target),
+            let target = self
+                .bind_before_move(hwnd, x, y, approved, self.baselines[0].as_deref(), false)
+                .await?;
+            let mut guard = PointerGuard::save(self)?;
+            self.move_pointer(hwnd, x, y)?;
+            verified_presses(
+                count,
+                || self.verify_after_move(hwnd, x, y, &target),
                 || {
-                    // Do not confine the user's pointer while waiting on UIA.
+                    // Never confine the user's pointer while waiting on a provider.
                     guard.clip(x, y)?;
-                    let mut events = Vec::new();
-                    for _ in 0..count.max(1) {
-                        events.extend([mouse_event(down, 0), mouse_event(up, 0)]);
-                    }
                     self.check_cursor(hwnd, Some((x, y)))?;
-                    send_exact(&events)
+                    send_exact(&[mouse_event(down, 0), mouse_event(up, 0)])?;
+                    guard.unclip()
                 },
             )
             .await
@@ -1334,7 +1330,7 @@ impl WinInputInjector {
             }
             let destination = x.zip(y);
             let _guard = if let Some((x, y)) = destination {
-                let guard = PointerGuard::save(&self.safety)?;
+                let guard = PointerGuard::save(self)?;
                 self.move_pointer(hwnd, x, y)?;
                 Some(guard)
             } else {
@@ -1511,12 +1507,23 @@ async fn move_then_press(
 }
 
 #[cfg(windows)]
-enum PointerTarget<'a> {
-    Approved(&'a UiElement),
-    Coordinate {
-        hit: Vec<PointControl>,
-        baseline: Option<PatchDigest>,
-    },
+async fn verified_presses<F: std::future::Future<Output = Result<(), String>>>(
+    count: u8,
+    mut verify: impl FnMut() -> F,
+    mut press: impl FnMut() -> Result<(), String>,
+) -> Result<(), String> {
+    for _ in 0..count.max(1) {
+        verify().await?;
+        press()?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+struct PointerTarget<'a> {
+    approved: Option<&'a UiElement>,
+    hit: Vec<PointControl>,
+    baseline: Option<PatchDigest>,
 }
 
 #[cfg(windows)]
@@ -1527,7 +1534,8 @@ struct PointControl {
     name: String,
     bounds: [i32; 4],
     focusable: bool,
-    action_patterns: u16,
+    action_patterns: u8,
+    container_patterns: u8,
 }
 
 #[cfg(windows)]
@@ -1545,26 +1553,29 @@ impl PointControl {
             let rect = el.CurrentBoundingRectangle().map_err(uia_error)?;
             // A provider may expose a clickable image, group or text node.
             // Unknown pattern availability is not proof of passive content.
-            let mut action_patterns = 0;
-            for (index, property) in [
+            let patterns = |properties: &[UIA_PROPERTY_ID]| -> Result<u8, String> {
+                let mut bits = 0;
+                for (index, &property) in properties.iter().enumerate() {
+                    let value = el.GetCurrentPropertyValue(property).map_err(uia_error)?;
+                    if bool::try_from(&value).map_err(uia_error)? {
+                        bits |= 1 << index;
+                    }
+                }
+                Ok(bits)
+            };
+            let action_patterns = patterns(&[
                 UIA_IsInvokePatternAvailablePropertyId,
                 UIA_IsTogglePatternAvailablePropertyId,
                 UIA_IsSelectionItemPatternAvailablePropertyId,
                 UIA_IsValuePatternAvailablePropertyId,
                 UIA_IsExpandCollapsePatternAvailablePropertyId,
                 UIA_IsRangeValuePatternAvailablePropertyId,
+            ])?;
+            let container_patterns = patterns(&[
+                UIA_IsScrollPatternAvailablePropertyId,
                 UIA_IsDragPatternAvailablePropertyId,
                 UIA_IsSelectionPatternAvailablePropertyId,
-                UIA_IsScrollPatternAvailablePropertyId,
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let value = el.GetCurrentPropertyValue(property).map_err(uia_error)?;
-                if bool::try_from(&value).map_err(uia_error)? {
-                    action_patterns |= 1 << index;
-                }
-            }
+            ])?;
             Ok(Self {
                 runtime_id: crate::uia_worker::runtime_id(el).unwrap_or_default(),
                 role,
@@ -1575,6 +1586,7 @@ impl PointControl {
                     .map_err(uia_error)?
                     .as_bool(),
                 action_patterns,
+                container_patterns,
             })
         }
     }
@@ -1582,6 +1594,7 @@ impl PointControl {
     fn presentation(&self) -> bool {
         use windows::Win32::UI::Accessibility::*;
         !self.focusable
+            && self.container_patterns == 0
             && self.action_patterns == 0
             && [
                 UIA_TextControlTypeId,
@@ -1605,7 +1618,15 @@ impl PointControl {
 
     fn surface(&self) -> bool {
         use windows::Win32::UI::Accessibility::*;
-        // A canvas can take keyboard focus without identifying anything drawn on it.
+        // Focus and scrolling identify the container, never a drawn item.
+        if self.role == UIA_DocumentControlTypeId {
+            return true;
+        }
+        if self.role == UIA_ImageControlTypeId || self.role == UIA_TextControlTypeId {
+            // A focusable image can be a canvas. Continue to its document
+            // unless the leaf itself exposes a discrete action.
+            return self.action_patterns == 0 && !self.presentation();
+        }
         self.action_patterns == 0
             && [
                 UIA_CustomControlTypeId,
@@ -1660,10 +1681,25 @@ fn coordinate_hit_path(
 }
 
 #[cfg(windows)]
-fn needs_patch(hit: &[PointControl]) -> Result<bool, String> {
+fn needs_patch(hit: &[PointControl], approved: Option<&UiElement>) -> Result<bool, String> {
+    if let Some(el) = approved
+        && !hit.iter().any(|c| {
+            exact_control(
+                el,
+                &c.runtime_id,
+                &c.name,
+                crate::uia_worker::uia_control_type_name(c.role.0),
+                c.bounds,
+            )
+        })
+    {
+        return Err("Approved control changed under the pointer".into());
+    }
     let mut identified_action = false;
     for control in hit {
-        if safety::is_irreversible_control(&control.name) {
+        if safety::is_irreversible_control(&control.name)
+            && approved.is_none_or(|el| el.name != control.name)
+        {
             return Err("Sensitive control under the pointer. Select it for approval.".into());
         }
         if !control.presentation() && !control.surface() {
@@ -1682,19 +1718,22 @@ fn needs_patch(hit: &[PointControl]) -> Result<bool, String> {
 
 #[cfg(windows)]
 fn verify_coordinate_hit(
-    before: &[PointControl],
+    target: &PointerTarget<'_>,
     after: &[PointControl],
-    baseline: Option<&PatchDigest>,
     capture: impl FnOnce(&PatchDigest) -> Result<PatchDigest, String>,
 ) -> Result<(), String> {
-    let check_pixels = needs_patch(after)?;
-    if before != after {
+    let check_pixels = needs_patch(after, target.approved)?;
+    if target.hit != after {
         return Err("Control under the pointer changed after movement".into());
     }
-    if check_pixels {
-        let base = baseline.ok_or("Missing screen baseline")?;
-        if capture(base)? != *base {
-            return Err("Screen changed under the pointer after movement".into());
+    if check_pixels || target.baseline.is_some() {
+        let base = target.baseline.as_ref().ok_or("Missing screen baseline")?;
+        if base.redacted {
+            return Err("Masked screen baseline".into());
+        }
+        let current = capture(base)?;
+        if current.redacted || current != *base {
+            return Err("Screen changed or was masked after movement".into());
         }
     }
     Ok(())
@@ -1801,7 +1840,8 @@ fn dispatch_exact_control(
                 [rect.left, rect.top, rect.right, rect.bottom],
             ) && el.CurrentIsEnabled().map_err(error)?.as_bool()
                 && !el.CurrentIsOffscreen().map_err(error)?.as_bool()
-                && !el.CurrentIsPassword().map_err(error)?.as_bool())
+                && !el.CurrentIsPassword().map_err(error)?.as_bool()
+                && crate::uia_worker::matches_live_state(el, approved))
         };
         let mut selected = None;
         for index in 0..matches.Length().map_err(error)? {
@@ -1876,7 +1916,7 @@ fn dispatch_exact_control(
 use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, MOUSE_EVENT_FLAGS};
 
 #[cfg(windows)]
-fn mouse_event(flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
+pub(crate) fn mouse_event(flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
     use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT_0, INPUT_MOUSE, MOUSEINPUT};
     INPUT {
         r#type: INPUT_MOUSE,
@@ -1892,7 +1932,7 @@ fn mouse_event(flags: MOUSE_EVENT_FLAGS, data: u32) -> INPUT {
 }
 
 #[cfg(windows)]
-fn absolute_move(x: i32, y: i32) -> INPUT {
+pub(crate) fn absolute_move(x: i32, y: i32) -> INPUT {
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK,
     };
@@ -2001,6 +2041,7 @@ fn send_with_cleanup(
 #[cfg(windows)]
 struct PointerGuard<'a> {
     safety: &'a SafetyHookState,
+    takeover_generation: u64,
     saved: (i32, i32),
     clip: Option<windows::Win32::Foundation::RECT>,
     dragging: bool,
@@ -2009,9 +2050,13 @@ struct PointerGuard<'a> {
 
 #[cfg(windows)]
 impl<'a> PointerGuard<'a> {
-    fn save(safety: &'a SafetyHookState) -> Result<Self, String> {
+    fn save(injector: &'a WinInputInjector) -> Result<Self, String> {
+        let safety = &injector.safety;
+        let takeover_generation = safety.takeover_generation();
+        injector.ensure_safe()?;
         Ok(Self {
             safety,
+            takeover_generation,
             saved: crate::hooks::current_cursor_pos().ok_or("Cannot save cursor position")?,
             clip: None,
             dragging: false,
@@ -2033,23 +2078,64 @@ impl<'a> PointerGuard<'a> {
         self.clip = Some(old);
         Ok(())
     }
+
+    fn release_clip(clip: windows::Win32::Foundation::RECT) -> Result<(), String> {
+        use windows::Win32::UI::WindowsAndMessaging::ClipCursor;
+        unsafe { ClipCursor(Some(&clip)).or_else(|_| ClipCursor(None)) }
+            .map_err(|e| format!("Cannot release cursor clip: {e}"))
+    }
+
+    fn unclip(&mut self) -> Result<(), String> {
+        if let Some(clip) = self.clip {
+            Self::release_clip(clip)?;
+            self.clip = None;
+        }
+        Ok(())
+    }
+
+    fn cleanup(
+        &mut self,
+        release: impl FnOnce(),
+        unclip: impl FnOnce(windows::Win32::Foundation::RECT),
+        restore: impl FnOnce((i32, i32)),
+    ) {
+        if std::mem::take(&mut self.dragging) {
+            release();
+        }
+        if let Some(clip) = self.clip.take() {
+            unclip(clip);
+        }
+        if std::mem::take(&mut self.restore)
+            && self.safety.may_restore_pointer(self.takeover_generation)
+        {
+            restore(self.saved);
+        }
+    }
 }
 
 #[cfg(windows)]
 impl Drop for PointerGuard<'_> {
     fn drop(&mut self) {
-        use windows::Win32::UI::WindowsAndMessaging::{ClipCursor, SetCursorPos};
-        if self.dragging {
-            self.safety.let_go_records();
-        }
-        if let Some(clip) = self.clip
-            && unsafe { ClipCursor(Some(&clip)) }.is_err()
-        {
-            let _ = unsafe { ClipCursor(None) };
-        }
-        if self.restore && send_exact(&[absolute_move(self.saved.0, self.saved.1)]).is_err() {
-            let _ = unsafe { SetCursorPos(self.saved.0, self.saved.1) };
-        }
+        use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+        let safety = self.safety;
+        let generation = self.takeover_generation;
+        self.cleanup(
+            || {
+                safety.let_go_records();
+            },
+            |clip| {
+                if let Err(e) = Self::release_clip(clip) {
+                    tracing::error!("{e}");
+                }
+            },
+            |(x, y)| {
+                if send_exact(&[absolute_move(x, y)]).is_err()
+                    && safety.may_restore_pointer(generation)
+                {
+                    let _ = unsafe { SetCursorPos(x, y) };
+                }
+            },
+        );
     }
 }
 
@@ -2433,69 +2519,6 @@ fn current_foreground_hwnd() -> Option<isize> {
     }
 }
 
-fn post_background_click(
-    injector: &WinInputInjector,
-    hwnd_raw: isize,
-    screen_x: i32,
-    screen_y: i32,
-) -> Result<(), String> {
-    validate_private_target_hwnd(Some(hwnd_raw)).map_err(|e| e.to_string())?;
-    #[cfg(windows)]
-    {
-        use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
-        use windows::Win32::Graphics::Gdi::ScreenToClient;
-        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP};
-
-        unsafe {
-            let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
-            let mut pt = POINT {
-                x: screen_x,
-                y: screen_y,
-            };
-            let mut rect = windows::Win32::Foundation::RECT::default();
-            if !ScreenToClient(hwnd, &mut pt).as_bool()
-                || windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect).is_err()
-                || pt.x < 0
-                || pt.y < 0
-                || pt.x >= rect.right
-                || pt.y >= rect.bottom
-                || pt.x > i16::MAX as i32
-                || pt.y > i16::MAX as i32
-            {
-                return Err("Background click outside target client area".into());
-            }
-            let packed = ((pt.y as u16 as usize) << 16) | (pt.x as u16 as usize);
-            injector.ensure_safe()?;
-            PostMessageW(
-                Some(hwnd),
-                WM_LBUTTONDOWN,
-                WPARAM(1),
-                LPARAM(packed as isize),
-            )
-            .map_err(|e| format!("PostMessageW(WM_LBUTTONDOWN) failed: {e}"))?;
-            // Once down is queued, even a cancelled turn must still release
-            // it, but never post to a reused window handle.
-            let release = || {
-                if !injector
-                    .private_window
-                    .as_ref()
-                    .is_some_and(is_bound_window_still_valid)
-                {
-                    return Err("Background target changed during click".to_string());
-                }
-                PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(packed as isize))
-                    .map_err(|e| format!("PostMessageW(WM_LBUTTONUP) failed: {e}"))
-            };
-            release().or_else(|_| release())
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (injector, hwnd_raw, screen_x, screen_y);
-        Err("Background PostMessageW requires Windows".into())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2609,6 +2632,32 @@ mod tests {
             validate_private_target_hwnd_with(Some(0x1234), |_| true).unwrap(),
             0x1234
         );
+    }
+
+    #[tokio::test]
+    async fn raw_background_coordinates_are_refused_before_dispatch() {
+        let injector = WinInputInjector::new(SafetyHookState::new());
+        for cmd in [
+            ActionCommand::Click {
+                x: 1,
+                y: 2,
+                button: MouseButton::Left,
+                count: 2,
+            },
+            ActionCommand::DoubleClick { x: 1, y: 2 },
+            ActionCommand::RightClick { x: 1, y: 2 },
+            ActionCommand::Drag {
+                x1: 1,
+                y1: 2,
+                x2: 3,
+                y2: 4,
+            },
+        ] {
+            assert!(
+                matches!(injector.execute_checked(&cmd, &[], None, true).await,
+                Err(WinError::PrivacyBlocked(message)) if message == safety::BACKGROUND_POINTER_HELP)
+            );
+        }
     }
 
     #[tokio::test]
@@ -2772,6 +2821,161 @@ mod tests {
             bounds: [0, 0, 100, 30],
             focusable: false,
             action_patterns: 0,
+            container_patterns: 0,
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pointer_guard_always_releases_clip_and_held_input_but_yields_to_takeover() {
+        use std::cell::Cell;
+        for (takeover, consume) in [(false, false), (true, false), (true, true)] {
+            let safety = SafetyHookState::new();
+            safety.set_driving(true);
+            let mut guard = PointerGuard {
+                safety: &safety,
+                takeover_generation: safety.takeover_generation(),
+                saved: (12, 34),
+                clip: Some(Default::default()),
+                dragging: true,
+                restore: true,
+            };
+            if takeover {
+                assert!(safety.record_physical_input());
+                if consume {
+                    assert!(safety.take_physical_takeover());
+                }
+            }
+            let released = Cell::new(false);
+            let unclipped = Cell::new(false);
+            let restored = Cell::new(None);
+            guard.cleanup(
+                || released.set(true),
+                |_| unclipped.set(true),
+                |xy| restored.set(Some(xy)),
+            );
+            assert!(released.get() && unclipped.get());
+            assert_eq!(restored.get(), (!takeover).then_some((12, 34)));
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn repeated_clicks_stop_on_replacement_or_consumed_takeover() {
+        use std::cell::Cell;
+        use windows::Win32::UI::Accessibility::UIA_ButtonControlTypeId;
+        for (replace, takeover) in [(false, false), (true, false), (false, true)] {
+            let safety = SafetyHookState::new();
+            safety.set_driving(true);
+            let injector = WinInputInjector::new(safety.clone());
+            let hit = point_control(UIA_ButtonControlTypeId, 1, "Open");
+            let target = PointerTarget {
+                approved: None,
+                hit: vec![hit],
+                baseline: None,
+            };
+            let presses = Cell::new(0);
+            let result = verified_presses(
+                3,
+                || async {
+                    injector.ensure_safe()?;
+                    let mut live = target.hit.clone();
+                    if replace && presses.get() > 0 {
+                        live[0].runtime_id.push(2);
+                    }
+                    verify_coordinate_hit(&target, &live, |_| panic!("unexpected capture"))
+                },
+                || {
+                    presses.set(presses.get() + 1);
+                    if takeover {
+                        safety.record_physical_input();
+                        safety.take_physical_takeover();
+                    }
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(result.is_err(), replace || takeover);
+            assert_eq!(presses.get(), if replace || takeover { 1 } else { 3 });
+        }
+    }
+
+    #[cfg(windows)]
+    async fn assert_surface_blocks_press(
+        hit: Vec<PointControl>,
+        masked_before: bool,
+        masked_after: bool,
+    ) {
+        use std::cell::Cell;
+        assert!(needs_patch(&hit, None).unwrap());
+        let rect = crate::capture::CaptureRect::centered_around(50, 15, 2, 2);
+        let mut base = PatchDigest::from_bgra(rect, vec![0; 16]).unwrap();
+        base.redacted = masked_before;
+        let mut after =
+            PatchDigest::from_bgra(rect, vec![u8::from(!masked_before && !masked_after); 16])
+                .unwrap();
+        after.redacted = masked_after;
+        let target = PointerTarget {
+            approved: None,
+            hit,
+            baseline: Some(base),
+        };
+        let pressed = Cell::new(false);
+        let result = verified_presses(
+            1,
+            || async { verify_coordinate_hit(&target, &target.hit, |_| Ok(after.clone())) },
+            || {
+                pressed.set(true);
+                Ok(())
+            },
+        )
+        .await;
+        assert!(result.is_err() && !pressed.get());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn scrolling_canvas_with_stable_runtime_id_requires_unchanged_pixels() {
+        use windows::Win32::UI::Accessibility::*;
+        for role in [UIA_CustomControlTypeId, UIA_PaneControlTypeId] {
+            let mut canvas = point_control(role, 1, "Canvas");
+            canvas.container_patterns = 1; // ScrollPattern only
+            canvas.focusable = true;
+            assert_surface_blocks_press(vec![canvas], false, false).await;
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn document_hosted_image_and_text_require_unchanged_pixels() {
+        use windows::Win32::UI::Accessibility::*;
+        for role in [UIA_ImageControlTypeId, UIA_TextControlTypeId] {
+            let mut leaf = point_control(role, 2, "Chart");
+            leaf.focusable = true;
+            assert!(leaf.surface());
+            assert_surface_blocks_press(
+                vec![
+                    point_control(role, 2, "Chart"),
+                    point_control(UIA_DocumentControlTypeId, 1, "Document"),
+                ],
+                false,
+                false,
+            )
+            .await;
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn masked_surfaces_never_accept_matching_pixels() {
+        use windows::Win32::UI::Accessibility::UIA_PaneControlTypeId;
+        for (before, after) in [(true, true), (true, false), (false, true)] {
+            assert_surface_blocks_press(
+                vec![point_control(UIA_PaneControlTypeId, 1, "")],
+                before,
+                after,
+            )
+            .await;
         }
     }
 
@@ -2846,12 +3050,12 @@ mod tests {
         let patch = PatchDigest::from_bgra(rect, vec![0; 16]).unwrap();
         let mut canvas = point_control(UIA_CustomControlTypeId, 1, "");
         canvas.focusable = true;
-        assert!(needs_patch(std::slice::from_ref(&canvas)).unwrap());
+        assert!(needs_patch(std::slice::from_ref(&canvas), None).unwrap());
         canvas.runtime_id.clear();
         let action = point_control(UIA_ButtonControlTypeId, 2, "More");
         let replacement = point_control(UIA_ButtonControlTypeId, 3, "More");
         let sensitive = point_control(UIA_ButtonControlTypeId, 2, "Delete");
-        assert!(needs_patch(std::slice::from_ref(&sensitive)).is_err());
+        assert!(needs_patch(std::slice::from_ref(&sensitive), None).is_err());
         for (before, after, changed_pixels, allowed) in [
             (vec![action.clone()], vec![action.clone()], false, true),
             (vec![action.clone()], vec![replacement], false, false),
@@ -2864,7 +3068,11 @@ mod tests {
         ] {
             let moved = Cell::new(false);
             let pressed = Cell::new(false);
-            let baseline = needs_patch(&before).unwrap().then_some(&patch);
+            let target = PointerTarget {
+                approved: None,
+                baseline: needs_patch(&before, None).unwrap().then_some(patch.clone()),
+                hit: before.clone(),
+            };
             let result = move_then_press(
                 || {
                     moved.set(true);
@@ -2872,7 +3080,7 @@ mod tests {
                 },
                 async {
                     assert!(moved.get());
-                    verify_coordinate_hit(&before, &after, baseline, |_| {
+                    verify_coordinate_hit(&target, &after, |_| {
                         PatchDigest::from_bgra(rect, vec![u8::from(changed_pixels); 16])
                             .map_err(|e| e.to_string())
                     })
@@ -2886,11 +3094,14 @@ mod tests {
             assert_eq!(result.is_ok(), allowed, "{before:?} => {after:?}");
             assert_eq!(pressed.get(), allowed);
         }
-        assert!(verify_coordinate_hit(&[], &[], None, |_| Ok(patch.clone())).is_err());
-        assert!(
-            verify_coordinate_hit(&[], &[], Some(&patch), |_| Err("capture failed".into()))
-                .is_err()
-        );
+        let mut target = PointerTarget {
+            approved: None,
+            hit: vec![],
+            baseline: None,
+        };
+        assert!(verify_coordinate_hit(&target, &[], |_| Ok(patch.clone())).is_err());
+        target.baseline = Some(patch);
+        assert!(verify_coordinate_hit(&target, &[], |_| Err("capture failed".into())).is_err());
     }
 
     #[cfg(windows)]
@@ -3257,20 +3468,21 @@ mod tests {
         use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
         use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
         use windows::Win32::UI::WindowsAndMessaging::{
-            CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
-            WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+            BM_SETCHECK, BS_AUTOCHECKBOX, CreateWindowExW, DestroyWindow, DispatchMessageW, MSG,
+            PM_REMOVE, PeekMessageW, SendMessageW, WINDOW_STYLE, WS_CHILD, WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
         };
         use windows::core::w;
         let window = unsafe {
             CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
                 w!("STATIC"),
                 w!("SkyStrike dispatch fixture"),
                 WS_POPUP | WS_VISIBLE,
                 10,
                 10,
                 180,
-                110,
+                140,
                 None,
                 None,
                 None,
@@ -3295,6 +3507,24 @@ mod tests {
             )
         }
         .unwrap();
+        let checkbox = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                w!("Fixture checkbox"),
+                WS_CHILD | WS_VISIBLE | WINDOW_STYLE(BS_AUTOCHECKBOX as u32),
+                4,
+                104,
+                160,
+                28,
+                Some(window),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap()
+        .0 as isize;
         let field = unsafe {
             CreateWindowExW(
                 Default::default(),
@@ -3371,6 +3601,47 @@ mod tests {
                 .find(|el| el.control_type == "Edit")
                 .expect("fixture Edit");
             let guard = || injector.ensure_safe();
+            let button = elements
+                .iter()
+                .find(|el| el.name == "Fixture action")
+                .expect("fixture button");
+            let (x, y) = button.center();
+            dispatch_exact_control(hwnd, button, ControlOperation::VerifyPoint(x, y), guard)
+                .unwrap();
+            assert!(
+                dispatch_exact_control(hwnd, edit, ControlOperation::VerifyPoint(x, y), guard)
+                    .is_err()
+            );
+            let hit = with_uia_root(hwnd, |uia, root| {
+                coordinate_hit_path(uia, root, x, y, &guard)
+            })
+            .unwrap();
+            assert!(!needs_patch(&hit, Some(button)).unwrap());
+            assert_eq!(hit.last().unwrap().runtime_id, button.runtime_id);
+            eprintln!("Verified real Win32 button hit path and rejected mismatched Edit");
+            let check = elements
+                .iter()
+                .find(|el| el.name == "Fixture checkbox")
+                .expect("fixture checkbox");
+            assert_eq!(check.is_checked, Some(false));
+            unsafe {
+                SendMessageW(HWND(checkbox as _), BM_SETCHECK, Some(WPARAM(1)), None);
+            }
+            let changed = crate::uia_worker::capture_uia_elements_for_hwnd(hwnd).unwrap();
+            assert_eq!(
+                changed
+                    .iter()
+                    .find(|el| el.runtime_id == check.runtime_id)
+                    .unwrap()
+                    .is_checked,
+                Some(true)
+            );
+            let (cx, cy) = check.center();
+            assert!(
+                dispatch_exact_control(hwnd, check, ControlOperation::VerifyPoint(cx, cy), guard)
+                    .is_err()
+            );
+            eprintln!("Live checkbox change invalidated the old approval");
             assert!(
                 dispatch_exact_control(hwnd, edit, ControlOperation::VerifyFocus, guard).is_err()
             );

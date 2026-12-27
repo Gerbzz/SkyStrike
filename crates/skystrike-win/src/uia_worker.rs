@@ -632,7 +632,7 @@ pub fn to_compact_nodes(elements: &[UiElement]) -> Vec<UiaCompactNode> {
         .enumerate()
         .take(u16::MAX as usize)
         .map(|(idx, el)| {
-            let mut flags = 0u8;
+            let mut flags = 0u16;
             // Never authorize a control from a truncated name or clamped
             // bounding box. These entries remain available for description.
             if el.name.chars().nth(96).is_some()
@@ -645,12 +645,21 @@ pub fn to_compact_nodes(elements: &[UiElement]) -> Vec<UiaCompactNode> {
             if el.is_password {
                 flags |= node_flags::PASSWORD;
             }
-            if el.is_selected == Some(true) {
-                flags |= node_flags::SELECTED;
-            }
-            if el.is_expanded == Some(true) {
-                flags |= node_flags::EXPANDED;
-            }
+            flags |= node_flags::encode_state(
+                el.is_selected,
+                node_flags::SELECTED_KNOWN,
+                node_flags::SELECTED,
+            );
+            flags |= node_flags::encode_state(
+                el.is_checked,
+                node_flags::CHECKED_KNOWN,
+                node_flags::CHECKED,
+            );
+            flags |= node_flags::encode_state(
+                el.is_expanded,
+                node_flags::EXPANDED_KNOWN,
+                node_flags::EXPANDED,
+            );
             UiaCompactNode {
                 runtime_id: el.runtime_id.clone(),
                 id: (idx + 1) as u16,
@@ -689,9 +698,21 @@ pub fn from_compact_nodes(nodes: &[UiaCompactNode]) -> Vec<UiElement> {
                 ],
                 is_enabled: (n.flags & node_flags::ENABLED) != 0,
                 is_password,
-                is_selected: ((n.flags & node_flags::SELECTED) != 0).then_some(true),
-                is_checked: None,
-                is_expanded: ((n.flags & node_flags::EXPANDED) != 0).then_some(true),
+                is_selected: node_flags::decode_state(
+                    n.flags,
+                    node_flags::SELECTED_KNOWN,
+                    node_flags::SELECTED,
+                ),
+                is_checked: node_flags::decode_state(
+                    n.flags,
+                    node_flags::CHECKED_KNOWN,
+                    node_flags::CHECKED,
+                ),
+                is_expanded: node_flags::decode_state(
+                    n.flags,
+                    node_flags::EXPANDED_KNOWN,
+                    node_flags::EXPANDED,
+                ),
             }
         })
         .collect()
@@ -1509,11 +1530,7 @@ fn spawn_uia_worker_from(exe: &std::path::Path) -> Result<WinSupervisedWorker, S
 fn cache_request(
     automation: &windows::Win32::UI::Accessibility::IUIAutomation,
 ) -> windows::core::Result<windows::Win32::UI::Accessibility::IUIAutomationCacheRequest> {
-    use windows::Win32::UI::Accessibility::{
-        TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
-        UIA_HasKeyboardFocusPropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
-        UIA_IsPasswordPropertyId, UIA_NamePropertyId,
-    };
+    use windows::Win32::UI::Accessibility::*;
     unsafe {
         // Never bulk-cache Value.Value. A failed cache setup cannot prove absence.
         let request = automation.CreateCacheRequest()?;
@@ -1527,6 +1544,23 @@ fn cache_request(
             UIA_IsPasswordPropertyId,
         ] {
             request.AddProperty(property)?;
+        }
+        // Batch optional state with the existing supervised acquisition. Avoid
+        // synchronous cross-process pattern queries for each node in the tree.
+        for (pattern, property) in [
+            (UIA_TogglePatternId, UIA_ToggleToggleStatePropertyId),
+            (
+                UIA_SelectionItemPatternId,
+                UIA_SelectionItemIsSelectedPropertyId,
+            ),
+            (
+                UIA_ExpandCollapsePatternId,
+                UIA_ExpandCollapseExpandCollapseStatePropertyId,
+            ),
+        ] {
+            let _ = request
+                .AddPattern(pattern)
+                .and_then(|_| request.AddProperty(property));
         }
         request.SetTreeScope(TreeScope_Subtree)?;
         Ok(request)
@@ -1617,6 +1651,52 @@ pub(crate) fn runtime_id(
 }
 
 #[cfg(windows)]
+fn checked_state(state: windows::Win32::UI::Accessibility::ToggleState) -> Option<bool> {
+    use windows::Win32::UI::Accessibility::{ToggleState_Off, ToggleState_On};
+    (state == ToggleState_Off || state == ToggleState_On).then_some(state == ToggleState_On)
+}
+
+#[cfg(windows)]
+fn expanded_state(state: windows::Win32::UI::Accessibility::ExpandCollapseState) -> Option<bool> {
+    use windows::Win32::UI::Accessibility::{
+        ExpandCollapseState_Collapsed, ExpandCollapseState_Expanded,
+    };
+    (state == ExpandCollapseState_Collapsed || state == ExpandCollapseState_Expanded)
+        .then_some(state == ExpandCollapseState_Expanded)
+}
+
+/// Check only state observed at acquisition. Called on the cancellation-aware
+/// dispatch thread, after resolving the exact approved element.
+#[cfg(windows)]
+pub(crate) fn matches_live_state(
+    el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    approved: &UiElement,
+) -> bool {
+    use windows::Win32::UI::Accessibility::*;
+    unsafe {
+        approved.is_checked.is_none_or(|expected| {
+            el.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                .and_then(|p| p.CurrentToggleState())
+                .ok()
+                .and_then(checked_state)
+                == Some(expected)
+        }) && approved.is_selected.is_none_or(|expected| {
+            el.GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                .and_then(|p| p.CurrentIsSelected())
+                .is_ok_and(|v| v.as_bool() == expected)
+        }) && approved.is_expanded.is_none_or(|expected| {
+            el.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
+                UIA_ExpandCollapsePatternId,
+            )
+            .and_then(|p| p.CurrentExpandCollapseState())
+            .ok()
+            .and_then(expanded_state)
+                == Some(expected)
+        })
+    }
+}
+
+#[cfg(windows)]
 unsafe fn walk_cached_uia_element(
     el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
     depth: usize,
@@ -1672,6 +1752,25 @@ unsafe fn walk_cached_uia_element(
         if has_focus {
             focused.push(out.len());
         }
+        use windows::Win32::UI::Accessibility::*;
+        let selected = unsafe {
+            el.GetCachedPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+                .and_then(|p| p.CachedIsSelected())
+                .ok()
+                .map(|v| v.as_bool())
+        };
+        let checked = unsafe {
+            el.GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                .and_then(|p| p.CachedToggleState())
+                .ok()
+                .and_then(checked_state)
+        };
+        let expanded = unsafe {
+            el.GetCachedPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+                .and_then(|p| p.CachedExpandCollapseState())
+                .ok()
+                .and_then(expanded_state)
+        };
         out.push(UiElement {
             runtime_id: runtime_id(el).unwrap_or_default(),
             name,
@@ -1679,9 +1778,9 @@ unsafe fn walk_cached_uia_element(
             bounds,
             is_enabled,
             is_password,
-            is_selected: None,
-            is_checked: None,
-            is_expanded: None,
+            is_selected: selected,
+            is_checked: checked,
+            is_expanded: expanded,
         });
     }
     let children = match unsafe { el.GetCachedChildren() } {
