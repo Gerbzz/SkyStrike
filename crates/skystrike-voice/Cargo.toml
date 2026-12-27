@@ -11,6 +11,7 @@ base64.workspace = true
 earshot.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
+lzma-rust2.workspace = true
 ort.workspace = true
 reqwest.workspace = true
 serde.workspace = true

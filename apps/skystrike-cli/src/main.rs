@@ -21,12 +21,18 @@ use skystrike_core::{
 };
 use skystrike_providers::router::ProviderRoute;
 use skystrike_voice::{
+    engine::{LocalMultiEngineRecognizer, SpeechEngineConfig, ensure_ort_initialized},
     local_bridge::detect_local_gpu_adapters,
-    models::{SpeechEngineKind, default_models_root, inspect_catalog},
-    tts::enumerate_tts_voices,
-    wasapi::{enumerate_wasapi_endpoints, probe_default_wasapi_mix_format},
+    models::{
+        AcceleratorMode, SpeechEngineKind, VoiceModelId, default_models_root, download_model_to,
+        download_onnxruntime_to, inspect_catalog, inspect_model_status, resolve_onnxruntime_dylib,
+    },
+    tts::{enumerate_tts_voices, synthesize_text_to_pcm16},
+    wasapi::{enumerate_wasapi_endpoints, probe_default_wasapi_mix_format, resample_mono_i16},
 };
-use skystrike_win::input::check_uipi_integrity;
+use skystrike_win::{
+    capture::DxgiScreenCapture, input::check_uipi_integrity, uia_worker::UiaPrefetchSupervisor,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -102,6 +108,12 @@ enum Command {
     },
     /// Run loopback self-tests across SkyProto framing, SHM ring/arena, dirty tiles, UIA delta, and QUIC TLS 1.3.
     ProtoSelftest,
+    /// Run full non-destructive end-to-end voice, STT, instant match, safety, UIA/DXGI, SkyProto, and TTS verification.
+    E2eVerify {
+        /// Approve downloading ONNX Runtime, Silero VAD v4, and Parakeet V3 INT8 (~680 MB total) if not yet cached.
+        #[arg(long, default_value_t = false)]
+        approve_downloads: bool,
+    },
 }
 
 fn run_bench_ipc(iterations: usize) -> serde_json::Value {
@@ -286,6 +298,129 @@ fn run_proto_selftest() -> Result<serde_json::Value, String> {
     }))
 }
 
+fn run_e2e_verify(approve_downloads: bool) -> Result<serde_json::Value, String> {
+    let models_root = default_models_root();
+    let need_ort = resolve_onnxruntime_dylib(&models_root).is_none();
+    let need_silero = !inspect_model_status(&models_root, VoiceModelId::SileroVadV4).is_ready();
+    let need_parakeet =
+        !inspect_model_status(&models_root, VoiceModelId::ParakeetV3Int8).is_ready();
+
+    if (need_ort || need_silero || need_parakeet) && !approve_downloads {
+        return Err(
+            "Local voice runtime/models (~680 MB) are not yet installed. Pass --approve-downloads to download ONNX Runtime, Silero VAD v4, and Parakeet V3 INT8 into %LOCALAPPDATA%\\PWDS\\SkyStrike\\."
+                .into(),
+        );
+    }
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("Tokio init failed: {e}"))?;
+
+    if need_ort || need_silero || need_parakeet {
+        rt.block_on(async {
+            if need_ort {
+                download_onnxruntime_to(&models_root, |_| {})
+                    .await
+                    .map_err(|e| format!("ONNX Runtime download failed: {e}"))?;
+            }
+            if need_silero {
+                download_model_to(&models_root, VoiceModelId::SileroVadV4, |_| {})
+                    .await
+                    .map_err(|e| format!("Silero VAD download failed: {e}"))?;
+            }
+            if need_parakeet {
+                download_model_to(&models_root, VoiceModelId::ParakeetV3Int8, |_| {})
+                    .await
+                    .map_err(|e| format!("Parakeet V3 download failed: {e}"))?;
+            }
+            Ok::<(), String>(())
+        })?;
+    }
+
+    let ort_path = resolve_onnxruntime_dylib(&models_root)
+        .ok_or_else(|| "onnxruntime.dll not found in runtime/models directory".to_string())?;
+    ensure_ort_initialized(&models_root, AcceleratorMode::Auto)
+        .map_err(|e| format!("ensure_ort_initialized failed: {e}"))?;
+
+    // Synthesize real spoken phrase via Windows TTS and resample to 16 kHz PCM16.
+    let (tts_hz, tts_pcm) = synthesize_text_to_pcm16("scroll down", None)
+        .map_err(|e| format!("Windows TTS input synthesis failed: {e}"))?;
+    if tts_pcm.is_empty() {
+        return Err("Windows TTS produced 0 PCM samples for 'scroll down'".into());
+    }
+    let mut pcm_16k = vec![0i16; 4000];
+    pcm_16k.extend(resample_mono_i16(&tts_pcm, tts_hz, 16_000));
+    pcm_16k.extend(vec![0i16; 4000]);
+
+    // Transcribe real synthesized audio through Parakeet V3 via transcribe-rs.
+    let mut recognizer = LocalMultiEngineRecognizer::new(SpeechEngineConfig {
+        models_root: models_root.clone(),
+        engine: SpeechEngineKind::ParakeetV3,
+        ..SpeechEngineConfig::default()
+    });
+    let stt_out = recognizer
+        .transcribe_16k_pcm16(&pcm_16k)
+        .map_err(|e| format!("Parakeet V3 transcription failed: {e}"))?;
+    let transcript_clean = stt_out.text.trim().to_string();
+    let lower = transcript_clean.to_ascii_lowercase();
+    if transcript_clean.is_empty() || !(lower.contains("scroll") && lower.contains("down")) {
+        return Err(format!(
+            "Parakeet V3 transcript mismatch for 'scroll down': got '{transcript_clean}'"
+        ));
+    }
+
+    // Run zero-LLM instant.match + SafetyGate on the real Parakeet transcript.
+    let matched_cmd = match_instant(&transcript_clean, &InstantContext::default())
+        .ok_or_else(|| format!("instant.match did not match '{transcript_clean}'"))?;
+    let safety_decision =
+        SafetyGate.evaluate_with_permission(AgentMode::Drive, PermissionMode::Auto, &matched_cmd);
+    if !matches!(safety_decision, SafetyDecision::Allow) {
+        return Err(format!(
+            "Expected SafetyDecision::Allow, got {safety_decision:?}"
+        ));
+    }
+
+    // Verify SkyProto SHM ring + str0m WebRTC loopback.
+    let proto_report = run_proto_selftest()?;
+
+    // Verify DXGI/GPU + UIA supervisor + UIPI check.
+    let gpus = detect_local_gpu_adapters();
+    let dxgi_capture = DxgiScreenCapture::new(0);
+    let uia_sup_ok =
+        UiaPrefetchSupervisor::new(format!("Local\\SkyStrikeE2eUia-{}", std::process::id()))
+            .is_ok();
+    let uipi = check_uipi_integrity(0).map_err(|e| format!("UIPI check failed: {e}"))?;
+
+    // Verify two-way spoken TTS voice-back synthesis.
+    let (reply_hz, reply_pcm) = synthesize_text_to_pcm16("Scrolled down.", None)
+        .map_err(|e| format!("Windows TTS reply synthesis failed: {e}"))?;
+    if reply_pcm.is_empty() {
+        return Err("Windows TTS reply produced 0 PCM samples".into());
+    }
+
+    Ok(json!({
+        "status": "ok",
+        "onnxruntime_path": ort_path,
+        "parakeet_ready": inspect_model_status(&models_root, VoiceModelId::ParakeetV3Int8).is_ready(),
+        "silero_ready": inspect_model_status(&models_root, VoiceModelId::SileroVadV4).is_ready(),
+        "input_tts_hz": tts_hz,
+        "input_pcm_16k_samples": pcm_16k.len(),
+        "stt_engine": stt_out.engine_used.id(),
+        "stt_transcript": transcript_clean,
+        "stt_ms": stt_out.stt_ms,
+        "instant_command": format!("{matched_cmd:?}"),
+        "safety_decision": "allow",
+        "gpu_count": gpus.len(),
+        "dxgi_first_frame_ready": dxgi_capture.latest_bgra().is_some(),
+        "uia_supervisor_ready": uia_sup_ok,
+        "uipi_allowed": uipi.allowed,
+        "reply_tts_hz": reply_hz,
+        "reply_tts_pcm_samples": reply_pcm.len(),
+        "proto_selftest": proto_report,
+    }))
+}
+
 fn main() {
     let cli = Cli::parse();
     match cli.command {
@@ -391,6 +526,15 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        Command::E2eVerify { approve_downloads } => match run_e2e_verify(approve_downloads) {
+            Ok(report) => {
+                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+            }
+            Err(e) => {
+                eprintln!("e2e-verify failed: {e}");
+                std::process::exit(1);
+            }
+        },
     }
 }
 
@@ -431,5 +575,25 @@ mod tests {
             PermissionMode::Auto,
         );
         assert!(js_blocked);
+    }
+
+    #[test]
+    fn cli_parses_e2e_verify_approve_downloads_flag() {
+        let cli_default = Cli::try_parse_from(["skystrike-cli", "e2e-verify"]).unwrap();
+        assert!(matches!(
+            cli_default.command,
+            Command::E2eVerify {
+                approve_downloads: false
+            }
+        ));
+
+        let cli_approved =
+            Cli::try_parse_from(["skystrike-cli", "e2e-verify", "--approve-downloads"]).unwrap();
+        assert!(matches!(
+            cli_approved.command,
+            Command::E2eVerify {
+                approve_downloads: true
+            }
+        ));
     }
 }

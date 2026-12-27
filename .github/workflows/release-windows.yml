@@ -94,6 +94,66 @@ jobs:
           .\target\release\skystrike-cli.exe bench-ipc --iterations 1000
           .\target\release\skystrike-cli.exe dry-run --line "scroll down"
           .\target\release\skystrike-cli.exe inspect
+          .\target\release\skystrike-cli.exe e2e-verify --help
+          $noApproveOut = & .\target\release\skystrike-cli.exe e2e-verify 2>&1
+          if ($LASTEXITCODE -eq 0) {
+            throw "e2e-verify unexpectedly downloaded without --approve-downloads"
+          }
+          if (($noApproveOut | Out-String) -notmatch '--approve-downloads') {
+            throw "e2e-verify refused without mentioning --approve-downloads: $noApproveOut"
+          }
+          Write-Host "Verified e2e-verify consent gate refuses unapproved downloads cleanly."
+          $global:LASTEXITCODE = 0
+
+      - name: Capture multi-view HUD screenshots (Dark, Light, Compact, Settings)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path dist/screenshots | Out-Null
+          $cases = @(
+            @{ file = 'dist/screenshots/skystrike-hud-dark.png';     theme = 'dark';  view = 'main';     w = 1280; h = 800 },
+            @{ file = 'dist/screenshots/skystrike-hud-light.png';    theme = 'light'; view = 'main';     w = 1280; h = 800 },
+            @{ file = 'dist/screenshots/skystrike-hud-compact.png';  theme = 'dark';  view = 'main';     w = 960;  h = 640 },
+            @{ file = 'dist/screenshots/skystrike-hud-settings.png'; theme = 'dark';  view = 'settings'; w = 1280; h = 800 }
+          )
+          foreach ($c in $cases) {
+            & .\target\release\skystrike.exe --theme $c.theme --view $c.view --width $c.w --height $c.h --capture $c.file
+            if ($LASTEXITCODE -ne 0) {
+              throw "HUD capture exited with $LASTEXITCODE for $($c.file)"
+            }
+          }
+          python -c @"
+          import pathlib, struct, zlib
+          checks = [
+            ('dist/screenshots/skystrike-hud-dark.png', 1280, 800),
+            ('dist/screenshots/skystrike-hud-light.png', 1280, 800),
+            ('dist/screenshots/skystrike-hud-compact.png', 960, 640),
+            ('dist/screenshots/skystrike-hud-settings.png', 1280, 800),
+          ]
+          for path_str, exp_w, exp_h in checks:
+              p = pathlib.Path(path_str)
+              assert p.is_file(), f'Missing capture {p}'
+              data = p.read_bytes()
+              assert data.startswith(b'\x89PNG\r\n\x1a\n'), f'{p}: invalid PNG header'
+              w, h = struct.unpack('>II', data[16:24])
+              assert w == exp_w and h == exp_h, f'{p}: expected {exp_w}x{exp_h}, got {w}x{h}'
+              off, idat = 8, bytearray()
+              while off < len(data):
+                  ln = struct.unpack('>I', data[off:off+4])[0]
+                  if data[off+4:off+8] == b'IDAT':
+                      idat.extend(data[off+8:off+8+ln])
+                  off += ln + 12
+              distinct = len(set(zlib.decompress(idat)))
+              assert distinct >= 24, f'{p}: blank capture ({distinct} values)'
+              print(f'Verified {p.name}: {w}x{h}, {len(data)} bytes, {distinct} distinct values')
+          "@
+
+      - name: Upload HUD screenshot evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: skystrike-hud-screenshots
+          path: dist/screenshots/*.png
+          if-no-files-found: error
 
       - name: Check Azure Artifact Signing availability
         id: sign_cfg

@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use flate2::read::GzDecoder;
 use futures_util::StreamExt;
+use lzma_rust2::Lzma2Reader;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use skyproto::transport::HttpKeepAlivePool;
@@ -253,6 +254,40 @@ pub struct DownloadProgress {
     pub stage: String,
 }
 
+/// Progress snapshot emitted while provisioning ONNX Runtime (`onnxruntime.dll`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeDownloadProgress {
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub percentage: f32,
+    pub bytes_per_sec: f64,
+    pub stage: String,
+}
+
+/// Pinned ONNX Runtime version aligned with `ort-sys = 2.0.0-rc.12`.
+pub const ORT_RUNTIME_VERSION: &str = "1.24.2";
+
+#[cfg(target_os = "windows")]
+pub const ORT_RUNTIME_URL: &str =
+    "https://cdn.pyke.io/0/pyke:ort-rs/ms@1.24.2/x86_64-pc-windows-msvc.tar.lzma2";
+#[cfg(target_os = "windows")]
+pub const ORT_RUNTIME_SHA256: &str =
+    "b685bfc8d336e0ba95c066a7a982c03aa6dedd528a492eb99ca4ccb7f3af9e7a";
+
+#[cfg(target_os = "linux")]
+pub const ORT_RUNTIME_URL: &str =
+    "https://cdn.pyke.io/0/pyke:ort-rs/ms@1.24.2/x86_64-unknown-linux-gnu.tar.lzma2";
+#[cfg(target_os = "linux")]
+pub const ORT_RUNTIME_SHA256: &str =
+    "acc1cba79c337594ead1d88ca72516147aa60054c84217b53399a31caa5ba671";
+
+#[cfg(target_os = "macos")]
+pub const ORT_RUNTIME_URL: &str =
+    "https://cdn.pyke.io/0/pyke:ort-rs/ms@1.24.2/aarch64-apple-darwin.tar.lzma2";
+#[cfg(target_os = "macos")]
+pub const ORT_RUNTIME_SHA256: &str =
+    "612739f75438dc0a075461e1fb454226b4a1eb175e60a7271ba966bbbb972cd4";
+
 /// Resolves SkyStrike's canonical model cache directory (`%LOCALAPPDATA%\PWDS\SkyStrike\models`).
 pub fn default_models_root() -> PathBuf {
     if let Some(local) = std::env::var_os("LOCALAPPDATA")
@@ -343,6 +378,18 @@ pub fn inspect_catalog(models_root: &Path) -> Vec<ModelCatalogEntry> {
         .collect()
 }
 
+/// Resolves SkyStrike's canonical native runtime directory (`%LOCALAPPDATA%\PWDS\SkyStrike\runtime`).
+pub fn default_runtime_dir(models_root: &Path) -> PathBuf {
+    if models_root
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("models"))
+        && let Some(parent) = models_root.parent()
+    {
+        return parent.join("runtime");
+    }
+    models_root.join("runtime")
+}
+
 /// Locates `onnxruntime.dll` (or platform equivalent) for `ort` `load-dynamic`.
 pub fn resolve_onnxruntime_dylib(models_root: &Path) -> Option<PathBuf> {
     let dylib_name = if cfg!(windows) {
@@ -368,6 +415,8 @@ pub fn resolve_onnxruntime_dylib(models_root: &Path) -> Option<PathBuf> {
         }
     }
     [
+        default_runtime_dir(models_root).join(dylib_name),
+        models_root.join("runtime").join(dylib_name),
         models_root.join("ort").join(dylib_name),
         models_root.join(dylib_name),
     ]
@@ -403,6 +452,224 @@ pub fn delete_model_dir(models_root: &Path, id: VoiceModelId) -> Result<(), Voic
     Ok(())
 }
 
+/// Shared verified HTTPS streaming downloader writing to `part_path` and checking `expected_sha256`.
+async fn stream_verified_file<F>(
+    url: &str,
+    part_path: &Path,
+    fallback_total_bytes: u64,
+    expected_sha256: Option<&str>,
+    label: &str,
+    on_progress: &F,
+) -> Result<(u64, f64), VoiceError>
+where
+    F: Fn(u64, u64, f32, f64, &str) + Send + Sync,
+{
+    let pool = HttpKeepAlivePool::new();
+    let client = pool
+        .client_for(url)
+        .await
+        .map_err(|e| VoiceError::Bridge(e.to_string()))?;
+
+    let resp = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| VoiceError::Bridge(format!("{label} request failed: {e}")))?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(VoiceError::Bridge(format!(
+            "{label} HTTP {status} from {url}"
+        )));
+    }
+
+    let total_bytes = resp.content_length().unwrap_or(fallback_total_bytes);
+    let mut file = fs::File::create(part_path)
+        .map_err(|e| VoiceError::Bridge(format!("Create temp file failed: {e}")))?;
+    let mut hasher = Sha256::new();
+    let mut downloaded = 0u64;
+    let started = Instant::now();
+    let mut last_emit = Instant::now();
+
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk =
+            chunk_res.map_err(|e| VoiceError::Bridge(format!("{label} stream error: {e}")))?;
+        file.write_all(&chunk)
+            .map_err(|e| VoiceError::Bridge(format!("Write temp file failed: {e}")))?;
+        hasher.update(&chunk);
+        downloaded += chunk.len() as u64;
+
+        if last_emit.elapsed().as_millis() >= 100 {
+            let elapsed_s = started.elapsed().as_secs_f64().max(0.001);
+            let pct = if total_bytes > 0 {
+                ((downloaded as f64 / total_bytes as f64) * 100.0).min(99.9) as f32
+            } else {
+                0.0
+            };
+            on_progress(
+                downloaded,
+                total_bytes,
+                pct,
+                downloaded as f64 / elapsed_s,
+                "Downloading",
+            );
+            last_emit = Instant::now();
+        }
+    }
+    file.flush()
+        .map_err(|e| VoiceError::Bridge(format!("Flush temp file failed: {e}")))?;
+    drop(file);
+
+    let digest_hex = format!("{:x}", hasher.finalize());
+    if let Some(expected) = expected_sha256
+        && !digest_hex.eq_ignore_ascii_case(expected)
+    {
+        let _ = fs::remove_file(part_path);
+        return Err(VoiceError::Bridge(format!(
+            "SHA-256 mismatch for {label}: got {digest_hex}, expected {expected}"
+        )));
+    }
+
+    let final_rate = downloaded as f64 / started.elapsed().as_secs_f64().max(0.001);
+    Ok((downloaded.max(total_bytes), final_rate))
+}
+
+/// Downloads and verifies ONNX Runtime (`onnxruntime.dll`) into `%LOCALAPPDATA%\PWDS\SkyStrike\runtime\` when missing.
+pub async fn download_onnxruntime_to<F>(
+    models_root: &Path,
+    on_progress: F,
+) -> Result<PathBuf, VoiceError>
+where
+    F: Fn(RuntimeDownloadProgress) + Send + Sync,
+{
+    if let Some(existing) = resolve_onnxruntime_dylib(models_root) {
+        return Ok(existing);
+    }
+
+    fs::create_dir_all(models_root)
+        .map_err(|e| VoiceError::Bridge(format!("Cannot create models root: {e}")))?;
+    let runtime_dir = default_runtime_dir(models_root);
+    let part_path = models_root.join("ort-runtime.part");
+
+    let (total_bytes, final_rate) = stream_verified_file(
+        ORT_RUNTIME_URL,
+        &part_path,
+        29_445_945,
+        Some(ORT_RUNTIME_SHA256),
+        "onnxruntime",
+        &|downloaded_bytes, total_bytes, percentage, bytes_per_sec, stage| {
+            on_progress(RuntimeDownloadProgress {
+                downloaded_bytes,
+                total_bytes,
+                percentage,
+                bytes_per_sec,
+                stage: stage.to_string(),
+            });
+        },
+    )
+    .await?;
+
+    on_progress(RuntimeDownloadProgress {
+        downloaded_bytes: total_bytes,
+        total_bytes,
+        percentage: 99.5,
+        bytes_per_sec: final_rate,
+        stage: "Installing".into(),
+    });
+
+    extract_tar_lzma2_dlls(&part_path, &runtime_dir)?;
+    let _ = fs::remove_file(&part_path);
+
+    let dylib = resolve_onnxruntime_dylib(models_root).ok_or_else(|| {
+        VoiceError::Bridge("ONNX Runtime archive extracted without onnxruntime library".into())
+    })?;
+
+    on_progress(RuntimeDownloadProgress {
+        downloaded_bytes: total_bytes,
+        total_bytes,
+        percentage: 100.0,
+        bytes_per_sec: final_rate,
+        stage: "Ready".into(),
+    });
+
+    Ok(dylib)
+}
+
+/// Extracts shared runtime libraries (`.dll` / `.so` / `.dylib`) from a `.tar.lzma2` archive
+/// flat into `dest_dir`, rejecting path traversal entries.
+pub fn extract_tar_lzma2_dlls(
+    archive_path: &Path,
+    dest_dir: &Path,
+) -> Result<Vec<PathBuf>, VoiceError> {
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| VoiceError::Bridge(format!("Create ORT dir failed: {e}")))?;
+
+    let file = fs::File::open(archive_path)
+        .map_err(|e| VoiceError::Bridge(format!("Open ORT archive failed: {e}")))?;
+    let buf_reader = std::io::BufReader::new(file);
+    let lzma = Lzma2Reader::new(buf_reader, 1 << 26, None);
+    let mut ar = Archive::new(lzma);
+    let mut extracted = Vec::new();
+
+    for entry_res in ar
+        .entries()
+        .map_err(|e| VoiceError::Bridge(format!("ORT tar entries failed: {e}")))?
+    {
+        let mut entry =
+            entry_res.map_err(|e| VoiceError::Bridge(format!("ORT tar entry failed: {e}")))?;
+        if !entry.header().entry_type().is_file() {
+            continue;
+        }
+        let rel = entry
+            .path()
+            .map_err(|e| VoiceError::Bridge(format!("Invalid ORT tar path: {e}")))?
+            .into_owned();
+        for c in rel.components() {
+            if matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            ) {
+                return Err(VoiceError::Bridge(format!(
+                    "Unsafe path traversal entry in ORT archive: {}",
+                    rel.display()
+                )));
+            }
+        }
+        let Some(file_name) = rel.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let is_shared_lib = if cfg!(windows) {
+            file_name.to_ascii_lowercase().ends_with(".dll")
+        } else if cfg!(target_os = "macos") {
+            file_name.ends_with(".dylib")
+        } else {
+            file_name.ends_with(".so") || file_name.contains(".so.")
+        };
+        if !is_shared_lib {
+            continue;
+        }
+
+        let out_path = dest_dir.join(file_name);
+        let mut out_file = fs::File::create(&out_path)
+            .map_err(|e| VoiceError::Bridge(format!("Create ORT library failed: {e}")))?;
+        let mut buf = Vec::new();
+        entry
+            .read_to_end(&mut buf)
+            .map_err(|e| VoiceError::Bridge(format!("Read ORT payload failed: {e}")))?;
+        out_file
+            .write_all(&buf)
+            .map_err(|e| VoiceError::Bridge(format!("Write ORT library failed: {e}")))?;
+        extracted.push(out_path);
+    }
+
+    if extracted.is_empty() {
+        return Err(VoiceError::Bridge(
+            "No ONNX Runtime shared libraries found in archive".into(),
+        ));
+    }
+    Ok(extracted)
+}
+
 /// Downloads and unpacks/verifies model `id` into `models_root` with progress updates.
 pub async fn download_model_to<F>(
     models_root: &Path,
@@ -420,83 +687,31 @@ where
         .map_err(|e| VoiceError::Bridge(format!("Cannot create model dir: {e}")))?;
 
     let part_path = models_root.join(format!("{}.part", spec.slug));
-    let pool = HttpKeepAlivePool::new();
-    let client = pool
-        .client_for(spec.primary_url)
-        .await
-        .map_err(|e| VoiceError::Bridge(e.to_string()))?;
-
-    let resp = client
-        .get(spec.primary_url)
-        .send()
-        .await
-        .map_err(|e| VoiceError::Bridge(format!("Model download request failed: {e}")))?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(VoiceError::Bridge(format!(
-            "Model download HTTP {status} from {}",
-            spec.primary_url
-        )));
-    }
-
-    let total_bytes = resp
-        .content_length()
-        .unwrap_or(spec.approx_size_mb * 1024 * 1024);
-    let mut file = fs::File::create(&part_path)
-        .map_err(|e| VoiceError::Bridge(format!("Create temp file failed: {e}")))?;
-    let mut hasher = Sha256::new();
-    let mut downloaded = 0u64;
-    let started = Instant::now();
-    let mut last_emit = Instant::now();
-
-    let mut stream = resp.bytes_stream();
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = chunk_res
-            .map_err(|e| VoiceError::Bridge(format!("Model download stream error: {e}")))?;
-        file.write_all(&chunk)
-            .map_err(|e| VoiceError::Bridge(format!("Write temp file failed: {e}")))?;
-        hasher.update(&chunk);
-        downloaded += chunk.len() as u64;
-
-        if last_emit.elapsed().as_millis() >= 100 {
-            let elapsed_s = started.elapsed().as_secs_f64().max(0.001);
-            let pct = if total_bytes > 0 {
-                ((downloaded as f64 / total_bytes as f64) * 100.0).min(99.9) as f32
-            } else {
-                0.0
-            };
+    let (total_bytes, final_rate) = stream_verified_file(
+        spec.primary_url,
+        &part_path,
+        spec.approx_size_mb * 1024 * 1024,
+        spec.expected_sha256,
+        spec.slug,
+        &|downloaded_bytes, total_bytes, percentage, bytes_per_sec, stage| {
             on_progress(DownloadProgress {
                 model_id: id,
-                downloaded_bytes: downloaded,
+                downloaded_bytes,
                 total_bytes,
-                percentage: pct,
-                bytes_per_sec: downloaded as f64 / elapsed_s,
-                stage: "Downloading".into(),
+                percentage,
+                bytes_per_sec,
+                stage: stage.to_string(),
             });
-            last_emit = Instant::now();
-        }
-    }
-    file.flush()
-        .map_err(|e| VoiceError::Bridge(format!("Flush temp file failed: {e}")))?;
-    drop(file);
-
-    let digest_hex = format!("{:x}", hasher.finalize());
-    if let Some(expected) = spec.expected_sha256
-        && !digest_hex.eq_ignore_ascii_case(expected)
-    {
-        let _ = fs::remove_file(&part_path);
-        return Err(VoiceError::Bridge(format!(
-            "SHA-256 mismatch for {}: got {digest_hex}, expected {expected}",
-            spec.slug
-        )));
-    }
+        },
+    )
+    .await?;
 
     on_progress(DownloadProgress {
         model_id: id,
-        downloaded_bytes: downloaded,
-        total_bytes: downloaded.max(total_bytes),
+        downloaded_bytes: total_bytes,
+        total_bytes,
         percentage: 99.5,
-        bytes_per_sec: downloaded as f64 / started.elapsed().as_secs_f64().max(0.001),
+        bytes_per_sec: final_rate,
         stage: "Installing".into(),
     });
 
@@ -526,10 +741,10 @@ where
 
     on_progress(DownloadProgress {
         model_id: id,
-        downloaded_bytes: downloaded,
-        total_bytes: downloaded,
+        downloaded_bytes: total_bytes,
+        total_bytes,
         percentage: 100.0,
-        bytes_per_sec: downloaded as f64 / started.elapsed().as_secs_f64().max(0.001),
+        bytes_per_sec: final_rate,
         stage: "Ready".into(),
     });
 
@@ -690,6 +905,52 @@ mod tests {
             inspect_model_status(&temp_root, VoiceModelId::ParakeetV3Int8),
             ModelInstallStatus::Missing
         );
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn extracts_onnxruntime_dll_from_tar_lzma2_archive() {
+        use lzma_rust2::{Lzma2Options, Lzma2Writer};
+
+        let temp_root = std::env::temp_dir().join(format!(
+            "skystrike_ort_extract_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp_root).unwrap();
+
+        let archive_path = temp_root.join("ort.tar.lzma2");
+        {
+            let file = fs::File::create(&archive_path).unwrap();
+            let lzma_writer = Lzma2Writer::new(file, Lzma2Options::default());
+            let mut builder = tar::Builder::new(lzma_writer);
+            let lib_name = if cfg!(windows) {
+                "lib/onnxruntime.dll"
+            } else if cfg!(target_os = "macos") {
+                "lib/libonnxruntime.dylib"
+            } else {
+                "lib/libonnxruntime.so"
+            };
+            let payload = b"ort-stub-dll";
+            let mut hdr = tar::Header::new_gnu();
+            hdr.set_size(payload.len() as u64);
+            hdr.set_mode(0o644);
+            hdr.set_cksum();
+            builder
+                .append_data(&mut hdr, lib_name, &payload[..])
+                .unwrap();
+            let lzma_writer = builder.into_inner().unwrap();
+            lzma_writer.finish().unwrap();
+        }
+
+        let models_root = temp_root.join("models");
+        let runtime_dir = default_runtime_dir(&models_root);
+        let extracted = extract_tar_lzma2_dlls(&archive_path, &runtime_dir).unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert!(resolve_onnxruntime_dylib(&models_root).is_some());
 
         let _ = fs::remove_dir_all(&temp_root);
     }

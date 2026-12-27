@@ -22,6 +22,6 @@ pub enum VoiceError {
     AudioDevice(String),
     #[error("audio encoding/packetizer error: {0}")]
     Packetizer(String),
-    #[error("local speech/LLM bridge error: {0}")]
+    #[error("voice engine: {0}")]
     Bridge(String),
 }
