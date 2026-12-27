@@ -410,6 +410,7 @@ pub struct LiveSessionHandle {
     tx: mpsc::UnboundedSender<LiveSessionCommand>,
     snapshot: Arc<Mutex<LiveSessionSnapshot>>,
     safety_hooks: Arc<SafetyHookState>,
+    worker_done: Arc<std::sync::atomic::AtomicBool>,
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -483,6 +484,8 @@ impl LiveSessionHandle {
         )));
         let snap_bg = Arc::clone(&snapshot);
         let hooks_bg = Arc::clone(&safety_hooks);
+        let worker_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_bg = Arc::clone(&worker_done);
 
         let worker = std::thread::Builder::new()
             .name("skystrike-live-session".into())
@@ -496,6 +499,7 @@ impl LiveSessionHandle {
                         if let Ok(mut s) = snap_bg.lock() {
                             s.status_message = format!("Session Tokio init error: {e}");
                         }
+                        done_bg.store(true, std::sync::atomic::Ordering::Release);
                         return;
                     }
                 };
@@ -506,6 +510,8 @@ impl LiveSessionHandle {
                     models_root,
                     auto_setup,
                 ));
+                rt.shutdown_timeout(Duration::from_millis(200));
+                done_bg.store(true, std::sync::atomic::Ordering::Release);
             })
             .ok();
 
@@ -513,6 +519,7 @@ impl LiveSessionHandle {
             tx,
             snapshot,
             safety_hooks,
+            worker_done,
             worker,
         }
     }
@@ -545,7 +552,15 @@ impl LiveSessionHandle {
 impl Drop for LiveSessionHandle {
     fn drop(&mut self) {
         let _ = self.tx.send(LiveSessionCommand::Shutdown);
-        if let Some(worker) = self.worker.take() {
+        let deadline = Instant::now() + Duration::from_millis(250);
+        while !self.worker_done.load(std::sync::atomic::Ordering::Acquire)
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if self.worker_done.load(std::sync::atomic::Ordering::Acquire)
+            && let Some(worker) = self.worker.take()
+        {
             let _ = worker.join();
         }
     }
@@ -870,7 +885,8 @@ async fn run_session_loop(
     let mut vad = HybridVoiceDetector::new(16_000);
     let silero_path = skystrike_voice::models::model_dir(&models_root, VoiceModelId::SileroVadV4)
         .join("silero_vad_v4.onnx");
-    if resolve_onnxruntime_dylib(&models_root).is_some()
+    if auto_setup
+        && resolve_onnxruntime_dylib(&models_root).is_some()
         && silero_path.is_file()
         && let Ok(silero) = SileroNeuralVad::load(&silero_path, 0.45)
     {

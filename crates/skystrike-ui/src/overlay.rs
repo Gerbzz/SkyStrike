@@ -757,6 +757,8 @@ pub struct OverlaySession {
     actions: Arc<Mutex<Vec<OverlayAction>>>,
     shutdown: Arc<AtomicBool>,
     #[cfg(windows)]
+    worker_done: Arc<AtomicBool>,
+    #[cfg(windows)]
     redraw_hwnd: Arc<Mutex<Option<isize>>>,
     #[cfg(windows)]
     thread: Option<std::thread::JoinHandle<()>>,
@@ -778,13 +780,16 @@ impl OverlaySession {
         #[cfg(windows)]
         {
             let redraw_hwnd = Arc::new(Mutex::new(None));
+            let worker_done = Arc::new(AtomicBool::new(!spawn_native_window));
             let thread = if spawn_native_window {
                 let s = Arc::clone(&state);
                 let a = Arc::clone(&actions);
                 let stop = Arc::clone(&shutdown);
                 let h = Arc::clone(&redraw_hwnd);
+                let done = Arc::clone(&worker_done);
                 Some(std::thread::spawn(move || {
                     win_layered::run_layered_overlay_thread(s, a, stop, h);
+                    done.store(true, Ordering::Release);
                 }))
             } else {
                 None
@@ -793,6 +798,7 @@ impl OverlaySession {
                 state,
                 actions,
                 shutdown,
+                worker_done,
                 redraw_hwnd,
                 thread,
             }
@@ -869,19 +875,27 @@ impl Drop for OverlaySession {
         self.shutdown.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         {
-            if let Some(raw_hwnd) = *self.redraw_hwnd.lock() {
-                use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-                use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(raw_hwnd as *mut core::ffi::c_void)),
-                        WM_CLOSE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            while !self.worker_done.load(Ordering::Acquire) && std::time::Instant::now() < deadline
+            {
+                if let Some(raw_hwnd) = *self.redraw_hwnd.lock() {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(raw_hwnd as *mut core::ffi::c_void)),
+                            WM_CLOSE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            if let Some(handle) = self.thread.take() {
+            if self.worker_done.load(Ordering::Acquire)
+                && let Some(handle) = self.thread.take()
+            {
                 let _ = handle.join();
             }
         }
