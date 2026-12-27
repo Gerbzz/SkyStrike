@@ -2,6 +2,8 @@ use crate::types::{UiElement, WindowIdentity};
 
 /// Maximum numeric overlay badges shown at once (`show numbers`), matching OpenSky.
 pub const MAX_NUMBER_BADGES: usize = 48;
+pub const BADGE_HELP: &str =
+    "Badge numbers are 1–48. Turn on Numbers and say “click” followed by a visible number.";
 /// Default badge radius half-extent in pixels (`28×28` badge pill).
 const BADGE_HALF: i32 = 14;
 
@@ -42,35 +44,88 @@ pub enum NumberCommand {
     Show,
     Hide,
     Click(usize),
+    Invalid,
 }
 
 /// Parses `"show numbers"`, `"hide numbers"`, or `"click 1..48"` (digits or English number words).
 pub fn parse_number_command(input: &str) -> Option<NumberCommand> {
-    let clean = crate::instant::clean_command(input).to_ascii_lowercase();
+    // A badge is a single command. Do not collapse separate DSL lines into a
+    // coordinate pair, or send an invalid badge inside a script to the model.
+    if input.trim().lines().count() > 1 {
+        return input
+            .lines()
+            .any(|line| {
+                matches!(
+                    parse_number_command(line),
+                    Some(NumberCommand::Invalid | NumberCommand::Click(_))
+                )
+            })
+            .then_some(NumberCommand::Invalid);
+    }
+    let clean = crate::instant::clean_command(input)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
     if clean == "show numbers" || clean == "show the numbers" || clean == "显示编号" {
         return Some(NumberCommand::Show);
     }
     if clean == "hide numbers" || clean == "hide the numbers" || clean == "隐藏编号" {
         return Some(NumberCommand::Hide);
     }
-    let rest = clean
-        .strip_prefix("click number ")
-        .or_else(|| clean.strip_prefix("click "))
-        .or_else(|| {
-            clean
-                .bytes()
-                .all(|b| b.is_ascii_digit())
-                .then_some(clean.as_str())
-        })?;
-    let val = parse_badge_number(rest.trim())?;
-    (1..=MAX_NUMBER_BADGES)
-        .contains(&val)
-        .then_some(NumberCommand::Click(val))
+    let (rest, modified) = if let Some(rest) = clean.strip_prefix("click ") {
+        (rest, false)
+    } else if let Some(rest) = [
+        "double click ",
+        "right click ",
+        "double-click ",
+        "right-click ",
+    ]
+    .into_iter()
+    .find_map(|prefix| clean.strip_prefix(prefix))
+    {
+        (rest, true)
+    } else if !clean.is_empty()
+        && clean
+            .trim_start_matches(['-', '+', '−'])
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+    {
+        (clean.as_str(), false)
+    } else {
+        return None;
+    };
+    let rest = rest.strip_prefix("number ").unwrap_or(rest);
+    if !rest.starts_with(['-', '+', '−'])
+        && let Some(n) = parse_badge_number(rest)
+    {
+        // Badge actions support only single left clicks. Never silently
+        // downgrade another gesture or hand its target to a planner.
+        return Some(if !modified && (1..=MAX_NUMBER_BADGES).contains(&n) {
+            NumberCommand::Click(n)
+        } else {
+            NumberCommand::Invalid
+        });
+    }
+    // Keep explicit #ids, coordinate pairs and ordinary requests on their own paths.
+    let numeric = rest
+        .trim_start_matches(['-', '+', '−', '.'])
+        .starts_with(|c: char| c.is_ascii_digit())
+        && (!rest.contains(' ') || !rest.chars().any(char::is_alphabetic))
+        || crate::parser::looks_like_element(rest);
+    let number_words = rest.split([' ', '-']).all(|part| {
+        matches!(part, "zero" | "hundred" | "minus" | "negative")
+            || parse_badge_number(part).is_some()
+    });
+    if (numeric || number_words) && crate::parser::parse_action_line(&clean).is_err() {
+        return Some(NumberCommand::Invalid);
+    }
+    None
 }
 
 fn parse_badge_number(s: &str) -> Option<usize> {
-    if let Ok(n) = s.parse::<usize>() {
-        return Some(n);
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        return s.parse().ok();
     }
     let normalized = s.replace('-', " ");
     let parts: Vec<&str> = normalized.split_whitespace().collect();
@@ -100,6 +155,11 @@ fn parse_badge_number(s: &str) -> Option<usize> {
         "twenty" => Some(20),
         "thirty" => Some(30),
         "forty" => Some(40),
+        "fifty" => Some(50),
+        "sixty" => Some(60),
+        "seventy" => Some(70),
+        "eighty" => Some(80),
+        "ninety" => Some(90),
         _ => None,
     };
     match parts.as_slice() {
@@ -263,6 +323,56 @@ mod tests {
     use super::*;
 
     #[test]
+    fn numeric_clicks_are_local_and_do_not_consume_dictation_or_coordinates() {
+        for text in ["click\t2", "click   2", "please click number 2", "2"] {
+            assert_eq!(
+                parse_number_command(text),
+                Some(NumberCommand::Click(2)),
+                "{text}"
+            );
+        }
+        for text in [
+            "click 0",
+            "click 49",
+            "click -1",
+            "click +2",
+            "click 1.5",
+            "click 9999999999999999999999999",
+            "double click 100",
+            "right click 0",
+            "click forty-nine",
+            "click fifty two",
+            "click one hundred",
+            "click negative one",
+            "click twenty fifteen",
+            "click #0",
+            "wait 5\nclick 0",
+            "-1",
+        ] {
+            assert_eq!(
+                parse_number_command(text),
+                Some(NumberCommand::Invalid),
+                "{text}"
+            );
+        }
+        for text in [
+            "open Chrome",
+            "type 49",
+            "type 50 dollars",
+            "find 2026",
+            "find invoice 2026",
+            "click #49",
+            "click 10 20",
+            "click 10 20\nwait 5",
+            "click -10,20",
+            "click the second button",
+            "click 2nd place in the results",
+        ] {
+            assert_eq!(parse_number_command(text), None, "{text}");
+        }
+    }
+
+    #[test]
     fn builds_non_overlapping_badges_and_parses_commands() {
         let elements = vec![
             UiElement {
@@ -327,7 +437,6 @@ mod tests {
             parse_number_command("“Click two?”"),
             Some(NumberCommand::Click(2))
         );
-        assert_eq!(parse_number_command("click twenty fifteen"), None);
 
         assert_eq!(
             parse_number_command("show numbers"),

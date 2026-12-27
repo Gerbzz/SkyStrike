@@ -18,18 +18,33 @@ use windows::Win32::{
 };
 
 /// One-shot cancellation shared with the session even before the endpoint opens.
-#[derive(Default)]
 pub struct AudioStop {
     stopped: AtomicBool,
     #[cfg(windows)]
-    wake: std::sync::OnceLock<OwnedHandle>,
+    wake: Result<OwnedHandle, VoiceError>,
+    #[cfg(windows)]
+    started: AtomicBool,
+}
+
+impl Default for AudioStop {
+    fn default() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            // Publish the manual-reset event with the token. A simultaneous
+            // signal and startup can never both miss the cancellation.
+            #[cfg(windows)]
+            wake: audio_event(),
+            #[cfg(windows)]
+            started: AtomicBool::new(false),
+        }
+    }
 }
 
 impl AudioStop {
     pub fn signal(&self) {
         self.stopped.store(true, Ordering::Release);
         #[cfg(windows)]
-        if let Some(event) = self.wake.get() {
+        if let Ok(event) = &self.wake {
             let _ = unsafe { SetEvent(HANDLE(event.as_raw_handle())) };
         }
     }
@@ -40,7 +55,7 @@ impl AudioStop {
 
     #[cfg(windows)]
     fn wait(&self, millis: u32) -> bool {
-        let event = self.wake.get().expect("worker wake event");
+        let event = self.wake.as_ref().expect("worker wake event");
         unsafe { WaitForSingleObject(HANDLE(event.as_raw_handle()), millis) != WAIT_TIMEOUT }
     }
 }
@@ -60,9 +75,15 @@ fn start_audio_worker<T: Send + 'static>(
     stop: &Arc<AudioStop>,
     run: impl FnOnce(Arc<AudioStop>, Box<dyn FnOnce(Result<T, VoiceError>) + Send>) + Send + 'static,
 ) -> Result<(std::thread::JoinHandle<()>, T), VoiceError> {
-    stop.wake
-        .set(audio_event()?)
-        .map_err(|_| VoiceError::AudioDevice("Audio worker already started".into()))?;
+    let wake = stop
+        .wake
+        .as_ref()
+        .map_err(|e| VoiceError::AudioDevice(e.to_string()))?;
+    if stop.started.swap(true, Ordering::AcqRel) {
+        return Err(VoiceError::AudioDevice(
+            "Audio worker already started".into(),
+        ));
+    }
     if stop.is_stopped() {
         return Err(VoiceError::AudioDevice("Audio startup cancelled".into()));
     }
@@ -79,7 +100,7 @@ fn start_audio_worker<T: Send + 'static>(
         .spawn(move || run(worker_stop, report))
         .map_err(|e| VoiceError::AudioDevice(format!("Spawn {name}: {e}")))?;
     let handles = [
-        HANDLE(stop.wake.get().unwrap().as_raw_handle()),
+        HANDLE(wake.as_raw_handle()),
         HANDLE(ready.as_raw_handle()),
         HANDLE(worker.as_raw_handle()),
     ];
@@ -1266,6 +1287,21 @@ mod tests {
         assert_eq!(finished.load(Ordering::Acquire), 2);
         eprintln!("Both audio workers joined in {:?}", start.elapsed());
         assert!(Instant::now() < deadline);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn early_stop_is_latched_before_worker_startup() {
+        let stop = Arc::new(AudioStop::default());
+        stop.signal();
+        assert!(stop.wait(0));
+        assert!(stop.wait(0), "manual reset must remain signalled");
+        assert!(
+            start_audio_worker::<()>("cancelled audio", &stop, |_, _| panic!(
+                "started after cancellation"
+            ))
+            .is_err()
+        );
     }
 
     #[cfg(windows)]

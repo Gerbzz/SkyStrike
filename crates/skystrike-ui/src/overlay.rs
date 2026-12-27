@@ -112,6 +112,13 @@ pub enum OverlayAction {
 }
 
 #[cfg(any(windows, test))]
+fn cancel_stale_press(pressed: &mut Option<BadgeTarget>, targets: &[BadgeTarget]) -> bool {
+    pressed
+        .take_if(|target| !targets.contains(target))
+        .is_some()
+}
+
+#[cfg(any(windows, test))]
 fn handle_overlay_button(
     pressed: &mut Option<BadgeTarget>,
     down: bool,
@@ -1547,7 +1554,7 @@ mod win_layered {
             pressed_badge: Mutex::new(None),
             actions,
         });
-        let host_ptr = Box::into_raw(host);
+        let host_ptr = std::ptr::from_ref(host.as_ref());
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, host_ptr as isize);
             let _ = SetWindowPos(
@@ -1570,14 +1577,14 @@ mod win_layered {
             Ok(d) => d,
             Err(_) => {
                 unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     let _ = DestroyWindow(hwnd);
-                    drop(Box::from_raw(host_ptr));
                 }
                 return;
             }
         };
         let mut prev_rgba: Option<Vec<u8>> = None;
-        present_scene(hwnd, &state, &displayed, &mut dib, &mut prev_rgba, vx, vy);
+        present_scene(hwnd, &state, &host, &mut dib, &mut prev_rgba, vx, vy);
 
         let mut msg: MSG = unsafe { zeroed() };
         while !shutdown.load(Ordering::Relaxed) {
@@ -1617,7 +1624,7 @@ mod win_layered {
                         );
                     }
                 }
-                present_scene(hwnd, &state, &displayed, &mut dib, &mut prev_rgba, vx, vy);
+                present_scene(hwnd, &state, &host, &mut dib, &mut prev_rgba, vx, vy);
                 continue;
             }
             unsafe {
@@ -1629,14 +1636,13 @@ mod win_layered {
         *redraw_hwnd.lock() = None;
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(host_ptr));
         }
     }
 
     fn present_scene(
         hwnd: HWND,
         state: &Arc<Mutex<OverlaySceneState>>,
-        displayed: &Mutex<OverlaySceneState>,
+        host: &HostContext,
         dib: &mut DibSurface,
         prev_rgba: &mut Option<Vec<u8>>,
         offset_x: i32,
@@ -1659,10 +1665,24 @@ mod win_layered {
         };
 
         let rgba = pixmap.data();
+        // A control can change even if the rendered badge pixels do not.
+        // Never revive a cancelled press when an old scene reappears.
+        let presented = |scene: OverlaySceneState| {
+            let cancelled = {
+                let mut displayed = host.state.lock();
+                let cancelled =
+                    cancel_stale_press(&mut host.pressed_badge.lock(), &scene.badge_targets);
+                *displayed = scene;
+                cancelled
+            };
+            if cancelled && unsafe { GetCapture() } == hwnd {
+                let _ = unsafe { ReleaseCapture() };
+            }
+        };
         let band = compute_dirty_band(prev_rgba.as_deref(), rgba, dib.width, dib.height);
         let (top_row, bottom_row, dirty_rect) = match band {
             DirtyBand::Identical => {
-                *displayed.lock() = st;
+                presented(st);
                 return;
             }
             DirtyBand::Full => (0, dib.height, None),
@@ -1713,7 +1733,7 @@ mod win_layered {
                 };
                 if UpdateLayeredWindowIndirect(hwnd, &info).as_bool() {
                     *prev_rgba = Some(rgba.to_vec());
-                    *displayed.lock() = st;
+                    presented(st);
                     return;
                 }
             }
@@ -1731,7 +1751,7 @@ mod win_layered {
             .is_ok()
             {
                 *prev_rgba = Some(rgba.to_vec());
-                *displayed.lock() = st;
+                presented(st);
             } else {
                 *prev_rgba = None;
             }
@@ -1781,6 +1801,11 @@ mod tests {
             handle_overlay_button(&mut pressed, true, hit.clone(), targets),
             OverlayAction::None
         );
+        let refreshed = index.badge_target(1).unwrap();
+        assert!(!cancel_stale_press(
+            &mut pressed,
+            std::slice::from_ref(&refreshed)
+        ));
         assert!(!hooks.record_physical_input());
         assert_eq!(
             handle_overlay_button(&mut pressed, false, hit.clone(), targets),
@@ -1796,6 +1821,15 @@ mod tests {
         assert!(hooks.take_physical_takeover());
         let mut replacement = target.clone();
         replacement.snapshot_generation += 1;
+        handle_overlay_button(&mut pressed, true, hit.clone(), targets);
+        assert!(cancel_stale_press(
+            &mut pressed,
+            std::slice::from_ref(&replacement)
+        ));
+        assert_eq!(
+            handle_overlay_button(&mut pressed, false, hit.clone(), targets),
+            OverlayAction::None
+        );
         for (release, scene) in [
             (OverlayAction::None, targets),
             (hit.clone(), std::slice::from_ref(&replacement)),

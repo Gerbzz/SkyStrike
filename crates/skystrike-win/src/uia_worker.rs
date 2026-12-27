@@ -1902,7 +1902,7 @@ mod tests {
         let capture = std::thread::spawn(move || {
             let owner = window_identity(hwnd).unwrap();
             let mut worker = Some(worker);
-            let mut previous = 0;
+            let mut previous: Option<UiaSnapshot> = None;
             for _ in 0..3 {
                 let request_id = next_request_id();
                 let started = epoch_ms();
@@ -1914,8 +1914,13 @@ mod tests {
                     (owner.pid, owner.creation_time_100ns)
                 );
                 assert!(snap.capture_epoch_ms >= started);
-                assert!(snap.generation > previous);
-                previous = snap.generation;
+                if let Some(old) = previous {
+                    assert_eq!(
+                        snap.generation,
+                        old.generation + u64::from(snap.nodes != old.nodes)
+                    );
+                }
+                previous = Some(snap);
             }
         });
         // Windows may synchronously ask the owner for accessibility information.

@@ -4208,7 +4208,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_use_model_click_persists_the_trimmed_id_and_clears_the_field() {
+    fn settings_use_model_button_emits_trimmed_commands_and_clears_field() {
         let ctx = egui::Context::default();
         apply_studio_visuals(&ctx);
         let mut frame = eframe::Frame::_new_kittest();

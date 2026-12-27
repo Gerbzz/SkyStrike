@@ -16,6 +16,7 @@ use skyproto::{
 use skystrike_core::{
     AgentMode, CoordinateSpace,
     instant::{InstantContext, match_instant},
+    numbers::{BADGE_HELP, NumberCommand, parse_number_command},
     parser::LineParser,
     safety::{PermissionMode, SafetyDecision, SafetyGate},
 };
@@ -125,6 +126,7 @@ enum Command {
     /// Run loopback self-tests across SkyProto framing, SHM ring/arena, dirty tiles, UIA delta, and QUIC TLS 1.3.
     ProtoSelftest,
     /// Run synthesized component checks and live environment probes without desktop input.
+    #[command(visible_alias = "e2e")]
     E2eVerify {
         /// Approve downloading ONNX Runtime, Silero VAD v4, and Parakeet V3 INT8 if not yet cached.
         #[arg(long, default_value_t = false)]
@@ -133,11 +135,14 @@ enum Command {
         #[arg(long)]
         verify_codex: bool,
         /// Test the saved provider or a provider ID (e.g. ollama, openai) with a fixed prompt.
-        #[arg(long, num_args = 0..=1, default_missing_value = "active")]
+        #[arg(long, visible_alias = "check-provider", num_args = 0..=1, default_missing_value = "active")]
         verify_provider: Option<String>,
         /// Exact model for the requested provider check.
         #[arg(long, requires = "verify_provider")]
         model: Option<String>,
+        /// Save the successful JSON report to a file as well as printing it.
+        #[arg(long)]
+        output: Option<PathBuf>,
     },
 }
 
@@ -570,6 +575,9 @@ fn run_e2e_verify(
         checks.push(rt.block_on(live_probe(route, model.as_deref()))?);
     }
     Ok(json!({
+        // Report the build revision, never the working directory of a running binary.
+        "source_commit": option_env!("SKYSTRIKE_SOURCE_COMMIT").or(option_env!("GITHUB_SHA")),
+        "tracked_changes": option_env!("SKYSTRIKE_TRACKED_CHANGES").and_then(|s| s.parse::<bool>().ok()),
         "status": if frame_ready && uia_sup_ok { "synthesized_ok" } else { "partial" },
         "synthesized_ok": true,
         "live_verified": false,
@@ -603,6 +611,13 @@ fn run_e2e_verify(
             "proto_selftest": proto_report
         }
     }))
+}
+
+fn save_report(path: &std::path::Path, json: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, json)
 }
 
 fn main() {
@@ -678,8 +693,14 @@ fn main() {
                     cursor_pos: current_cursor_pos(),
                     ..Default::default()
                 };
-                let cmd = match_instant(&phrase, &ctx)
-                    .ok_or_else(|| "No instant command matched".to_string());
+                let cmd = match parse_number_command(&phrase) {
+                    Some(NumberCommand::Invalid) => Err(BADGE_HELP.into()),
+                    Some(NumberCommand::Click(_)) => {
+                        Err("Badge clicks require a visible Numbers overlay in SkyStrike.".into())
+                    }
+                    _ => match_instant(&phrase, &ctx)
+                        .ok_or_else(|| "No instant command matched".to_string()),
+                };
                 evaluate_commands([cmd], mode.map(Into::into), permission.into())
             } else {
                 evaluate_dry_run(&text, mode.map(Into::into), permission.into())
@@ -733,9 +754,17 @@ fn main() {
             verify_codex,
             verify_provider,
             model,
+            output,
         } => match run_e2e_verify(approve_downloads, verify_codex, verify_provider, model) {
             Ok(report) => {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                let json = serde_json::to_string_pretty(&report).unwrap();
+                if let Some(path) = output
+                    && let Err(e) = save_report(&path, &json)
+                {
+                    eprintln!("Could not write {}: {e}", path.display());
+                    std::process::exit(1);
+                }
+                println!("{json}");
             }
             Err(e) => {
                 eprintln!("e2e-verify failed: {e}");
@@ -748,6 +777,27 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn e2e_aliases_preserve_provider_selection_and_output_path() {
+        for (verb, flag) in [
+            ("e2e", "--check-provider"),
+            ("e2e-verify", "--verify-provider"),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "skystrike-cli",
+                verb,
+                flag,
+                "chatgpt",
+                "--output",
+                "report.json",
+            ])
+            .unwrap();
+            assert!(matches!(parsed.command, Command::E2eVerify {
+                verify_provider: Some(id), output: Some(path), approve_downloads: false, verify_codex: false, ..
+            } if id == "chatgpt" && path == std::path::Path::new("report.json")));
+        }
+    }
 
     #[test]
     fn bench_ipc_and_proto_selftest_succeed() {

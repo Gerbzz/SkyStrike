@@ -1,6 +1,6 @@
 [package]
 name = "skystrike-providers"
-description = "9-route BYOK key-prefix router, DPAPI Credential Manager vault, hardened codex app-server runner, OpenAI Realtime/Gemini Live/SSE streaming, and guarded MCP client"
+description = "9-route BYOK key-prefix router, DPAPI Credential Manager vault, hardened codex exec transport, app-server protocol test helpers, OpenAI Realtime/Gemini Live/SSE streaming, and guarded MCP client"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

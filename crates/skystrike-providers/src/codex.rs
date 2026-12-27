@@ -45,7 +45,7 @@ pub const DISABLE_FEATURES: &[&str] = &[
     "plugin_hooks",
 ];
 
-/// Thread item types permitted inside a hardened Codex turn.
+/// Allowlist for legacy app-server protocol tests. The exec reader accepts text only.
 pub const ALLOWED_THREAD_ITEMS: &[&str] = &[
     "userMessage",
     "agentMessage",
@@ -55,7 +55,7 @@ pub const ALLOWED_THREAD_ITEMS: &[&str] = &[
     "contextCompaction",
 ];
 
-/// Locked-down launch configuration for `codex app-server`.
+/// Legacy app-server protocol fixture. Live turns use `codex exec`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodexLaunchSpec {
     pub binary_path: PathBuf,
@@ -64,8 +64,7 @@ pub struct CodexLaunchSpec {
     pub network_access: bool,
 }
 
-/// Builds the hardened `codex app-server` launch specification enforcing `shell_tool` disable,
-/// `sandbox="read-only"`, and `networkAccess=false`.
+/// Builds a read-only app-server launch spec for protocol guard tests.
 pub fn build_hardened_codex_launch(
     binary_path: PathBuf,
     supported_features: &[String],
@@ -108,7 +107,7 @@ pub fn build_hardened_codex_launch(
     })
 }
 
-/// Returns the single dynamic tool schema exposed to Codex (`skystrike_commands`).
+/// Dynamic tool schema used by the legacy app-server protocol tests.
 pub fn codex_dynamic_tool_spec() -> Value {
     json!({
         "type": "function",
@@ -130,8 +129,7 @@ pub fn codex_dynamic_tool_spec() -> Value {
     })
 }
 
-/// Runtime assertion verifying `mcpServerStatus/list` reports zero enabled external MCP servers
-/// before any desktop screenshot or UIA state is sent to `codex app-server`.
+/// Legacy app-server guard for testing that MCP status lists no enabled servers.
 pub fn assert_no_enabled_mcp_servers(status_response: &Value) -> Result<(), ProviderError> {
     let result = status_response.get("result").unwrap_or(status_response);
     if !status_response["error"].is_null() || !result["nextCursor"].is_null() {
@@ -167,7 +165,7 @@ pub fn assert_no_enabled_mcp_servers(status_response: &Value) -> Result<(), Prov
     Ok(())
 }
 
-/// Validates a thread item type returned by `codex app-server`.
+/// Validates thread item types in app-server protocol tests.
 pub fn validate_thread_item_type(item_type: &str) -> Result<(), ProviderError> {
     if ALLOWED_THREAD_ITEMS.contains(&item_type) {
         Ok(())
@@ -356,6 +354,54 @@ fn exec_args(model: &str) -> Result<Vec<String>, ProviderError> {
     Ok(args)
 }
 
+// Only error fields can describe a failed request. Agent messages, trace
+// payloads and timestamps can contain arbitrary strings including "login".
+fn error_diagnostic(event: &Value) -> Option<String> {
+    let error = if !event["error"].is_null() {
+        &event["error"]
+    } else if matches!(event["type"].as_str(), Some("error" | "turn.failed")) {
+        event
+    } else if event["item"]["type"] == "error" {
+        &event["item"]
+    } else {
+        return None;
+    };
+    if !error.is_object() {
+        return Some(error.to_string());
+    }
+    Some(
+        ["code", "status", "status_code", "message"]
+            .iter()
+            .filter_map(|key| error.get(key).map(Value::to_string))
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+fn failed_exec(stdout: &[u8], stderr: &[u8]) -> ProviderError {
+    let mut diagnostics = Vec::new();
+    for line in String::from_utf8_lossy(stdout).lines() {
+        if let Ok(event) = serde_json::from_str::<Value>(line)
+            && let Some(message) = error_diagnostic(&event)
+        {
+            diagnostics.push(message);
+        }
+    }
+    for line in String::from_utf8_lossy(stderr).lines() {
+        if line.contains("tungstenite::protocol")
+            || line.split_whitespace().any(|word| word == "TRACE")
+        {
+            continue;
+        }
+        if let Ok(event) = serde_json::from_str::<Value>(line) {
+            diagnostics.extend(error_diagnostic(&event));
+        } else {
+            diagnostics.push(line.to_owned());
+        }
+    }
+    codex_failure(&diagnostics.join("\n"))
+}
+
 fn codex_failure(diagnostic: &str) -> ProviderError {
     let lower = diagnostic.to_ascii_lowercase();
     if lower.contains("model")
@@ -363,19 +409,19 @@ fn codex_failure(diagnostic: &str) -> ProviderError {
     {
         return ProviderError::Config("Choose a model available in this Codex account".into());
     }
-    if [
-        "401",
-        "403",
-        "authenticat",
-        "unauthorized",
-        "sign in",
-        "log in",
-        "login",
-        "expired token",
-        "refresh token",
-    ]
-    .iter()
-    .any(|s| lower.contains(s))
+    if lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|word| matches!(word, "401" | "403" | "login"))
+        || [
+            "authenticat",
+            "unauthorized",
+            "sign in",
+            "log in",
+            "expired token",
+            "refresh token",
+        ]
+        .iter()
+        .any(|s| lower.contains(s))
     {
         ProviderError::Config("Sign in to ChatGPT with Codex".into())
     } else {
@@ -405,8 +451,10 @@ fn parse_identified_turn(
         .filter(|s| !s.trim().is_empty())
     {
         let event: Value = serde_json::from_str(line).map_err(|_| invalid())?;
-        if !event["error"].is_null() {
-            return Err(codex_failure(line));
+        if !event["error"].is_null()
+            || matches!(event["type"].as_str(), Some("turn.failed" | "error"))
+        {
+            return Err(codex_failure(&error_diagnostic(&event).unwrap_or_default()));
         }
         let terminal = event["type"] == "turn.completed";
         let mut has_status = false;
@@ -507,7 +555,6 @@ fn parse_identified_turn(
                 }
             }
             Some("turn.completed") if started && !complete => complete = true,
-            Some("turn.failed" | "error") => return Err(codex_failure(line)),
             _ => return Err(invalid()),
         }
     }
@@ -684,7 +731,7 @@ pub async fn run_hardened_codex_turn_with_effort(
             .stderr
             .take()
             .ok_or_else(|| ProviderError::Transport("Codex stderr unavailable".into()))?;
-        let (_, stdout, mut stderr, status) = tokio::try_join!(
+        let (_, stdout, stderr, status) = tokio::try_join!(
             write,
             read_capped(out, 2 * 1024 * 1024),
             read_capped(err, 2 * 1024 * 1024),
@@ -692,8 +739,7 @@ pub async fn run_hardened_codex_turn_with_effort(
         )
         .map_err(|_| ProviderError::Transport("Codex process I/O failed".into()))?;
         if !status.success() {
-            stderr.extend_from_slice(&stdout);
-            return Err(codex_failure(&String::from_utf8_lossy(&stderr)));
+            return Err(failed_exec(&stdout, &stderr));
         }
         let (text, served_model) = parse_identified_turn(&stdout, model)?;
         let served_model = confirm_codex_model(&stderr, model, &text, served_model)?;
@@ -742,6 +788,36 @@ pub async fn verify_codex_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nonzero_exec_ignores_auth_words_in_websocket_traces_and_agent_content() {
+        let trace = br#"2026-12-27T16:10:30.401403Z TRACE tungstenite::protocol: Received message {"type":"response.completed","text":"401 login"}
+transport disconnected"#;
+        let message =
+            br#"{"type":"item.completed","item":{"type":"agent_message","text":"403 login"}}"#;
+        assert!(matches!(
+            failed_exec(message, trace),
+            ProviderError::Transport(_)
+        ));
+        let failure =
+            br#"{"type":"turn.failed","error":{"message":"transport closed"},"text":"401 login"}"#;
+        assert!(matches!(
+            failed_exec(failure, trace),
+            ProviderError::Transport(_)
+        ));
+        for (out, err) in [
+            (
+                br#"{"type":"error","message":"login required"}"#.as_slice(),
+                trace.as_slice(),
+            ),
+            (br#"{"type":"turn.failed","error":{"code":403}}"#, trace),
+            (message, b"HTTP 401 Unauthorized"),
+        ] {
+            assert!(
+                matches!(failed_exec(out, err), ProviderError::Config(msg) if msg.contains("Sign in"))
+            );
+        }
+    }
 
     #[test]
     fn exec_01773_usage_completes_a_turn_without_promoting_an_unknown_model() {

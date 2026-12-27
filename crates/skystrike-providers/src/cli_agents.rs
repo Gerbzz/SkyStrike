@@ -491,9 +491,11 @@ impl Drop for Scratch {
     }
 }
 
+const GEMINI_UNSUPPORTED: &str = "this client is no longer supported for gemini code assist";
+
 fn failure(msg: &str) -> ProviderError {
     let msg = msg.to_lowercase();
-    if msg.contains("this client is no longer supported for gemini code assist") {
+    if msg.contains(GEMINI_UNSUPPORTED) {
         return ProviderError::Config(
             "Gemini CLI no longer supports this account. Choose a supported account or provider."
                 .into(),
@@ -575,10 +577,27 @@ fn check_event(value: &Value) -> Result<(), ProviderError> {
     Ok(())
 }
 
+pub const GEMINI_STREAM_NOTE: &str = "Gemini CLI 0.74.1 stream-json omits finishReason, retry boundaries and a server-only modelVersion. Chat and Dry-Run previews are available. Live desktop actions are disabled.";
+
+/// Neither init.model nor stats.models is independent serving evidence.
+/// The CLI can substitute the requested ID and concatenate retries.
+pub fn gemini_stream_verification(latency_ms: u32) -> Verification {
+    Verification::ConnectedUnverifiedModel {
+        latency_ms,
+        verified_at_epoch_s: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs(),
+        note: GEMINI_STREAM_NOTE.into(),
+    }
+}
+
 // 0.74.1 emits init.model, echoed user input, assistant deltas and one
 // terminal result. StreamStats (including models) is nested in that result.
 fn gemini_stream(bytes: &[u8]) -> Result<(String, Value, Value), ProviderError> {
     let mut init = None;
+    let mut user_seen = false;
+    let mut assistant_seen = false;
     let mut text = String::new();
     let mut result = None;
     for line in std::str::from_utf8(bytes)
@@ -590,20 +609,61 @@ fn gemini_stream(bytes: &[u8]) -> Result<(String, Value, Value), ProviderError> 
             return Err(incomplete());
         }
         let mut event: Value = serde_json::from_str(line).map_err(|_| incomplete())?;
+        if (event["type"] == "error" || event["status"] == "error")
+            && line.to_ascii_lowercase().contains(GEMINI_UNSUPPORTED)
+        {
+            return Err(failure(line));
+        }
         check_event(&event)?;
+        if event
+            .get("tool_calls")
+            .is_some_and(|count| count.as_u64() != Some(0))
+        {
+            return Err(incomplete());
+        }
+        if let Some(Value::String(selected)) = &init {
+            for id in [
+                event.get("model"),
+                event.get("modelVersion"),
+                event.pointer("/stats/model"),
+            ]
+            .into_iter()
+            .flatten()
+            {
+                if canonical_cli_model(GeminiCli, id.as_str().ok_or_else(incomplete)?)
+                    != canonical_cli_model(GeminiCli, selected)
+                {
+                    return Err(ProviderError::Config(
+                        "Conflicting Gemini model identities.".into(),
+                    ));
+                }
+            }
+        }
         match event["type"].as_str() {
-            Some("init") if init.is_none() && text.is_empty() => {
+            Some("init")
+                if init.is_none()
+                    && event["model"]
+                        .as_str()
+                        .is_some_and(|id| !id.trim().is_empty()) =>
+            {
                 init = Some(event["model"].take());
             }
             Some("message") if init.is_some() => {
                 let content = event["content"].as_str().ok_or_else(incomplete)?;
                 match event["role"].as_str() {
-                    Some("user") if text.is_empty() => {}
-                    Some("assistant") if event["delta"] == true => text.push_str(content),
+                    Some("user") if !user_seen && !assistant_seen => user_seen = true,
+                    Some("assistant") if event["delta"] == true => {
+                        assistant_seen = true;
+                        text.push_str(content);
+                    }
                     _ => return Err(incomplete()),
                 }
             }
-            Some("result") if event["status"] == "success" && event["stats"].is_object() => {
+            Some("result")
+                if assistant_seen
+                    && event["status"] == "success"
+                    && event["stats"]["tool_calls"].as_u64() == Some(0) =>
+            {
                 result = Some(event["stats"]["models"].take());
             }
             _ => return Err(incomplete()),
@@ -678,14 +738,17 @@ fn parse(
             return Err(mismatch());
         }
     } else if route == ClaudeCode {
-        // Gemini's init comes from config.getModel(). On its own it only
-        // identifies the selection, whereas Claude's result reports the ID.
         served = reported;
+    }
+    // Successful framing permits a text reply. Even consistent positive usage
+    // cannot distinguish STOP from truncation, safety stops or mixed attempts.
+    if route == GeminiCli {
+        served = None;
     }
     Ok(StreamCompletionResult {
         text,
         served_model: served.map(str::to_owned),
-        completed_cleanly: true,
+        completed_cleanly: route != GeminiCli,
         latency_ms: start.elapsed().as_millis() as u32,
     })
 }
@@ -822,7 +885,10 @@ async fn verify(binary: &Path, route: ProviderRoute, model: &str) -> Verificatio
     )
     .await
     {
-        Ok(Ok(result)) if probe_ok(&result.text) => {
+        Ok(Ok(result)) if route == GeminiCli && probe_ok(&result.text) => {
+            gemini_stream_verification(result.latency_ms)
+        }
+        Ok(Ok(result)) if result.completed_cleanly && probe_ok(&result.text) => {
             Verification::verified(start, result.served_model)
         }
         Ok(Ok(_)) => Verification::Offline("Unexpected verification response".into()),
@@ -1005,9 +1071,15 @@ mod tests {
         };
         let answer = read(GEMINI).unwrap();
         assert_eq!(answer.text, "OK");
-        assert_eq!(answer.served_model.as_deref(), Some("gemini-3.8-flash"));
+        assert!(answer.served_model.is_none() && !answer.completed_cleanly);
+        assert!(matches!(gemini_stream_verification(answer.latency_ms),
+            Verification::ConnectedUnverifiedModel { note, .. } if note.contains("finishReason")));
         assert!(parse(GeminiCli, "foo", GEMINI.as_bytes(), Instant::now()).is_err());
         let (body, end) = GEMINI.rsplit_once('\n').unwrap();
+        assert!(matches!(
+            read(&format!("{body}\n{}", r#"{"type":"result","status":"error","error":{"message":"This client is no longer supported for Gemini Code Assist"}}"#)),
+            Err(ProviderError::Config(message)) if message.contains("supported account")
+        ));
         assert!(read(body).is_err());
         assert!(read(&GEMINI[..GEMINI.len() - 1]).is_err());
         for bad in [
@@ -1024,6 +1096,10 @@ mod tests {
             ("success", "completed"),
             (r#""status":"success","#, ""),
             (r#""tool_calls":0"#, r#""tool_calls":1"#),
+            (r#""type":"result""#, r#""type":"result","model":"other""#),
+            (r#""tool_calls":0,"#, ""),
+            (r#""model":"gemini-3.8-flash""#, r#""model":null"#),
+            (r#""delta":true"#, r#""delta":false"#),
             ("assistant", "user"),
             (r#""output_tokens":2"#, r#""output_tokens":0"#),
             (r#""gemini-3.8-flash":{"#, r#""gemini-4-neon":{"#),
@@ -1039,16 +1115,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn gemini_retry_fragments_and_claimed_stop_cannot_prove_an_action_plan() {
+        let mixed = GEMINI
+            .replace(r#""content":"O""#, r#""content":"<actions>""#)
+            .replace(r#""content":"K""#, r#""content":"say hello</actions>""#)
+            .replace(
+                r#""status":"success""#,
+                r#""status":"success","finishReason":"STOP""#,
+            );
+        let reply = parse(
+            GeminiCli,
+            GeminiCli.default_model(),
+            mixed.as_bytes(),
+            Instant::now(),
+        )
+        .unwrap();
+        assert_eq!(reply.text, "<actions>say hello</actions>");
+        assert!(!reply.completed_cleanly && reply.served_model.is_none());
+    }
+
     #[tokio::test]
     #[ignore = "requires SKYSTRIKE_TEST_GEMINI pointing to a signed-in Gemini CLI"]
-    async fn installed_gemini_verifies_a_text_only_turn() {
+    async fn installed_gemini_connects_without_verifying_a_serving_model() {
         let binary = PathBuf::from(env::var_os("SKYSTRIKE_TEST_GEMINI").unwrap());
         let model = GeminiCli.default_model();
         let result = verify_gemini_identity(&binary, model).await;
         println!("Gemini verification {result:?}");
         assert!(
-            matches!(result, Verification::Verified { served_model: Some(ref id), .. }
-            if probe_model_matches(GeminiCli, model, id)),
+            matches!(result, Verification::ConnectedUnverifiedModel { .. }),
             "{result:?}"
         );
     }
@@ -1102,11 +1197,12 @@ mod tests {
                 model_id: Some(r.default_model().into()),
                 ..Default::default()
             };
-            cfg.apply_verification(Verification::verified(
-                Instant::now(),
-                Some(r.default_model().into()),
-            ));
-            assert!(cfg.is_verified());
+            cfg.apply_verification(if r == GeminiCli {
+                gemini_stream_verification(5)
+            } else {
+                Verification::verified(Instant::now(), Some(r.default_model().into()))
+            });
+            assert_eq!(cfg.is_verified(), r == ClaudeCode);
             assert_eq!(cfg.effective_locality(), crate::ModelLocality::Cloud);
             assert!(crate::router::http_base(r, None).is_err());
         }
@@ -1155,7 +1251,9 @@ if(flags.includes('--print')){
   assert.equal(settings.admin.extensions.enabled,false);
   const timestamp=new Date().toISOString();
   console.log(JSON.stringify({type:"init",timestamp,session_id:"fixture",model}));
-  console.log(JSON.stringify({type:"message",timestamp,role:"assistant",content:fs.readFileSync(0,'utf8'),delta:true}));
+  const input=fs.readFileSync(0,'utf8');
+  const content=input==="Reply with OK." ? "OK" : input;
+  console.log(JSON.stringify({type:"message",timestamp,role:"assistant",content,delta:true}));
   console.log(JSON.stringify({type:"result",timestamp,status:"success",stats:{tool_calls:0,models:{[model]:{output_tokens:1}}}}));
 }
 "#).unwrap();
@@ -1169,7 +1267,17 @@ if(flags.includes('--print')){
             .await
             .unwrap();
             assert_eq!(&answer.text, prompt);
-            assert_eq!(answer.served_model.as_deref(), Some(route.default_model()));
+            assert_eq!(answer.completed_cleanly, route == ClaudeCode);
+            assert_eq!(
+                answer.served_model.as_deref(),
+                (route == ClaudeCode).then(|| route.default_model())
+            );
+            if route == GeminiCli {
+                assert!(matches!(
+                    verify_gemini_identity(&npm.join(shim), route.default_model()).await,
+                    Verification::ConnectedUnverifiedModel { .. }
+                ));
+            }
         }
     }
 

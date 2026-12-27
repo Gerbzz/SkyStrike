@@ -12,7 +12,8 @@ use skystrike_core::{
     ActionCommand, AgentMode, MediaAction, SnapDirection, UiElement, WindowIdentity,
     instant::{InstantContext, is_cursor_click, is_stop_command, match_instant},
     numbers::{
-        BadgeTarget, NumberCommand, NumbersIndex, parse_number_command, resolve_numbered_target,
+        BADGE_HELP, BadgeTarget, NumberCommand, NumbersIndex, parse_number_command,
+        resolve_numbered_target,
     },
     parser::{PlannerResponse, parse_action_line, parse_planner_response},
     safety::{PermissionMode, SafetyDecision, SafetyGate, is_irreversible_control},
@@ -1434,33 +1435,45 @@ impl Desktop {
             }
         }
         let capture = uia.latest_live_snapshot();
+        let refresh_ok = uia.last_refresh_error().is_none();
+        self.apply_capture(s, &capture, refresh_ok) || changed
+    }
+
+    fn apply_capture(
+        &mut self,
+        s: &mut LiveSessionSnapshot,
+        capture: &skyproto::shm::UiaSnapshot,
+        refresh_ok: bool,
+    ) -> bool {
         let captured_window = WindowIdentity {
             hwnd: capture.hwnd as isize,
             pid: capture.pid,
             creation_time_100ns: capture.creation_time_100ns,
         };
         let valid = capture.generation != 0
-            && captured_window == target_id(t)
+            && Some(captured_window) == self.target.as_ref().map(target_id)
             && self
                 .first_request
                 .is_none_or(|first| capture.request_id >= first)
-            && uia.last_refresh_error().is_none()
+            && refresh_ok
             && now_epoch_ms()
                 .checked_sub(capture.capture_epoch_ms)
                 .is_some_and(|age| age <= 2000);
         let generation = if valid { capture.generation } else { 0 };
-        if generation == self.generation {
-            return changed;
-        }
+        // A fresh acquisition can satisfy an F8 or post-action request even
+        // when the already displayed controls are byte-for-byte unchanged.
+        self.request_id = capture.request_id;
+        self.capture_ms = capture.capture_epoch_ms;
         if valid {
             self.first_request = None;
         }
+        if generation == self.generation {
+            return false;
+        }
         self.generation = generation;
         s.displayed_badge_generation = None;
-        self.request_id = capture.request_id;
-        self.capture_ms = capture.capture_epoch_ms;
         self.focused = if valid {
-            UiaPrefetchSupervisor::focused_element(&capture)
+            UiaPrefetchSupervisor::focused_element(capture)
         } else {
             None
         };
@@ -1925,7 +1938,11 @@ impl Session {
             candidate.verification,
             Verification::ConnectedUnverifiedModel { .. }
         ) {
-            self.s.provider_notice = Some("Connected · model unverified. Desktop actions are disabled for unidentified responses.".into());
+            self.s.provider_notice = Some(if route == ProviderRoute::GeminiCli {
+                cli_agents::GEMINI_STREAM_NOTE.into()
+            } else {
+                "Connected · model unverified. Desktop actions are disabled for unidentified responses.".into()
+            });
         } else if let Verification::AuthFailed(e)
         | Verification::ModelUnavailable(e)
         | Verification::Offline(e) = &candidate.verification
@@ -2542,6 +2559,12 @@ impl Session {
                 self.task = None;
                 self.invalidate_probe();
                 match result {
+                    Ok(reply)
+                        if self.s.active_model.route == Some(ProviderRoute::GeminiCli)
+                            && !reply.text.trim().is_empty() =>
+                    {
+                        self.gemini_preview(reply)
+                    }
                     Ok(reply) if reply.completed_cleanly && !reply.text.trim().is_empty() => {
                         self.s.turn_log[0].latency.wire_ms = reply.latency_ms as f64;
                         let Some(route) = self.s.active_model.route else {
@@ -3145,6 +3168,13 @@ impl Session {
             return;
         }
         let target = match resolution {
+            LaunchResolution::UnprovenHandleless => {
+                self.finish(
+                    "Windows did not identify the launched process. Remaining commands cancelled. Select the intended window and issue a new command.".into(),
+                    false,
+                );
+                return;
+            }
             LaunchResolution::Ambiguous(reason) => {
                 self.finish(reason, false);
                 return;
@@ -3415,6 +3445,10 @@ impl Session {
             return;
         }
         let number = parse_number_command(text);
+        if number == Some(NumberCommand::Invalid) {
+            self.finish(BADGE_HELP.into(), false);
+            return;
+        }
         if let Some(NumberCommand::Show | NumberCommand::Hide) = number {
             self.s
                 .set_numbers_visible(number == Some(NumberCommand::Show));
@@ -3458,6 +3492,54 @@ impl Session {
             return;
         }
         self.advance();
+    }
+
+    /// This transport cannot authorize actions. Render text and previews
+    /// directly so a change of mode can never resume an unverified plan.
+    fn gemini_preview(&mut self, reply: StreamCompletionResult) {
+        self.s.turn_log[0].latency.wire_ms = reply.latency_ms as f64;
+        self.s
+            .settings
+            .active_model
+            .apply_verification(cli_agents::gemini_stream_verification(reply.latency_ms));
+        self.s.provider_notice = Some(cli_agents::GEMINI_STREAM_NOTE.into());
+        match parse_planner_response(&reply.text) {
+            Ok(PlannerResponse::Prose(note)) => {
+                self.finish(format!("Gemini · unverified reply · {note}"), true);
+            }
+            Ok(PlannerResponse::Actions(commands))
+                if commands
+                    .iter()
+                    .all(|cmd| extract_spoken_reply(cmd).is_some()) =>
+            {
+                let note = commands
+                    .iter()
+                    .filter_map(extract_spoken_reply)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                self.finish(format!("Gemini · unverified reply · {note}"), true);
+            }
+            Ok(PlannerResponse::Actions(commands)) if self.s.mode == AgentMode::DryRun => {
+                for (index, cmd) in commands.iter().enumerate() {
+                    if extract_spoken_reply(cmd).is_none() {
+                        self.s.pending_annotations.extend(annotation_for_command(
+                            index,
+                            cmd,
+                            &self.s.latest_ui_elements,
+                        ));
+                        self.append(format!("Dry-Run: would {}", plain_action(cmd)));
+                    }
+                }
+                self.finish("Unverified Gemini preview. No input sent.".into(), true);
+            }
+            Ok(PlannerResponse::Actions(_)) => {
+                self.finish(
+                    "Gemini CLI cannot verify this plan. No actions ran. Use Dry-Run for a preview or choose a verified provider.".into(),
+                    false,
+                );
+            }
+            Err(_) => self.finish("Invalid Gemini action plan. No input sent.".into(), false),
+        }
     }
 
     fn model_failure(&mut self, failure: ProbeResult) {
@@ -4019,7 +4101,7 @@ impl Session {
         self.task = Some(
             tokio::spawn(async move {
                 let run = async {
-                    if let Some(base) = baseline {
+                    if let Some(base) = &baseline {
                         let patch =
                             capture_target_patch(base.rect).map_err(|_| DRIFT.to_owned())?;
                         if !base.matches_patch(&patch) {
@@ -4076,6 +4158,10 @@ impl Session {
                     }
                     if let Some(el) = approved_point {
                         injector = injector.with_approved_point(el);
+                    }
+                    #[cfg(windows)]
+                    if let Some(base) = baseline {
+                        injector = injector.with_click_baseline(base);
                     }
                     if private {
                         let binding = bound.filter(is_bound_window_still_valid).ok_or(DRIFT)?;
@@ -4518,6 +4604,48 @@ mod tests {
             },
             ..Default::default()
         }
+    }
+
+    #[tokio::test]
+    async fn custom_model_commands_persist_selection_and_catalog_in_isolated_settings() {
+        let dir = std::env::temp_dir().join(format!(
+            "skystrike-custom-model-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("settings.json");
+        let mut session = actor();
+        session.settings_path = Some(path.clone());
+        let pin = PinnedModel {
+            route: ProviderRoute::ClaudeCode,
+            model_id: "custom-model-123".into(),
+            base_url: None,
+        };
+        let (tx, rx) = mpsc::unbounded_channel();
+        tx.send(LiveSessionCommand::AddCustomModel(pin.clone()))
+            .unwrap();
+        tx.send(LiveSessionCommand::PickModel {
+            pin: pin.clone(),
+            disclosed_destination: None,
+        })
+        .unwrap();
+        tx.send(LiveSessionCommand::Shutdown).unwrap();
+        let out = Arc::new(parking_lot::Mutex::new(session.s.clone()));
+        session
+            .run(rx, out, Repaint::default(), false, &Default::default())
+            .await;
+        let restored = load_user_settings_from(&path);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert_eq!(restored.custom_models, std::slice::from_ref(&pin));
+        assert_eq!(restored.active_model.route, Some(pin.route));
+        assert_eq!(restored.active_model.model_id, Some(pin.model_id));
+        assert_eq!(
+            restored.active_model.verification,
+            Verification::ConfiguredUntested
+        );
+        assert!(restored.brain_chosen && restored.cloud_consent_destinations.is_empty());
     }
 
     #[test]
@@ -5008,6 +5136,52 @@ mod tests {
                 },
             ));
             assert!(!session.s.active_model.is_verified());
+        }
+    }
+
+    #[test]
+    fn gemini_stream_is_chat_and_preview_only_even_with_a_complete_action_envelope() {
+        let plan = "<actions>launch notepad\ntype never send</actions>";
+        for (mode, text, expected) in [
+            (AgentMode::Drive, plan, "No actions ran"),
+            (AgentMode::Background, plan, "No actions ran"),
+            (AgentMode::DryRun, plan, "Dry-Run: would"),
+            (AgentMode::Drive, "A chat answer.", "A chat answer."),
+            (AgentMode::DryRun, "<actions>say hello</actions>", "hello"),
+        ] {
+            let mut session = actor();
+            session.submit("say init", "Typed", 0.);
+            session.s.turn_log[0].action_summary.clear();
+            session.s.settings.active_model = verified(ProviderRoute::GeminiCli);
+            session.s.mode = mode;
+            session.s.busy = true;
+            session.s.thinking_summary = Some("Thinking".into());
+            session.event(Event::Planned(
+                session.turn,
+                Ok(StreamCompletionResult {
+                    text: text.into(),
+                    completed_cleanly: false,
+                    latency_ms: 14,
+                    served_model: None,
+                }),
+            ));
+            assert!(matches!(
+                session.s.active_model.verification,
+                Verification::ConnectedUnverifiedModel { .. }
+            ));
+            assert!(session.s.active_model.served_model.is_none());
+            assert!(
+                session
+                    .s
+                    .provider_notice
+                    .as_deref()
+                    .unwrap()
+                    .contains("retry boundaries")
+            );
+            assert!(session.s.turn_log[0].action_summary.contains(expected));
+            assert_eq!(session.s.turn_log[0].commands_executed, 0);
+            assert!(session.plan.is_empty() && session.task.is_none() && !session.s.busy);
+            assert!(session.desktop.pending.is_none() && session.desktop.transition.is_none());
         }
     }
 
@@ -6313,6 +6487,88 @@ mod tests {
     }
 
     #[test]
+    fn badge_refresh_preserves_display_and_freshness_only_for_identical_content() {
+        use skyproto::shm::UiaShmArena;
+        use skystrike_win::uia_worker::to_compact_nodes;
+        let arena =
+            UiaShmArena::create_or_open(&format!("Local\\BadgeRefresh-{}", std::process::id()))
+                .unwrap();
+        let mut desktop = Desktop::new(false);
+        let mut s = reversed_number_snapshot();
+        let mut nodes = to_compact_nodes(&s.latest_ui_elements);
+        s.set_numbers_visible(true);
+        desktop.target = Some(ForegroundTarget {
+            hwnd: 8,
+            pid: 4,
+            creation_time_100ns: 1,
+            title: String::new(),
+            process_name: "app.exe".into(),
+        });
+        let resolve = |s: &LiveSessionSnapshot, old: &NumbersIndex, generation| {
+            resolve_instant_target(
+                None,
+                parse_number_command("click 2"),
+                None,
+                old,
+                s,
+                generation,
+            )
+        };
+        let now = now_epoch_ms();
+        for request in 1..=3 {
+            if request == 3 {
+                nodes[0].name = "Different field".into();
+            }
+            let old = s.numbers.clone();
+            let time = now - (3 - request);
+            let generation = arena
+                .publish_snapshot(8, 4, 1, request, time, &nodes)
+                .unwrap();
+            assert_eq!(
+                desktop.apply_capture(&mut s, &arena.read_snapshot().unwrap(), true),
+                request != 2
+            );
+            assert!(desktop.ready(SnapshotRequest {
+                hwnd: 8,
+                id: request,
+                requested_ms: time,
+                since: Instant::now()
+            }));
+            if request == 2 {
+                assert_eq!(s.displayed_badge_generation, Some(1));
+                assert_eq!(
+                    resolve(&s, &old, generation),
+                    Ok(Some(ActionCommand::ClickElement { id: 1 }))
+                );
+            } else {
+                assert_eq!(s.displayed_badge_generation, None);
+                assert!(resolve(&s, &s.numbers, generation).is_err());
+                s.badges_displayed(Some(generation));
+                assert!(resolve(&s, &old, generation).is_err());
+                assert!(resolve(&s, &s.numbers, generation).is_ok());
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_badge_numbers_never_reach_model_planning() {
+        let mut session = actor();
+        session.s.settings.active_model = verified(ProviderRoute::Ollama);
+        for text in [
+            "click 0",
+            "click 49",
+            "click -1",
+            "double click 100",
+            "right click 0",
+        ] {
+            session.submit(text, "Typed", 0.);
+            assert!(session.s.status_message.contains("1–48"), "{text}");
+            assert!(!session.model_turn && !session.s.busy && session.task.is_none());
+            assert!(session.plan.is_empty());
+        }
+    }
+
+    #[test]
     fn bare_numbers_require_visible_current_badges_but_raw_ids_do_not() {
         let mut s = reversed_number_snapshot();
         let resolve = |text: &str, s: &LiveSessionSnapshot| {
@@ -6327,9 +6583,11 @@ mod tests {
         };
         s.set_numbers_visible(true);
         assert!(resolve("click 2", &s).is_err());
+        assert!(resolve("click\t2", &s).is_err());
         s.badges_displayed(Some(4));
         assert!(resolve("2", &s).is_err());
         s.badges_displayed(Some(5));
+        assert_eq!(resolve("click\t2", &s), resolve("click 2", &s));
         assert_eq!(
             resolve("click 2", &s).unwrap(),
             Some(ActionCommand::ClickElement { id: 1 })
@@ -6512,6 +6770,33 @@ mod tests {
             assert!(resolve_provider_api_key(&config, &session.keys).is_none());
             assert!(!session.s.allows(&config));
         }
+    }
+
+    #[test]
+    fn handleless_launch_discards_follow_up_until_user_selects_target_and_reissues() {
+        let mut session = actor();
+        session.submit("say init", "Typed", 0.);
+        session.s.busy = true;
+        session.plan.push_back(ActionCommand::Type {
+            text: "must not run".into(),
+        });
+        session.desktop.transition =
+            Some((parse_action_line("launch notepad").unwrap(), Instant::now()));
+        session.apply_transition_resolution(LaunchResolution::UnprovenHandleless);
+        session.apply_transition_resolution(LaunchResolution::Verified(WindowIdentity {
+            hwnd: 8,
+            pid: 4,
+            creation_time_100ns: 1,
+        }));
+        assert!(session.plan.is_empty() && session.task.is_none() && !session.s.busy);
+        assert!(session.desktop.transition.is_none() && session.desktop.refreshing.is_none());
+        assert_eq!(session.s.turn_log[0].commands_executed, 0);
+        assert!(
+            session
+                .s
+                .status_message
+                .contains("Select the intended window")
+        );
     }
 
     #[test]
