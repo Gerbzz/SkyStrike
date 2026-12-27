@@ -33,7 +33,9 @@ SkyStrike is a native Windows desktop voice companion for people who want to ope
 
 New installations start in **Dry-Run**. A preview sends no desktop input. Drive requires an explicit mode choice. The header shows the mode. The composer names the tracked target. The session retains the last non-SkyStrike window, checks its identity and refocuses it before sending input. Open Notepad can launch directly in Drive. Private or background actions require a valid bound target and never fall back to general foreground injection. Clear the private target in Safety before choosing unrestricted Drive.
 
-Numbers uses live Windows UI Automation controls. Background clicks require a numbered or named control. Use Drive for coordinate gestures. Missing or stale targets stop clicks. Sensitive controls and drags with unidentified endpoints require a fresh physical F8 press. Approval covers the displayed action once and expires after 30 seconds. SkyStrike checks both ends of a drag and verifies the target again before each repeated click. Changed or masked target patches stop the gesture. Escape cancels the prompt. Physical takeover pauses Drive. Stop, spoken “Stop” and Esc twice cancel the turn, pending approvals and playback.
+Numbers uses live Windows UI Automation controls. Background clicks require a numbered or named control. Use Drive for coordinate gestures. SkyStrike checks the target before each click and reports how many clicks it sent if a gesture stops early. Missing or stale targets and unavailable, changed or masked pixels on drawing surfaces stop the gesture.
+
+Drags require two distinct, identifiable controls. A sensitive action requires a fresh physical F8 press. Check the source and destination before approving a drag. Approval covers the displayed action once and expires after 30 seconds. Escape cancels the prompt. If a drag is interrupted, SkyStrike sends Escape before releasing the mouse button. Physical takeover pauses Drive and leaves the pointer with you. Stop, spoken “Stop” and Esc twice cancel the turn, pending approvals and playback.
 
 ## Verification
 
