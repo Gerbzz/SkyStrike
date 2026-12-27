@@ -913,7 +913,8 @@ pub async fn process_text_utterance(
                 break;
             }
             SafetyDecision::RequireConfirm { reason, .. }
-                if safety_hooks.approval_sequence() == 0 =>
+                if !matches!(mode, AgentMode::Guide | AgentMode::DryRun)
+                    && safety_hooks.approval_sequence() == 0 =>
             {
                 let msg = format!("Confirm required: {reason}");
                 spoken_reply = Some(msg.clone());
