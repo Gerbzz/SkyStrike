@@ -1003,6 +1003,7 @@ pub struct OverlaySceneState {
     pub badge_targets: Vec<BadgeTarget>,
     pub show_pill: bool,
     pub show_confirm: bool,
+    pub prompt_id: Option<u64>,
     pub confirmation_context: Option<String>,
     pub status_label: String,
     pub capture_excluded: bool,
@@ -1020,6 +1021,7 @@ impl Default for OverlaySceneState {
             badge_targets: Vec::new(),
             show_pill: false,
             show_confirm: false,
+            prompt_id: None,
             confirmation_context: None,
             status_label: String::from("READY"),
             capture_excluded: false,
@@ -1028,6 +1030,24 @@ impl Default for OverlaySceneState {
 }
 
 impl OverlaySceneState {
+    fn complete_prompt(&self) -> Option<(u64, HitRect)> {
+        let id = self.prompt_id.filter(|&id| id != 0)?;
+        let context = self.confirmation_context.as_deref()?;
+        if !self.show_pill || !self.show_confirm || context.trim().is_empty() {
+            return None;
+        }
+        let pill = PillLayout::compute_with_context(self.width, true, Some(context))?;
+        let button = pill.confirm_button?;
+        let limit = ((button.right - button.left - 20) / 7) as usize;
+        let label = format_confirm_indicator_label(Some(context), limit);
+        (pill.container.left >= 0
+            && pill.container.right <= self.width as i32
+            && pill.container.bottom <= self.height as i32
+            && supports_label(&label)
+            && label == format!("{CONFIRM_PREFIX} · {context}"))
+        .then_some((id, pill.container))
+    }
+
     fn badge_generation(&self) -> Option<u64> {
         let generation = self.badge_targets.first()?.snapshot_generation;
         // A monitor change can leave old positions outside the new frame.
@@ -1122,8 +1142,7 @@ impl OverlaySession {
         session
     }
 
-    /// Only a successfully presented native scene can authorize bare numbers.
-    pub fn displayed_badge_generation(&self) -> Option<u64> {
+    fn visible_scene(&self) -> Option<parking_lot::MutexGuard<'_, OverlaySceneState>> {
         if self.shutdown.load(Ordering::Acquire) {
             return None;
         }
@@ -1135,7 +1154,46 @@ impl OverlaySession {
                 return None;
             }
         }
-        self.displayed.lock().badge_generation()
+        Some(self.displayed.lock())
+    }
+
+    /// Only a successfully presented native scene can authorize bare numbers.
+    pub fn displayed_badge_generation(&self) -> Option<u64> {
+        self.visible_scene()?.badge_generation()
+    }
+
+    pub(crate) fn displayed_confirmation(&self) -> Option<u64> {
+        let scene = self.visible_scene()?;
+        let (id, pill) = scene.complete_prompt()?;
+        #[cfg(windows)]
+        {
+            use windows::Win32::{
+                Foundation::POINT,
+                Graphics::Gdi::{
+                    GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
+                },
+            };
+            // A virtual desktop can contain gaps between physical monitors.
+            let mut x = scene.origin_x + pill.left;
+            let y = scene.origin_y + pill.top;
+            while x < scene.origin_x + pill.right {
+                let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) };
+                let mut info = MONITORINFO {
+                    cbSize: size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool()
+                    || info.rcMonitor.bottom < scene.origin_y + pill.bottom
+                    || info.rcMonitor.right <= x
+                {
+                    return None;
+                }
+                x = info.rcMonitor.right;
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = pill;
+        Some(id)
     }
 
     /// Update all visible layers together, without rasterizing an unchanged desktop.
@@ -1148,12 +1206,34 @@ impl OverlaySession {
         show_confirm: bool,
         confirmation_context: Option<&str>,
     ) {
+        // Unbound indicators may be drawn but cannot acknowledge a live prompt.
+        self.sync_prompt_scene(
+            annotations,
+            badges,
+            targets,
+            show_pill,
+            show_confirm.then_some(0),
+            confirmation_context,
+        );
+    }
+
+    pub(crate) fn sync_prompt_scene(
+        &self,
+        annotations: &[OverlayAnnotation],
+        badges: &[NumberBadge],
+        targets: &[BadgeTarget],
+        show_pill: bool,
+        prompt_id: Option<u64>,
+        confirmation_context: Option<&str>,
+    ) {
         let mut state = self.state.lock();
+        let show_confirm = prompt_id.is_some();
         if state.annotations == annotations
             && state.badges == badges
             && state.badge_targets == targets
             && state.show_pill == show_pill
             && state.show_confirm == show_confirm
+            && state.prompt_id == prompt_id
             && state.confirmation_context.as_deref() == confirmation_context
         {
             return;
@@ -1162,6 +1242,7 @@ impl OverlaySession {
         state.badges = badges.to_vec();
         state.badge_targets = targets.to_vec();
         state.show_confirm = show_confirm;
+        state.prompt_id = prompt_id;
         state.confirmation_context = confirmation_context.map(str::to_owned);
         state.show_pill = show_pill;
         drop(state);
@@ -1180,7 +1261,10 @@ impl OverlaySession {
     }
 
     pub fn set_confirmation_context(&self, confirmation_context: Option<String>) {
-        self.state.lock().confirmation_context = confirmation_context;
+        let mut state = self.state.lock();
+        state.prompt_id = None;
+        state.confirmation_context = confirmation_context;
+        drop(state);
         self.notify_redraw();
     }
 
@@ -1698,7 +1782,13 @@ mod win_layered {
                 let _ = unsafe { ReleaseCapture() };
             }
         };
-        let band = compute_dirty_band(prev_rgba.as_deref(), rgba, dib.width, dib.height);
+        // A repeated action can have identical pixels but a different prompt
+        // ID. Require a successful presentation for the new ID as well.
+        let band = if st.prompt_id.is_some() && st.prompt_id != host.state.lock().prompt_id {
+            DirtyBand::Full
+        } else {
+            compute_dirty_band(prev_rgba.as_deref(), rgba, dib.width, dib.height)
+        };
         let (top_row, bottom_row, dirty_rect) = match band {
             DirtyBand::Identical => {
                 presented(st);
@@ -1844,6 +1934,26 @@ mod tests {
             generation += 1;
             assert_eq!(publish(&el).snapshot_generation, generation);
         }
+    }
+
+    #[test]
+    fn only_a_presented_untruncated_pill_can_acknowledge_its_own_prompt() {
+        let overlay = OverlaySession::start(640, 480, false);
+        let target = "drag Report -> Delete";
+        overlay.sync_prompt_scene(&[], &[], &[], true, Some(1), Some(target));
+        assert_eq!(overlay.displayed_confirmation(), None);
+        let mut scene = overlay.state.lock().clone();
+        assert_eq!(scene.complete_prompt().unwrap().0, 1);
+        overlay.sync_prompt_scene(&[], &[], &[], true, Some(2), Some(target));
+        assert_eq!(overlay.state.lock().complete_prompt().unwrap().0, 2);
+        assert_eq!(scene.complete_prompt().unwrap().0, 1);
+        for text in ["x".repeat(90), "Delete résumé".into(), String::new()] {
+            scene.confirmation_context = Some(text);
+            assert_eq!(scene.complete_prompt(), None);
+        }
+        scene.confirmation_context = Some(target.into());
+        scene.height = 20;
+        assert_eq!(scene.complete_prompt(), None);
     }
 
     #[test]

@@ -500,6 +500,7 @@ pub enum LiveSessionCommand {
     TogglePinModel(PinnedModel),
     TestActiveModelConnection,
     RefreshDiscoveredModels,
+    ConfirmationPresented(u64),
     ApprovePendingConfirmation,
     CancelPendingConfirmation,
     SetOnboardingDismissed(bool),
@@ -522,6 +523,7 @@ pub enum LiveSessionCommand {
 
 #[derive(Debug, Clone)]
 pub struct Confirmation {
+    pub prompt_id: u64,
     pub application: Option<String>,
     pub target_summary: String,
     pub reason: String,
@@ -567,6 +569,7 @@ impl Confirmation {
             }
         };
         Some(Self {
+            prompt_id: pending.id,
             application,
             target_summary,
             reason: pending.reason.clone(),
@@ -1333,11 +1336,30 @@ impl Audio {
 }
 
 struct Pending {
-    f8: u64,
     esc: u64,
-    armed: Instant,
+    created: Instant,
+    // Baselines for all physical F8 edges and armed edges at presentation.
+    presented: Option<(u64, u64)>,
     baselines: [Option<PatchDigest>; 2],
     approval: Option<(u64, Option<SnapshotRequest>)>,
+}
+
+struct CancelledClick {
+    turn: u64,
+    receipt: Arc<AtomicU8>,
+    reported: u8,
+    total: u8,
+    button: MouseButton,
+    reason: String,
+}
+
+fn click_notice(button: MouseButton, sent: u8, total: u8, reason: &str) -> String {
+    if sent == 0 {
+        return reason.to_owned();
+    }
+    let click = click_gesture(button, 1, false);
+    let plural = if total == 1 { "" } else { "s" };
+    format!("{sent} of {total} {click}{plural} sent. {reason}")
 }
 
 #[derive(Clone, Copy)]
@@ -1365,6 +1387,7 @@ struct Desktop {
     gate: SafetyGate,
     pending: Option<Pending>,
     click_progress: Option<Arc<AtomicU8>>,
+    cancelled_clicks: Vec<CancelledClick>,
     // Require a new snapshot after activating the target, including for low-risk clicks.
     refreshing: Option<SnapshotRequest>,
     transition: Option<(ActionCommand, Instant)>,
@@ -1450,6 +1473,7 @@ impl Desktop {
             gate: SafetyGate::default(),
             pending: None,
             click_progress: None,
+            cancelled_clicks: Vec::new(),
             refreshing: None,
             transition: None,
             driving: false,
@@ -2310,6 +2334,7 @@ impl Session {
             LaunchCodexSignIn => {
                 self.command(LaunchSubscriptionSignIn(ProviderRoute::ChatGptCodex))
             }
+            ConfirmationPresented(id) => self.confirmation_presented(id),
             ApprovePendingConfirmation => self.approve(),
             CancelPendingConfirmation => {
                 if self.desktop.pending.is_some() {
@@ -2809,7 +2834,8 @@ impl Session {
                         total,
                         reason,
                     }) => {
-                        let message = self.interrupted_clicks(sent, total, &reason);
+                        let message = click_notice(self.click_button(), sent, total, &reason);
+                        self.s.turn_log[0].commands_executed += usize::from(sent > 0);
                         self.finish(message, false);
                     }
                     Err(WinError::Os(e)) => {
@@ -2817,6 +2843,12 @@ impl Session {
                     }
                     Err(e) => self.finish(format!("Could not send input: {e}"), false),
                 }
+            }
+            Event::Executed(id, _)
+                if self.desktop.cancelled_clicks.iter().any(|c| c.turn == id) =>
+            {
+                // A cancelled command may publish its receipt and finish before the next tick.
+                self.reconcile_cancelled_clicks();
             }
             Event::SetupProgress(id, stage, left) if id == self.audio.setup_generation => {
                 if !self.s.text_only
@@ -3349,7 +3381,7 @@ impl Session {
             self.stop("Stopped");
             return true;
         }
-        let mut changed = false;
+        let mut changed = self.reconcile_cancelled_clicks();
         if self.s.safe_check
             && self
                 .audio
@@ -3435,19 +3467,45 @@ impl Session {
         self.s.pending_annotations.clear();
         self.s.set_numbers_visible(false);
     }
-    fn interrupted_clicks(&mut self, sent: u8, total: u8, reason: &str) -> String {
-        if sent == 0 {
-            return reason.to_owned();
-        }
-        self.s.turn_log[0].commands_executed += 1;
-        let button = match self.plan.front() {
+    fn click_button(&self) -> MouseButton {
+        match self.plan.front() {
             Some(ActionCommand::Click { button, .. }) => *button,
             Some(ActionCommand::RightClick { .. }) => MouseButton::Right,
             _ => MouseButton::Left,
-        };
-        let click = click_gesture(button, 1, false);
-        let plural = if total == 1 { "" } else { "s" };
-        format!("{sent} of {total} {click}{plural} sent. {reason}")
+        }
+    }
+
+    fn reconcile_cancelled_clicks(&mut self) -> bool {
+        let mut changed = false;
+        self.desktop.cancelled_clicks.retain_mut(|click| {
+            // Check ownership before the final load. An aborted future may
+            // drop without ever sending Executed, even after Windows accepted input.
+            let settled = Arc::get_mut(&mut click.receipt).is_some();
+            let sent = click.receipt.load(Ordering::Acquire);
+            let Some(row) = self.s.turn_log.iter_mut().find(|row| row.id == click.turn) else {
+                return false;
+            };
+            if sent > click.reported {
+                let old = click_notice(click.button, click.reported, click.total, &click.reason);
+                let notice = click_notice(click.button, sent, click.total, &click.reason);
+                row.commands_executed += usize::from(click.reported == 0);
+                if let Some(prefix) = row.action_summary.strip_suffix(&old) {
+                    row.action_summary.truncate(prefix.len());
+                } else if !row.action_summary.is_empty() {
+                    row.action_summary.push_str(" · ");
+                }
+                row.action_summary.push_str(&notice);
+                // The hook may have cancelled this turn before its queued Stop
+                // command arrived. The notice still belongs to this turn.
+                if self.turn == click.turn {
+                    self.s.status_message = notice;
+                }
+                click.reported = sent;
+                changed = true;
+            }
+            !settled && sent < click.total
+        });
+        changed
     }
 
     fn cancel_turn(&mut self, message: &str) {
@@ -3467,9 +3525,8 @@ impl Session {
         self.desktop.gate.cancel_pending_confirmation();
         self.desktop.pending = None;
         self.s.pending_confirmation = None;
-        // Stop can win the race with Event::Executed. Read the per-command
-        // counter once, while the original button and count are still queued.
-        let message = if let Some(progress) = self.desktop.click_progress.take()
+        // Stop returns immediately, including while SendInput is in flight.
+        let message = if let Some(receipt) = self.desktop.click_progress.take()
             && self.s.busy
         {
             let total = match self.plan.front() {
@@ -3477,7 +3534,18 @@ impl Session {
                 Some(ActionCommand::DoubleClick { .. }) => 2,
                 _ => 1,
             };
-            self.interrupted_clicks(progress.load(Ordering::Acquire), total, message)
+            let button = self.click_button();
+            let reported = receipt.load(Ordering::Acquire);
+            self.s.turn_log[0].commands_executed += usize::from(reported > 0);
+            self.desktop.cancelled_clicks.push(CancelledClick {
+                turn: self.turn,
+                receipt,
+                reported,
+                total,
+                button,
+                reason: message.to_owned(),
+            });
+            click_notice(button, reported, total, message)
         } else {
             message.to_owned()
         };
@@ -4083,21 +4151,7 @@ impl Session {
                         self.cancel_turn("Cannot display both drag targets safely. No input sent.");
                         return;
                     };
-                    if self.hooks.arm_approval().is_err() {
-                        self.cancel_turn("Cannot arm confirmation. No input sent.");
-                        return;
-                    }
-                    self.s.pending_confirmation = Some(confirmation);
-                    self.desktop.pending = Some(Pending {
-                        // An edge between gate evaluation and arming is stale.
-                        f8: self.hooks.f8_approval_seq(),
-                        esc: self.hooks.esc_press_seq(),
-                        armed: Instant::now(),
-                        baselines,
-                        approval: None,
-                    });
-                    self.s.status_message = "Waiting for physical F8".into();
-                    // The entire tail stays queued until the physical approval is consumed.
+                    self.request_confirmation(confirmation, baselines);
                 } else {
                     self.cancel_turn("Cannot arm confirmation. No input sent.");
                 }
@@ -4147,6 +4201,41 @@ impl Session {
         }
         Ok(())
     }
+    fn request_confirmation(
+        &mut self,
+        confirmation: Confirmation,
+        baselines: [Option<PatchDigest>; 2],
+    ) {
+        self.hooks.await_approval_display();
+        self.s.pending_confirmation = Some(confirmation);
+        self.desktop.pending = Some(Pending {
+            esc: self.hooks.esc_press_seq(),
+            created: Instant::now(),
+            presented: None,
+            baselines,
+            approval: None,
+        });
+        self.s.status_message = "Waiting to display confirmation".into();
+    }
+
+    fn confirmation_presented(&mut self, id: u64) {
+        let Some(p) = &mut self.desktop.pending else {
+            return;
+        };
+        if p.presented.is_some()
+            || self.s.pending_confirmation.as_ref().map(|c| c.prompt_id) != Some(id)
+        {
+            return;
+        }
+        let physical = self.hooks.f8_approval_seq();
+        let Ok(armed) = self.hooks.arm_approval() else {
+            self.cancel_turn("Cannot arm confirmation. No input sent.");
+            return;
+        };
+        p.presented = Some((physical, armed));
+        self.s.status_message = "Waiting for physical F8".into();
+    }
+
     fn approve(&mut self) {
         if !self.check_binding() {
             return;
@@ -4168,7 +4257,7 @@ impl Session {
             return;
         }
         if p.esc != self.hooks.esc_press_seq()
-            || p.armed.elapsed() > Duration::from_secs(30)
+            || p.created.elapsed() > Duration::from_secs(30)
             || self.hooks.is_aborted()
             || self.hooks.turn_cancel_gen() != self.turn_cancel_gen
         {
@@ -4176,7 +4265,15 @@ impl Session {
             return;
         }
         if p.approval.is_none() {
-            let Some(seq) = self.hooks.try_consume_fresh_f8(p.f8) else {
+            let Some((physical, armed)) = p.presented else {
+                return;
+            };
+            // An early edge racing the display acknowledgment increments only
+            // the physical counter. Only a down edge seen while armed qualifies.
+            if self.hooks.approval_sequence() <= armed {
+                return;
+            }
+            let Some(seq) = self.hooks.try_consume_fresh_f8(physical) else {
                 return;
             };
             let needs_target = self.s.mode == AgentMode::Background
@@ -4277,6 +4374,8 @@ impl Session {
             ActionCommand::Click { .. }
                 | ActionCommand::DoubleClick { .. }
                 | ActionCommand::RightClick { .. }
+                | ActionCommand::ClickElement { .. }
+                | ActionCommand::TypeElement { .. }
         )
         .then(|| injector.click_progress());
         self.task = Some(
@@ -5624,19 +5723,15 @@ mod tests {
         let action = ActionCommand::Press {
             combo: "Shift+Delete".into(),
         };
-        session
+        let pending = session
             .desktop
             .gate
             .arm_pending_confirmation(action, "Permanent delete".into(), "Critical".into(), f8)
             .unwrap();
-        hooks.arm_approval().unwrap();
-        session.desktop.pending = Some(Pending {
-            f8,
-            esc: hooks.esc_press_seq(),
-            baselines: [None, None],
-            armed: Instant::now(),
-            approval: None,
-        });
+        let confirmation = Confirmation::from_pending(pending, None, 1280).unwrap();
+        let id = confirmation.prompt_id;
+        session.request_confirmation(confirmation, [None, None]);
+        session.command(LiveSessionCommand::ConfirmationPresented(id));
         session.command(LiveSessionCommand::ApprovePendingConfirmation);
         assert!(session.desktop.pending.is_some() && session.task.is_none());
         hooks.record_physical_esc(100);
@@ -6076,9 +6171,7 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn one_fresh_f8_resumes_the_queued_plan_without_a_window() {
-        use skystrike_win::hooks::InputOrigin;
+    fn pending_wait_plan() -> (Session, u64) {
         let mut session = actor();
         session.submit("say init", "Typed", 0.);
         session.s.turn_log[0].action_summary.clear();
@@ -6090,19 +6183,20 @@ mod tests {
         let first = ActionCommand::Wait { ms: 4 };
         session.plan = VecDeque::from([first.clone(), ActionCommand::Wait { ms: 6 }]);
         let f8 = session.hooks.f8_approval_seq();
-        session
+        let pending = session
             .desktop
             .gate
-            .arm_pending_confirmation(first, "Wait".into(), "Review".into(), f8)
+            .arm_pending_confirmation(first, "Review destination".into(), "Review".into(), f8)
             .unwrap();
-        session.hooks.arm_approval().unwrap();
-        session.desktop.pending = Some(Pending {
-            f8,
-            esc: session.hooks.esc_press_seq(),
-            armed: Instant::now(),
-            baselines: [None, None],
-            approval: None,
-        });
+        let confirmation = Confirmation::from_pending(pending, None, 640).unwrap();
+        let id = confirmation.prompt_id;
+        session.request_confirmation(confirmation, [None, None]);
+        (session, id)
+    }
+
+    async fn approve_wait_plan(mut session: Session) {
+        use skystrike_win::hooks::InputOrigin;
+        let f8 = session.hooks.f8_approval_seq();
         session
             .hooks
             .handle_physical_f8(InputOrigin::Physical, true);
@@ -6118,6 +6212,114 @@ mod tests {
         assert_eq!(session.s.turn_log[0].commands_executed, 2);
         assert!(session.plan.is_empty() && session.task.is_none());
         assert!(session.hooks.try_consume_fresh_f8(f8).is_none());
+    }
+
+    #[tokio::test]
+    async fn one_fresh_f8_resumes_the_queued_plan_without_a_window() {
+        let (mut session, id) = pending_wait_plan();
+        session.command(LiveSessionCommand::ConfirmationPresented(id));
+        approve_wait_plan(session).await;
+    }
+
+    #[tokio::test]
+    async fn delayed_presentation_ignores_early_and_held_f8_and_stale_acknowledgments() {
+        use skystrike_win::hooks::InputOrigin;
+        let (mut session, id) = pending_wait_plan();
+        session.command(LiveSessionCommand::ConfirmationPresented(id + 1));
+        assert!(
+            session
+                .hooks
+                .handle_physical_f8(InputOrigin::Physical, true)
+        );
+        session.command(LiveSessionCommand::ApprovePendingConfirmation);
+        session.tick();
+        assert!(
+            session
+                .desktop
+                .pending
+                .as_ref()
+                .unwrap()
+                .presented
+                .is_none()
+        );
+        assert_eq!(session.hooks.approval_sequence(), 0);
+        session.command(LiveSessionCommand::ConfirmationPresented(id));
+        session.command(LiveSessionCommand::ConfirmationPresented(id));
+        session
+            .hooks
+            .handle_physical_f8(InputOrigin::Physical, true);
+        session
+            .hooks
+            .handle_physical_f8(InputOrigin::Physical, false);
+        session.tick();
+        session.tick();
+        assert!(session.desktop.pending.as_ref().unwrap().approval.is_none());
+        assert!(session.task.is_none());
+        assert_eq!(session.s.turn_log[0].commands_executed, 0);
+        approve_wait_plan(session).await;
+    }
+
+    #[tokio::test]
+    async fn settings_without_overlay_requires_visible_workspace_banner_before_f8() {
+        use crate::{HudLaunchConfig, SkyStrikeApp, StudioView};
+        use skystrike_win::hooks::InputOrigin;
+        let (mut session, id) = pending_wait_plan();
+        let mut app = SkyStrikeApp::new(HudLaunchConfig {
+            initial_view: Some(StudioView::Providers),
+            enable_native_overlay: false,
+            ..Default::default()
+        });
+        *app.headless_session().snapshot.lock() = session.s.clone();
+        let mut commands = app.headless_session().capture_headless_commands();
+        let ctx = egui::Context::default();
+        crate::theme::apply_studio_visuals(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640., 480.));
+        let mut render = |app: &mut SkyStrikeApp, occluded| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                ..Default::default()
+            };
+            input
+                .viewports
+                .get_mut(&egui::ViewportId::ROOT)
+                .unwrap()
+                .occluded = Some(occluded);
+            let mut output = ctx.run_ui(input, |ui| eframe::App::ui(app, ui, &mut frame));
+            output.textures_delta.clear();
+            output
+        };
+        assert!(app.active_view().is_settings());
+        let _ = render(&mut app, true);
+        let _ = render(&mut app, true);
+        let output = render(&mut app, false);
+        assert_eq!(app.active_view(), StudioView::Workspace);
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.text().contains("Review destination")
+                && text.galley.text().contains("physical F8")
+                && !text.galley.elided
+                && shape.clip_rect.intersect(screen).contains_rect(text.visual_bounding_rect()))
+        }));
+        assert!(commands.try_recv().is_err());
+        session
+            .hooks
+            .handle_physical_f8(InputOrigin::Physical, true);
+        session
+            .hooks
+            .handle_physical_f8(InputOrigin::Physical, false);
+        session.tick();
+        session.tick();
+        assert!(session.task.is_none() && session.desktop.pending.is_some());
+        let _ = render(&mut app, false);
+        let ack = commands.try_recv().unwrap();
+        assert!(matches!(ack, LiveSessionCommand::ConfirmationPresented(prompt) if prompt == id));
+        session.command(ack);
+        let _ = render(&mut app, false);
+        assert!(commands.try_recv().is_err());
+        session.tick();
+        assert!(session.desktop.pending.as_ref().unwrap().approval.is_none());
+        approve_wait_plan(session).await;
     }
 
     #[tokio::test]
@@ -6893,23 +7095,134 @@ mod tests {
         }
     }
 
+    fn pending_triple_click() -> Session {
+        let mut session = actor();
+        session.submit("say init", "Typed", 0.);
+        session.s.turn_log[0].action_summary.clear();
+        session.s.busy = true;
+        session.s.mode = AgentMode::Drive;
+        session.plan = VecDeque::from([
+            ActionCommand::Click {
+                x: 10,
+                y: 20,
+                button: MouseButton::Right,
+                count: 3,
+            },
+            ActionCommand::Wait { ms: 15 },
+        ]);
+        session
+    }
+
+    #[cfg(windows)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_between_sendinput_acceptance_and_publication_reconciles_exactly_once() {
+        use skystrike_win::input::send_click_with;
+        for (already_sent, completion) in [(0u8, true), (0, false), (1, false)] {
+            let mut session = pending_triple_click();
+            let turn = session.turn;
+            let tx = session.events.clone();
+            let receipt = WinInputInjector::new(session.hooks.clone()).click_progress();
+            session.desktop.click_progress = Some(receipt.clone());
+            let (accepted, inserted) = tokio::sync::oneshot::channel();
+            let (resume, blocked) = std::sync::mpsc::channel();
+            let worker = tokio::spawn(async move {
+                for _ in 0..already_sent {
+                    send_click_with(MouseButton::Right, &receipt, |events| events.len()).unwrap();
+                }
+                let mut accepted = Some(accepted);
+                send_click_with(MouseButton::Right, &receipt, |events| {
+                    // The fake OS accepted the pair. Hold its synchronous
+                    // return so Stop must observe the previous receipt.
+                    let inserted = events.len();
+                    assert_eq!(inserted, 2);
+                    accepted.take().unwrap().send(()).unwrap();
+                    blocked.recv_timeout(Duration::from_secs(5)).unwrap();
+                    inserted
+                })
+                .unwrap();
+                if completion {
+                    let _ = tx.send(Event::Executed(
+                        turn,
+                        Err(WinError::PartialGesture {
+                            sent: receipt.load(Ordering::Acquire),
+                            total: 3,
+                            reason: "Cancelled".into(),
+                        }),
+                    ));
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            });
+            session.task = Some(worker.abort_handle());
+            tokio::time::timeout(Duration::from_secs(5), inserted)
+                .await
+                .unwrap()
+                .unwrap();
+            let before = Instant::now();
+            if already_sent > 0 {
+                // The actor can observe the abort latch before dequeuing StopAll.
+                session.hooks.abort_with(AbortReason::StopRequested);
+                assert!(session.tick());
+            }
+            session.command(LiveSessionCommand::StopAll);
+            assert!(before.elapsed() < Duration::from_millis(200));
+            assert!(!session.s.busy && session.plan.is_empty());
+            assert_eq!(
+                session.s.turn_log[0].commands_executed,
+                usize::from(already_sent)
+            );
+            session.tick();
+            resume.send(()).unwrap();
+            let result = tokio::time::timeout(Duration::from_secs(5), worker)
+                .await
+                .unwrap();
+            if completion {
+                result.unwrap();
+                session.event_from_worker().await;
+            } else {
+                assert!(result.unwrap_err().is_cancelled());
+                assert!(session.tick());
+            }
+            let reason = if already_sent > 0 {
+                "Stopped"
+            } else {
+                "Stopped. Input and playback cancelled."
+            };
+            let expected = format!("{} of 3 right-clicks sent. {reason}", already_sent + 1);
+            assert_eq!(session.s.status_message, expected);
+            session.tick();
+            session.event(Event::Executed(turn, Ok(None)));
+            assert_eq!(session.s.turn_log[0].commands_executed, 1);
+            assert_eq!(session.s.turn_log[0].action_summary, expected);
+            assert!(session.desktop.cancelled_clicks.is_empty());
+        }
+    }
+
+    #[test]
+    fn late_receipt_updates_only_its_original_turn() {
+        let mut session = pending_triple_click();
+        let turn = session.turn;
+        let receipt = Arc::new(AtomicU8::new(0));
+        session.desktop.click_progress = Some(receipt.clone());
+        session.append("Earlier action".into());
+        session.stop("Stopped.");
+        session.submit("say next", "Typed", 0.);
+        let status = session.s.status_message.clone();
+        receipt.store(1, Ordering::Release);
+        session.event(Event::Executed(turn, Ok(None)));
+        assert_eq!(session.s.status_message, status);
+        assert_eq!(session.s.turn_log[0].commands_executed, 0);
+        assert_eq!(session.s.turn_log[1].commands_executed, 1);
+        assert_eq!(
+            session.s.turn_log[1].action_summary,
+            "Earlier action · 1 of 3 right-clicks sent. Stopped."
+        );
+    }
+
     #[test]
     fn interrupted_multi_click_reports_exact_progress_even_when_takeover_wins() {
         for takeover in [false, true] {
-            let mut session = actor();
-            session.submit("say init", "Typed", 0.);
-            session.s.turn_log[0].action_summary.clear();
-            session.s.busy = true;
-            session.s.mode = AgentMode::Drive;
-            session.plan = VecDeque::from([
-                ActionCommand::Click {
-                    x: 10,
-                    y: 20,
-                    button: MouseButton::Right,
-                    count: 3,
-                },
-                ActionCommand::Wait { ms: 15 },
-            ]);
+            let mut session = pending_triple_click();
             let error = WinError::PartialGesture {
                 sent: 1,
                 total: 3,

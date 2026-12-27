@@ -497,6 +497,8 @@ pub struct SkyStrikeApp {
     // Overlay session
     overlay: OverlaySession,
     overlay_visible: bool,
+    painted_prompt: Option<(u64, u64)>,
+    acknowledged_prompt: Option<u64>,
 
     // Live Voice & Desktop Agent Session
     session: LiveSessionHandle,
@@ -639,6 +641,8 @@ impl SkyStrikeApp {
             focus_composer: !capture,
             overlay,
             overlay_visible: false,
+            painted_prompt: None,
+            acknowledged_prompt: None,
             session,
             private_app_input,
             live_tts_phrase: "SkyStrike voice is ready.".into(),
@@ -679,6 +683,11 @@ impl SkyStrikeApp {
 
     pub fn active_view(&self) -> StudioView {
         self.view
+    }
+
+    #[cfg(test)]
+    pub(crate) fn headless_session(&mut self) -> &mut LiveSessionHandle {
+        &mut self.session
     }
 
     pub fn set_view(&mut self, view: StudioView) {
@@ -921,6 +930,7 @@ impl eframe::App for SkyStrikeApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        let previous_banner = self.painted_prompt.take();
         self.ensure_textures(&ctx);
         ctx.set_theme(theme_preference(self.theme));
         apply_studio_visuals(&ctx);
@@ -935,6 +945,7 @@ impl eframe::App for SkyStrikeApp {
         self.handle_shortcuts(&ctx);
 
         let snap = self.session.snapshot();
+        let prompt_id = snap.pending_confirmation.as_ref().map(|c| c.prompt_id);
 
         self.show_numbers = snap.show_numbers;
         self.mode = snap.mode;
@@ -947,7 +958,7 @@ impl eframe::App for SkyStrikeApp {
             let confirmation_context = overlay_confirmation_context(&snap);
             let visible_annotations = visible_overlay_annotations(&snap);
             let visible_badges = visible_overlay_badges(&snap);
-            self.overlay.sync_scene(
+            self.overlay.sync_prompt_scene(
                 visible_annotations,
                 visible_badges,
                 &visible_badges
@@ -955,7 +966,7 @@ impl eframe::App for SkyStrikeApp {
                     .filter_map(|b| snap.numbers.badge_target(b.index))
                     .collect::<Vec<_>>(),
                 snap.busy || snap.listening || snap.speaking || self.overlay_visible,
-                snap.pending_confirmation.is_some(),
+                prompt_id,
                 confirmation_context.as_deref(),
             );
             let displayed = self
@@ -981,7 +992,10 @@ impl eframe::App for SkyStrikeApp {
             self.about_open = false;
             self.close_switcher();
         }
-        if snap.pending_confirmation.is_some() {
+        if prompt_id.is_some() {
+            self.view = StudioView::Workspace;
+            self.palette_open = false;
+            self.about_open = false;
             self.close_switcher();
             self.focus_composer = false;
         }
@@ -1001,6 +1015,10 @@ impl eframe::App for SkyStrikeApp {
 
         if self.view == StudioView::Workspace {
             self.render_bottom_composer(ui, p, &snap);
+            if prompt_id.is_some() {
+                self.close_switcher();
+                self.focus_composer = false;
+            }
         } else {
             self.composer_rect = Rect::NOTHING;
             self.close_switcher();
@@ -1022,7 +1040,27 @@ impl eframe::App for SkyStrikeApp {
                 }
             });
 
-        if self.view == StudioView::Workspace {
+        if let Some(id) = prompt_id {
+            self.switcher_rect = Rect::NOTHING;
+            // A layout pass can be discarded. Wait for a subsequent frame
+            // with the same fully visible banner, or the native presentation.
+            if self.acknowledged_prompt != Some(id) && !ctx.will_discard() {
+                let frame = ctx.cumulative_frame_nr();
+                let painted = self.painted_prompt == Some((id, frame))
+                    && previous_banner.is_some_and(|(prev, n)| prev == id && n < frame);
+                if painted
+                    || (self.overlay_enabled && self.overlay.displayed_confirmation() == Some(id))
+                {
+                    self.session
+                        .send(LiveSessionCommand::ConfirmationPresented(id));
+                    self.acknowledged_prompt = Some(id);
+                } else if self.painted_prompt.is_some() {
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }
+        } else if self.view == StudioView::Workspace {
             // "Choose model" can switch from Settings after the composer
             // layout pass. Wait for its real anchor before placing the popup.
             if self.composer_rect.is_positive() {
@@ -1090,7 +1128,8 @@ impl SkyStrikeApp {
                         ui.spacing_mut().item_spacing.x = 16.;
                         let settings = self.view.is_settings();
                         if ui
-                            .add(
+                            .add_enabled(
+                                s.pending_confirmation.is_none(),
                                 egui::Button::new(if settings { "Back" } else { "Settings" })
                                     .frame(false),
                             )
@@ -1261,15 +1300,23 @@ impl SkyStrikeApp {
             if let Some(confirmation) = &s.pending_confirmation {
                 ui.horizontal_wrapped(|ui| {
                     let prompt = hud_confirmation_prompt(s);
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(&prompt)
-                                .font(font_semibold(13.))
-                                .color(p.warn_text),
-                        )
-                        .wrap(),
-                    )
-                    .on_hover_text(format!("{prompt}\n{}", confirmation.reason));
+                    let galley = ui.painter().layout(
+                        prompt.clone(),
+                        font_semibold(13.),
+                        p.warn_text,
+                        ui.available_width(),
+                    );
+                    let label = ui
+                        .add(egui::Label::new(galley.clone()))
+                        .on_hover_text(format!("{prompt}\n{}", confirmation.reason));
+                    if self.acknowledged_prompt != Some(confirmation.prompt_id)
+                        && !galley.elided
+                        && ui.fonts_mut(|fonts| fonts.has_glyphs(&font_semibold(13.), &prompt))
+                        && banner_visible(ui, label.rect)
+                    {
+                        self.painted_prompt =
+                            Some((confirmation.prompt_id, ui.ctx().cumulative_frame_nr()));
+                    }
                     if ui.button("Cancel").clicked() {
                         self.session
                             .send(LiveSessionCommand::CancelPendingConfirmation);
@@ -3928,6 +3975,48 @@ fn visible_overlay_badges(snap: &LiveSessionSnapshot) -> &[skystrike_core::numbe
     }
 }
 
+fn banner_visible(ui: &egui::Ui, rect: Rect) -> bool {
+    if !ui.is_visible()
+        || !ui
+            .clip_rect()
+            .intersect(ui.ctx().content_rect())
+            .contains_rect(rect)
+        || ui.input(|i| i.viewport().visible() == Some(false))
+    {
+        return false;
+    }
+    // A background HWND can still paint while covered by the foreground
+    // target. Check the banner itself when the native viewport has a position.
+    #[cfg(windows)]
+    if let Some(inner) = ui.input(|i| i.viewport().inner_rect) {
+        use windows::Win32::{
+            Foundation::POINT,
+            UI::WindowsAndMessaging::{GetWindowThreadProcessId, WindowFromPoint},
+        };
+        let screen = rect.translate(inner.min.to_vec2()) * ui.ctx().pixels_per_point();
+        let r = screen.shrink(1.);
+        for point in [
+            r.left_top(),
+            r.right_top(),
+            r.center(),
+            r.left_bottom(),
+            r.right_bottom(),
+        ] {
+            let mut pid = 0;
+            let point = POINT {
+                x: point.x.round() as i32,
+                y: point.y.round() as i32,
+            };
+            let thread =
+                unsafe { GetWindowThreadProcessId(WindowFromPoint(point), Some(&mut pid)) };
+            if thread == 0 || pid != std::process::id() {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 fn hud_confirmation_prompt(snap: &LiveSessionSnapshot) -> String {
     let target = overlay_confirmation_context(snap).unwrap_or_default();
     format!("Confirm {target} · Press physical F8 to run once, or Esc to cancel")
@@ -4778,6 +4867,35 @@ mod tests {
     }
 
     #[test]
+    fn a_clipped_confirmation_cannot_acknowledge_presentation() {
+        let ctx = egui::Context::default();
+        apply_studio_visuals(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut app = SkyStrikeApp::new(HudLaunchConfig::default());
+        let mut snap = app.session.snapshot();
+        snap.pending_confirmation = Some(crate::session::Confirmation {
+            prompt_id: 7,
+            application: Some("Explorer".into()),
+            target_summary: format!("{} -> Delete", "Long source ".repeat(400)),
+            reason: "Check destination".into(),
+        });
+        app.session = LiveSessionHandle::start(app.safety_hooks.clone(), snap, false, false);
+        let mut commands = app.session.capture_headless_commands();
+        for _ in 0..3 {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 480.))),
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(&mut app, ui, &mut frame),
+            );
+            output.textures_delta.clear();
+            assert!(app.painted_prompt.is_none());
+            assert!(commands.try_recv().is_err());
+        }
+    }
+
+    #[test]
     fn pending_confirmation_preserves_overlay_annotations_and_formats_uipi_honestly() {
         let mut snap = LiveSessionSnapshot::new(default_models_root(), None, None, false);
         snap.pending_annotations
@@ -4791,6 +4909,7 @@ mod tests {
 
         snap.target_window_summary = Some("Notepad".into());
         snap.pending_confirmation = Some(crate::session::Confirmation {
+            prompt_id: 1,
             application: Some("Notepad".into()),
             target_summary: "Click Delete".into(),
             reason: "Sensitive control".into(),

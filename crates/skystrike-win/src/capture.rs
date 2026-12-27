@@ -983,28 +983,66 @@ impl DxgiScreenCapture {
     }
 }
 
+// A class name alone is no proof of shell ownership. In particular, two
+// failed PID queries must never be considered the same owner.
+#[cfg(any(windows, test))]
+fn known_shell_window(
+    pid: Option<u32>,
+    shell_pid: Option<u32>,
+    class: impl FnOnce() -> String,
+) -> bool {
+    pid.is_some()
+        && pid == shell_pid
+        && matches!(
+            class().as_str(),
+            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
+        )
+}
+
+// Only a positively identified, non-sensitive executable can rule out a mask.
+// Keep bounds lazy so an unrelated window cannot invalidate a whole frame.
+#[cfg(any(windows, test))]
+fn collect_visible_mask(
+    rects: &mut Vec<[i32; 4]>,
+    image: Result<&str, ()>,
+    title: &str,
+    bounds: impl FnOnce() -> Result<[i32; 4], String>,
+) -> Result<(), String> {
+    if matches!(image, Ok(exe) if !exe.trim().is_empty() && !is_password_manager_window(exe, title))
+    {
+        return Ok(());
+    }
+    rects.push(bounds()?);
+    Ok(())
+}
+
 #[cfg(windows)]
 pub fn visible_password_manager_rects_win() -> Result<Vec<[i32; 4]>, String> {
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::Graphics::Dwm::{
         DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
     };
-    use windows::Win32::System::Threading::{
-        OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-        QueryFullProcessImageNameW,
-    };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-        IsIconic, IsWindowVisible,
+        EnumWindows, GetClassNameW, GetShellWindow, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
     };
-    use windows::core::{BOOL, PWSTR};
+    use windows::core::BOOL;
 
-    #[derive(Default)]
     struct Inventory {
         rects: Vec<[i32; 4]>,
-        missing_bounds: bool,
+        shell_pid: Option<u32>,
+        error: Option<String>,
     }
-    let mut inventory = Inventory::default();
+    fn owner(hwnd: HWND) -> Option<u32> {
+        let mut pid = 0;
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        (tid != 0 && pid != 0).then_some(pid)
+    }
+    let mut inventory = Inventory {
+        rects: Vec::new(),
+        shell_pid: owner(unsafe { GetShellWindow() }),
+        error: None,
+    };
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let out = unsafe { &mut *(lparam.0 as *mut Inventory) };
         unsafe {
@@ -1012,36 +1050,38 @@ pub fn visible_password_manager_rects_win() -> Result<Vec<[i32; 4]>, String> {
                 return BOOL(1);
             }
             let mut cloaked: u32 = 0;
-            let _ = DwmGetWindowAttribute(
+            if DwmGetWindowAttribute(
                 hwnd,
                 DWMWA_CLOAKED,
                 (&mut cloaked as *mut u32).cast(),
                 std::mem::size_of::<u32>() as u32,
-            );
-            if cloaked != 0 {
+            )
+            .is_ok()
+                && cloaked != 0
+            {
                 return BOOL(1);
             }
-            let mut pid = 0u32;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            let mut exe = String::new();
-            if pid != 0
-                && let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid)
-            {
-                let mut buf = [0u16; 260];
-                let mut len = buf.len() as u32;
-                if QueryFullProcessImageNameW(
-                    proc_h,
-                    PROCESS_NAME_WIN32,
-                    PWSTR(buf.as_mut_ptr()),
-                    &mut len,
-                )
-                .is_ok()
-                {
-                    exe = String::from_utf16_lossy(&buf[..len as usize]);
-                }
-                let _ = windows::Win32::Foundation::CloseHandle(proc_h);
+            let pid = owner(hwnd);
+            if pid == Some(std::process::id()) {
+                return BOOL(1);
             }
-            let tlen = GetWindowTextLengthW(hwnd);
+            if known_shell_window(pid, out.shell_pid, || {
+                let mut class = [0u16; 256];
+                let n = GetClassNameW(hwnd, &mut class);
+                String::from_utf16_lossy(&class[..n.max(0) as usize])
+            }) {
+                return BOOL(1);
+            }
+            let identity = pid.and_then(|pid| {
+                crate::uia_worker::window_identity(hwnd.0 as isize).filter(|w| w.pid == pid)
+            });
+            let image = identity.as_ref().map(|w| w.process_name.as_str()).ok_or(());
+            // A caption cannot make a failed process lookup safe.
+            let tlen = if image.is_ok() {
+                GetWindowTextLengthW(hwnd)
+            } else {
+                0
+            };
             let title = if tlen > 0 {
                 let mut tbuf = vec![0u16; (tlen as usize) + 1];
                 let copied = GetWindowTextW(hwnd, &mut tbuf);
@@ -1049,7 +1089,7 @@ pub fn visible_password_manager_rects_win() -> Result<Vec<[i32; 4]>, String> {
             } else {
                 String::new()
             };
-            if is_password_manager_window(&exe, &title) {
+            let bounds = || {
                 let mut r = RECT::default();
                 let valid = |r: &RECT| r.right > r.left && r.bottom > r.top;
                 let extended = DwmGetWindowAttribute(
@@ -1061,10 +1101,13 @@ pub fn visible_password_manager_rects_win() -> Result<Vec<[i32; 4]>, String> {
                 .is_ok()
                     && valid(&r);
                 if !extended && (GetWindowRect(hwnd, &mut r).is_err() || !valid(&r)) {
-                    out.missing_bounds = true;
-                    return BOOL(0);
+                    return Err("Cannot determine protected window bounds".into());
                 }
-                out.rects.push([r.left, r.top, r.right, r.bottom]);
+                Ok([r.left, r.top, r.right, r.bottom])
+            };
+            if let Err(error) = collect_visible_mask(&mut out.rects, image, &title, bounds) {
+                out.error = Some(error);
+                return BOOL(0);
             }
         }
         BOOL(1)
@@ -1076,8 +1119,8 @@ pub fn visible_password_manager_rects_win() -> Result<Vec<[i32; 4]>, String> {
             LPARAM(&mut inventory as *mut Inventory as isize),
         )
     };
-    if inventory.missing_bounds {
-        return Err("Cannot determine password-manager window bounds".into());
+    if let Some(error) = inventory.error {
+        return Err(error);
     }
     result.map_err(|e| format!("Cannot enumerate password-manager windows: {e}"))?;
     Ok(inventory.rects)
@@ -1195,6 +1238,53 @@ pub(crate) fn encode_bgra_jpeg_wic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shell_mask_exemptions_require_a_known_owner_and_class() {
+        for class in [
+            "Progman",
+            "WorkerW",
+            "Shell_TrayWnd",
+            "Shell_SecondaryTrayWnd",
+        ] {
+            assert!(known_shell_window(Some(8), Some(8), || class.into()));
+            assert!(!known_shell_window(Some(9), Some(8), || class.into()));
+            assert!(!known_shell_window(None, None, || class.into()));
+        }
+        assert!(!known_shell_window(Some(8), Some(8), String::new));
+        assert!(!known_shell_window(Some(8), Some(8), || "CabinetWClass".into()));
+    }
+
+    #[test]
+    fn unknown_visible_process_masks_overlapping_pixels() {
+        let rect = CaptureRect::centered_around(50, 50, 2, 2);
+        for image in [Err(()), Ok(""), Ok("keepass.exe")] {
+            let mut masks = Vec::new();
+            collect_visible_mask(&mut masks, image, "Notes", || Ok([45, 45, 55, 55])).unwrap();
+            let patch = masked_patch(rect, vec![255; 16], Ok(masks)).unwrap();
+            assert!(patch.redacted);
+            assert_eq!(patch.bgra, [0, 0, 0, 255].repeat(4));
+            assert!(!patch.matches_patch(&patch));
+        }
+        let mut masks = Vec::new();
+        collect_visible_mask(&mut masks, Ok("notepad.exe"), "Notes", || unreachable!()).unwrap();
+        assert!(masks.is_empty());
+    }
+
+    #[test]
+    fn unknown_visible_process_without_bounds_rejects_capture() {
+        let mut masks = Vec::new();
+        let inventory = collect_visible_mask(&mut masks, Err(()), "Notes", || {
+            Err("Missing window bounds".into())
+        })
+        .map(|()| masks);
+        assert!(inventory.is_err());
+        let rect = CaptureRect::centered_around(50, 50, 2, 2);
+        assert!(matches!(
+            masked_patch(rect, vec![255; 16], inventory),
+            Err(WinError::PrivacyBlocked(_))
+        ));
+    }
 
     #[test]
     fn incomplete_mask_inventory_cannot_produce_a_clean_patch() {

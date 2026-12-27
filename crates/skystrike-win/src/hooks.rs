@@ -66,6 +66,10 @@ pub fn classify_input_origin(injected: bool, extra: usize) -> InputOrigin {
     }
 }
 
+const F8_IDLE: u8 = 0;
+const F8_WAITING_FOR_DISPLAY: u8 = 1;
+const F8_ARMED: u8 = 2;
+
 /// Safety state shared between `THREAD_PRIORITY_HIGHEST` LL hooks and the agent loop.
 #[derive(Debug, Default)]
 pub struct SafetyHookState {
@@ -83,7 +87,7 @@ pub struct SafetyHookState {
     emergency_stop_seq: AtomicU64,
     emergency_stop_latched: AtomicBool,
     approval_down: AtomicBool,
-    approval_armed: AtomicBool,
+    approval_state: AtomicU8,
     swallow_f8: AtomicBool,
     approval_seq: AtomicU64,
     f8_approval_seq: AtomicU64,
@@ -102,6 +106,7 @@ pub(crate) struct DragOrigin {
     x: i32,
     y: i32,
     turn_generation: u64,
+    pub(crate) clipped: bool,
 }
 
 impl SafetyHookState {
@@ -202,16 +207,22 @@ impl SafetyHookState {
         self.aborted.store(true, Ordering::SeqCst);
     }
 
+    /// Swallow early presses without granting approval or triggering takeover.
+    pub fn await_approval_display(&self) {
+        self.approval_state
+            .store(F8_WAITING_FOR_DISPLAY, Ordering::SeqCst);
+    }
+
     pub fn arm_approval(&self) -> Result<u64, String> {
         let seq = self.approval_seq.load(Ordering::SeqCst);
-        self.approval_armed
-            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
-            .map_err(|_| "Another hardware F8 approval is already waiting")?;
+        if self.approval_state.swap(F8_ARMED, Ordering::SeqCst) == F8_ARMED {
+            return Err("Another hardware F8 approval is already waiting".into());
+        }
         Ok(seq)
     }
 
     pub fn disarm_approval(&self) {
-        self.approval_armed.store(false, Ordering::SeqCst);
+        self.approval_state.store(F8_IDLE, Ordering::SeqCst);
     }
 
     pub fn approval_sequence(&self) -> u64 {
@@ -253,14 +264,25 @@ impl SafetyHookState {
         if origin != InputOrigin::Physical {
             return false;
         }
+        // Snapshot the gate before latching the key. A delayed callback must
+        // never promote a pre-presentation edge if the HUD acknowledges it
+        // between the latch and publication of the physical sequence.
+        let gate = self.approval_state.load(Ordering::SeqCst);
         let was_down = self.approval_down.swap(down, Ordering::SeqCst);
         if !down {
             return self.swallow_f8.swap(false, Ordering::SeqCst);
         }
         if !was_down {
             self.f8_approval_seq.fetch_add(1, Ordering::SeqCst);
-            if self.approval_armed.swap(false, Ordering::SeqCst) {
+            if gate != F8_IDLE {
                 self.swallow_f8.store(true, Ordering::SeqCst);
+            }
+            if gate == F8_ARMED
+                && self
+                    .approval_state
+                    .compare_exchange(F8_ARMED, F8_IDLE, Ordering::SeqCst, Ordering::SeqCst)
+                    .is_ok()
+            {
                 self.approval_seq.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -459,12 +481,20 @@ impl SafetyHookState {
     }
 
     #[cfg(windows)]
-    pub(crate) fn record_drag_origin(&self, button: u8, x: i32, y: i32, turn_generation: u64) {
+    pub(crate) fn record_drag_origin(
+        &self,
+        button: u8,
+        x: i32,
+        y: i32,
+        turn_generation: u64,
+        clipped: bool,
+    ) {
         *self.drag_origin.lock().unwrap_or_else(|e| e.into_inner()) = Some(DragOrigin {
             button,
             x,
             y,
             turn_generation,
+            clipped,
         });
     }
 
@@ -564,7 +594,7 @@ impl SafetyHookState {
                 tracing::error!("Windows rejected emergency input release");
             }
         }
-        if drag.is_some() && !unclip() {
+        if drag.is_some_and(|origin| origin.clipped) && !unclip() {
             tracing::error!("Windows rejected emergency cursor release");
             ok = false;
         }
@@ -905,6 +935,7 @@ mod tests {
             x: 20,
             y: 30,
             turn_generation: state.turn_cancel_gen(),
+            clipped: true,
         };
         let mut calls = 0;
         let mut unclipped = false;
@@ -1022,6 +1053,23 @@ mod tests {
             classify_input_origin(false, SKYSTRIKE_EXTRA_INFO),
             InputOrigin::Physical
         );
+    }
+
+    #[test]
+    fn f8_before_display_is_neither_approval_nor_takeover_even_when_held() {
+        let state = SafetyHookState::new();
+        let start = state.begin_input_turn(false);
+        state.await_approval_display();
+        assert!(state.physical_key(0x77, true));
+        assert_eq!(state.approval_sequence(), 0);
+        let armed = state.arm_approval().unwrap();
+        assert!(state.physical_key(0x77, true));
+        assert!(state.physical_key(0x77, false));
+        assert_eq!(state.approval_sequence(), armed);
+        assert!(state.physical_key(0x77, true));
+        assert!(state.physical_key(0x77, false));
+        assert_eq!(state.approval_sequence(), armed + 1);
+        assert_eq!(state.turn_cancel_gen(), start);
     }
 
     #[test]

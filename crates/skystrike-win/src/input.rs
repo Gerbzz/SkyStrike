@@ -1193,15 +1193,6 @@ impl WinInputInjector {
     ) -> Result<(), WinError> {
         #[cfg(windows)]
         {
-            use windows::Win32::UI::Input::KeyboardAndMouse::{
-                MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
-                MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-            };
-            let (down, up) = match button {
-                MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-                MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-                MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-            };
             let target = self
                 .bind_before_move(hwnd, x, y, approved, self.baselines[0].as_deref())
                 .await
@@ -1212,11 +1203,11 @@ impl WinInputInjector {
                 count,
                 &self.clicks_sent,
                 || self.verify_after_move(hwnd, x, y, &target),
-                |accepted| {
+                |receipt| {
                     // Never confine the user's pointer while waiting on a provider.
                     guard.clip(x, y)?;
                     self.check_cursor(hwnd, Some((x, y)))?;
-                    send_click(down, up, accepted, crate::hooks::send_inputs)?;
+                    send_click_with(button, receipt, crate::hooks::send_inputs)?;
                     guard.unclip()
                 },
             )
@@ -1531,14 +1522,12 @@ async fn verified_presses<F: std::future::Future<Output = Result<(), String>>>(
     count: u8,
     progress: &AtomicU8,
     mut verify: impl FnMut() -> F,
-    mut press: impl FnMut(&dyn Fn()) -> Result<(), String>,
+    mut press: impl FnMut(&AtomicU8) -> Result<(), String>,
 ) -> Result<(), WinError> {
     let total = count.max(1);
     progress.store(0, Ordering::Release);
-    for n in 1..=total {
-        // Count acceptance before unclip, which can itself fail.
-        let accepted = || progress.store(n, Ordering::Release);
-        if let Err(reason) = verify().await.and_then(|()| press(&accepted)) {
+    for _ in 0..total {
+        if let Err(reason) = verify().await.and_then(|()| press(progress)) {
             let sent = progress.load(Ordering::Acquire);
             return Err(if sent == 0 {
                 WinError::Os(reason)
@@ -1653,8 +1642,17 @@ impl PointControl {
 
     fn surface(&self) -> bool {
         use windows::Win32::UI::Accessibility::*;
-        // Focus and scrolling identify the container, never a drawn item.
-        if self.role == UIA_DocumentControlTypeId {
+        // Patterns on the container cannot identify an owner-drawn row.
+        // Discrete children already terminate coordinate_hit_path.
+        if [
+            UIA_DocumentControlTypeId,
+            UIA_ListControlTypeId,
+            UIA_TreeControlTypeId,
+            UIA_DataGridControlTypeId,
+            UIA_TableControlTypeId,
+        ]
+        .contains(&self.role)
+        {
             return true;
         }
         if self.role == UIA_ImageControlTypeId || self.role == UIA_TextControlTypeId {
@@ -1663,26 +1661,14 @@ impl PointControl {
             return self.action_patterns == 0 && !self.presentation();
         }
         // A ValuePattern on a scrollable canvas still identifies the canvas.
-        // A discrete child ends coordinate_hit_path before its container.
-        if [
+        [
             UIA_CustomControlTypeId,
             UIA_WindowControlTypeId,
             UIA_PaneControlTypeId,
             UIA_GroupControlTypeId,
         ]
         .contains(&self.role)
-        {
-            return self.container_patterns != 0 || self.action_patterns == 0;
-        }
-        self.container_patterns != 0
-            && self.action_patterns == 0
-            && [
-                UIA_ListControlTypeId,
-                UIA_TreeControlTypeId,
-                UIA_DataGridControlTypeId,
-                UIA_TableControlTypeId,
-            ]
-            .contains(&self.role)
+            && (self.container_patterns != 0 || self.action_patterns == 0)
     }
 }
 
@@ -2017,22 +2003,31 @@ fn send_exact(inputs: &[INPUT]) -> Result<(), String> {
     send_with_cleanup(inputs, crate::hooks::send_inputs)
 }
 
-/// A short write can insert just mouse-down. If emergency mouse-up succeeds,
-/// the application still received the pair. Count it and stop the gesture.
+/// Account for a tagged click at the synchronous sender boundary. A short
+/// write followed by successful emergency mouse-up also completes a pair.
 #[cfg(windows)]
-fn send_click(
-    down: MOUSE_EVENT_FLAGS,
-    up: MOUSE_EVENT_FLAGS,
-    accepted: &dyn Fn(),
+pub fn send_click_with(
+    button: MouseButton,
+    receipt: &AtomicU8,
     mut send: impl FnMut(&[INPUT]) -> usize,
 ) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    };
+    let (down, up) = match button {
+        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    };
     let click = [mouse_event(down, 0), mouse_event(up, 0)];
     let mut inserted = 0;
     send_with_cleanup(&click, |events| {
         let n = send(events);
         inserted += n;
         if inserted == click.len() {
-            accepted();
+            // Publish before unclip, cancellation checks or another await.
+            receipt.fetch_add(1, Ordering::Release);
         }
         n
     })
@@ -2134,7 +2129,10 @@ impl<'a> PointerGuard<'a> {
         // drop target, including when Tokio drops this task at an await.
         self.restore = false;
         self.drag_turn = Some(turn);
-        self.safety.record_drag_origin(1, x, y, turn);
+        // Transfer any acquired clip to the same single owner as button-up.
+        // An ordinary drag never clips, so it must leave ClipCursor alone.
+        let clipped = self.clip.take().is_some();
+        self.safety.record_drag_origin(1, x, y, turn, clipped);
     }
 
     async fn finish_drag(
@@ -2172,7 +2170,12 @@ impl<'a> PointerGuard<'a> {
         let reason = match verified {
             Err(e) => e,
             Ok(()) if !owned() => "Drag cancelled".into(),
-            Ok(()) if send(&[mouse_event(MOUSEEVENTF_LEFTUP, 0)]) == 1 => return Ok(()),
+            Ok(()) if send(&[mouse_event(MOUSEEVENTF_LEFTUP, 0)]) == 1 => {
+                if drag.clipped && !unclip() {
+                    return Err("Cannot release cursor clip after drop".into());
+                }
+                return Ok(());
+            }
             Ok(()) => "Windows refused the drop".into(),
         };
         // Cancel first, even when UIA is hung. Rollback is cursor-only and
@@ -3003,6 +3006,8 @@ mod tests {
         AfterDown,
         Destination,
         Takeover,
+        Abort,
+        ClippedTakeover,
         ReplacedSource,
         TakeoverDuringRollback,
     }
@@ -3021,7 +3026,7 @@ mod tests {
             safety: &safety,
             takeover_generation: safety.takeover_generation(),
             saved: (20, 30),
-            clip: None,
+            clip: (change == DragChange::ClippedTakeover).then(Default::default),
             drag_turn: None,
             restore: true,
         };
@@ -3057,9 +3062,11 @@ mod tests {
                             | DragChange::TakeoverDuringRollback
                     );
                     log("destination");
-                    if change == DragChange::Takeover {
+                    if matches!(change, DragChange::Takeover | DragChange::ClippedTakeover) {
                         safety.record_physical_input();
                         safety.take_physical_takeover();
+                    } else if change == DragChange::Abort {
+                        safety.abort_with(crate::hooks::AbortReason::StopRequested);
                     }
                     check(&destination, replaced)
                 },
@@ -3091,6 +3098,10 @@ mod tests {
                         } else {
                             assert_eq!(event.r#type, INPUT_MOUSE);
                             assert_eq!(unsafe { event.Anonymous.mi.dwFlags }, MOUSEEVENTF_LEFTUP);
+                            assert_eq!(
+                                unsafe { event.Anonymous.mi.dwExtraInfo },
+                                SKYSTRIKE_EXTRA_INFO
+                            );
                             log("left-up");
                         }
                     }
@@ -3124,7 +3135,6 @@ mod tests {
                 "escape-down",
                 "escape-up",
                 "left-up",
-                "unclip",
                 "recheck",
                 "rollback",
             ]
@@ -3138,8 +3148,26 @@ mod tests {
     #[cfg(windows)]
     #[tokio::test]
     async fn takeover_during_drop_verification_cancels_without_restoring_pointer() {
+        for change in [DragChange::Takeover, DragChange::Abort] {
+            assert_eq!(
+                drag_trace(change).await,
+                [
+                    "source",
+                    "move",
+                    "destination",
+                    "escape-down",
+                    "escape-up",
+                    "left-up"
+                ]
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn cancelled_drag_releases_an_acquired_clip_exactly_once() {
         assert_eq!(
-            drag_trace(DragChange::Takeover).await,
+            drag_trace(DragChange::ClippedTakeover).await,
             [
                 "source",
                 "move",
@@ -3168,7 +3196,6 @@ mod tests {
                     "escape-down",
                     "escape-up",
                     "left-up",
-                    "unclip",
                     "recheck",
                 ]
             );
@@ -3180,23 +3207,13 @@ mod tests {
     async fn replaced_source_immediately_after_mouse_down_prevents_drag_movement() {
         assert_eq!(
             drag_trace(DragChange::AfterDown).await,
-            [
-                "source",
-                "escape-down",
-                "escape-up",
-                "left-up",
-                "unclip",
-                "recheck",
-            ]
+            ["source", "escape-down", "escape-up", "left-up", "recheck",]
         );
     }
 
     #[cfg(windows)]
     #[tokio::test]
     async fn short_click_counts_only_a_successfully_released_pair() {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-        };
         for (responses, expected) in [([0, 0, 0], 0), ([1, 0, 0], 0), ([1, 0, 1], 1)] {
             let mut replies = responses.into_iter();
             let progress = AtomicU8::default();
@@ -3204,11 +3221,7 @@ mod tests {
                 3,
                 &progress,
                 || async { Ok(()) },
-                |accepted| {
-                    send_click(MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, accepted, |_| {
-                        replies.next().unwrap()
-                    })
-                },
+                |receipt| send_click_with(MouseButton::Right, receipt, |_| replies.next().unwrap()),
             )
             .await;
             assert!(result.is_err());
@@ -3254,9 +3267,9 @@ mod tests {
                     }
                     verify_coordinate_hit(&target, &live, |_| panic!("unexpected capture"))
                 },
-                |accepted| {
+                |receipt| {
                     presses.set(presses.get() + 1);
-                    accepted();
+                    receipt.fetch_add(1, Ordering::Release);
                     if takeover {
                         safety.record_physical_input();
                         safety.take_physical_takeover();
@@ -3305,9 +3318,9 @@ mod tests {
             1,
             &AtomicU8::default(),
             || async { verify_coordinate_hit(&target, &target.hit, |_| Ok(after.clone())) },
-            |accepted| {
+            |receipt| {
                 pressed.set(true);
-                accepted();
+                receipt.fetch_add(1, Ordering::Release);
                 Ok(())
             },
         )
@@ -3328,15 +3341,46 @@ mod tests {
     }
 
     #[cfg(windows)]
-    #[tokio::test]
-    async fn mixed_scroll_and_value_surfaces_block_changed_unavailable_or_masked_pixels() {
+    async fn assert_only_unchanged_pixels_allow_press(control: PointControl) {
         use std::cell::Cell;
-        use windows::Win32::UI::Accessibility::*;
         let rect = crate::capture::CaptureRect::centered_around(50, 15, 2, 2);
         let base = PatchDigest::from_bgra(rect, vec![0; 16]).unwrap();
         let changed = PatchDigest::from_bgra(rect, vec![1; 16]).unwrap();
         let mut masked = base.clone();
         masked.redacted = true;
+        let hit = vec![control];
+        assert!(needs_patch(&hit, None).unwrap());
+        let target = PointerTarget {
+            hit,
+            approved: None,
+            baseline: Some(base.clone()),
+        };
+        for after in [
+            Ok(changed),
+            Err("capture unavailable".into()),
+            Ok(masked),
+            Ok(base.clone()),
+        ] {
+            let allowed = after.as_ref() == Ok(&base);
+            let pressed = Cell::new(false);
+            let result = move_then_press(
+                || Ok(()),
+                async { verify_coordinate_hit(&target, &target.hit, |_| after) },
+                || {
+                    pressed.set(true);
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(result.is_ok(), allowed);
+            assert_eq!(pressed.get(), allowed);
+        }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn mixed_scroll_and_value_surfaces_block_changed_unavailable_or_masked_pixels() {
+        use windows::Win32::UI::Accessibility::*;
         for role in [
             UIA_CustomControlTypeId,
             UIA_PaneControlTypeId,
@@ -3347,34 +3391,26 @@ mod tests {
             let mut canvas = point_control(role, 1, "Canvas");
             canvas.container_patterns = 1; // ScrollPattern
             canvas.action_patterns = 1 << 3; // ValuePattern
-            let hit = vec![canvas];
-            assert!(needs_patch(&hit, None).unwrap());
-            let target = PointerTarget {
-                hit,
-                approved: None,
-                baseline: Some(base.clone()),
-            };
-            for after in [
-                Ok(changed.clone()),
-                Err("capture unavailable".into()),
-                Ok(masked.clone()),
-                Ok(base.clone()),
-            ] {
-                let allowed = after.as_ref() == Ok(&base);
-                let pressed = Cell::new(false);
-                let result = move_then_press(
-                    || Ok(()),
-                    async { verify_coordinate_hit(&target, &target.hit, |_| after) },
-                    || {
-                        pressed.set(true);
-                        Ok(())
-                    },
-                )
-                .await;
-                assert_eq!(result.is_ok(), allowed);
-                assert_eq!(pressed.get(), allowed);
-            }
+            assert_only_unchanged_pixels_allow_press(canvas).await;
         }
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn direct_scroll_and_value_list_requires_post_move_pixels() {
+        use windows::Win32::UI::Accessibility::UIA_ListControlTypeId;
+        let mut list = point_control(UIA_ListControlTypeId, 1, "Rows");
+        list.container_patterns = 1; // ScrollPattern
+        list.action_patterns = 8; // ValuePattern
+        assert_only_unchanged_pixels_allow_press(list).await;
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn direct_patternless_table_requires_post_move_pixels() {
+        use windows::Win32::UI::Accessibility::UIA_TableControlTypeId;
+        let table = point_control(UIA_TableControlTypeId, 1, "Rows");
+        assert_only_unchanged_pixels_allow_press(table).await;
     }
 
     #[cfg(windows)]
@@ -3392,6 +3428,8 @@ mod tests {
             assert_surface_blocks_press(vec![container], false, false).await;
         }
         for role in [
+            UIA_ListItemControlTypeId,
+            UIA_TreeItemControlTypeId,
             UIA_ButtonControlTypeId,
             UIA_CheckBoxControlTypeId,
             UIA_MenuItemControlTypeId,
