@@ -592,6 +592,14 @@ impl eframe::App for SkyStrikeApp {
         self.ensure_textures(&ctx);
         ctx.set_theme(theme_preference(self.theme));
         apply_studio_visuals(&ctx);
+        if !crate::theme::active_fonts_ready(ui) {
+            let p = palette::for_dark(ctx.global_style().visuals.dark_mode);
+            egui::CentralPanel::default()
+                .frame(egui::Frame::new().fill(p.canvas))
+                .show(ui, |_| {});
+            ctx.request_repaint();
+            return;
+        }
         self.handle_shortcuts(&ctx);
 
         let snap = self.session.snapshot();
@@ -2743,6 +2751,7 @@ mod tests {
     #[test]
     fn headless_studio_views_render_cleanly_in_dark_and_light() {
         let ctx = egui::Context::default();
+        apply_studio_visuals(&ctx);
         let mut frame = eframe::Frame::_new_kittest();
         let mut app = SkyStrikeApp::new(HudLaunchConfig::default());
 
@@ -2751,6 +2760,7 @@ mod tests {
             for &view in StudioView::ALL {
                 app.set_view(view);
                 let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    assert!(crate::theme::active_fonts_ready(ui));
                     eframe::App::ui(&mut app, ui, &mut frame);
                 });
                 out.textures_delta.clear();
@@ -2763,6 +2773,7 @@ mod tests {
     #[test]
     fn workspace_is_single_screen_voice_companion_without_engineering_sidebar() {
         let ctx = egui::Context::default();
+        apply_studio_visuals(&ctx);
         let mut frame = eframe::Frame::_new_kittest();
         let mut app = SkyStrikeApp::new(HudLaunchConfig::default());
         assert_eq!(app.active_view(), StudioView::Workspace);
@@ -2785,6 +2796,7 @@ mod tests {
             screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 640.0))),
             ..egui::RawInput::default()
         };
+        // Frame 1 on cold uninitialized Context warms up fonts safely; Frame 2+ renders full UI.
         for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
             app.set_theme(theme);
             let mut out = ctx.run_ui(compact_input.clone(), |ui| {
@@ -2792,5 +2804,12 @@ mod tests {
             });
             out.textures_delta.clear();
         }
+        let mut active = false;
+        let mut out = ctx.run_ui(compact_input, |ui| {
+            active = crate::theme::active_fonts_ready(ui);
+            eframe::App::ui(&mut app, ui, &mut frame);
+        });
+        out.textures_delta.clear();
+        assert!(active);
     }
 }

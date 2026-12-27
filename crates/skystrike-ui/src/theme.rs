@@ -135,6 +135,15 @@ pub fn font_mono(size: f32) -> FontId {
     FontId::monospace(size)
 }
 
+/// Returns `true` when custom `semibold` and `display` font families are active in the current pass.
+pub fn active_fonts_ready(ui: &egui::Ui) -> bool {
+    ui.fonts(|f| {
+        let families = &f.definitions().families;
+        families.contains_key(&FontFamily::Name(Arc::from("semibold")))
+            && families.contains_key(&FontFamily::Name(Arc::from("display")))
+    })
+}
+
 /// Applies PWDS 2026 Dark-Studio & Light visuals and system typography once per `egui::Context`.
 pub fn apply_studio_visuals(ctx: &egui::Context) {
     let setup_id = Id::new("skystrike-studio-visuals-v030");
@@ -405,5 +414,12 @@ mod tests {
             font_semibold(16.0).family,
             FontFamily::Name(Arc::from("semibold"))
         );
+
+        let mut frame_rendered = false;
+        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(active_fonts_ready(ui));
+            frame_rendered = true;
+        });
+        assert!(frame_rendered);
     }
 }

@@ -172,7 +172,10 @@ fn run_gui_with_renderer(
     eframe::run_native(
         "SkyStrike",
         native_options,
-        Box::new(move |_cc| Ok(Box::new(SkyStrikeApp::new(config)))),
+        Box::new(move |cc| {
+            skystrike_ui::theme::apply_studio_visuals(&cc.egui_ctx);
+            Ok(Box::new(SkyStrikeApp::new(config)))
+        }),
     )
 }
 
