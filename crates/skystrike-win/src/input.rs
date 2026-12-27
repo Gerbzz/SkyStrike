@@ -1,5 +1,5 @@
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant};
 
 use skystrike_core::{
@@ -2639,6 +2639,295 @@ fn focus_window_by_title(injector: &WinInputInjector, title: &str) -> Result<(),
     }
 }
 
+/// Maximum time (ms) [`click_with_mouse_borrow`] waits for a user-held mouse button/drag to release.
+pub const MOUSE_BORROW_FREE_TIMEOUT_MS: u64 = 400;
+/// Polling interval (ms) while waiting for user-held mouse buttons to release.
+const MOUSE_BORROW_FREE_POLL_MS: u64 = 15;
+/// Hover rest pause (ms) after moving to `(x, y)` before dispatching the click(s).
+pub const MOUSE_BORROW_HOVER_MS: u64 = 15;
+/// Post-click pause (ms) before returning the cursor to the user's hand position.
+pub const MOUSE_BORROW_POST_CLICK_MS: u64 = 25;
+/// Maximum plausible physical hand displacement (px) during a short mouse borrow (OpenSky `Pointer.borrow`).
+pub const MOUSE_BORROW_MAX_HAND_DELTA_PX: i64 = 200;
+
+/// Returns `[left, top, right, bottom]` in physical Win32 virtual-screen pixels for the monitor
+/// currently containing the mouse cursor, falling back to the primary monitor.
+pub fn primary_or_cursor_monitor_rect() -> [i32; 4] {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::{
+            GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetCursorPos, GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN,
+        };
+
+        unsafe {
+            let mut pt = POINT::default();
+            let _ = GetCursorPos(&mut pt);
+            let hmon = MonitorFromPoint(pt, MONITOR_DEFAULTTOPRIMARY);
+            if !hmon.is_invalid() {
+                let mut info = MONITORINFO {
+                    cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                    ..Default::default()
+                };
+                if GetMonitorInfoW(hmon, &mut info).as_bool() {
+                    let r = info.rcMonitor;
+                    if r.right > r.left && r.bottom > r.top {
+                        return [r.left, r.top, r.right, r.bottom];
+                    }
+                }
+            }
+            let w = GetSystemMetrics(SM_CXSCREEN).max(1);
+            let h = GetSystemMetrics(SM_CYSCREEN).max(1);
+            [0, 0, w, h]
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        [0, 0, 1920, 1080]
+    }
+}
+
+/// Measures physical hand movement observed while the pointer was borrowed at `target`.
+/// Mirrors OpenSky `Pointer.borrow`: rejects implausible (`> 200 px`) jumps or stale readouts
+/// equal to `home` so the cursor never teleports on stale OS state.
+fn measure_hand_delta(home: (i32, i32), target: (i32, i32), observed: (i32, i32)) -> (i32, i32) {
+    if observed == home {
+        return (0, 0);
+    }
+    let dx = i64::from(observed.0) - i64::from(target.0);
+    let dy = i64::from(observed.1) - i64::from(target.1);
+    if dx * dx + dy * dy > MOUSE_BORROW_MAX_HAND_DELTA_PX * MOUSE_BORROW_MAX_HAND_DELTA_PX {
+        (0, 0)
+    } else {
+        (dx as i32, dy as i32)
+    }
+}
+
+/// Computes the cursor return position `(home_x + hand_dx, home_y + hand_dy)` after borrowing
+/// the mouse at `target`, preserving user hand motion while filtering stale/teleport readouts.
+pub fn compute_mouse_borrow_return_pos(
+    home: (i32, i32),
+    target: (i32, i32),
+    after_pos: (i32, i32),
+) -> (i32, i32) {
+    let (dx, dy) = measure_hand_delta(home, target, after_pos);
+    (home.0.saturating_add(dx), home.1.saturating_add(dy))
+}
+
+#[cfg(windows)]
+fn any_mouse_button_held_win() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_LBUTTON, VK_MBUTTON, VK_RBUTTON,
+    };
+    unsafe {
+        for vk in [VK_LBUTTON.0, VK_RBUTTON.0, VK_MBUTTON.0] {
+            if (GetAsyncKeyState(i32::from(vk)) as u16 & 0x8000) != 0 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn sleep_abortable_with(total_ms: u64, abort: &AtomicBool, mut sleep_fn: impl FnMut(u64)) -> bool {
+    let mut left = total_ms;
+    while left > 0 {
+        if abort.load(Ordering::Acquire) {
+            return false;
+        }
+        let step = left.min(5);
+        sleep_fn(step);
+        left = left.saturating_sub(step);
+    }
+    !abort.load(Ordering::Acquire)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn click_with_mouse_borrow_with(
+    x: i32,
+    y: i32,
+    button: MouseButton,
+    clicks: u8,
+    abort: &AtomicBool,
+    mut is_button_down: impl FnMut() -> bool,
+    mut get_cursor: impl FnMut() -> Option<(i32, i32)>,
+    mut move_cursor: impl FnMut(i32, i32) -> Result<(), String>,
+    mut restore_cursor: impl FnMut(i32, i32),
+    mut dispatch_click: impl FnMut(MouseButton) -> Result<(), String>,
+    mut sleep_ms: impl FnMut(u64),
+) -> Result<(), WinError> {
+    if abort.load(Ordering::Acquire) {
+        return Err(WinError::Aborted("aborted before mouse borrow".into()));
+    }
+
+    // 1. Never click while the user is holding a mouse button / dragging (wait up to 400 ms).
+    let mut waited_free = 0u64;
+    while is_button_down() {
+        if abort.load(Ordering::Acquire) {
+            return Err(WinError::Aborted(
+                "aborted while waiting for mouse release".into(),
+            ));
+        }
+        if waited_free >= MOUSE_BORROW_FREE_TIMEOUT_MS {
+            return Err(WinError::Aborted(
+                "Paused · User is actively holding a mouse button or dragging".into(),
+            ));
+        }
+        let step = MOUSE_BORROW_FREE_POLL_MS.min(MOUSE_BORROW_FREE_TIMEOUT_MS - waited_free);
+        sleep_ms(step);
+        waited_free += step;
+    }
+
+    if abort.load(Ordering::Acquire) {
+        return Err(WinError::Aborted("aborted before mouse borrow".into()));
+    }
+
+    // 2. Record user's current cursor `(home_x, home_y)`.
+    let home = get_cursor().ok_or_else(|| WinError::Os("Cannot read cursor position".into()))?;
+    let target = (x, y);
+
+    // 3. Move to `(x, y)` and track any physical hand motion during the loan.
+    move_cursor(x, y).map_err(WinError::Os)?;
+
+    let mut hand_dx = 0i64;
+    let mut hand_dy = 0i64;
+    let total_clicks = clicks.max(1);
+    let mut clicks_sent = 0u8;
+
+    let action_res: Result<(), WinError> = (|| {
+        // 4. Pause 15 ms for hover hit-testing, aborting cleanly if Esc/Stop or a user drag starts.
+        if !sleep_abortable_with(MOUSE_BORROW_HOVER_MS, abort, &mut sleep_ms) {
+            return Err(WinError::Aborted("aborted during hover pause".into()));
+        }
+        if is_button_down() {
+            return Err(WinError::Aborted(
+                "Paused · User pressed a mouse button during borrow".into(),
+            ));
+        }
+
+        // If the user's hand bumped the pointer during hover, record the delta and re-aim.
+        if let Some(mid) = get_cursor()
+            && mid != target
+        {
+            let (dx, dy) = measure_hand_delta(home, target, mid);
+            hand_dx += i64::from(dx);
+            hand_dy += i64::from(dy);
+            move_cursor(x, y).map_err(WinError::Os)?;
+            if abort.load(Ordering::Acquire) {
+                return Err(WinError::Aborted("aborted before click dispatch".into()));
+            }
+            if is_button_down() {
+                return Err(WinError::Aborted(
+                    "Paused · User pressed a mouse button before click".into(),
+                ));
+            }
+        }
+
+        // 5. Dispatch the requested click(s).
+        for idx in 0..total_clicks {
+            if abort.load(Ordering::Acquire) {
+                return if clicks_sent == 0 {
+                    Err(WinError::Aborted("aborted before click dispatch".into()))
+                } else {
+                    Err(WinError::PartialGesture {
+                        sent: clicks_sent,
+                        total: total_clicks,
+                        reason: "aborted during multi-click".into(),
+                    })
+                };
+            }
+            if let Err(reason) = dispatch_click(button) {
+                return if clicks_sent == 0 {
+                    Err(WinError::Os(reason))
+                } else {
+                    Err(WinError::PartialGesture {
+                        sent: clicks_sent,
+                        total: total_clicks,
+                        reason,
+                    })
+                };
+            }
+            clicks_sent = clicks_sent.saturating_add(1);
+            if idx + 1 < total_clicks && !sleep_abortable_with(10, abort, &mut sleep_ms) {
+                return Err(WinError::PartialGesture {
+                    sent: clicks_sent,
+                    total: total_clicks,
+                    reason: "aborted between clicks".into(),
+                });
+            }
+        }
+
+        // 6. Pause 25 ms so the target app finishes processing the click before cursor return.
+        let _ = sleep_abortable_with(MOUSE_BORROW_POST_CLICK_MS, abort, &mut sleep_ms);
+        Ok(())
+    })();
+
+    // 7. Always return cursor to `(home_x + hand_dx, home_y + hand_dy)` so SkyStrike never
+    //    hijacks or fights the user's real mouse (mirroring OpenSky `Pointer.borrow` finally).
+    if let Some(after) = get_cursor() {
+        let (dx, dy) = measure_hand_delta(home, target, after);
+        hand_dx += i64::from(dx);
+        hand_dy += i64::from(dy);
+    }
+    if hand_dx * hand_dx + hand_dy * hand_dy
+        > MOUSE_BORROW_MAX_HAND_DELTA_PX * MOUSE_BORROW_MAX_HAND_DELTA_PX
+    {
+        hand_dx = 0;
+        hand_dy = 0;
+    }
+    let return_x = home.0.saturating_add(hand_dx as i32);
+    let return_y = home.1.saturating_add(hand_dy as i32);
+    restore_cursor(return_x, return_y);
+
+    action_res
+}
+
+/// OpenSky-style non-fighting mouse borrow-and-return click:
+/// 1. Waits up to 400 ms if the user is holding a mouse button, yielding cleanly if still dragging.
+/// 2. Records the user's cursor `(home_x, home_y)`.
+/// 3. Moves to `(x, y)`, pauses 15 ms for hover hit-testing, checks `abort`, dispatches `clicks`
+///    click(s) of `button`, pauses 25 ms, and returns the cursor to `(home_x + hand_dx, home_y + hand_dy)`.
+pub fn click_with_mouse_borrow(
+    x: i32,
+    y: i32,
+    button: MouseButton,
+    clicks: u8,
+    abort: &AtomicBool,
+) -> Result<(), WinError> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+        let receipt = AtomicU8::new(0);
+        click_with_mouse_borrow_with(
+            x,
+            y,
+            button,
+            clicks,
+            abort,
+            any_mouse_button_held_win,
+            crate::hooks::current_cursor_pos,
+            |mx, my| send_exact(&[absolute_move(mx, my)]),
+            |rx, ry| {
+                if send_exact(&[absolute_move(rx, ry)]).is_err() {
+                    let _ = unsafe { SetCursorPos(rx, ry) };
+                }
+            },
+            |btn| send_click_with(btn, &receipt, crate::hooks::send_inputs),
+            |ms| std::thread::sleep(Duration::from_millis(ms)),
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y, button, clicks, abort);
+        Err(WinError::Os(
+            "click_with_mouse_borrow requires Windows".into(),
+        ))
+    }
+}
+
 fn current_foreground_hwnd() -> Option<isize> {
     #[cfg(windows)]
     {
@@ -4226,5 +4515,159 @@ mod tests {
         assert!(dispatch.is_finished(), "UIA fixture timed out");
         dispatch.join().unwrap();
         assert_eq!(String::from_utf16_lossy(&text[..length]), "verified");
+    }
+
+    #[test]
+    fn mouse_borrow_return_pos_preserves_hand_delta_and_filters_stale_or_huge_jumps() {
+        // Stationary hand -> restores exact home.
+        assert_eq!(
+            compute_mouse_borrow_return_pos((100, 200), (800, 600), (800, 600)),
+            (100, 200)
+        );
+        // Hand moved (+18, -12) during loan -> restores home + (+18, -12).
+        assert_eq!(
+            compute_mouse_borrow_return_pos((100, 200), (800, 600), (818, 588)),
+            (118, 188)
+        );
+        // Stale cursor readout still reporting home -> delta ignored, restores home.
+        assert_eq!(
+            compute_mouse_borrow_return_pos((100, 200), (800, 600), (100, 200)),
+            (100, 200)
+        );
+        // Implausible >200px jump -> delta ignored, restores home.
+        assert_eq!(
+            compute_mouse_borrow_return_pos((100, 200), (800, 600), (1050, 600)),
+            (100, 200)
+        );
+        // Edge case: home == target and hand moved +10px -> preserves +10px.
+        assert_eq!(
+            compute_mouse_borrow_return_pos((500, 500), (500, 500), (510, 500)),
+            (510, 500)
+        );
+    }
+
+    #[test]
+    fn mouse_borrow_waits_for_drag_release_preserves_delta_and_restores_on_abort() {
+        use std::cell::{Cell, RefCell};
+
+        // 1. User is actively dragging past 400ms -> yields cleanly without moving or clicking.
+        let abort = AtomicBool::new(false);
+        let mut waited = 0u64;
+        let moved = Cell::new(false);
+        let mut clicked = 0u8;
+        let drag_err = click_with_mouse_borrow_with(
+            500,
+            400,
+            MouseButton::Left,
+            1,
+            &abort,
+            || true,
+            || Some((100, 100)),
+            |_, _| {
+                moved.set(true);
+                Ok(())
+            },
+            |_, _| moved.set(true),
+            |_| {
+                clicked += 1;
+                Ok(())
+            },
+            |ms| waited += ms,
+        )
+        .unwrap_err();
+        assert!(matches!(drag_err, WinError::Aborted(_)));
+        assert_eq!(waited, MOUSE_BORROW_FREE_TIMEOUT_MS);
+        assert!(!moved.get());
+        assert_eq!(clicked, 0);
+
+        // 2. User releases mouse after 30ms; hand drifts (+12, -7) during hover and (+3, +2)
+        //    after click -> cursor returns to home + (+15, -5) and both clicks fire.
+        let cursor = Cell::new((200, 300));
+        let free_checks = Cell::new(0u32);
+        let restored_to = Cell::new(None);
+        let clicks_dispatched = RefCell::new(Vec::new());
+        let mut sleep_log = Vec::new();
+        let mut hover_nudge_done = false;
+        let mut post_nudge_done = false;
+        click_with_mouse_borrow_with(
+            900,
+            700,
+            MouseButton::Left,
+            2,
+            &abort,
+            || {
+                let n = free_checks.get() + 1;
+                free_checks.set(n);
+                n <= 2
+            },
+            || Some(cursor.get()),
+            |mx, my| {
+                cursor.set((mx, my));
+                Ok(())
+            },
+            |rx, ry| {
+                cursor.set((rx, ry));
+                restored_to.set(Some((rx, ry)));
+            },
+            |btn| {
+                clicks_dispatched.borrow_mut().push(btn);
+                Ok(())
+            },
+            |ms| {
+                sleep_log.push(ms);
+                let count = clicks_dispatched.borrow().len();
+                if !hover_nudge_done && free_checks.get() > 2 && count == 0 {
+                    // Simulate user hand nudging cursor during 15ms hover pause.
+                    let (cx, cy) = cursor.get();
+                    cursor.set((cx + 12, cy - 7));
+                    hover_nudge_done = true;
+                } else if !post_nudge_done && count == 2 {
+                    // Simulate user hand nudging cursor during 25ms post-click pause.
+                    let (cx, cy) = cursor.get();
+                    cursor.set((cx + 3, cy + 2));
+                    post_nudge_done = true;
+                }
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            *clicks_dispatched.borrow(),
+            vec![MouseButton::Left, MouseButton::Left]
+        );
+        assert_eq!(restored_to.get(), Some((215, 295)));
+
+        // 3. Abort during 15ms hover pause -> never clicks, still restores cursor to home + delta.
+        let abort_mid = AtomicBool::new(false);
+        let cursor3 = Cell::new((50, 60));
+        let restored3 = Cell::new(None);
+        let mut clicked3 = 0u8;
+        let err3 = click_with_mouse_borrow_with(
+            600,
+            500,
+            MouseButton::Right,
+            1,
+            &abort_mid,
+            || false,
+            || Some(cursor3.get()),
+            |mx, my| {
+                cursor3.set((mx, my));
+                Ok(())
+            },
+            |rx, ry| {
+                restored3.set(Some((rx, ry)));
+            },
+            |_| {
+                clicked3 += 1;
+                Ok(())
+            },
+            |_| {
+                cursor3.set((605, 496)); // +5, -4 hand drift before abort
+                abort_mid.store(true, Ordering::Release);
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err3, WinError::Aborted(_)));
+        assert_eq!(clicked3, 0);
+        assert_eq!(restored3.get(), Some((55, 56)));
     }
 }

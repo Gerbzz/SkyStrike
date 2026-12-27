@@ -1,11 +1,18 @@
-//! Text-only subscription runners. Never invoke an npm shell shim with model input.
+//! Subscription CLI runners (Claude Code, Gemini CLI, and Antigravity ACP).
+//! Never invoke an npm shell shim with model input.
+pub use crate::antigravity::{
+    antigravity_auth_status, antigravity_signed_in, discover_antigravity_models,
+    find_antigravity_binary, run_hardened_antigravity_turn,
+    run_hardened_antigravity_turn_streaming, verify_antigravity_identity,
+};
 use crate::{
     ModelVerificationState as Verification, ProviderError, ReasoningEffort, StreamCompletionResult,
+    VisionAttachment,
     cli_diagnostics::{auth_failure, error_diagnostic, process_diagnostic},
-    router::ProviderRoute::{self, ClaudeCode, GeminiCli},
+    router::ProviderRoute::{self, AntigravityCli, ClaudeCode, GeminiCli},
     streaming::{canonical_cli_model, probe_model_matches},
 };
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -424,6 +431,9 @@ pub async fn login(binary: &Path, route: ProviderRoute) -> Result<(), String> {
         ProviderRoute::ChatGptCodex => {
             cmd.arg("login");
         }
+        AntigravityCli => {
+            cmd.arg("login");
+        }
         _ => return Err("Unsupported sign-in".into()),
     }
     #[cfg(windows)]
@@ -739,12 +749,82 @@ fn parse(
     })
 }
 
+fn claude_vision_stdin_line(prompt: &str, image: &VisionAttachment) -> String {
+    let payload = json!({
+        "type": "user",
+        "message": {
+            "role": "user",
+            "content": [
+                {
+                    "type": "image",
+                    "source": {
+                        "type": "base64",
+                        "media_type": "image/jpeg",
+                        "data": image.base64_jpeg(),
+                    }
+                },
+                {
+                    "type": "text",
+                    "text": prompt,
+                }
+            ]
+        }
+    });
+    let mut line = payload.to_string();
+    line.push('\n');
+    line
+}
+
+fn parse_claude_stream_json(
+    model: &str,
+    bytes: &[u8],
+    start: Instant,
+) -> Result<StreamCompletionResult, ProviderError> {
+    let mut terminal_result: Option<Value> = None;
+    for line in std::str::from_utf8(bytes)
+        .map_err(|_| incomplete())?
+        .lines()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let value: Value = serde_json::from_str(line).map_err(|_| incomplete())?;
+        if let Some(diagnostic) = error_diagnostic(&value) {
+            return Err(failure(&diagnostic));
+        }
+        if value["type"] == "assistant"
+            && value["message"]["content"]
+                .as_array()
+                .is_some_and(|blocks| {
+                    blocks.iter().any(|b| {
+                        matches!(
+                            b["type"].as_str(),
+                            Some("tool_use" | "server_tool_use" | "tool_result")
+                        )
+                    })
+                })
+        {
+            return Err(ProviderError::PolicyRejected(
+                "Unexpected tool call during vision-only Claude turn".into(),
+            ));
+        }
+        if value["type"] == "result" {
+            if terminal_result.is_some() {
+                return Err(incomplete());
+            }
+            terminal_result = Some(value);
+        }
+    }
+    let result_val = terminal_result.ok_or_else(incomplete)?;
+    let encoded = serde_json::to_vec(&result_val).map_err(|_| incomplete())?;
+    parse(ClaudeCode, model, &encoded, start)
+}
+
 async fn run(
     binary: &Path,
     route: ProviderRoute,
     model: &str,
     effort: Option<ReasoningEffort>,
     prompt: &str,
+    image: Option<&VisionAttachment>,
 ) -> Result<StreamCompletionResult, ProviderError> {
     if model.is_empty()
         || model.starts_with('-')
@@ -752,6 +832,13 @@ async fn run(
     {
         return Err(ProviderError::Config(
             "Choose a model ID without spaces or flags.".into(),
+        ));
+    }
+    if let Some(frame) = image
+        && !frame.is_valid()
+    {
+        return Err(ProviderError::Config(
+            "Empty or invalid screenshot attachment".into(),
         ));
     }
     let start = Instant::now();
@@ -763,22 +850,47 @@ async fn run(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if route == ClaudeCode {
-        cmd.args([
-            "--print",
-            "--output-format",
-            "json",
-            "--no-session-persistence",
-            "--restricted",
-            "--tools",
-            "",
-            "--strict-mcp-config",
-            "--disable-slash-commands",
-            "--model",
-            model,
-        ]);
-        if let Some(level) = effort {
-            cmd.args(["--effort", level.as_str()]);
+    let claude_multimodal = route == ClaudeCode && image.is_some();
+    let stdin_payload: String = if route == ClaudeCode {
+        if let Some(frame) = image {
+            cmd.args([
+                "--print",
+                "--input-format",
+                "stream-json",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--no-session-persistence",
+                "--restricted",
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--model",
+                model,
+            ]);
+            if let Some(level) = effort {
+                cmd.args(["--effort", level.as_str()]);
+            }
+            claude_vision_stdin_line(prompt, frame)
+        } else {
+            cmd.args([
+                "--print",
+                "--output-format",
+                "json",
+                "--no-session-persistence",
+                "--restricted",
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--model",
+                model,
+            ]);
+            if let Some(level) = effort {
+                cmd.args(["--effort", level.as_str()]);
+            }
+            prompt.to_owned()
         }
     } else {
         cmd.args([
@@ -794,7 +906,8 @@ async fn run(
             model,
         ]);
         work.restrict_gemini(&mut cmd).map_err(io_error)?;
-    }
+        prompt.to_owned()
+    };
     #[cfg(windows)]
     cmd.creation_flags(0x08000000);
     let task = async {
@@ -802,7 +915,7 @@ async fn run(
         let input = child.stdin.take();
         let write = async move {
             if let Some(mut stdin) = input {
-                stdin.write_all(prompt.as_bytes()).await?;
+                stdin.write_all(stdin_payload.as_bytes()).await?;
                 stdin.shutdown().await?;
             }
             Ok::<_, std::io::Error>(())
@@ -819,7 +932,11 @@ async fn run(
         if !status.success() {
             return Err(failure(&process_diagnostic(&stdout, &stderr)));
         }
-        parse(route, model, &stdout, start)
+        if claude_multimodal {
+            parse_claude_stream_json(model, &stdout, start)
+        } else {
+            parse(route, model, &stdout, start)
+        }
     };
     tokio::time::timeout(Duration::from_secs(60), task)
         .await
@@ -846,14 +963,27 @@ pub async fn run_hardened_claude_turn(
     effort: Option<ReasoningEffort>,
     prompt: &str,
 ) -> Result<StreamCompletionResult, ProviderError> {
-    run(binary, ClaudeCode, model, effort, prompt).await
+    run(binary, ClaudeCode, model, effort, prompt, None).await
 }
+
+/// Runs one hardened Claude Code CLI turn with an optional real JPEG screenshot delivered
+/// via `--input-format stream-json --output-format stream-json --verbose --tools ""`.
+pub async fn run_hardened_claude_turn_with_vision(
+    binary: &Path,
+    model: &str,
+    effort: Option<ReasoningEffort>,
+    prompt: &str,
+    image: Option<&VisionAttachment>,
+) -> Result<StreamCompletionResult, ProviderError> {
+    run(binary, ClaudeCode, model, effort, prompt, image).await
+}
+
 pub async fn run_hardened_gemini_turn(
     binary: &Path,
     model: &str,
     prompt: &str,
 ) -> Result<StreamCompletionResult, ProviderError> {
-    run(binary, GeminiCli, model, None, prompt).await
+    run(binary, GeminiCli, model, None, prompt, None).await
 }
 pub(crate) fn probe_ok(text: &str) -> bool {
     let text = text.trim();
@@ -866,7 +996,7 @@ async fn verify(binary: &Path, route: ProviderRoute, model: &str) -> Verificatio
     let start = Instant::now();
     match tokio::time::timeout(
         Duration::from_secs(25),
-        run(binary, route, model, None, "Reply with OK."),
+        run(binary, route, model, None, "Reply with OK.", None),
     )
     .await
     {
@@ -1288,6 +1418,7 @@ if(flags.includes('--print')){
                 route.default_model(),
                 Some(ReasoningEffort::High),
                 prompt,
+                None,
             )
             .await
             .unwrap();
@@ -1370,5 +1501,51 @@ if(flags.includes('--print')){
                 assert!(read(bad.to_string().as_bytes()).is_err());
             }
         }
+    }
+
+    #[test]
+    fn claude_vision_stream_json_encodes_jpeg_and_rejects_tool_use() {
+        let frame = VisionAttachment::new(vec![0xff, 0xd8, 0xff, 0xd9], 400, 300);
+        let line = claude_vision_stdin_line("Point to the orange plus.", &frame);
+        assert!(line.ends_with('\n'));
+        let parsed: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(parsed["type"], "user");
+        assert_eq!(parsed["message"]["content"][0]["type"], "image");
+        assert_eq!(
+            parsed["message"]["content"][0]["source"]["media_type"],
+            "image/jpeg"
+        );
+        assert_eq!(
+            parsed["message"]["content"][0]["source"]["data"],
+            frame.base64_jpeg()
+        );
+        assert_eq!(
+            parsed["message"]["content"][1]["text"],
+            "Point to the orange plus."
+        );
+
+        let stream_ok = concat!(
+            r#"{"type":"system","subtype":"init","session_id":"s1"}"#,
+            "\n",
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"<actions>\narrow 500 500 \"You mean this?\"\n</actions>"}]}}"#,
+            "\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"<actions>\narrow 500 500 \"You mean this?\"\n</actions>","modelUsage":{"claude-sonnet-5-6":{"outputTokens":14}}}"#,
+            "\n"
+        );
+        let res = parse_claude_stream_json("sonnet", stream_ok.as_bytes(), Instant::now()).unwrap();
+        assert!(res.completed_cleanly);
+        assert_eq!(res.served_model.as_deref(), Some("claude-sonnet-5-6"));
+        assert!(res.text.contains("arrow 500 500"));
+
+        let stream_tool = concat!(
+            r#"{"type":"assistant","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash"}]}}"#,
+            "\n",
+            r#"{"type":"result","subtype":"success","is_error":false,"result":"done"}"#,
+            "\n"
+        );
+        assert!(matches!(
+            parse_claude_stream_json("sonnet", stream_tool.as_bytes(), Instant::now()),
+            Err(ProviderError::PolicyRejected(_))
+        ));
     }
 }

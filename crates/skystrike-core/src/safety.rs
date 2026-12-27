@@ -317,6 +317,10 @@ impl SafetyGate {
                 | ActionCommand::Look { .. }
                 | ActionCommand::Zoom { .. }
                 | ActionCommand::Say { .. }
+                | ActionCommand::DrawArrow { .. }
+                | ActionCommand::DrawCircle { .. }
+                | ActionCommand::DrawBox { .. }
+                | ActionCommand::PointAt { .. }
                 | ActionCommand::ExpectWindow { .. }
                 | ActionCommand::ExpectText { .. }
                 | ActionCommand::ExpectGone { .. }
@@ -866,6 +870,13 @@ fn classify_risk(cmd: &ActionCommand) -> (RiskTier, String) {
         | ActionCommand::ToggleMute
         | ActionCommand::MediaKey { .. }
         | ActionCommand::WindowSnap { .. } => (RiskTier::Tier1Low, "UI interaction".into()),
+        ActionCommand::DrawArrow { .. }
+        | ActionCommand::DrawCircle { .. }
+        | ActionCommand::DrawBox { .. }
+        | ActionCommand::PointAt { .. } => (
+            RiskTier::Tier0ReadOnly,
+            "Read-only HUD overlay annotation".into(),
+        ),
         _ => (RiskTier::Tier0ReadOnly, "Non-mutating control step".into()),
     }
 }
@@ -1758,5 +1769,72 @@ mod tests {
         assert!(matches!(decide(&editor), SafetyDecision::Allow));
         editor.runtime_id.clear();
         assert!(matches!(decide(&editor), SafetyDecision::Block { .. }));
+    }
+
+    #[test]
+    fn overlay_drawing_and_pointing_are_tier0_allowed_in_all_modes() {
+        use crate::types::CoordinateSpace;
+        let overlays = [
+            ActionCommand::DrawArrow {
+                x: 750,
+                y: 350,
+                from_x: Some(500),
+                from_y: Some(250),
+                label: Some("You mean this?".into()),
+                space: CoordinateSpace::Norm1000,
+            },
+            ActionCommand::DrawCircle {
+                x: 500,
+                y: 400,
+                width: 120,
+                height: 80,
+                label: Some("Button".into()),
+                space: CoordinateSpace::Norm1000,
+            },
+            ActionCommand::DrawBox {
+                x: 100,
+                y: 200,
+                width: 300,
+                height: 150,
+                label: Some("Region".into()),
+                space: CoordinateSpace::Norm1000,
+            },
+            ActionCommand::PointAt {
+                x: 620,
+                y: 480,
+                label: Some("Look here".into()),
+                space: CoordinateSpace::Norm1000,
+            },
+        ];
+        for cmd in &overlays {
+            assert!(cmd.is_overlay_annotation());
+            assert!(!is_coordinate_gesture(cmd));
+            assert_eq!(classify_risk(cmd).0, RiskTier::Tier0ReadOnly);
+            for mode in [
+                AgentMode::Guide,
+                AgentMode::Drive,
+                AgentMode::Background,
+                AgentMode::DryRun,
+            ] {
+                for perm in [
+                    PermissionMode::RequestReview,
+                    PermissionMode::Auto,
+                    PermissionMode::Turbo,
+                ] {
+                    assert_eq!(
+                        SafetyGate.evaluate_with_permission(mode, perm, cmd),
+                        SafetyDecision::Allow,
+                        "{cmd:?} in {mode:?}/{perm:?}"
+                    );
+                }
+            }
+        }
+        // Emergency stop still halts overlay rendering too.
+        let mut gate = SafetyGate::default();
+        gate.emergency_stop();
+        assert!(matches!(
+            gate.evaluate(AgentMode::Guide, &overlays[0]),
+            SafetyDecision::Block { .. }
+        ));
     }
 }

@@ -10,6 +10,13 @@ use skystrike_ui::{
 };
 use skystrike_win::{uia_worker::run_uia_worker_loop, wgc::validate_private_target_name};
 
+const DEFAULT_GUI_WIDTH: f32 = 760.0;
+const DEFAULT_GUI_HEIGHT: f32 = 300.0;
+const DEFAULT_CAPTURE_WIDTH: f32 = 1280.0;
+const DEFAULT_CAPTURE_HEIGHT: f32 = 800.0;
+const MIN_GUI_WIDTH: f32 = 560.0;
+const MIN_GUI_HEIGHT: f32 = 220.0;
+
 #[derive(Debug, Clone, PartialEq)]
 enum LaunchCommand {
     UiaWorker {
@@ -43,8 +50,8 @@ where
     let mut initial_mode = None;
     let mut initial_theme = None;
     let mut initial_view = None;
-    let mut width = 1280.0f32;
-    let mut height = 800.0f32;
+    let mut width: Option<f32> = None;
+    let mut height: Option<f32> = None;
     let mut enable_overlay = true;
     let mut demo_state = None;
     let mut preferred_renderer = None;
@@ -118,12 +125,12 @@ where
             "--width" => {
                 let raw = iter.next().ok_or("--width requires a pixel value")?;
                 let parsed: f32 = raw.parse().map_err(|_| format!("invalid width: {raw}"))?;
-                width = parsed.clamp(640.0, 3840.0);
+                width = Some(parsed.clamp(MIN_GUI_WIDTH, 3840.0));
             }
             "--height" => {
                 let raw = iter.next().ok_or("--height requires a pixel value")?;
                 let parsed: f32 = raw.parse().map_err(|_| format!("invalid height: {raw}"))?;
-                height = parsed.clamp(480.0, 2160.0);
+                height = Some(parsed.clamp(MIN_GUI_HEIGHT, 2160.0));
             }
             "--renderer" => {
                 let r = iter.next().ok_or("--renderer requires glow|wgpu")?;
@@ -147,6 +154,13 @@ where
         demo_state.get_or_insert(DemoState::Ready);
         enable_overlay = false;
     }
+    let (default_width, default_height) = if capture_out.is_some() {
+        (DEFAULT_CAPTURE_WIDTH, DEFAULT_CAPTURE_HEIGHT)
+    } else {
+        (DEFAULT_GUI_WIDTH, DEFAULT_GUI_HEIGHT)
+    };
+    let width = width.unwrap_or(default_width);
+    let height = height.unwrap_or(default_height);
     if uia_worker {
         let pid = std::process::id();
         return Ok(LaunchCommand::UiaWorker {
@@ -173,7 +187,7 @@ fn build_viewport(width: f32, height: f32) -> egui::ViewportBuilder {
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("SkyStrike")
         .with_inner_size([width, height])
-        .with_min_inner_size([640.0, 480.0]);
+        .with_min_inner_size([MIN_GUI_WIDTH, MIN_GUI_HEIGHT]);
     if let Some(icon) = window_icon() {
         viewport = viewport.with_icon(icon);
     }
@@ -455,5 +469,29 @@ mod tests {
         let empty_err =
             parse_args(["skystrike.exe".into(), "--private".into(), "   ".into()]).unwrap_err();
         assert!(!empty_err.is_empty());
+    }
+
+    #[test]
+    fn default_gui_launches_compact_command_bar_while_capture_keeps_1280x800() {
+        assert!(matches!(
+            parse_args(["skystrike"].map(String::from)),
+            Ok(LaunchCommand::Gui {
+                width,
+                height,
+                enable_overlay: true,
+                capture_out: None,
+                ..
+            }) if (width - 760.0).abs() < f32::EPSILON && (height - 300.0).abs() < f32::EPSILON
+        ));
+        assert!(matches!(
+            parse_args(["skystrike", "--capture", "proof.png"].map(String::from)),
+            Ok(LaunchCommand::Gui {
+                width,
+                height,
+                enable_overlay: false,
+                capture_out: Some(_),
+                ..
+            }) if (width - 1280.0).abs() < f32::EPSILON && (height - 800.0).abs() < f32::EPSILON
+        ));
     }
 }

@@ -41,6 +41,21 @@ impl CoordinateSpace {
             }
         }
     }
+
+    /// Converts `(w, h)` extents from `self` into pixel dimensions for `(frame_w, frame_h)`.
+    pub fn to_pixel_size(self, w: u32, h: u32, frame_w: u32, frame_h: u32) -> (u32, u32) {
+        match self {
+            Self::Pixels => (w, h),
+            Self::Norm1000 => {
+                let pw = ((u64::from(w) * u64::from(frame_w)) + 500) / 1000;
+                let ph = ((u64::from(h) * u64::from(frame_h)) + 500) / 1000;
+                (
+                    pw.clamp(1, u64::from(frame_w.max(1))) as u32,
+                    ph.clamp(1, u64::from(frame_h.max(1))) as u32,
+                )
+            }
+        }
+    }
 }
 
 /// Media playback control key.
@@ -225,6 +240,40 @@ pub enum ActionCommand {
     Say {
         text: String,
     },
+    /// Draws an animated curved glowing Strike Orange arrow pointing at `(x, y)` with an optional callout pill.
+    DrawArrow {
+        x: i32,
+        y: i32,
+        from_x: Option<i32>,
+        from_y: Option<i32>,
+        label: Option<String>,
+        space: CoordinateSpace,
+    },
+    /// Draws an animated hand-drawn glowing circle/ellipse highlight around a button or region.
+    DrawCircle {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        label: Option<String>,
+        space: CoordinateSpace,
+    },
+    /// Draws a rounded highlight box with an optional label.
+    DrawBox {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        label: Option<String>,
+        space: CoordinateSpace,
+    },
+    /// Flies the Freefall Drop companion cursor to `(x, y)` and hovers with caption without clicking.
+    PointAt {
+        x: i32,
+        y: i32,
+        label: Option<String>,
+        space: CoordinateSpace,
+    },
     ExpectWindow {
         title: String,
         timeout_ms: u64,
@@ -246,4 +295,17 @@ pub enum ActionCommand {
     Done {
         summary: String,
     },
+}
+
+impl ActionCommand {
+    /// Returns `true` when the command renders a read-only HUD overlay mark and never injects OS input.
+    pub const fn is_overlay_annotation(&self) -> bool {
+        matches!(
+            self,
+            Self::DrawArrow { .. }
+                | Self::DrawCircle { .. }
+                | Self::DrawBox { .. }
+                | Self::PointAt { .. }
+        )
+    }
 }

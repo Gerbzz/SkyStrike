@@ -24,6 +24,44 @@ pub struct ChatMessage {
     pub content: String,
 }
 
+/// Real JPEG screenshot attachment passed to multimodal vision providers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisionAttachment {
+    pub jpeg_bytes: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl VisionAttachment {
+    pub fn new(jpeg_bytes: Vec<u8>, width: u32, height: u32) -> Self {
+        Self {
+            jpeg_bytes,
+            width,
+            height,
+        }
+    }
+
+    pub fn from_captured(frame: &skystrike_core::CapturedFrame) -> Self {
+        Self {
+            jpeg_bytes: frame.jpeg_bytes.clone(),
+            width: frame.width,
+            height: frame.height,
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.jpeg_bytes.is_empty() && self.width > 0 && self.height > 0
+    }
+
+    pub fn base64_jpeg(&self) -> String {
+        base64::engine::general_purpose::STANDARD.encode(&self.jpeg_bytes)
+    }
+
+    pub fn data_url(&self) -> String {
+        format!("data:image/jpeg;base64,{}", self.base64_jpeg())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[must_use = "Never execute a plan unless completed_cleanly is true"]
 pub struct StreamCompletionResult {
@@ -284,13 +322,120 @@ impl StreamingProviderClient {
         system_prompt: &str,
         history: &[ChatMessage],
         user_prompt: &str,
+        on_delta: F,
+    ) -> Result<identified::StreamCompletionResult, ProviderError>
+    where
+        F: FnMut(&str),
+    {
+        self.stream_sse_chat_completion_with_vision(
+            route,
+            base_url,
+            api_key,
+            model,
+            system_prompt,
+            history,
+            user_prompt,
+            None,
+            on_delta,
+        )
+        .await
+    }
+
+    /// Streams a chat completion with an optional real JPEG screenshot attachment:
+    /// - OpenAI-compatible / OpenRouter / Ollama / LMStudio / vLLM / Azure / Vercel / TrustedRouter / DeepSeek:
+    ///   `image_url` (`data:image/jpeg;base64,...`) content block.
+    /// - Anthropic: `image` base64 source block (`media_type: "image/jpeg"`).
+    /// - Google: native Gemini `inline_data` (`mime_type: "image/jpeg"`) over `:streamGenerateContent?alt=sse`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn stream_sse_chat_completion_with_vision<F>(
+        &self,
+        route: ProviderRoute,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+        model: &str,
+        system_prompt: &str,
+        history: &[ChatMessage],
+        user_prompt: &str,
+        image: Option<&VisionAttachment>,
         mut on_delta: F,
     ) -> Result<identified::StreamCompletionResult, ProviderError>
     where
         F: FnMut(&str),
     {
+        if let Some(frame) = image
+            && !frame.is_valid()
+        {
+            return Err(ProviderError::Config(
+                "Empty or invalid screenshot attachment".into(),
+            ));
+        }
         let start = Instant::now();
-        let mut body = chat_body(route, model, system_prompt, history, user_prompt, true)?;
+        if route == ProviderRoute::Google
+            && let Some(frame) = image
+        {
+            let body =
+                google_generate_content_body(model, system_prompt, history, user_prompt, frame)?;
+            let resp = self
+                .google_generate_request(base_url, api_key, model, &body)?
+                .send()
+                .await
+                .map_err(transport_error)?;
+            let status = resp.status();
+            if !status.is_success() {
+                if status == StatusCode::BAD_REQUEST {
+                    let bytes = read_bytes(resp).await?;
+                    match failed_probe(status, &String::from_utf8_lossy(&bytes)) {
+                        identified::ModelVerificationState::AuthFailed(e)
+                        | identified::ModelVerificationState::ModelUnavailable(e) => {
+                            return Err(ProviderError::Config(e));
+                        }
+                        _ => {}
+                    }
+                }
+                return Err(http_error(status));
+            }
+            let json_response = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|header| header.to_str().ok())
+                .is_some_and(|s| {
+                    s.split(';')
+                        .next()
+                        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("application/json"))
+                });
+            let (text, completed_cleanly, served_model) = if json_response {
+                let val = read_json(resp).await?;
+                parse_google_generate_json(&val)?
+            } else {
+                read_google_generate_stream(resp, &mut on_delta).await?
+            };
+            if served_model
+                .as_deref()
+                .is_some_and(|id| !probe_model_matches(route, model, id))
+            {
+                return Err(ProviderError::Transport(
+                    "Missing or unexpected serving model identity".into(),
+                ));
+            }
+            if json_response && completed_cleanly {
+                on_delta(&text);
+            }
+            return Ok(identified::StreamCompletionResult {
+                served_model,
+                text,
+                completed_cleanly,
+                latency_ms: start.elapsed().as_millis().min(u32::MAX as u128) as u32,
+            });
+        }
+        let mut body = chat_body_with_vision(
+            route,
+            model,
+            system_prompt,
+            history,
+            user_prompt,
+            image,
+            true,
+        )?;
         self.apply_effort(&mut body, route, model);
         let resp = self
             .request(route, base_url, api_key, Some(&body))?
@@ -355,6 +500,32 @@ impl StreamingProviderClient {
         })
     }
 
+    fn google_generate_request(
+        &self,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+        model: &str,
+        body: &Value,
+    ) -> Result<RequestBuilder, ProviderError> {
+        let base = http_base(ProviderRoute::Google, base_url)?;
+        let native_base = base.strip_suffix("/openai").unwrap_or(base);
+        let bare_model = model.trim().strip_prefix("models/").unwrap_or(model.trim());
+        if bare_model.is_empty()
+            || bare_model
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#'))
+        {
+            return Err(ProviderError::Config("Invalid Google model ID".into()));
+        }
+        let url = format!("{native_base}/models/{bare_model}:streamGenerateContent?alt=sse");
+        let client = self.client_for(&url)?;
+        let mut req = client.post(&url).json(body);
+        if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+            req = req.header("x-goog-api-key", secret_header(key)?);
+        }
+        Ok(req)
+    }
+
     /// Subscription catalogs are local suggestions. Only inference can establish access.
     pub async fn discover_models(
         &self,
@@ -378,12 +549,14 @@ impl StreamingProviderClient {
     ) -> Result<Vec<identified::DiscoveredModel>, ProviderError> {
         if route.is_subscription() {
             use crate::cli_agents::{
-                discover_claude_models, discover_codex_models, discover_gemini_cli_models,
+                discover_antigravity_models, discover_claude_models, discover_codex_models,
+                discover_gemini_cli_models,
             };
             let read = match route {
                 ProviderRoute::ChatGptCodex => discover_codex_models,
                 ProviderRoute::ClaudeCode => discover_claude_models,
                 ProviderRoute::GeminiCli => discover_gemini_cli_models,
+                ProviderRoute::AntigravityCli => discover_antigravity_models,
                 _ => unreachable!(),
             };
             let ids = tokio::task::spawn_blocking(read).await.map_err(|_| {
@@ -774,6 +947,18 @@ fn chat_body(
     user: &str,
     stream: bool,
 ) -> Result<Value, ProviderError> {
+    chat_body_with_vision(route, model, system, history, user, None, stream)
+}
+
+fn chat_body_with_vision(
+    route: ProviderRoute,
+    model: &str,
+    system: &str,
+    history: &[ChatMessage],
+    user: &str,
+    image: Option<&VisionAttachment>,
+    stream: bool,
+) -> Result<Value, ProviderError> {
     if model.trim().is_empty() {
         return Err(ProviderError::Config("Choose a model".into()));
     }
@@ -790,7 +975,45 @@ fn chat_body(
         }
         messages.push(json!(message));
     }
-    messages.push(json!({"role":"user","content":user}));
+    if let Some(frame) = image {
+        if anthropic {
+            messages.push(json!({
+                "role": "user",
+                "content": [
+                    {
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": "image/jpeg",
+                            "data": frame.base64_jpeg()
+                        }
+                    },
+                    {
+                        "type": "text",
+                        "text": user
+                    }
+                ]
+            }));
+        } else {
+            messages.push(json!({
+                "role": "user",
+                "content": [
+                    {
+                        "type": "text",
+                        "text": user
+                    },
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": frame.data_url()
+                        }
+                    }
+                ]
+            }));
+        }
+    } else {
+        messages.push(json!({"role":"user","content":user}));
+    }
     let mut body = json!({"model":model,"stream":stream,"messages":messages});
     if !stream {
         let name = model
@@ -865,7 +1088,7 @@ pub(crate) fn canonical_cli_model(route: ProviderRoute, id: &str) -> &str {
     let id = id.trim();
     match route {
         ProviderRoute::ClaudeCode => id.strip_prefix("anthropic/").unwrap_or(id),
-        ProviderRoute::GeminiCli => id
+        ProviderRoute::GeminiCli | ProviderRoute::AntigravityCli => id
             .strip_prefix("models/")
             .or_else(|| id.strip_prefix("google/"))
             .unwrap_or(id),
@@ -900,7 +1123,7 @@ pub(crate) fn probe_model_matches(route: ProviderRoute, requested: &str, returne
                     .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
             });
     }
-    let (requested, returned) = if matches!(route, Google | GeminiCli) {
+    let (requested, returned) = if matches!(route, Google | GeminiCli | AntigravityCli) {
         (
             requested.strip_prefix("models/").unwrap_or(requested),
             returned.strip_prefix("models/").unwrap_or(returned),
@@ -913,7 +1136,7 @@ pub(crate) fn probe_model_matches(route: ProviderRoute, requested: &str, returne
             OpenAi | AzureOpenAi | ChatGptCodex => return prefix == "openai",
             Anthropic | ClaudeCode => return prefix == "anthropic",
             DeepSeek => return prefix == "deepseek",
-            Google | GeminiCli => return prefix == "google",
+            Google | GeminiCli | AntigravityCli => return prefix == "google",
             _ => {}
         }
         matches!(
@@ -1234,11 +1457,12 @@ impl EventStream {
                 self.data.push_str(data.strip_prefix(' ').unwrap_or(data));
             } else if line.is_empty() {
                 self.dispatch(anthropic, on_delta)?;
-            } else if let Some(kind) = line.strip_prefix("event:") {
-                if kind.trim() == "error" {
-                    return Err(ProviderError::Transport("Provider stream failed".into()));
-                }
+            } else if let Some(kind) = line.strip_prefix("event:")
+                && kind.trim() == "error"
+            {
+                return Err(ProviderError::Transport("Provider stream failed".into()));
             } else if !line.starts_with(':')
+                && !line.starts_with("event:")
                 && !line.starts_with("id:")
                 && !line.starts_with("retry:")
             {
@@ -1393,6 +1617,224 @@ async fn read_event_stream(
         stream.push(&chunk, anthropic, on_delta)?;
     }
     stream.complete(anthropic, on_delta)
+}
+
+fn google_generate_content_body(
+    model: &str,
+    system: &str,
+    history: &[ChatMessage],
+    user: &str,
+    image: &VisionAttachment,
+) -> Result<Value, ProviderError> {
+    if model.trim().is_empty() {
+        return Err(ProviderError::Config("Choose a model".into()));
+    }
+    let mut contents = Vec::with_capacity(history.len() + 1);
+    for message in history {
+        let role = match message.role.as_str() {
+            "user" => "user",
+            "assistant" => "model",
+            _ => {
+                return Err(ProviderError::Config(
+                    "History must contain user or assistant messages".into(),
+                ));
+            }
+        };
+        contents.push(json!({
+            "role": role,
+            "parts": [{ "text": message.content }]
+        }));
+    }
+    contents.push(json!({
+        "role": "user",
+        "parts": [
+            {
+                "inline_data": {
+                    "mime_type": "image/jpeg",
+                    "data": image.base64_jpeg()
+                }
+            },
+            {
+                "text": user
+            }
+        ]
+    }));
+    let mut body = json!({ "contents": contents });
+    if !system.is_empty() {
+        body["system_instruction"] = json!({
+            "parts": [{ "text": system }]
+        });
+    }
+    Ok(body)
+}
+
+fn parse_google_candidate_chunk(
+    val: &Value,
+    text: &mut String,
+    served_model: &mut Option<String>,
+    finished: &mut Option<bool>,
+    on_delta: &mut impl FnMut(&str),
+) -> Result<(), ProviderError> {
+    if !val["error"].is_null() {
+        return Err(ProviderError::Transport(
+            "Provider reported a completion error".into(),
+        ));
+    }
+    if let Some(model_ver) = val["modelVersion"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.chars().any(char::is_control))
+    {
+        if served_model
+            .as_deref()
+            .is_some_and(|prev| prev != model_ver)
+        {
+            return Err(malformed_event());
+        }
+        *served_model = Some(model_ver.to_owned());
+    }
+    let Some(candidates) = val["candidates"].as_array() else {
+        return Ok(());
+    };
+    if candidates.len() > 1 {
+        return Err(ProviderError::Transport(
+            "Unexpected completion choice".into(),
+        ));
+    }
+    if let Some(cand) = candidates.first() {
+        if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
+            for part in parts {
+                if !part["functionCall"].is_null() || !part["function_call"].is_null() {
+                    *finished = Some(false);
+                    return Ok(());
+                }
+                if let Some(delta) = part["text"].as_str()
+                    && !delta.is_empty()
+                {
+                    if finished.is_some() {
+                        return Err(malformed_event());
+                    }
+                    text.push_str(delta);
+                    on_delta(delta);
+                }
+            }
+        }
+        if let Some(reason) = cand["finishReason"].as_str() {
+            let clean = reason == "STOP";
+            *finished = Some(clean && finished.is_none());
+        }
+    }
+    Ok(())
+}
+
+fn parse_google_generate_json(
+    val: &Value,
+) -> Result<(String, bool, Option<String>), ProviderError> {
+    let mut text = String::new();
+    let mut served_model = None;
+    let mut finished = None;
+    parse_google_candidate_chunk(
+        val,
+        &mut text,
+        &mut served_model,
+        &mut finished,
+        &mut |_| {},
+    )?;
+    let clean = finished == Some(true) && !text.trim().is_empty();
+    Ok((
+        if clean { text } else { String::new() },
+        clean,
+        served_model,
+    ))
+}
+
+async fn read_google_generate_stream(
+    mut resp: reqwest::Response,
+    on_delta: &mut impl FnMut(&str),
+) -> Result<(String, bool, Option<String>), ProviderError> {
+    let mut text = String::new();
+    let mut served_model = None;
+    let mut finished = None;
+    let mut line_buf = Vec::new();
+    let mut data_buf = String::new();
+    let mut received: usize = 0;
+
+    let dispatch = |data_buf: &mut String,
+                    text: &mut String,
+                    served_model: &mut Option<String>,
+                    finished: &mut Option<bool>,
+                    on_delta: &mut dyn FnMut(&str)|
+     -> Result<(), ProviderError> {
+        let data = data_buf.trim();
+        if data.is_empty() {
+            data_buf.clear();
+            return Ok(());
+        }
+        let val: Value = serde_json::from_str(data).map_err(|_| malformed_event())?;
+        data_buf.clear();
+        let mut cb = |s: &str| on_delta(s);
+        parse_google_candidate_chunk(&val, text, served_model, finished, &mut cb)
+    };
+
+    while let Some(chunk) = resp.chunk().await.map_err(transport_error)? {
+        received = received.saturating_add(chunk.len());
+        if received > MAX_RESPONSE_BYTES {
+            return Err(ProviderError::Transport("Completion too large".into()));
+        }
+        for part in chunk.split_inclusive(|b| *b == b'\n') {
+            line_buf.extend_from_slice(part);
+            if !part.ends_with(b"\n") {
+                continue;
+            }
+            let line = std::str::from_utf8(&line_buf)
+                .map_err(|_| malformed_event())?
+                .trim_start_matches('\u{feff}')
+                .trim();
+            if let Some(data) = line.strip_prefix("data:") {
+                if !data_buf.is_empty() {
+                    data_buf.push('\n');
+                }
+                data_buf.push_str(data.strip_prefix(' ').unwrap_or(data));
+            } else if line.is_empty() {
+                dispatch(
+                    &mut data_buf,
+                    &mut text,
+                    &mut served_model,
+                    &mut finished,
+                    on_delta,
+                )?;
+            } else if let Some(kind) = line.strip_prefix("event:")
+                && kind.trim() == "error"
+            {
+                return Err(ProviderError::Transport("Provider stream failed".into()));
+            }
+            line_buf.clear();
+        }
+    }
+    if !line_buf.is_empty() {
+        let line = std::str::from_utf8(&line_buf)
+            .map_err(|_| malformed_event())?
+            .trim();
+        if let Some(data) = line.strip_prefix("data:") {
+            if !data_buf.is_empty() {
+                data_buf.push('\n');
+            }
+            data_buf.push_str(data.strip_prefix(' ').unwrap_or(data));
+        }
+    }
+    dispatch(
+        &mut data_buf,
+        &mut text,
+        &mut served_model,
+        &mut finished,
+        on_delta,
+    )?;
+    let clean = finished == Some(true) && !text.trim().is_empty();
+    Ok((
+        if clean { text } else { String::new() },
+        clean,
+        served_model,
+    ))
 }
 
 /// Extracts streamed text deltas from OpenAI Chat Completions, Responses, or Anthropic SSE JSON.
@@ -2429,5 +2871,118 @@ mod tests {
                 good.as_object_mut().unwrap().remove(key);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn multimodal_vision_attaches_provider_specific_image_blocks() {
+        use ProviderRoute::*;
+        let client = StreamingProviderClient::new();
+        let frame = VisionAttachment::new(vec![0xff, 0xd8, 0xff, 0xe0, 0xff, 0xd9], 400, 400);
+        let b64 = frame.base64_jpeg();
+        let expected_data_url = format!("data:image/jpeg;base64,{b64}");
+
+        // 1. OpenAI-compatible / OpenRouter / Ollama / LMStudio / Azure -> image_url data URL
+        for route in [OpenAi, OpenRouter, Ollama, LmStudio, AzureOpenAi] {
+            let wire = concat!(
+                "data: {\"model\":\"vision-model\",\"choices\":[{\"delta\":{\"content\":\"<actions>\\narrow 750 350 \\\"You mean this?\\\"\\n</actions>\"}}]}\n\n",
+                "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let (base, req) = server(200, "text/event-stream", wire).await;
+            let res = client
+                .stream_sse_chat_completion_with_vision(
+                    route,
+                    Some(&base),
+                    Some("test-key"),
+                    "vision-model",
+                    "sys",
+                    &[],
+                    "Where is it?",
+                    Some(&frame),
+                    |_| {},
+                )
+                .await
+                .unwrap();
+            assert!(res.completed_cleanly);
+            assert!(res.text.contains("arrow 750 350"));
+            let sent = request_body(&req.await.unwrap());
+            let last_msg = sent["messages"].as_array().unwrap().last().unwrap();
+            assert_eq!(last_msg["content"][0]["type"], "text");
+            assert_eq!(last_msg["content"][1]["type"], "image_url");
+            assert_eq!(
+                last_msg["content"][1]["image_url"]["url"],
+                expected_data_url
+            );
+        }
+
+        // 2. Anthropic -> image base64 source block
+        let anthropic_wire = concat!(
+            "data: {\"type\":\"message_start\",\"message\":{\"model\":\"claude-sonnet-5-6\"}}\n\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"arrow 500 500\"}}\n\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let (base, req) = server(200, "text/event-stream", anthropic_wire).await;
+        let res = client
+            .stream_sse_chat_completion_with_vision(
+                Anthropic,
+                Some(&base),
+                Some("test-key"),
+                "claude-sonnet-5-6",
+                "sys",
+                &[],
+                "Where is it?",
+                Some(&frame),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(res.completed_cleanly);
+        assert_eq!(res.text, "arrow 500 500");
+        let sent = request_body(&req.await.unwrap());
+        let last_msg = sent["messages"].as_array().unwrap().last().unwrap();
+        assert_eq!(last_msg["content"][0]["type"], "image");
+        assert_eq!(last_msg["content"][0]["source"]["type"], "base64");
+        assert_eq!(last_msg["content"][0]["source"]["media_type"], "image/jpeg");
+        assert_eq!(last_msg["content"][0]["source"]["data"], b64);
+
+        // 3. Google -> native inline_data + :streamGenerateContent?alt=sse
+        let google_wire = "data: {\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"text\":\"<actions>\\narrow 750 350\\n</actions>\"}]},\"finishReason\":\"STOP\"}],\"modelVersion\":\"gemini-4-neon\"}\n\n";
+        let (base, req) = server(200, "text/event-stream", google_wire).await;
+        let base_openai = format!("{base}openai");
+        let res = client
+            .stream_sse_chat_completion_with_vision(
+                Google,
+                Some(&base_openai),
+                Some("test-key"),
+                "gemini-4-neon",
+                "sys",
+                &[],
+                "Where is it?",
+                Some(&frame),
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(res.completed_cleanly);
+        assert_eq!(res.served_model.as_deref(), Some("gemini-4-neon"));
+        assert!(res.text.contains("arrow 750 350"));
+        let raw_req = req.await.unwrap();
+        assert!(
+            raw_req.starts_with("POST /v1/models/gemini-4-neon:streamGenerateContent?alt=sse ")
+        );
+        assert!(
+            raw_req
+                .to_ascii_lowercase()
+                .contains("x-goog-api-key: test-key")
+        );
+        let sent = request_body(&raw_req);
+        assert_eq!(
+            sent["contents"][0]["parts"][0]["inline_data"]["mime_type"],
+            "image/jpeg"
+        );
+        assert_eq!(sent["contents"][0]["parts"][0]["inline_data"]["data"], b64);
+        assert_eq!(sent["contents"][0]["parts"][1]["text"], "Where is it?");
+        assert_eq!(sent["system_instruction"]["parts"][0]["text"], "sys");
     }
 }

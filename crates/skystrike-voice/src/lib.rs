@@ -5,9 +5,27 @@
 
 pub mod echo;
 pub mod engine;
+pub mod ff_audio_sources;
+pub mod ff_audio_vad_tests;
+pub mod ff_languages;
+pub mod ff_live_echo;
+pub mod ff_local_speech;
+pub mod ff_on_device_stt;
+pub mod ff_stt_router;
+pub mod ff_utterance;
+pub mod ff_vad_state;
+pub mod ff_voice_bargein;
+pub mod ff_voice_loop;
 pub mod local_bridge;
 pub mod models;
 pub mod neural_vad;
+pub mod os_audio;
+pub mod os_on_device;
+pub mod os_speech;
+pub mod os_voice_back;
+pub mod os_wave;
+pub mod os_wave_view;
+pub mod os_whisper;
 pub mod packetizer;
 pub mod tts;
 pub mod vad;
