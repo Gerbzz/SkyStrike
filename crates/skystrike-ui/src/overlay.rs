@@ -154,6 +154,27 @@ impl HitRect {
     pub fn contains(self, x: i32, y: i32) -> bool {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
+
+    #[cfg(windows)]
+    fn translated(self, x: i32, y: i32) -> Self {
+        Self {
+            left: self.left + x,
+            top: self.top + y,
+            right: self.right + x,
+            bottom: self.bottom + y,
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn obscured_by(self, visible: bool, cloaked: bool, bounds: Option<Self>) -> bool {
+        // Unknown bounds on a visible window cannot prove clear presentation.
+        visible
+            && !cloaked
+            && bounds.is_none_or(|other| {
+                self.left.max(other.left) < self.right.min(other.right)
+                    && self.top.max(other.top) < self.bottom.min(other.bottom)
+            })
+    }
 }
 
 /// Queries the Windows virtual-desktop origin and dimensions
@@ -190,30 +211,24 @@ pub(crate) fn confirmation_context_capacity(frame_width: u32) -> usize {
     chars.saturating_sub(CONFIRM_PREFIX.len() + 3)
 }
 
-/// Formats the non-clickable physical-keyboard confirmation indicator label, always preserving the
-/// `PRESS F8` instruction and appending exact target context when available.
+/// An incomplete pill must direct the user to the full banner, never invite
+/// approval of a shortened operation or one containing replacement glyphs.
 pub fn format_confirm_indicator_label(
     confirmation_context: Option<&str>,
     max_chars: usize,
 ) -> String {
-    const PREFIX: &str = CONFIRM_PREFIX;
-    let clean_ctx = confirmation_context
-        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-        .filter(|s| !s.is_empty());
-    let full = match clean_ctx {
-        Some(ctx) => format!("{PREFIX} · {ctx}"),
-        None => PREFIX.to_string(),
+    let Some(context) = confirmation_context.filter(|s| !s.trim().is_empty()) else {
+        return CONFIRM_PREFIX.into();
     };
-    let limit = max_chars.max(PREFIX.len());
-    let chars: Vec<char> = full.chars().collect();
-    if chars.len() <= limit {
-        full
-    } else if limit <= PREFIX.len() + 3 {
-        PREFIX.to_string()
+    const REVIEW: &str = "REVIEW IN SKYSTRIKE";
+    if context.chars().count() + CONFIRM_PREFIX.len() + 3 <= max_chars
+        && context.chars().all(|c| glyph_rows(c).is_some())
+    {
+        format!("{CONFIRM_PREFIX} · {context}")
+    } else if max_chars >= REVIEW.len() {
+        REVIEW.into()
     } else {
-        let mut out: String = chars.into_iter().take(limit - 3).collect();
-        out.push_str("...");
-        out
+        "SEE HUD".into()
     }
 }
 
@@ -900,7 +915,7 @@ fn draw_control_pill(
 
 const QUESTION_MARK: [u8; 7] = [0x0e, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04];
 
-// Whitespace in UIA labels is normalized to spaces before drawing.
+// Drag labels are checked before UIA whitespace is normalized to spaces.
 pub(crate) fn supports_label(label: &str) -> bool {
     label
         .chars()
@@ -909,7 +924,7 @@ pub(crate) fn supports_label(label: &str) -> bool {
 
 /// Compact 5x7 bitmap font for overlay badges and pill labels.
 fn glyph_rows(ch: char) -> Option<[u8; 7]> {
-    Some(match ch.to_ascii_uppercase() {
+    Some(match ch {
         '0' => [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
         '1' => [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
         '2' => [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
@@ -946,6 +961,36 @@ fn glyph_rows(ch: char) -> Option<[u8; 7]> {
         'X' => [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
         'Y' => [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
         'Z' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
+        // Case is part of the approved payload, including in escape sequences.
+        'a' => [0x00, 0x00, 0x0e, 0x01, 0x0f, 0x11, 0x0f],
+        'b' => [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x1e],
+        'c' => [0x00, 0x00, 0x0e, 0x10, 0x10, 0x11, 0x0e],
+        'd' => [0x01, 0x01, 0x0d, 0x13, 0x11, 0x11, 0x0f],
+        'e' => [0x00, 0x00, 0x0e, 0x11, 0x1f, 0x10, 0x0e],
+        'f' => [0x06, 0x09, 0x08, 0x1c, 0x08, 0x08, 0x08],
+        'g' => [0x00, 0x0f, 0x11, 0x11, 0x0f, 0x01, 0x0e],
+        'h' => [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11],
+        'i' => [0x04, 0x00, 0x0c, 0x04, 0x04, 0x04, 0x0e],
+        'j' => [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0c],
+        'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+        'l' => [0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+        'm' => [0x00, 0x00, 0x1a, 0x15, 0x15, 0x11, 0x11],
+        'n' => [0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11],
+        'o' => [0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e],
+        'p' => [0x00, 0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10],
+        'q' => [0x00, 0x0d, 0x13, 0x11, 0x0f, 0x01, 0x01],
+        'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+        's' => [0x00, 0x00, 0x0f, 0x10, 0x0e, 0x01, 0x1e],
+        't' => [0x08, 0x08, 0x1c, 0x08, 0x08, 0x09, 0x06],
+        'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0d],
+        'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0a, 0x04],
+        'w' => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0a],
+        'x' => [0x00, 0x00, 0x11, 0x0a, 0x04, 0x0a, 0x11],
+        'y' => [0x00, 0x11, 0x11, 0x11, 0x0f, 0x01, 0x0e],
+        'z' => [0x00, 0x00, 0x1f, 0x02, 0x04, 0x08, 0x1f],
+        '\\' => [0x10, 0x10, 0x08, 0x04, 0x02, 0x02, 0x01],
+        '{' => [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02],
+        '}' => [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08],
         '·' => [0x00, 0x00, 0x04, 0x0e, 0x04, 0x00, 0x00],
         '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
         ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
@@ -1043,7 +1088,6 @@ impl OverlaySceneState {
         (pill.container.left >= 0
             && pill.container.right <= self.width as i32
             && pill.container.bottom <= self.height as i32
-            && supports_label(&label)
             && label == format!("{CONFIRM_PREFIX} · {context}"))
         .then_some((id, pill.container))
     }
@@ -1167,33 +1211,55 @@ impl OverlaySession {
         let (id, pill) = scene.complete_prompt()?;
         #[cfg(windows)]
         {
-            use windows::Win32::{
-                Foundation::POINT,
-                Graphics::Gdi::{
-                    GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
-                },
-            };
-            // A virtual desktop can contain gaps between physical monitors.
-            let mut x = scene.origin_x + pill.left;
-            let y = scene.origin_y + pill.top;
-            while x < scene.origin_x + pill.right {
-                let monitor = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL) };
-                let mut info = MONITORINFO {
-                    cbSize: size_of::<MONITORINFO>() as u32,
-                    ..Default::default()
-                };
-                if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool()
-                    || info.rcMonitor.bottom < scene.origin_y + pill.bottom
-                    || info.rcMonitor.right <= x
-                {
-                    return None;
-                }
-                x = info.rcMonitor.right;
+            use windows::Win32::Foundation::HWND;
+            let hwnd = HWND((*self.redraw_hwnd.lock())? as _);
+            let region = pill.translated(scene.origin_x, scene.origin_y);
+            let bounds = win_layered::window_bounds(hwnd)?;
+            if bounds.left != scene.origin_x
+                || bounds.top != scene.origin_y
+                || bounds.right < region.right
+                || bounds.bottom < region.bottom
+                || !win_layered::unobscured(hwnd, region, None)
+            {
+                return None;
             }
         }
         #[cfg(not(windows))]
         let _ = pill;
         Some(id)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn banner_unobscured(
+        &self,
+        hwnd: windows::Win32::Foundation::HWND,
+        banner: HitRect,
+    ) -> bool {
+        use windows::Win32::Foundation::HWND;
+        // Our own layered window spans the entire desktop. Only its pill
+        // occupies that region, not the transparent backdrop.
+        let overlay = self.redraw_hwnd.lock().map(|raw| HWND(raw as _));
+        if let Some(overlay) = overlay {
+            if hwnd == overlay {
+                return false;
+            }
+            let scene = self.displayed.lock();
+            if scene.show_pill
+                && let Some(pill) = PillLayout::compute_with_context(
+                    scene.width,
+                    scene.show_confirm,
+                    scene.confirmation_context.as_deref(),
+                )
+                && banner.obscured_by(
+                    true,
+                    false,
+                    Some(pill.container.translated(scene.origin_x, scene.origin_y)),
+                )
+            {
+                return false;
+            }
+        }
+        win_layered::unobscured(hwnd, banner, overlay)
     }
 
     /// Update all visible layers together, without rasterizing an unchanged desktop.
@@ -1399,6 +1465,85 @@ mod win_layered {
     use windows::core::PCWSTR;
 
     pub const WM_SKY_REDRAW: u32 = WM_APP + 11;
+
+    pub(super) fn window_bounds(hwnd: HWND) -> Option<HitRect> {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+        Some(HitRect {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        })
+    }
+
+    fn cloaked(hwnd: HWND) -> Option<bool> {
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+        let mut value = 0u32;
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                std::ptr::from_mut(&mut value).cast(),
+                size_of::<u32>() as u32,
+            )
+        }
+        .ok()?;
+        Some(value != 0)
+    }
+
+    pub(super) fn unobscured(hwnd: HWND, region: HitRect, transparent_layer: Option<HWND>) -> bool {
+        use windows::Win32::{
+            Graphics::Gdi::{
+                GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
+            },
+            UI::WindowsAndMessaging::{
+                GW_HWNDPREV, GetTopWindow, GetWindow, IsIconic, IsWindowVisible,
+            },
+        };
+        let visible = |h| unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
+        if !visible(hwnd) || cloaked(hwnd) != Some(false) {
+            return false;
+        }
+        // A virtual desktop can contain gaps between physical monitors.
+        let mut x = region.left;
+        while x < region.right {
+            let monitor =
+                unsafe { MonitorFromPoint(POINT { x, y: region.top }, MONITOR_DEFAULTTONULL) };
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool()
+                || info.rcMonitor.bottom < region.bottom
+                || info.rcMonitor.right <= x
+            {
+                return false;
+            }
+            x = info.rcMonitor.right;
+        }
+
+        // Hit testing misses click-through windows. Bound the walk in case
+        // the z-order changes and verify that we actually reached the top.
+        let mut current = hwnd;
+        for _ in 0..512 {
+            let Ok(above) = (unsafe { GetWindow(current, GW_HWNDPREV) }) else {
+                return unsafe { GetTopWindow(None) }.ok() == Some(current);
+            };
+            current = above;
+            if Some(above) == transparent_layer {
+                continue;
+            }
+            let shown = visible(above);
+            let hidden = shown && cloaked(above) == Some(true);
+            let bounds = (shown && !hidden).then(|| window_bounds(above)).flatten();
+            if region.obscured_by(shown, hidden, bounds) {
+                return false;
+            }
+        }
+        false
+    }
 
     struct HostContext {
         state: Arc<Mutex<OverlaySceneState>>,
@@ -1937,6 +2082,160 @@ mod tests {
     }
 
     #[test]
+    fn only_visible_uncloaked_overlap_obscures_a_confirmation() {
+        let pill = HitRect {
+            left: -60,
+            top: 14,
+            right: 120,
+            bottom: 48,
+        };
+        let mut above = HitRect {
+            left: 119,
+            top: 47,
+            right: 300,
+            bottom: 120,
+        };
+        assert!(pill.obscured_by(true, false, Some(above)));
+        assert!(!pill.obscured_by(false, false, Some(pill)));
+        assert!(!pill.obscured_by(true, true, Some(pill)));
+        assert!(pill.obscured_by(true, false, None));
+        above.left = 120;
+        assert!(!pill.obscured_by(true, false, Some(above)));
+        above.left += 80;
+        assert!(!pill.obscured_by(true, false, Some(above)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with DWM"]
+    fn topmost_window_blocks_native_confirmation_until_uncovered() {
+        use std::time::{Duration, Instant};
+        use windows::{
+            Win32::{
+                Foundation::HWND,
+                Graphics::Gdi::UpdateWindow,
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+                    SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                    WS_EX_TRANSPARENT, WS_POPUP,
+                },
+            },
+            core::w,
+        };
+        struct Cover(HWND);
+        impl Drop for Cover {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let overlay = OverlaySession::start_virtual(true);
+        overlay.sync_prompt_scene(&[], &[], &[], true, Some(42), Some("drag Report -> Delete"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while overlay.displayed_confirmation() != Some(42) {
+            assert!(
+                Instant::now() < deadline,
+                "The test pill never became visible"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pill = {
+            let scene = overlay.displayed.lock();
+            scene
+                .complete_prompt()
+                .unwrap()
+                .1
+                .translated(scene.origin_x, scene.origin_y)
+        };
+        let cover = Cover(unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+                w!("STATIC"),
+                w!("Review occlusion fixture"),
+                WS_POPUP,
+                pill.left,
+                pill.top,
+                pill.right - pill.left,
+                pill.bottom - pill.top,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        let move_cover = |y| unsafe {
+            SetWindowPos(
+                cover.0,
+                Some(HWND_TOPMOST),
+                pill.left,
+                y,
+                pill.right - pill.left,
+                pill.bottom - pill.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .unwrap();
+            let _ = UpdateWindow(cover.0);
+        };
+        move_cover(pill.top);
+        assert_eq!(overlay.displayed_confirmation(), None);
+        move_cover(pill.bottom + 1);
+        assert_eq!(overlay.displayed_confirmation(), Some(42));
+        move_cover(pill.bottom - 1);
+        assert_eq!(overlay.displayed_confirmation(), None);
+        drop(cover);
+        assert_eq!(overlay.displayed_confirmation(), Some(42));
+    }
+
+    #[test]
+    fn typing_pill_preserves_case_spaces_and_escapes_or_defers_to_the_hud() {
+        let mut bitmaps = std::collections::HashSet::new();
+        for ch in (' '..='~').chain(['·']) {
+            if let Some(rows) = glyph_rows(ch) {
+                assert!(bitmaps.insert(rows), "ambiguous bitmap for {ch}");
+            }
+        }
+        let mut scene = OverlaySceneState {
+            width: 1280,
+            height: 800,
+            show_pill: true,
+            show_confirm: true,
+            prompt_id: Some(7),
+            ..Default::default()
+        };
+        for target in [
+            r#"type "rm -rf  /\n" into "Box""#,
+            r#"type "echo\tOk" into #1 "Field""#,
+        ] {
+            scene.confirmation_context = Some(target.into());
+            assert_eq!(scene.complete_prompt().unwrap().0, 7);
+            assert_eq!(
+                format_confirm_indicator_label(Some(target), 86),
+                format!("PRESS F8 · {target}")
+            );
+            // The last available column is reviewable. One extra character
+            // must revoke the pill's ability to acknowledge this prompt.
+            let padding = confirmation_context_capacity(scene.width) - target.chars().count();
+            let exact = target.replace("type \"", &format!("type \"{}", "x".repeat(padding)));
+            assert_eq!(
+                format_confirm_indicator_label(Some(&exact), 86)
+                    .chars()
+                    .count(),
+                86
+            );
+            scene.confirmation_context = Some(exact.clone());
+            assert_eq!(scene.complete_prompt().unwrap().0, 7);
+            let long = exact.replacen("type \"", "type \"x", 1);
+            assert_eq!(
+                format_confirm_indicator_label(Some(&long), 86),
+                "REVIEW IN SKYSTRIKE"
+            );
+            scene.confirmation_context = Some(long);
+            assert_eq!(scene.complete_prompt(), None);
+        }
+    }
+
+    #[test]
     fn only_a_presented_untruncated_pill_can_acknowledge_its_own_prompt() {
         let overlay = OverlaySession::start(640, 480, false);
         let target = "drag Report -> Delete";
@@ -2104,13 +2403,11 @@ mod tests {
             format_confirm_indicator_label(Some("Notepad · Click Delete"), 48),
             "PRESS F8 · Notepad · Click Delete"
         );
-        let truncated = format_confirm_indicator_label(
+        let redirect = format_confirm_indicator_label(
             Some("Very Long Application Title · Click Permanently Delete Account"),
             24,
         );
-        assert!(truncated.starts_with("PRESS F8 · "));
-        assert!(truncated.ends_with("..."));
-        assert!(truncated.chars().count() <= 24);
+        assert_eq!(redirect, "REVIEW IN SKYSTRIKE");
     }
 
     #[test]

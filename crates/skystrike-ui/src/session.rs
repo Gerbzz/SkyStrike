@@ -72,6 +72,9 @@ const NO_WINDOW: &str =
 const MAX_TURN_LOG: usize = 32;
 const MAX_VU_HISTORY: usize = 28;
 const DRIFT: &str = "The target changed. I stopped before sending input.";
+const TYPING_REVIEW_ERROR: &str =
+    "Text too long or contains undisplayable characters for safe F8 review";
+const MAX_TYPING_REVIEW_CHARS: usize = 512;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -501,6 +504,7 @@ pub enum LiveSessionCommand {
     TestActiveModelConnection,
     RefreshDiscoveredModels,
     ConfirmationPresented(u64),
+    ConfirmationUndisplayable(u64),
     ApprovePendingConfirmation,
     CancelPendingConfirmation,
     SetOnboardingDismissed(bool),
@@ -527,6 +531,34 @@ pub struct Confirmation {
     pub application: Option<String>,
     pub target_summary: String,
     pub reason: String,
+    pub is_typing: bool,
+}
+
+/// Quote both sides of a typing operation. Literal backslashes and quotes must
+/// stay distinguishable from escapes and the boundaries of the two strings.
+fn review_literal(raw: &str) -> Result<String, &'static str> {
+    use std::fmt::Write;
+    let mut out = String::from("\"");
+    for (index, ch) in raw.chars().enumerate() {
+        if index >= MAX_TYPING_REVIEW_CHARS {
+            return Err(TYPING_REVIEW_ERROR);
+        }
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => write!(out, "\\u{{{:04x}}}", c as u32).unwrap(),
+            // Reject replacement characters, invisible formatting (including
+            // bidi overrides), and non-printing Unicode such as zero-width spaces.
+            '\u{fffd}' => return Err(TYPING_REVIEW_ERROR),
+            c if !c.is_ascii() && c.escape_debug().count() != 1 => return Err(TYPING_REVIEW_ERROR),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    Ok(out)
 }
 
 impl Confirmation {
@@ -544,22 +576,42 @@ impl Confirmation {
         pending: &safety::PendingConfirmation,
         mut application: Option<String>,
         frame_width: u32,
-    ) -> Option<Self> {
-        let target_summary = if let ActionCommand::Drag { x1, y1, x2, y2 } = pending.action {
-            let source = &pending.targets.primary.as_ref()?.name;
-            let destination = &pending.targets.destination.as_ref()?.name;
+    ) -> Result<Self, &'static str> {
+        const DRAG_ERROR: &str = "Cannot display both drag targets safely. No input sent.";
+        let typing = match &pending.action {
+            ActionCommand::Type { text } => Some((text, String::new())),
+            ActionCommand::TypeElement { id, text } => Some((text, format!("#{id} "))),
+            _ => None,
+        };
+        let is_typing = typing.is_some();
+        let target_summary = if let Some((text, element)) = typing {
+            let payload = review_literal(text)?;
+            let label = review_literal(&pending.target_summary)?;
+            let summary = format!("type {payload} into {element}{label}");
+            application = application.as_deref().map(review_literal).transpose()?;
+            if summary.chars().count() + application.as_ref().map_or(0, |a| a.chars().count() + 3)
+                > MAX_TYPING_REVIEW_CHARS
+            {
+                return Err(TYPING_REVIEW_ERROR);
+            }
+            summary
+        } else if let ActionCommand::Drag { x1, y1, x2, y2 } = pending.action {
+            let source = &pending.targets.primary.as_ref().ok_or(DRAG_ERROR)?.name;
+            let destination = &pending.targets.destination.as_ref().ok_or(DRAG_ERROR)?.name;
             if !crate::overlay::supports_label(destination)
                 || (safety::is_irreversible_control(source)
                     && !crate::overlay::supports_label(source))
             {
-                return None;
+                return Err(DRAG_ERROR);
             }
             let fit = |limit| pending.targets.drag_summary((x1, y1), (x2, y2), limit);
             let available = Self::summary_capacity(application.as_deref(), frame_width);
-            fit(available).or_else(|| {
-                application = None;
-                fit(Self::summary_capacity(None, frame_width))
-            })?
+            fit(available)
+                .or_else(|| {
+                    application = None;
+                    fit(Self::summary_capacity(None, frame_width))
+                })
+                .ok_or(DRAG_ERROR)?
         } else {
             let operation = plain_action(&pending.action);
             if operation == pending.target_summary {
@@ -568,11 +620,12 @@ impl Confirmation {
                 format!("{operation} · {}", pending.target_summary)
             }
         };
-        Some(Self {
+        Ok(Self {
             prompt_id: pending.id,
             application,
             target_summary,
             reason: pending.reason.clone(),
+            is_typing,
         })
     }
 }
@@ -1336,6 +1389,7 @@ impl Audio {
 }
 
 struct Pending {
+    prompt_id: u64,
     esc: u64,
     created: Instant,
     // Baselines for all physical F8 edges and armed edges at presentation.
@@ -2335,6 +2389,16 @@ impl Session {
                 self.command(LaunchSubscriptionSignIn(ProviderRoute::ChatGptCodex))
             }
             ConfirmationPresented(id) => self.confirmation_presented(id),
+            ConfirmationUndisplayable(id) => {
+                if self
+                    .s
+                    .pending_confirmation
+                    .as_ref()
+                    .is_some_and(|c| c.is_typing && c.prompt_id == id)
+                {
+                    self.cancel_turn(TYPING_REVIEW_ERROR);
+                }
+            }
             ApprovePendingConfirmation => self.approve(),
             CancelPendingConfirmation => {
                 if self.desktop.pending.is_some() {
@@ -2762,7 +2826,11 @@ impl Session {
                     self.tick();
                     return;
                 }
-                self.desktop.click_progress = None;
+                let clicks_sent = self
+                    .desktop
+                    .click_progress
+                    .take()
+                    .map_or(0, |receipt| receipt.load(Ordering::Acquire));
                 match result {
                     Ok(launch) => {
                         self.desktop.launch = launch;
@@ -2828,6 +2896,27 @@ impl Session {
                             }
                         }
                         self.advance();
+                    }
+                    Err(e)
+                        if clicks_sent > 0
+                            && matches!(
+                                self.plan.front(),
+                                Some(ActionCommand::TypeElement { .. })
+                            ) =>
+                    {
+                        // The click was accepted, even if VerifyFocus failed or
+                        // text delivery stopped partway through a batch.
+                        self.s.turn_log[0].commands_executed += 1;
+                        let reason = match e {
+                            WinError::Os(reason) | WinError::PartialGesture { reason, .. } => {
+                                reason
+                            }
+                            other => other.to_string(),
+                        };
+                        self.finish(
+                            format!("{clicks_sent} click sent to focus the target. Text entry failed. {reason}"),
+                            false,
+                        );
                     }
                     Err(WinError::PartialGesture {
                         sent,
@@ -4142,19 +4231,16 @@ impl Session {
                         .gate
                         .arm_pending_confirmation(cmd, summary, reason, f8)
                 };
-                if let Some(p) = pending {
-                    let Some(confirmation) = Confirmation::from_pending(
-                        p,
-                        application,
-                        crate::overlay::virtual_desktop_bounds().2,
-                    ) else {
-                        self.cancel_turn("Cannot display both drag targets safely. No input sent.");
-                        return;
-                    };
-                    self.request_confirmation(confirmation, baselines);
-                } else {
-                    self.cancel_turn("Cannot arm confirmation. No input sent.");
-                }
+                let confirmation = pending
+                    .ok_or("Cannot arm confirmation. No input sent.")
+                    .and_then(|p| {
+                        Confirmation::from_pending(
+                            p,
+                            application,
+                            crate::overlay::virtual_desktop_bounds().2,
+                        )
+                    });
+                self.request_confirmation(confirmation, baselines);
                 return;
             }
             self.execute(cmd, baselines, None);
@@ -4203,12 +4289,18 @@ impl Session {
     }
     fn request_confirmation(
         &mut self,
-        confirmation: Confirmation,
+        review: Result<Confirmation, &'static str>,
         baselines: [Option<PatchDigest>; 2],
     ) {
-        self.hooks.await_approval_display();
+        let confirmation = match review {
+            Ok(confirmation) => confirmation,
+            Err(reason) => return self.cancel_turn(reason),
+        };
+        let prompt_id = confirmation.prompt_id;
+        self.hooks.await_approval_display(prompt_id);
         self.s.pending_confirmation = Some(confirmation);
         self.desktop.pending = Some(Pending {
+            prompt_id,
             esc: self.hooks.esc_press_seq(),
             created: Instant::now(),
             presented: None,
@@ -4223,12 +4315,13 @@ impl Session {
             return;
         };
         if p.presented.is_some()
+            || p.prompt_id != id
             || self.s.pending_confirmation.as_ref().map(|c| c.prompt_id) != Some(id)
         {
             return;
         }
         let physical = self.hooks.f8_approval_seq();
-        let Ok(armed) = self.hooks.arm_approval() else {
+        let Ok(armed) = self.hooks.arm_approval(id) else {
             self.cancel_turn("Cannot arm confirmation. No input sent.");
             return;
         };
@@ -4268,9 +4361,10 @@ impl Session {
             let Some((physical, armed)) = p.presented else {
                 return;
             };
-            // An early edge racing the display acknowledgment increments only
-            // the physical counter. Only a down edge seen while armed qualifies.
-            if self.hooks.approval_sequence() <= armed {
+            // Fresh counters alone cannot identify the prompt a callback saw.
+            if self.hooks.approval_sequence() <= armed
+                || self.hooks.consumed_prompt_id() != p.prompt_id
+            {
                 return;
             }
             let Some(seq) = self.hooks.try_consume_fresh_f8(physical) else {
@@ -5728,8 +5822,8 @@ mod tests {
             .gate
             .arm_pending_confirmation(action, "Permanent delete".into(), "Critical".into(), f8)
             .unwrap();
-        let confirmation = Confirmation::from_pending(pending, None, 1280).unwrap();
-        let id = confirmation.prompt_id;
+        let id = pending.id;
+        let confirmation = Confirmation::from_pending(pending, None, 1280);
         session.request_confirmation(confirmation, [None, None]);
         session.command(LiveSessionCommand::ConfirmationPresented(id));
         session.command(LiveSessionCommand::ApprovePendingConfirmation);
@@ -6171,6 +6265,233 @@ mod tests {
         }
     }
 
+    const EDIT_LABEL: &str = "Training  notes for the afternoon class";
+
+    fn pending_typing(text: &str, numbered: bool) -> Session {
+        let mut session = actor();
+        session.submit("say init", "Typed", 0.);
+        session.s.turn_log[0].action_summary.clear();
+        session.s.mode = AgentMode::Drive;
+        session.s.busy = true;
+        let edit = UiElement {
+            runtime_id: vec![42, -7, 1],
+            name: EDIT_LABEL.into(),
+            control_type: "Edit".into(),
+            bounds: [10, 10, 80, 50],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        let action = if numbered {
+            ActionCommand::TypeElement {
+                id: 1,
+                text: text.into(),
+            }
+        } else {
+            ActionCommand::Type { text: text.into() }
+        };
+        session.s.latest_ui_elements = vec![edit.clone()];
+        session.desktop.focused = Some(edit);
+        session.plan.push_back(action.clone());
+        let pending = session
+            .desktop
+            .gate
+            .arm_pending_with_context(
+                action,
+                &session.s.latest_ui_elements,
+                session.desktop.focused.as_ref(),
+                None,
+                "Review text".into(),
+                0,
+            )
+            .unwrap();
+        let review = Confirmation::from_pending(pending, Some("Notepad".into()), 1280);
+        session.request_confirmation(review, [None, None]);
+        session
+    }
+
+    #[test]
+    fn typing_approvals_preserve_distinct_sensitive_suffixes_and_the_full_target() {
+        for numbered in [false, true] {
+            let [format, shutdown] = ["format", "shutdown"].map(|suffix| {
+                let text = format!("For the next training session discuss {suffix}");
+                let session = pending_typing(&text, numbered);
+                assert!(matches!(
+                    SafetyGate::default().evaluate_with_context(
+                        AgentMode::Drive,
+                        PermissionMode::Auto,
+                        &session.plan[0],
+                        &session.s.latest_ui_elements,
+                        session.desktop.focused.as_ref(),
+                    ),
+                    SafetyDecision::RequireConfirm {
+                        tier: safety::RiskTier::Tier3Critical,
+                        ..
+                    }
+                ));
+                let confirmation = session.s.pending_confirmation.unwrap();
+                let id = if numbered { "#1 " } else { "" };
+                assert_eq!(
+                    confirmation.target_summary,
+                    format!(r#"type "{text}" into {id}"{EDIT_LABEL}""#)
+                );
+                assert!(!confirmation.fits_overlay(1280));
+                assert!(plain_action(&session.plan[0]).contains("..."));
+                confirmation.target_summary
+            });
+            assert_ne!(format, shutdown);
+        }
+    }
+
+    #[test]
+    fn typing_approvals_escape_controls_without_collapsing_spaces_or_literal_escapes() {
+        for numbered in [false, true] {
+            for (raw, escaped) in [
+                ("rm -rf  /\n", r"rm -rf  /\n"),
+                ("echo\tok", r"echo\tok"),
+                ("echo\\tok", r"echo\\tok"),
+                ("  \"\r\u{7}  ", r#"  \"\r\u{0007}  "#),
+            ] {
+                let session = pending_typing(raw, numbered);
+                let review = session.s.pending_confirmation.unwrap();
+                assert!(
+                    review
+                        .target_summary
+                        .starts_with(&format!(r#"type "{escaped}" into "#))
+                );
+                assert!(!review.target_summary.chars().any(char::is_control));
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_or_invisible_typing_refuses_f8_and_clears_the_gate() {
+        use skystrike_win::hooks::InputOrigin;
+        for numbered in [false, true] {
+            for text in [
+                "x".repeat(MAX_TYPING_REVIEW_CHARS + 1),
+                "\u{7}".repeat(65), // expands beyond the limit when escaped
+                "shutdown\u{202e}".into(),
+                "format\u{200b}".into(),
+            ] {
+                let mut session = pending_typing(&text, numbered);
+                assert_eq!(session.s.status_message, TYPING_REVIEW_ERROR);
+                assert!(
+                    session.s.pending_confirmation.is_none() && session.desktop.pending.is_none()
+                );
+                session.command(LiveSessionCommand::ConfirmationPresented(1));
+                assert!(
+                    !session
+                        .hooks
+                        .handle_physical_f8(InputOrigin::Physical, true)
+                );
+                assert_eq!(session.hooks.consumed_prompt_id(), 0);
+                assert!(
+                    session
+                        .desktop
+                        .gate
+                        .approve_pending_with_f8_and_context(
+                            1,
+                            &session.s.latest_ui_elements,
+                            session.desktop.focused.as_ref(),
+                            None,
+                        )
+                        .is_none()
+                );
+                assert!(session.plan.is_empty() && session.task.is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn typing_waits_for_complete_wrapped_hud_and_rejects_clipping_or_missing_glyphs() {
+        use crate::{HudLaunchConfig, SkyStrikeApp};
+        use skystrike_win::hooks::InputOrigin;
+        for numbered in [false, true] {
+            for (suffix, height, fits) in [
+                ("shutdown", 480., true),
+                ("shutdown", 200., false),
+                ("\u{1310a}", 480., false),
+            ] {
+                let raw = format!("rm -rf  /\nFor the next training session discuss {suffix}");
+                let mut session = pending_typing(&raw, numbered);
+                // A late layout failure for a different prompt must not
+                // cancel this one, even while its banner is still hidden.
+                session.command(LiveSessionCommand::ConfirmationUndisplayable(2));
+                let review = session.s.pending_confirmation.as_ref().unwrap();
+                let id = review.prompt_id;
+                assert!(!review.fits_overlay(1280));
+                let mut app = SkyStrikeApp::new(HudLaunchConfig::default());
+                *app.headless_session().snapshot.lock() = session.s.clone();
+                let mut commands = app.headless_session().capture_headless_commands();
+                let ctx = egui::Context::default();
+                crate::theme::apply_studio_visuals(&ctx);
+                let mut frame = eframe::Frame::_new_kittest();
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(640., height));
+                let mut render = || {
+                    let mut output = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| eframe::App::ui(&mut app, ui, &mut frame),
+                    );
+                    output.textures_delta.clear();
+                    output
+                };
+                let first = render();
+                if fits {
+                    assert!(commands.try_recv().is_err());
+                    assert!(
+                        session
+                            .hooks
+                            .handle_physical_f8(InputOrigin::Physical, true)
+                    );
+                    assert!(
+                        session
+                            .hooks
+                            .handle_physical_f8(InputOrigin::Physical, false)
+                    );
+                    assert_eq!(session.hooks.consumed_prompt_id(), 0);
+                    assert!(first.shapes.iter().any(|shape| {
+                        matches!(&shape.shape, egui::Shape::Text(text)
+                            if text.galley.text().contains(&review.target_summary)
+                            && text.galley.text().contains(r"rm -rf  /\nFor")
+                            && text.galley.rows.len() > 1
+                            && !text.galley.elided
+                            && shape.clip_rect.intersect(screen).contains_rect(text.visual_bounding_rect()))
+                    }));
+                }
+                let _ = render();
+                let report = commands.try_recv().unwrap();
+                if fits {
+                    assert!(
+                        matches!(report, LiveSessionCommand::ConfirmationPresented(p) if p == id)
+                    );
+                } else {
+                    assert!(
+                        matches!(report, LiveSessionCommand::ConfirmationUndisplayable(p) if p == id)
+                    );
+                }
+                assert!(commands.try_recv().is_err());
+                session.command(report);
+                session
+                    .hooks
+                    .handle_physical_f8(InputOrigin::Physical, true);
+                assert_eq!(
+                    session.hooks.consumed_prompt_id(),
+                    if fits { id } else { 0 }
+                );
+                if !fits {
+                    assert_eq!(session.s.status_message, TYPING_REVIEW_ERROR);
+                    assert!(!session.s.busy && session.desktop.pending.is_none());
+                }
+            }
+        }
+    }
+
     fn pending_wait_plan() -> (Session, u64) {
         let mut session = actor();
         session.submit("say init", "Typed", 0.);
@@ -6188,8 +6509,8 @@ mod tests {
             .gate
             .arm_pending_confirmation(first, "Review destination".into(), "Review".into(), f8)
             .unwrap();
-        let confirmation = Confirmation::from_pending(pending, None, 640).unwrap();
-        let id = confirmation.prompt_id;
+        let id = pending.id;
+        let confirmation = Confirmation::from_pending(pending, None, 640);
         session.request_confirmation(confirmation, [None, None]);
         (session, id)
     }
@@ -6219,6 +6540,28 @@ mod tests {
         let (mut session, id) = pending_wait_plan();
         session.command(LiveSessionCommand::ConfirmationPresented(id));
         approve_wait_plan(session).await;
+    }
+
+    #[tokio::test]
+    async fn fresh_counters_for_another_prompt_cannot_release_the_plan() {
+        use skystrike_win::hooks::InputOrigin;
+        let (mut session, id) = pending_wait_plan();
+        session.command(LiveSessionCommand::ConfirmationPresented(id));
+        session.hooks.disarm_approval();
+        session.hooks.await_approval_display(id + 1);
+        session.hooks.arm_approval(id + 1).unwrap();
+        session
+            .hooks
+            .handle_physical_f8(InputOrigin::Physical, true);
+        session
+            .hooks
+            .handle_physical_f8(InputOrigin::Physical, false);
+        session.tick();
+        session.tick();
+        assert_eq!(session.hooks.consumed_prompt_id(), id + 1);
+        assert!(session.desktop.pending.as_ref().unwrap().approval.is_none());
+        assert!(session.task.is_none());
+        assert_eq!(session.s.turn_log[0].commands_executed, 0);
     }
 
     #[tokio::test]
@@ -7217,6 +7560,39 @@ mod tests {
             session.s.turn_log[1].action_summary,
             "Earlier action · 1 of 3 right-clicks sent. Stopped."
         );
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn type_element_verify_focus_failure_reports_only_an_accepted_click() {
+        use skystrike_win::input::send_click_with;
+        for clicked in [false, true] {
+            let mut session = pending_triple_click();
+            session.plan[0] = ActionCommand::TypeElement {
+                id: 1,
+                text: "example".into(),
+            };
+            let receipt = WinInputInjector::new(session.hooks.clone()).click_progress();
+            if clicked {
+                send_click_with(MouseButton::Left, &receipt, |batch| batch.len()).unwrap();
+            }
+            session.desktop.click_progress = Some(receipt);
+            let result = || Err(WinError::Os("VerifyFocus failed".into()));
+            session.event(Event::Executed(session.turn, result()));
+            session.event(Event::Executed(session.turn, result()));
+            let row = &session.s.turn_log[0];
+            assert_eq!(row.commands_executed, usize::from(clicked));
+            assert_eq!(row.action_summary, session.s.status_message);
+            assert_eq!(
+                row.action_summary
+                    .contains("1 click sent to focus the target"),
+                clicked
+            );
+            assert_eq!(row.action_summary.contains("Text entry failed"), clicked);
+            assert!(row.action_summary.contains("VerifyFocus failed"));
+            assert!(session.desktop.click_progress.is_none());
+            assert!(session.plan.is_empty() && !session.s.busy);
+        }
     }
 
     #[test]

@@ -65,6 +65,10 @@ jobs:
         shell: pwsh
         run: cargo test --locked -p skystrike-win --lib input::tests::active_uia_dispatch_honors_physical_takeover_in_under_200ms -- --ignored --exact --nocapture
 
+      - name: Verify native confirmation occlusion by a topmost window
+        shell: pwsh
+        run: cargo test --locked -p skystrike-ui --lib overlay::tests::topmost_window_blocks_native_confirmation_until_uncovered -- --ignored --exact --nocapture
+
       - name: Build release binaries with embedded SkyStrike.ico
         shell: pwsh
         env:

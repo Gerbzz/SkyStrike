@@ -66,10 +66,6 @@ pub fn classify_input_origin(injected: bool, extra: usize) -> InputOrigin {
     }
 }
 
-const F8_IDLE: u8 = 0;
-const F8_WAITING_FOR_DISPLAY: u8 = 1;
-const F8_ARMED: u8 = 2;
-
 /// Safety state shared between `THREAD_PRIORITY_HIGHEST` LL hooks and the agent loop.
 #[derive(Debug, Default)]
 pub struct SafetyHookState {
@@ -87,7 +83,9 @@ pub struct SafetyHookState {
     emergency_stop_seq: AtomicU64,
     emergency_stop_latched: AtomicBool,
     approval_down: AtomicBool,
-    approval_state: AtomicU8,
+    waiting_prompt_id: AtomicU64,
+    armed_prompt_id: AtomicU64,
+    consumed_prompt_id: AtomicU64,
     swallow_f8: AtomicBool,
     approval_seq: AtomicU64,
     f8_approval_seq: AtomicU64,
@@ -208,21 +206,32 @@ impl SafetyHookState {
     }
 
     /// Swallow early presses without granting approval or triggering takeover.
-    pub fn await_approval_display(&self) {
-        self.approval_state
-            .store(F8_WAITING_FOR_DISPLAY, Ordering::SeqCst);
+    pub fn await_approval_display(&self, prompt_id: u64) {
+        self.armed_prompt_id.store(0, Ordering::Release);
+        self.consumed_prompt_id.store(0, Ordering::Release);
+        self.waiting_prompt_id.store(prompt_id, Ordering::Release);
     }
 
-    pub fn arm_approval(&self) -> Result<u64, String> {
+    pub fn arm_approval(&self, prompt_id: u64) -> Result<u64, String> {
         let seq = self.approval_seq.load(Ordering::SeqCst);
-        if self.approval_state.swap(F8_ARMED, Ordering::SeqCst) == F8_ARMED {
-            return Err("Another hardware F8 approval is already waiting".into());
+        // The session is the sole writer of the waiting ID. Publish the armed
+        // ID first so the hook never sees an idle gap during presentation.
+        if prompt_id == 0 || self.waiting_prompt_id.load(Ordering::Acquire) != prompt_id {
+            return Err("No matching hardware F8 approval is waiting".into());
         }
+        self.armed_prompt_id.store(prompt_id, Ordering::Release);
+        self.waiting_prompt_id.store(0, Ordering::Release);
         Ok(seq)
     }
 
     pub fn disarm_approval(&self) {
-        self.approval_state.store(F8_IDLE, Ordering::SeqCst);
+        self.armed_prompt_id.store(0, Ordering::Release);
+        self.waiting_prompt_id.store(0, Ordering::Release);
+        self.consumed_prompt_id.store(0, Ordering::Release);
+    }
+
+    pub fn consumed_prompt_id(&self) -> u64 {
+        self.consumed_prompt_id.load(Ordering::Acquire)
     }
 
     pub fn approval_sequence(&self) -> u64 {
@@ -258,31 +267,38 @@ impl SafetyHookState {
     }
 
     /// Handles physical-only (`LLKHF_INJECTED == 0`) `F8` hardware confirmation.
-    /// Increments [`Self::f8_approval_seq`] on every physical non-repeat keydown; also increments
-    /// [`Self::approval_sequence`] and swallows the key when armed via [`Self::arm_approval`].
+    /// Counts physical down edges except repeats and cancelled callbacks.
+    /// Only an edge that consumes its own prompt increments [`Self::approval_sequence`].
     pub fn handle_physical_f8(&self, origin: InputOrigin, down: bool) -> bool {
         if origin != InputOrigin::Physical {
             return false;
         }
-        // Snapshot the gate before latching the key. A delayed callback must
-        // never promote a pre-presentation edge if the HUD acknowledges it
-        // between the latch and publication of the physical sequence.
-        let gate = self.approval_state.load(Ordering::SeqCst);
+        self.physical_f8_edge(down, || {})
+    }
+
+    fn physical_f8_edge(&self, down: bool, after_latch: impl FnOnce()) -> bool {
+        // Only this first sample can authorize the edge. If arming races
+        // the two reads, the second armed read is for swallowing alone.
+        let pid = self.armed_prompt_id.load(Ordering::Acquire);
+        let swallow = pid != 0
+            || self.waiting_prompt_id.load(Ordering::Acquire) != 0
+            || self.armed_prompt_id.load(Ordering::Acquire) != 0;
         let was_down = self.approval_down.swap(down, Ordering::SeqCst);
         if !down {
             return self.swallow_f8.swap(false, Ordering::SeqCst);
         }
         if !was_down {
-            self.f8_approval_seq.fetch_add(1, Ordering::SeqCst);
-            if gate != F8_IDLE {
-                self.swallow_f8.store(true, Ordering::SeqCst);
-            }
-            if gate == F8_ARMED
-                && self
-                    .approval_state
-                    .compare_exchange(F8_ARMED, F8_IDLE, Ordering::SeqCst, Ordering::SeqCst)
-                    .is_ok()
+            self.swallow_f8.store(swallow, Ordering::SeqCst);
+            after_latch();
+            if pid == 0 {
+                self.f8_approval_seq.fetch_add(1, Ordering::SeqCst);
+            } else if self
+                .armed_prompt_id
+                .compare_exchange(pid, 0, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
             {
+                self.consumed_prompt_id.store(pid, Ordering::Release);
+                self.f8_approval_seq.fetch_add(1, Ordering::SeqCst);
                 self.approval_seq.fetch_add(1, Ordering::SeqCst);
             }
         }
@@ -894,7 +910,8 @@ mod tests {
     #[test]
     fn physical_only_f8_confirms_single_action_and_blocks_injected() {
         let state = SafetyHookState::new();
-        let seq0 = state.arm_approval().unwrap();
+        state.await_approval_display(1);
+        let seq0 = state.arm_approval(1).unwrap();
         let f8_0 = state.f8_approval_seq();
 
         // Synthetic F8 is ignored!
@@ -908,6 +925,7 @@ mod tests {
         assert!(state.handle_physical_f8(InputOrigin::Physical, true));
         assert!(state.handle_physical_f8(InputOrigin::Physical, true));
         assert_eq!(state.approval_sequence(), seq0 + 1);
+        assert_eq!(state.consumed_prompt_id(), 1);
         assert_eq!(state.f8_approval_seq(), f8_0 + 1);
         assert!(state.handle_physical_f8(InputOrigin::Physical, false));
 
@@ -1028,7 +1046,8 @@ mod tests {
         assert!(!state.handle_physical_f8(InputOrigin::Physical, true));
         let before = state.f8_approval_seq();
         state.reset();
-        state.arm_approval().unwrap();
+        state.await_approval_display(1);
+        state.arm_approval(1).unwrap();
         assert!(!state.handle_physical_f8(InputOrigin::Physical, true));
         assert_eq!(state.try_consume_fresh_f8(before), None);
         state.handle_physical_f8(InputOrigin::Physical, false);
@@ -1059,10 +1078,10 @@ mod tests {
     fn f8_before_display_is_neither_approval_nor_takeover_even_when_held() {
         let state = SafetyHookState::new();
         let start = state.begin_input_turn(false);
-        state.await_approval_display();
+        state.await_approval_display(1);
         assert!(state.physical_key(0x77, true));
         assert_eq!(state.approval_sequence(), 0);
-        let armed = state.arm_approval().unwrap();
+        let armed = state.arm_approval(1).unwrap();
         assert!(state.physical_key(0x77, true));
         assert!(state.physical_key(0x77, false));
         assert_eq!(state.approval_sequence(), armed);
@@ -1073,6 +1092,42 @@ mod tests {
     }
 
     #[test]
+    fn paused_f8_callback_cannot_consume_a_replacement_prompt() {
+        use std::{sync::mpsc, time::Duration};
+        let state = SafetyHookState::new();
+        state.await_approval_display(1);
+        state.arm_approval(1).unwrap();
+        let (latched, paused) = mpsc::channel();
+        let (resume, ready) = mpsc::channel();
+        let timeout = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let hook = &state;
+            let callback = scope.spawn(move || {
+                hook.physical_f8_edge(true, || {
+                    latched.send(()).unwrap();
+                    ready.recv_timeout(timeout).unwrap();
+                })
+            });
+            paused.recv_timeout(timeout).unwrap();
+            state.disarm_approval();
+            state.await_approval_display(2);
+            assert!(state.arm_approval(1).is_err());
+            state.arm_approval(2).unwrap();
+            resume.send(()).unwrap();
+            assert!(callback.join().unwrap());
+        });
+        assert_eq!(state.consumed_prompt_id(), 0);
+        assert_eq!(state.approval_sequence(), 0);
+        assert_eq!(state.f8_approval_seq(), 0);
+        assert!(state.physical_key(0x77, true)); // still held
+        assert_eq!(state.armed_prompt_id.load(Ordering::Acquire), 2);
+        assert!(state.physical_key(0x77, false));
+        assert!(state.physical_key(0x77, true));
+        assert_eq!(state.consumed_prompt_id(), 2);
+        assert_eq!(state.approval_sequence(), 1);
+    }
+
+    #[test]
     fn only_submission_release_ptt_and_armed_f8_are_exempt() {
         let state = SafetyHookState::new();
         state.physical_key(0x0d, true);
@@ -1080,7 +1135,8 @@ mod tests {
         state.physical_key(0x0d, false);
         state.physical_key(0xa3, true);
         state.physical_key(0xa3, false);
-        state.arm_approval().unwrap();
+        state.await_approval_display(1);
+        state.arm_approval(1).unwrap();
         assert!(state.physical_key(0x77, true));
         assert!(state.physical_key(0x77, false));
         assert_eq!(state.turn_cancel_gen(), start);

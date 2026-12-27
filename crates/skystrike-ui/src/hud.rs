@@ -458,6 +458,14 @@ enum PaletteAction {
     CloseApp,
 }
 
+#[derive(Default, PartialEq, Eq)]
+enum ConfirmationBanner {
+    #[default]
+    Hidden,
+    Undisplayable,
+    Painted(u64, u64),
+}
+
 /// Root `eframe::App` state implementing PWDS 2026 Dark-Studio UX and SkyStrike Voice Companion.
 pub struct SkyStrikeApp {
     view: StudioView,
@@ -497,8 +505,8 @@ pub struct SkyStrikeApp {
     // Overlay session
     overlay: OverlaySession,
     overlay_visible: bool,
-    painted_prompt: Option<(u64, u64)>,
-    acknowledged_prompt: Option<u64>,
+    banner: ConfirmationBanner,
+    reported_prompt: Option<u64>,
 
     // Live Voice & Desktop Agent Session
     session: LiveSessionHandle,
@@ -641,8 +649,8 @@ impl SkyStrikeApp {
             focus_composer: !capture,
             overlay,
             overlay_visible: false,
-            painted_prompt: None,
-            acknowledged_prompt: None,
+            banner: ConfirmationBanner::Hidden,
+            reported_prompt: None,
             session,
             private_app_input,
             live_tts_phrase: "SkyStrike voice is ready.".into(),
@@ -930,7 +938,7 @@ impl eframe::App for SkyStrikeApp {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let previous_banner = self.painted_prompt.take();
+        let previous_banner = std::mem::take(&mut self.banner);
         self.ensure_textures(&ctx);
         ctx.set_theme(theme_preference(self.theme));
         apply_studio_visuals(&ctx);
@@ -1044,17 +1052,22 @@ impl eframe::App for SkyStrikeApp {
             self.switcher_rect = Rect::NOTHING;
             // A layout pass can be discarded. Wait for a subsequent frame
             // with the same fully visible banner, or the native presentation.
-            if self.acknowledged_prompt != Some(id) && !ctx.will_discard() {
+            if self.reported_prompt != Some(id) && !ctx.will_discard() {
                 let frame = ctx.cumulative_frame_nr();
-                let painted = self.painted_prompt == Some((id, frame))
-                    && previous_banner.is_some_and(|(prev, n)| prev == id && n < frame);
-                if painted
+                let visible = self.banner == ConfirmationBanner::Painted(id, frame);
+                let painted = visible
+                    && matches!(previous_banner, ConfirmationBanner::Painted(prev, n) if prev == id && n < frame);
+                if self.banner == ConfirmationBanner::Undisplayable {
+                    self.session
+                        .send(LiveSessionCommand::ConfirmationUndisplayable(id));
+                    self.reported_prompt = Some(id);
+                } else if painted
                     || (self.overlay_enabled && self.overlay.displayed_confirmation() == Some(id))
                 {
                     self.session
                         .send(LiveSessionCommand::ConfirmationPresented(id));
-                    self.acknowledged_prompt = Some(id);
-                } else if self.painted_prompt.is_some() {
+                    self.reported_prompt = Some(id);
+                } else if visible {
                     ctx.request_repaint();
                 } else {
                     ctx.request_repaint_after(std::time::Duration::from_millis(100));
@@ -1300,22 +1313,37 @@ impl SkyStrikeApp {
             if let Some(confirmation) = &s.pending_confirmation {
                 ui.horizontal_wrapped(|ui| {
                     let prompt = hud_confirmation_prompt(s);
+                    let font = if confirmation.is_typing {
+                        font_mono(13.)
+                    } else {
+                        font_semibold(13.)
+                    };
                     let galley = ui.painter().layout(
                         prompt.clone(),
-                        font_semibold(13.),
+                        font.clone(),
                         p.warn_text,
                         ui.available_width(),
                     );
                     let label = ui
                         .add(egui::Label::new(galley.clone()))
                         .on_hover_text(format!("{prompt}\n{}", confirmation.reason));
-                    if self.acknowledged_prompt != Some(confirmation.prompt_id)
-                        && !galley.elided
-                        && ui.fonts_mut(|fonts| fonts.has_glyphs(&font_semibold(13.), &prompt))
-                        && banner_visible(ui, label.rect)
-                    {
-                        self.painted_prompt =
-                            Some((confirmation.prompt_id, ui.ctx().cumulative_frame_nr()));
+                    if self.reported_prompt != Some(confirmation.prompt_id) {
+                        let ink = galley.mesh_bounds.translate(label.rect.min.to_vec2());
+                        let bounds = label.rect.union(ink);
+                        let complete =
+                            review_glyphs_complete(ui, &font, &galley, confirmation.is_typing)
+                                && ui
+                                    .clip_rect()
+                                    .intersect(ui.ctx().content_rect())
+                                    .contains_rect(bounds);
+                        if confirmation.is_typing && !complete {
+                            self.banner = ConfirmationBanner::Undisplayable;
+                        } else if complete && banner_visible(ui, bounds, &self.overlay) {
+                            self.banner = ConfirmationBanner::Painted(
+                                confirmation.prompt_id,
+                                ui.ctx().cumulative_frame_nr(),
+                            );
+                        }
                     }
                     if ui.button("Cancel").clicked() {
                         self.session
@@ -3975,16 +4003,38 @@ fn visible_overlay_badges(snap: &LiveSessionSnapshot) -> &[skystrike_core::numbe
     }
 }
 
-fn banner_visible(ui: &egui::Ui, rect: Rect) -> bool {
-    if !ui.is_visible()
-        || !ui
-            .clip_rect()
-            .intersect(ui.ctx().content_rect())
-            .contains_rect(rect)
-        || ui.input(|i| i.viewport().visible() == Some(false))
+fn review_glyphs_complete(
+    ui: &egui::Ui,
+    font: &egui::FontId,
+    galley: &egui::Galley,
+    typing: bool,
+) -> bool {
+    // egui's has_glyphs can reject ordinary letters when the primary face
+    // also supplies the replacement glyph. Check each character's own advance.
+    let text = galley.text();
+    if galley.elided || !ui.fonts_mut(|fonts| text.chars().all(|c| fonts.glyph_width(font, c) > 0.))
     {
         return false;
     }
+    if !typing {
+        return true;
+    }
+    // Shaping may combine, hide or reorder characters. Require visible ink
+    // for each non-space and a real advance for every space, across all rows.
+    let mut expected = text.chars();
+    galley.rows.iter().flat_map(|row| &row.glyphs).all(|glyph| {
+        expected.next() == Some(glyph.chr)
+            && glyph.advance_width > 0.
+            && (glyph.chr == ' ' || !glyph.uv_rect.is_nothing())
+    }) && expected.next().is_none()
+}
+
+fn banner_visible(ui: &egui::Ui, rect: Rect, overlay: &OverlaySession) -> bool {
+    if !ui.is_visible() || ui.input(|i| i.viewport().visible() == Some(false)) {
+        return false;
+    }
+    #[cfg(not(windows))]
+    let _ = (rect, overlay);
     // A background HWND can still paint while covered by the foreground
     // target. Check the banner itself when the native viewport has a position.
     #[cfg(windows)]
@@ -3995,24 +4045,36 @@ fn banner_visible(ui: &egui::Ui, rect: Rect) -> bool {
         };
         let screen = rect.translate(inner.min.to_vec2()) * ui.ctx().pixels_per_point();
         let r = screen.shrink(1.);
-        for point in [
-            r.left_top(),
-            r.right_top(),
-            r.center(),
-            r.left_bottom(),
-            r.right_bottom(),
-        ] {
-            let mut pid = 0;
-            let point = POINT {
+        let window_at = |point: Pos2| unsafe {
+            WindowFromPoint(POINT {
                 x: point.x.round() as i32,
                 y: point.y.round() as i32,
-            };
-            let thread =
-                unsafe { GetWindowThreadProcessId(WindowFromPoint(point), Some(&mut pid)) };
-            if thread == 0 || pid != std::process::id() {
-                return false;
-            }
+            })
+        };
+        let hwnd = window_at(r.center());
+        let mut pid = 0;
+        if unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) } == 0
+            || pid != std::process::id()
+            || [
+                r.left_top(),
+                r.right_top(),
+                r.left_bottom(),
+                r.right_bottom(),
+            ]
+            .into_iter()
+            .any(|p| window_at(p) != hwnd)
+        {
+            return false;
         }
+        return overlay.banner_unobscured(
+            hwnd,
+            crate::overlay::HitRect {
+                left: screen.left().floor() as i32,
+                top: screen.top().floor() as i32,
+                right: screen.right().ceil() as i32,
+                bottom: screen.bottom().ceil() as i32,
+            },
+        );
     }
     true
 }
@@ -4024,6 +4086,14 @@ fn hud_confirmation_prompt(snap: &LiveSessionSnapshot) -> String {
 
 fn overlay_confirmation_context(snap: &LiveSessionSnapshot) -> Option<String> {
     let confirmation = snap.pending_confirmation.as_ref()?;
+    if confirmation.is_typing {
+        // Payload, target and application are already quoted for review.
+        let target = &confirmation.target_summary;
+        return Some(match &confirmation.application {
+            Some(app) => format!("{app} · {target}"),
+            None => target.clone(),
+        });
+    }
     let target = confirmation
         .target_summary
         .split_whitespace()
@@ -4799,7 +4869,8 @@ mod tests {
                     pending,
                     Some("explorer".into()),
                     width,
-                );
+                )
+                .ok();
                 let confirmation = snap.pending_confirmation.as_ref().unwrap();
                 assert!(confirmation.fits_overlay(width));
                 if width == 1280 && elements[0].name.len() > 86 {
@@ -4862,7 +4933,7 @@ mod tests {
                     0,
                 )
                 .unwrap();
-            assert!(crate::session::Confirmation::from_pending(pending, None, 1280).is_none());
+            assert!(crate::session::Confirmation::from_pending(pending, None, 1280).is_err());
         }
     }
 
@@ -4875,6 +4946,7 @@ mod tests {
         let mut snap = app.session.snapshot();
         snap.pending_confirmation = Some(crate::session::Confirmation {
             prompt_id: 7,
+            is_typing: false,
             application: Some("Explorer".into()),
             target_summary: format!("{} -> Delete", "Long source ".repeat(400)),
             reason: "Check destination".into(),
@@ -4890,7 +4962,7 @@ mod tests {
                 |ui| eframe::App::ui(&mut app, ui, &mut frame),
             );
             output.textures_delta.clear();
-            assert!(app.painted_prompt.is_none());
+            assert!(app.banner == ConfirmationBanner::Hidden);
             assert!(commands.try_recv().is_err());
         }
     }
@@ -4910,6 +4982,7 @@ mod tests {
         snap.target_window_summary = Some("Notepad".into());
         snap.pending_confirmation = Some(crate::session::Confirmation {
             prompt_id: 1,
+            is_typing: false,
             application: Some("Notepad".into()),
             target_summary: "Click Delete".into(),
             reason: "Sensitive control".into(),
