@@ -654,7 +654,8 @@ mod win_hooks {
                 if msg == WM_MOUSEMOVE {
                     state.record_physical_mouse_move(origin, ms.pt.x, ms.pt.y);
                 } else {
-                    // Includes wheels and X buttons.
+                    // Includes releases, wheels and X buttons. Overlay badge
+                    // submission runs after this hook has seen the matching up.
                     state.record_physical_input();
                 }
             }

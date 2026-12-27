@@ -958,6 +958,16 @@ impl eframe::App for SkyStrikeApp {
                 snap.pending_confirmation.is_some(),
                 confirmation_context.as_deref(),
             );
+            let displayed = self
+                .overlay
+                .displayed_badge_generation()
+                .filter(|&generation| {
+                    !visible_badges.is_empty() && generation == snap.numbers.snapshot_generation
+                });
+            if displayed != snap.displayed_badge_generation {
+                self.session
+                    .send(LiveSessionCommand::BadgesDisplayed(displayed));
+            }
             if snap.busy || snap.listening || snap.speaking || self.overlay_visible {
                 ctx.request_repaint_after(std::time::Duration::from_millis(40));
             }
@@ -980,8 +990,8 @@ impl eframe::App for SkyStrikeApp {
             match action {
                 StopClicked => self.session.send(LiveSessionCommand::StopAll),
                 // Physical F8 keyboard edge is required for confirmation; clicks never approve.
-                ConfirmClicked | None | BadgeClicked(_) => {}
-                TargetClicked(target) => self.session.send(LiveSessionCommand::ClickBadge(target)),
+                ConfirmClicked | None | BadgeHit(_) => {}
+                BadgeClicked(target) => self.session.send(LiveSessionCommand::ClickBadge(target)),
             }
         }
 
@@ -4195,6 +4205,68 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(app.instant_preview.contains("Scrolled down"));
+    }
+
+    #[test]
+    fn settings_use_model_click_persists_the_trimmed_id_and_clears_the_field() {
+        let ctx = egui::Context::default();
+        apply_studio_visuals(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut app = SkyStrikeApp::new(HudLaunchConfig {
+            initial_view: Some(StudioView::Providers),
+            ..Default::default()
+        });
+        let mut commands = app.session.capture_headless_commands();
+        app.key_route = Some(ProviderRoute::OpenAi);
+        app.custom_id = "  custom-model-123  ".into();
+        let expected = model_pin(
+            ProviderRoute::OpenAi,
+            "custom-model-123",
+            &app.session.snapshot(),
+        );
+        let mut render = |events| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(1100., 840.))),
+                    events,
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(&mut app, ui, &mut frame),
+            );
+            output.textures_delta.clear();
+            output
+        };
+        for _ in 0..2 {
+            let _ = render(vec![]);
+        }
+        let pos = render(vec![])
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    return None;
+                };
+                (text.galley.text() == "Use model").then(|| text.pos + text.galley.size() * 0.5)
+            })
+            .expect("Settings Use model button");
+        for pressed in [true, false] {
+            let _ = render(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        assert!(
+            matches!(commands.try_recv(), Ok(LiveSessionCommand::AddCustomModel(pin)) if pin == expected)
+        );
+        assert!(
+            matches!(commands.try_recv(), Ok(LiveSessionCommand::PickModel { pin, disclosed_destination: None }) if pin == expected)
+        );
+        assert!(app.custom_id.is_empty());
     }
 
     #[test]

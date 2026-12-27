@@ -436,8 +436,8 @@ impl ShmRingBuffer {
     }
 }
 
-// UIA3 is intentionally incompatible with mappings that kept identity outside the slot.
-const ARENA_MAGIC: u32 = 0x5549_4133;
+// UIA4 binds the process lifetime to each slot. Older mappings lack these fields.
+const ARENA_MAGIC: u32 = 0x5549_4134;
 const MAX_ARENA_SLOT_BYTES: usize = 256 * 1024;
 
 #[repr(C)]
@@ -445,9 +445,11 @@ struct UiaSlot {
     // Even = committed generation * 2. Odd = a writer owns this slot.
     sequence: AtomicU64,
     hwnd: AtomicU64,
+    creation_time_100ns: AtomicU64,
     generation: AtomicU64,
     request_id: AtomicU64,
     capture_epoch_ms: AtomicU64,
+    pid: AtomicU32,
     payload_len: AtomicU32,
     // Copying plain bytes concurrently would be a Rust data race even if the
     // sequence check detected the overlap afterwards.
@@ -461,10 +463,12 @@ struct UiaArenaControl {
     slots: [UiaSlot; 2],
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct UiaSnapshot {
     pub generation: u64,
     pub hwnd: i64,
+    pub pid: u32,
+    pub creation_time_100ns: u64,
     pub request_id: u64,
     pub capture_epoch_ms: u64,
     pub nodes: Vec<UiaCompactNode>,
@@ -494,13 +498,16 @@ impl UiaShmArena {
     }
 
     pub fn publish_nodes(&self, hwnd: i64, nodes: &[UiaCompactNode]) -> Result<u64, ProtoError> {
-        self.publish_snapshot(hwnd, 0, 0, nodes)
+        // Diagnostic payloads lack a process identity and cannot authorize input.
+        self.publish_snapshot(hwnd, 0, 0, 0, 0, nodes)
     }
 
     /// The capture time is the start of acquisition, never the later publication time.
     pub fn publish_snapshot(
         &self,
         hwnd: i64,
+        pid: u32,
+        creation_time_100ns: u64,
         request_id: u64,
         capture_epoch_ms: u64,
         nodes: &[UiaCompactNode],
@@ -529,6 +536,9 @@ impl UiaShmArena {
             )
             .map_err(|_| ProtoError::Ipc("Concurrent UIA publication".into()))?;
         slot.hwnd.store(hwnd as u64, Ordering::Release);
+        slot.pid.store(pid, Ordering::Release);
+        slot.creation_time_100ns
+            .store(creation_time_100ns, Ordering::Release);
         slot.generation.store(next, Ordering::Release);
         slot.request_id.store(request_id, Ordering::Release);
         slot.capture_epoch_ms
@@ -557,13 +567,7 @@ impl UiaShmArena {
         for _ in 0..4 {
             let generation = ctrl.active_generation.load(Ordering::Acquire);
             if generation == 0 {
-                return Ok(UiaSnapshot {
-                    generation,
-                    hwnd: 0,
-                    request_id: 0,
-                    capture_epoch_ms: 0,
-                    nodes: vec![],
-                });
+                return Ok(UiaSnapshot::default());
             }
             let sequence = generation
                 .checked_mul(2)
@@ -573,6 +577,8 @@ impl UiaShmArena {
                 continue;
             }
             let hwnd = slot.hwnd.load(Ordering::Acquire) as i64;
+            let pid = slot.pid.load(Ordering::Acquire);
+            let creation_time_100ns = slot.creation_time_100ns.load(Ordering::Acquire);
             let request_id = slot.request_id.load(Ordering::Acquire);
             let capture_epoch_ms = slot.capture_epoch_ms.load(Ordering::Acquire);
             let len = slot.payload_len.load(Ordering::Acquire) as usize;
@@ -596,6 +602,8 @@ impl UiaShmArena {
             return Ok(UiaSnapshot {
                 generation,
                 hwnd,
+                pid,
+                creation_time_100ns,
                 request_id,
                 capture_epoch_ms,
                 nodes,
@@ -660,7 +668,7 @@ mod tests {
     fn rejects_in_progress_reused_or_invalid_slots() {
         let arena =
             UiaShmArena::create_or_open(&format!("Local\\Torn-{}", std::process::id())).unwrap();
-        arena.publish_snapshot(12, 3, 4, &[]).unwrap();
+        arena.publish_snapshot(12, 5, 6, 3, 4, &[]).unwrap();
         let slot = &arena.control().slots[1];
         for seq in [3, 6] {
             slot.sequence.store(seq, Ordering::Release);
@@ -691,7 +699,14 @@ mod tests {
                 assert_eq!(
                     i,
                     arena
-                        .publish_snapshot(-(i as i64), i + 10, i + 20, &[node])
+                        .publish_snapshot(
+                            -(i as i64),
+                            i as u32 + 1,
+                            (1 << 48) + i,
+                            i + 10,
+                            i + 20,
+                            &[node]
+                        )
                         .unwrap()
                 );
             }
@@ -701,8 +716,14 @@ mod tests {
                 let i = s.generation;
                 if i > 0 {
                     assert_eq!(
-                        (s.hwnd, s.request_id, s.capture_epoch_ms),
-                        (-(i as i64), i + 10, i + 20)
+                        (
+                            s.hwnd,
+                            s.pid,
+                            s.creation_time_100ns,
+                            s.request_id,
+                            s.capture_epoch_ms
+                        ),
+                        (-(i as i64), i as u32 + 1, (1 << 48) + i, i + 10, i + 20)
                     );
                     assert_eq!(s.nodes[0].name, format!("{i:0100}"));
                 }

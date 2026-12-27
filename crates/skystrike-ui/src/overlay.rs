@@ -99,14 +99,39 @@ impl OverlayAnnotation {
     }
 }
 
-/// User interaction emitted by clickable overlay controls (`WM_LBUTTONDOWN` inside `HTCLIENT`).
+/// Hit-test results and actions emitted by clickable overlay controls.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayAction {
     None,
     StopClicked,
     ConfirmClicked,
-    BadgeClicked(usize),
-    TargetClicked(BadgeTarget),
+    /// A hit alone never submits a turn.
+    BadgeHit(usize),
+    /// The same displayed target received both down and up.
+    BadgeClicked(BadgeTarget),
+}
+
+#[cfg(any(windows, test))]
+fn handle_overlay_button(
+    pressed: &mut Option<BadgeTarget>,
+    down: bool,
+    hit: OverlayAction,
+    targets: &[BadgeTarget],
+) -> OverlayAction {
+    let previous = pressed.take();
+    let OverlayAction::BadgeHit(index) = hit else {
+        // The Stop pill must remain immediate.
+        return if down { hit } else { OverlayAction::None };
+    };
+    let target = targets.iter().find(|target| target.badge.index == index);
+    if down {
+        *pressed = target.cloned();
+    } else if let Some(previous) = previous
+        && Some(&previous) == target
+    {
+        return OverlayAction::BadgeClicked(previous);
+    }
+    OverlayAction::None
 }
 
 /// Axis-aligned rectangle in overlay-local coordinates for hit-testing clickable regions.
@@ -308,7 +333,7 @@ pub fn hit_test_scene(
             bottom: by + bh,
         };
         if rect.contains(x, y) {
-            return OverlayAction::BadgeClicked(badge.index);
+            return OverlayAction::BadgeHit(badge.index);
         }
     }
     OverlayAction::None
@@ -321,17 +346,17 @@ fn badge_rect_in_frame(
     frame_width: u32,
     frame_height: u32,
 ) -> Option<[i32; 4]> {
-    let label = badge.index.to_string();
-    let width = (label.len() as i32 * 8 + 10).max(24);
+    let digits = badge.index.checked_ilog10().unwrap_or(0) as i32 + 1;
+    let width = (digits * 8 + 10).max(24);
     let height = 20;
     let local_bx = badge.badge_x.saturating_sub(origin_x);
     let local_by = badge.badge_y.saturating_sub(origin_y);
     let fw = frame_width.min(i32::MAX as u32) as i32;
     let fh = frame_height.min(i32::MAX as u32) as i32;
-    if local_bx + width / 2 < 0
-        || local_by + height / 2 < 0
-        || local_bx - width / 2 >= fw
-        || local_by - height / 2 >= fh
+    if local_bx < -(width / 2)
+        || local_by < -(height / 2)
+        || local_bx.saturating_sub(width / 2) >= fw
+        || local_by.saturating_sub(height / 2) >= fh
     {
         return None;
     }
@@ -976,9 +1001,27 @@ impl Default for OverlaySceneState {
     }
 }
 
+impl OverlaySceneState {
+    fn badge_generation(&self) -> Option<u64> {
+        let generation = self.badge_targets.first()?.snapshot_generation;
+        // A monitor change can leave old positions outside the new frame.
+        // Use the same clipping rule as the renderer and hit test.
+        (generation != 0
+            && self.badge_targets.len() == self.badges.len()
+            && self.badge_targets.iter().zip(&self.badges).all(|(t, b)| {
+                t.snapshot_generation == generation
+                    && &t.badge == b
+                    && badge_rect_in_frame(b, self.origin_x, self.origin_y, self.width, self.height)
+                        .is_some()
+            }))
+        .then_some(generation)
+    }
+}
+
 /// Handle to a running or headless SkyStrike per-monitor click-through layered overlay session.
 pub struct OverlaySession {
     state: Arc<Mutex<OverlaySceneState>>,
+    displayed: Arc<Mutex<OverlaySceneState>>,
     actions: Arc<Mutex<Vec<OverlayAction>>>,
     shutdown: Arc<AtomicBool>,
     #[cfg(windows)]
@@ -1000,6 +1043,7 @@ impl OverlaySession {
             ..Default::default()
         }));
         let actions = Arc::new(Mutex::new(Vec::new()));
+        let displayed = Arc::new(Mutex::new(OverlaySceneState::default()));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         #[cfg(windows)]
@@ -1008,12 +1052,13 @@ impl OverlaySession {
             let worker_done = Arc::new(AtomicBool::new(!spawn_native_window));
             let thread = if spawn_native_window {
                 let s = Arc::clone(&state);
+                let shown = Arc::clone(&displayed);
                 let a = Arc::clone(&actions);
                 let stop = Arc::clone(&shutdown);
                 let h = Arc::clone(&redraw_hwnd);
                 let done = Arc::clone(&worker_done);
                 Some(std::thread::spawn(move || {
-                    win_layered::run_layered_overlay_thread(s, a, stop, h);
+                    win_layered::run_layered_overlay_thread(s, shown, a, stop, h);
                     done.store(true, Ordering::Release);
                 }))
             } else {
@@ -1021,6 +1066,7 @@ impl OverlaySession {
             };
             Self {
                 state,
+                displayed,
                 actions,
                 shutdown,
                 worker_done,
@@ -1034,6 +1080,7 @@ impl OverlaySession {
             let _ = spawn_native_window;
             Self {
                 state,
+                displayed,
                 actions,
                 shutdown,
             }
@@ -1047,6 +1094,22 @@ impl OverlaySession {
         let session = Self::start(w, h, spawn_native_window);
         session.set_virtual_origin(ox, oy);
         session
+    }
+
+    /// Only a successfully presented native scene can authorize bare numbers.
+    pub fn displayed_badge_generation(&self) -> Option<u64> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindowVisible};
+            let raw = (*self.redraw_hwnd.lock())?;
+            if !unsafe { IsWindowVisible(HWND(raw as _)) }.as_bool() {
+                return None;
+            }
+        }
+        self.displayed.lock().badge_generation()
     }
 
     /// Update all visible layers together, without rasterizing an unchanged desktop.
@@ -1212,14 +1275,16 @@ mod win_layered {
         HBITMAP, HDC, HGDIOBJ, ReleaseDC, SelectObject,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
         GetMessageW, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MSG, PostMessageW,
         PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
         SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
         UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow, UpdateLayeredWindowIndirect, WM_APP,
-        WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_NCHITTEST,
-        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
     use windows::core::PCWSTR;
 
@@ -1227,6 +1292,7 @@ mod win_layered {
 
     struct HostContext {
         state: Arc<Mutex<OverlaySceneState>>,
+        pressed_badge: Mutex<Option<BadgeTarget>>,
         actions: Arc<Mutex<Vec<OverlayAction>>>,
     }
 
@@ -1350,12 +1416,19 @@ mod win_layered {
                 }
                 LRESULT(HTTRANSPARENT as isize)
             }
-            WM_LBUTTONDOWN => {
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                if let Some(ctx) = unsafe { ctx_ptr.as_ref() } {
+                    ctx.pressed_badge.lock().take();
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP => {
                 if !ctx_ptr.is_null() {
                     let ctx = unsafe { &*ctx_ptr };
                     let local_x = signed_lo_word(lparam.0 as usize);
                     let local_y = signed_hi_word(lparam.0 as usize);
-                    let action = {
+                    let down = msg == WM_LBUTTONDOWN;
+                    let (action, capture) = {
                         let st = ctx.state.lock();
                         let hit = hit_test_scene(
                             st.width,
@@ -1369,16 +1442,21 @@ mod win_layered {
                             local_x,
                             local_y,
                         );
-                        match hit {
-                            OverlayAction::BadgeClicked(index) => st
-                                .badge_targets
-                                .iter()
-                                .find(|b| b.badge.index == index)
-                                .cloned()
-                                .map_or(OverlayAction::None, OverlayAction::TargetClicked),
-                            other => other,
-                        }
+                        let mut pressed = ctx.pressed_badge.lock();
+                        let action =
+                            handle_overlay_button(&mut pressed, down, hit, &st.badge_targets);
+                        (action, pressed.is_some())
                     };
+                    // Capture loss may synchronously re-enter this window procedure.
+                    // Never hold the scene or press lock across these calls.
+                    if capture {
+                        unsafe { SetCapture(hwnd) };
+                        if unsafe { GetCapture() } != hwnd {
+                            ctx.pressed_badge.lock().take();
+                        }
+                    } else if unsafe { GetCapture() } == hwnd {
+                        let _ = unsafe { ReleaseCapture() };
+                    }
                     if action != OverlayAction::None {
                         ctx.actions.lock().push(action);
                         return LRESULT(0);
@@ -1410,6 +1488,7 @@ mod win_layered {
 
     pub fn run_layered_overlay_thread(
         state: Arc<Mutex<OverlaySceneState>>,
+        displayed: Arc<Mutex<OverlaySceneState>>,
         actions: Arc<Mutex<Vec<OverlayAction>>>,
         shutdown: Arc<AtomicBool>,
         redraw_hwnd: Arc<Mutex<Option<isize>>>,
@@ -1463,9 +1542,9 @@ mod win_layered {
 
         // Hit-test only the last successfully presented image. The producer
         // can publish another scene while a redraw is still in the queue.
-        let displayed = Arc::new(Mutex::new(OverlaySceneState::default()));
         let host = Box::new(HostContext {
             state: Arc::clone(&displayed),
+            pressed_badge: Mutex::new(None),
             actions,
         });
         let host_ptr = Box::into_raw(host);
@@ -1665,6 +1744,75 @@ mod tests {
     use super::*;
 
     #[test]
+    fn matched_badge_release_submits_after_the_physical_hook_without_takeover() {
+        use skystrike_core::{UiElement, numbers::NumbersIndex};
+        use skystrike_win::hooks::SafetyHookState;
+        let element = UiElement {
+            runtime_id: vec![3, 22],
+            name: "Open".into(),
+            control_type: "Button".into(),
+            bounds: [120, 80, 200, 130],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        let index = NumbersIndex::build_in_virtual_desktop(&[element], 0, 0, 800, 600, 9);
+        let target = index.badge_target(1).unwrap();
+        let targets = std::slice::from_ref(&target);
+        let overlay = OverlaySession::start(800, 600, false);
+        overlay.sync_scene(&[], &index.badges, targets, false, false, None);
+        let mut scene = overlay.state.lock().clone();
+        assert_eq!(scene.badge_generation(), Some(9));
+        scene.origin_x = 1920;
+        assert_eq!(scene.badge_generation(), None, "off-screen badge");
+        assert_eq!(
+            overlay.displayed_badge_generation(),
+            None,
+            "queued scene is not displayed"
+        );
+        let hooks = SafetyHookState::new();
+        let mut pressed = None;
+        let hit = OverlayAction::BadgeHit(1);
+        // Low-level hooks run before Windows delivers each button message.
+        assert!(!hooks.record_physical_input());
+        assert_eq!(
+            handle_overlay_button(&mut pressed, true, hit.clone(), targets),
+            OverlayAction::None
+        );
+        assert!(!hooks.record_physical_input());
+        assert_eq!(
+            handle_overlay_button(&mut pressed, false, hit.clone(), targets),
+            OverlayAction::BadgeClicked(target.clone())
+        );
+        let turn = hooks.begin_input_turn(false);
+        assert_eq!(turn, hooks.turn_cancel_gen());
+        assert!(!hooks.take_physical_takeover());
+        assert!(
+            hooks.record_physical_input(),
+            "subsequent physical input must still cancel"
+        );
+        assert!(hooks.take_physical_takeover());
+        let mut replacement = target.clone();
+        replacement.snapshot_generation += 1;
+        for (release, scene) in [
+            (OverlayAction::None, targets),
+            (hit.clone(), std::slice::from_ref(&replacement)),
+        ] {
+            handle_overlay_button(&mut pressed, true, hit.clone(), targets);
+            assert_eq!(
+                handle_overlay_button(&mut pressed, false, release, scene),
+                OverlayAction::None
+            );
+            assert_eq!(
+                handle_overlay_button(&mut pressed, false, hit.clone(), targets),
+                OverlayAction::None
+            );
+        }
+    }
+
+    #[test]
     fn dirty_band_skips_identical_and_detects_changed_rows() {
         let mut a = vec![0u8; 40 * 20 * 4];
         let b = a.clone();
@@ -1771,7 +1919,7 @@ mod tests {
                 1420,
                 300,
             ),
-            OverlayAction::BadgeClicked(7)
+            OverlayAction::BadgeHit(7)
         );
         // Unshifted screen coordinate must not erroneously hit the shifted badge.
         assert_eq!(

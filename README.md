@@ -14,7 +14,7 @@ Codex models come from `%USERPROFILE%\.codex\models_cache.json`. Review utilitie
 
 Selecting a model makes it active immediately. **Test** checks inference without desktop context. **Verified** appears only after a successful response. If a request fails, use **Switch back**.
 
-**Cloud models receive your prompt and visible window context.** Choosing a Cloud model in the picker approves that destination. Automatic selection and unknown locations require separate approval. Revoke sharing in **Settings → AI & Providers**. Dry-Run previews desktop actions while still allowing approved model requests. Only complete `<actions>…</actions>` plans can request model-driven input. Press physical F8 to approve a pending action, Escape to cancel or Escape twice to stop.
+**Cloud models receive your prompt and visible window context.** Selecting a Cloud model approves sharing only when the picker shows the full destination. If the URL doesn’t fit, close the picker, review the full address in the wrapped prompt and select **Allow** to share. Automatic selection and unknown locations also require separate approval. Revoke sharing in **Settings → AI & Providers**. Dry-Run previews desktop actions while still allowing approved model requests. Only complete `<actions>…</actions>` plans can request model-driven input. Press physical F8 to approve a pending action, Escape to cancel or Escape twice to stop.
 
 ## Architecture Crates
 

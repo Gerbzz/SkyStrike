@@ -110,7 +110,7 @@ impl ProviderRoute {
             Self::LmStudio => "http://127.0.0.1:1234/v1",
             Self::Vllm => "http://127.0.0.1:8000/v1",
             Self::AzureOpenAi => "https://example.openai.azure.com/openai/v1",
-            Self::ChatGptCodex => "stdio://codex-app-server",
+            Self::ChatGptCodex => "stdio://codex-exec",
             Self::ClaudeCode => "stdio://claude-code",
             Self::GeminiCli => "stdio://gemini-cli",
         }

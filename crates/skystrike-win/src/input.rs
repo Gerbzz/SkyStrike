@@ -652,7 +652,8 @@ impl WinInputInjector {
                     .await
                     .map_err(WinError::Os)?;
                     let (x, y) = el.center();
-                    self.borrow_and_click(hwnd, x, y, MouseButton::Left, 1)
+                    self.borrow_and_click(hwnd, x, y, MouseButton::Left, 1, Some(el))
+                        .await
                 }
             }
             ActionCommand::TypeElement { id, text } => {
@@ -670,7 +671,8 @@ impl WinInputInjector {
                     .await
                     .map_err(WinError::Os)?;
                     let (x, y) = el.center();
-                    self.borrow_and_click(hwnd, x, y, MouseButton::Left, 1)
+                    self.borrow_and_click(hwnd, x, y, MouseButton::Left, 1, Some(el))
+                        .await
                         .map_err(WinError::Os)?;
                     self.type_adaptive(hwnd, text, el).await
                 }
@@ -710,12 +712,31 @@ impl WinInputInjector {
                 y,
                 button,
                 count,
-            } => self.borrow_and_click(hwnd, *x, *y, *button, *count),
+            } => {
+                self.borrow_and_click(hwnd, *x, *y, *button, *count, self.approved_point.as_ref())
+                    .await
+            }
             ActionCommand::DoubleClick { x, y } => {
-                self.borrow_and_click(hwnd, *x, *y, MouseButton::Left, 2)
+                self.borrow_and_click(
+                    hwnd,
+                    *x,
+                    *y,
+                    MouseButton::Left,
+                    2,
+                    self.approved_point.as_ref(),
+                )
+                .await
             }
             ActionCommand::RightClick { x, y } => {
-                self.borrow_and_click(hwnd, *x, *y, MouseButton::Right, 1)
+                self.borrow_and_click(
+                    hwnd,
+                    *x,
+                    *y,
+                    MouseButton::Right,
+                    1,
+                    self.approved_point.as_ref(),
+                )
+                .await
             }
             ActionCommand::Type { text } => {
                 let el = focus()?;
@@ -1011,6 +1032,21 @@ impl WinInputInjector {
         self.check_point(hwnd, x, y)
     }
 
+    #[cfg(windows)]
+    async fn verify_after_move(
+        &self,
+        hwnd: isize,
+        x: i32,
+        y: i32,
+        approved: Option<&UiElement>,
+    ) -> Result<(), String> {
+        if let Some(el) = approved {
+            self.dispatch_uia(hwnd, el, ControlOperation::VerifyPoint(x, y))
+                .await?;
+        }
+        self.check_cursor(hwnd, Some((x, y)))
+    }
+
     async fn drag_pointer(
         &self,
         hwnd: isize,
@@ -1027,10 +1063,15 @@ impl WinInputInjector {
             self.check_point(hwnd, x1, y1)?;
             self.check_point(hwnd, x2, y2)?;
             let mut guard = PointerGuard::save(&self.safety)?;
-            self.move_pointer(hwnd, x1, y1)?;
-            self.check_point(hwnd, x2, y2)?;
-            self.check_cursor(hwnd, Some((x1, y1)))?;
-            send_exact(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])?;
+            move_then_press(
+                || self.move_pointer(hwnd, x1, y1),
+                self.verify_after_move(hwnd, x1, y1, self.approved_point.as_ref()),
+                || {
+                    self.check_point(hwnd, x2, y2)?;
+                    send_exact(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])
+                },
+            )
+            .await?;
             self.safety.record_drag_origin(1, x1, y1);
             guard.dragging = true;
             for step in 1..=8 {
@@ -1055,13 +1096,14 @@ impl WinInputInjector {
         }
     }
 
-    fn borrow_and_click(
+    async fn borrow_and_click(
         &self,
         hwnd: isize,
         x: i32,
         y: i32,
         button: MouseButton,
         count: u8,
+        approved: Option<&UiElement>,
     ) -> Result<(), String> {
         #[cfg(windows)]
         {
@@ -1075,18 +1117,25 @@ impl WinInputInjector {
                 MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
             };
             let mut guard = PointerGuard::save(&self.safety)?;
-            self.move_pointer(hwnd, x, y)?;
-            guard.clip(x, y)?;
-            let mut events = Vec::new();
-            for _ in 0..count.max(1) {
-                events.extend([mouse_event(down, 0), mouse_event(up, 0)]);
-            }
-            self.check_cursor(hwnd, Some((x, y)))?;
-            send_exact(&events)
+            move_then_press(
+                || self.move_pointer(hwnd, x, y),
+                self.verify_after_move(hwnd, x, y, approved),
+                || {
+                    // Do not confine the user's pointer while waiting on UIA.
+                    guard.clip(x, y)?;
+                    let mut events = Vec::new();
+                    for _ in 0..count.max(1) {
+                        events.extend([mouse_event(down, 0), mouse_event(up, 0)]);
+                    }
+                    self.check_cursor(hwnd, Some((x, y)))?;
+                    send_exact(&events)
+                },
+            )
+            .await
         }
         #[cfg(not(windows))]
         {
-            let _ = (hwnd, x, y, button, count);
+            let _ = (hwnd, x, y, button, count, approved);
             Err("Input requires Windows".into())
         }
     }
@@ -1271,22 +1320,30 @@ impl WinInputInjector {
                     let _ = tx.send(result);
                 })
                 .map_err(|e| e.to_string())?;
-            let mut rx = rx;
-            loop {
-                tokio::select! {
-                    result = &mut rx => {
-                        result.map_err(|_| "UIA dispatch worker exited")??;
-                        return self.ensure_safe();
-                    }
-                    _ = tokio::time::sleep_until(deadline.into()) => return Err("UIA timed out, outcome unknown".into()),
-                    _ = tokio::time::sleep(Duration::from_millis(15)) => self.ensure_safe()?,
-                }
-            }
+            self.await_uia(rx, deadline).await
         }
         #[cfg(not(windows))]
         {
             let _ = (hwnd, approved, operation);
             Err("UIA requires Windows".into())
+        }
+    }
+
+    #[cfg(windows)]
+    async fn await_uia(
+        &self,
+        mut rx: tokio::sync::oneshot::Receiver<Result<(), String>>,
+        deadline: Instant,
+    ) -> Result<(), String> {
+        loop {
+            tokio::select! {
+                result = &mut rx => {
+                    result.map_err(|_| "UIA dispatch worker exited")??;
+                    return self.ensure_safe();
+                }
+                _ = tokio::time::sleep_until(deadline.into()) => return Err("UIA timed out, outcome unknown".into()),
+                _ = tokio::time::sleep(Duration::from_millis(15)) => self.ensure_safe()?,
+            }
         }
     }
 }
@@ -1353,6 +1410,18 @@ fn typing_batches(text: &str, max_units: usize) -> Result<Vec<&str>, String> {
     }
     chunks.push(&text[start..]);
     Ok(chunks)
+}
+
+#[cfg(windows)]
+async fn move_then_press(
+    move_pointer: impl FnOnce() -> Result<(), String>,
+    verify_hit: impl std::future::Future<Output = Result<(), String>>,
+    press: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    move_pointer()?;
+    // Hover can replace a control without changing the HWND or cursor position.
+    verify_hit.await?;
+    press()
 }
 
 #[cfg(windows)]
@@ -1792,6 +1861,13 @@ pub struct LaunchReceipt {
     spawned_pid: Option<u32>,
 }
 
+#[derive(Debug, PartialEq, Eq)]
+pub enum LaunchResolution {
+    Pending,
+    Verified(WindowIdentity),
+    Ambiguous(String),
+}
+
 impl LaunchReceipt {
     fn is_new(&self, target: WindowIdentity) -> bool {
         target.hwnd != 0
@@ -1804,30 +1880,50 @@ impl LaunchReceipt {
                 .any(|&(h, p)| h == target.hwnd || p == target.pid)
     }
 
-    pub fn attributes(&self, target: WindowIdentity, process_name: &str) -> bool {
-        if !self.is_new(target) {
-            return false;
+    fn resolve_candidates(
+        &self,
+        windows: impl IntoIterator<Item = WindowIdentity>,
+    ) -> LaunchResolution {
+        let mut eligible = windows.into_iter().filter(|&w| self.is_new(w));
+        match (eligible.next(), eligible.next()) {
+            (None, _) => LaunchResolution::Pending,
+            (Some(window), None) => LaunchResolution::Verified(window),
+            (Some(_), Some(_)) => LaunchResolution::Ambiguous(
+                "Multiple windows matched the launch. Remaining commands cancelled.".into(),
+            ),
         }
+    }
+
+    // Count candidates even while an unrelated window still has focus.
+    pub fn resolve(&self, app: &str) -> LaunchResolution {
         #[cfg(windows)]
         {
-            let Ok(windows) = top_level_windows() else {
-                return false;
+            use std::path::Path;
+            let Some(stem) = Path::new(app.trim().trim_matches('"')).file_stem() else {
+                return LaunchResolution::Pending;
             };
-            let mut candidates = windows.into_iter().filter_map(|(hwnd, _)| {
+            let Ok(windows) = top_level_windows() else {
+                return LaunchResolution::Pending;
+            };
+            self.resolve_candidates(windows.into_iter().filter_map(|(hwnd, pid)| {
                 use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindowVisible};
-                if !unsafe { IsWindowVisible(HWND(hwnd as _)) }.as_bool() {
+                if self.spawned_pid.is_some_and(|expected| pid != expected)
+                    || !unsafe { IsWindowVisible(HWND(hwnd as _)) }.as_bool()
+                {
                     return None;
                 }
                 let w = crate::uia_worker::window_identity(hwnd)?;
-                (w.process_name.eq_ignore_ascii_case(process_name) && self.is_new(w.identity()))
-                    .then_some(w.identity())
-            });
-            candidates.next() == Some(target) && candidates.next().is_none()
+                (w.pid == pid
+                    && Path::new(&w.process_name)
+                        .file_stem()?
+                        .eq_ignore_ascii_case(stem))
+                .then_some(w.identity())
+            }))
         }
         #[cfg(not(windows))]
         {
-            let _ = process_name;
-            false
+            let _ = app;
+            self.resolve_candidates([])
         }
     }
 }
@@ -2364,6 +2460,50 @@ mod tests {
     }
 
     #[cfg(windows)]
+    #[tokio::test]
+    async fn hover_replacement_blocks_mouse_down_even_with_identical_bounds_and_name() {
+        use std::cell::Cell;
+        let approved = UiElement {
+            runtime_id: vec![42, 1],
+            name: "Save".into(),
+            control_type: "Button".into(),
+            bounds: [10, 20, 40, 50],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        for replacement in [false, true] {
+            let hit = Cell::new([42, 1]);
+            let pressed = Cell::new(false);
+            let matches =
+                || exact_control(&approved, &hit.get(), "Save", "Button", approved.bounds);
+            assert!(matches());
+            let result = move_then_press(
+                || {
+                    if replacement {
+                        hit.set([42, 2]);
+                    }
+                    Ok(())
+                },
+                async {
+                    matches()
+                        .then_some(())
+                        .ok_or_else(|| "different control".into())
+                },
+                || {
+                    pressed.set(true);
+                    Ok(())
+                },
+            )
+            .await;
+            assert_eq!(result.is_ok(), !replacement);
+            assert_eq!(pressed.get(), !replacement);
+        }
+    }
+
+    #[cfg(windows)]
     #[test]
     fn same_label_cannot_redirect_approved_control() {
         let el = UiElement {
@@ -2607,6 +2747,36 @@ mod tests {
     }
 
     #[test]
+    fn multiple_new_launch_windows_are_terminal_with_or_without_a_process_handle() {
+        let first = WindowIdentity {
+            hwnd: 40,
+            pid: 12,
+            creation_time_100ns: 501,
+        };
+        for spawned_pid in [Some(first.pid), None] {
+            let receipt = LaunchReceipt {
+                before: vec![],
+                started_100ns: 500,
+                spawned_pid,
+            };
+            let second = WindowIdentity {
+                hwnd: 41,
+                pid: spawned_pid.unwrap_or(13),
+                ..first
+            };
+            assert_eq!(receipt.resolve_candidates([]), LaunchResolution::Pending);
+            assert_eq!(
+                receipt.resolve_candidates([first]),
+                LaunchResolution::Verified(first)
+            );
+            assert!(matches!(
+                receipt.resolve_candidates([first, second]),
+                LaunchResolution::Ambiguous(_)
+            ));
+        }
+    }
+
+    #[test]
     fn launch_rejects_preexisting_reused_and_unrelated_instances() {
         let receipt = LaunchReceipt {
             before: vec![(40, 12), (41, 21)],
@@ -2646,6 +2816,8 @@ mod tests {
     #[test]
     #[ignore = "requires a Windows desktop with UI Automation"]
     fn active_uia_dispatch_honors_physical_takeover_in_under_200ms() {
+        use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
         use windows::Win32::UI::WindowsAndMessaging::{
             CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
             WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
@@ -2717,6 +2889,38 @@ mod tests {
             )
             .unwrap()
         };
+        // Stall the actual edit provider *inside* SetValue. A takeover must
+        // stop waiting and prevent subsequent input without relying on the
+        // provider to return or claiming that a delivered edit was undone.
+        thread_local! {
+            static ON_SET: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+        }
+        unsafe extern "system" fn edit_proc(
+            hwnd: HWND,
+            msg: u32,
+            w: WPARAM,
+            l: LPARAM,
+            _: usize,
+            _: usize,
+        ) -> LRESULT {
+            if msg == windows::Win32::UI::WindowsAndMessaging::WM_SETTEXT
+                && let Some(block) = ON_SET.take()
+            {
+                block();
+            }
+            unsafe { DefSubclassProc(hwnd, msg, w, l) }
+        }
+        assert!(unsafe { SetWindowSubclass(field, Some(edit_proc), 1, 0) }.as_bool());
+        let active = SafetyHookState::new();
+        active.set_driving(true);
+        let takeover = active.clone();
+        let (started, entered) = std::sync::mpsc::channel();
+        let (release, blocked) = std::sync::mpsc::channel();
+        ON_SET.set(Some(Box::new(move || {
+            let _ = started.send(Instant::now());
+            takeover.record_physical_input();
+            let _ = blocked.recv_timeout(Duration::from_secs(2));
+        })));
         let hwnd = window.0 as isize;
         let dispatch = std::thread::spawn(move || {
             let identity = crate::uia_worker::window_identity(hwnd).unwrap().identity();
@@ -2732,13 +2936,34 @@ mod tests {
             assert!(
                 dispatch_exact_control(hwnd, edit, ControlOperation::VerifyFocus, guard).is_err()
             );
-            dispatch_exact_control(
-                hwnd,
-                edit,
-                ControlOperation::SetValue("verified".into()),
-                guard,
-            )
-            .unwrap();
+            let waiting = WinInputInjector::new(active).with_window(identity);
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let field = edit.clone();
+            let worker = waiting.clone();
+            let provider = std::thread::spawn(move || {
+                let result = dispatch_exact_control(
+                    hwnd,
+                    &field,
+                    ControlOperation::SetValue("verified".into()),
+                    || worker.ensure_safe(),
+                );
+                let _ = tx.send(result);
+            });
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .unwrap();
+            let error = rt
+                .block_on(waiting.await_uia(rx, Instant::now() + Duration::from_secs(2)))
+                .unwrap_err();
+            let elapsed = entered.try_recv().expect("entered SetValue").elapsed();
+            assert!(error.contains("takeover"), "{error}");
+            assert!(!provider.is_finished());
+            release.send(()).unwrap();
+            provider.join().unwrap();
+            eprintln!("Blocked SetValue wait cancelled in {elapsed:?}");
+            assert!(elapsed < Duration::from_millis(200));
+            assert!(waiting.ensure_safe().is_err());
             let mut stale = edit.clone();
             stale.runtime_id[0] ^= 1;
             assert!(

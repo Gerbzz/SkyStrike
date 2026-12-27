@@ -2,7 +2,7 @@
 use crate::{
     ModelVerificationState as Verification, ProviderError, ReasoningEffort, StreamCompletionResult,
     router::ProviderRoute::{self, ClaudeCode, GeminiCli},
-    streaming::probe_model_matches,
+    streaming::{canonical_cli_model, probe_model_matches},
 };
 use serde_json::Value;
 use std::{
@@ -457,6 +457,13 @@ impl Scratch {
         Ok(Self(path))
     }
     fn restrict_gemini(&self, cmd: &mut Command) -> std::io::Result<()> {
+        // Code Assist can require the signed-in user's existing project for
+        // OAuth. Keep credentials, endpoint overrides and API keys isolated.
+        for key in ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"] {
+            if let Some(project) = env::var_os(key) {
+                cmd.env(key, project);
+            }
+        }
         let policy = self.0.join("deny.toml");
         // The policy schema requires a toolName, even for a catch-all rule.
         fs::write(
@@ -469,14 +476,12 @@ impl Scratch {
             config.join("settings.json"),
             r#"{"tools":{"core":[]},"hooksConfig":{"enabled":false},"security":{"auth":{"selectedType":"oauth-personal","enforcedType":"oauth-personal"}},"admin":{"mcp":{"enabled":false},"extensions":{"enabled":false},"skills":{"enabled":false}}}"#,
         )?;
-        cmd.args([
-            "--allowed-mcp-server-names",
-            "",
-            "--extensions",
-            "",
-            "--admin-policy",
-        ])
-        .arg(policy);
+        // 0.74.1 interprets an empty --allowed-mcp-server-names argument
+        // as an invalid allow rule. Apply the MCP-off settings and plan mode
+        // only in this freshly created workspace, without saving trust.
+        cmd.env("GEMINI_CLI_TRUST_WORKSPACE", "true")
+            .args(["--extensions", "", "--admin-policy"])
+            .arg(policy);
         Ok(())
     }
 }
@@ -488,6 +493,12 @@ impl Drop for Scratch {
 
 fn failure(msg: &str) -> ProviderError {
     let msg = msg.to_lowercase();
+    if msg.contains("this client is no longer supported for gemini code assist") {
+        return ProviderError::Config(
+            "Gemini CLI no longer supports this account. Choose a supported account or provider."
+                .into(),
+        );
+    }
     if [
         "login",
         "log in",
@@ -516,6 +527,9 @@ fn failure(msg: &str) -> ProviderError {
 pub(crate) fn terminal_conflict(value: &Value) -> bool {
     !value["error"].is_null()
         || !value["incomplete_details"].is_null()
+        || ["failed", "cancelled", "canceled"]
+            .iter()
+            .any(|key| value.get(key).is_some_and(|flag| flag != false))
         || value.get("is_error").is_some_and(|flag| flag != false)
         || value.get("success").is_some_and(|flag| flag != true)
         || value.get("truncated").is_some_and(|flag| flag != false)
@@ -531,44 +545,25 @@ pub(crate) fn terminal_conflict(value: &Value) -> bool {
             })
 }
 
-fn parse(
-    route: ProviderRoute,
-    model: &str,
-    bytes: &[u8],
-    start: Instant,
-) -> Result<StreamCompletionResult, ProviderError> {
-    let value: Value = serde_json::from_slice(bytes)
-        .map_err(|_| ProviderError::Transport("Invalid CLI JSON".into()))?;
-    let claude = route == ClaudeCode;
-    if !value["error"].is_null() || value.get("is_error").is_some_and(|flag| flag != false) {
-        return Err(failure(&value.to_string()));
-    }
-    let positive = if claude {
-        value["is_error"] == false
-            && value["subtype"] == "success"
-            && value.get("type").is_none_or(|kind| kind == "result")
-    } else {
-        ["finish_reason", "finishReason", "stop_reason"]
-            .iter()
-            .any(|key| matches!(value[*key].as_str(), Some("stop" | "STOP")))
-            || matches!(value["status"].as_str(), Some("success" | "completed"))
-    };
-    if !positive
-        || value.get("subtype").is_some_and(|s| s != "success")
-        || [&value, &value["stats"]].into_iter().any(|part| {
+fn incomplete() -> ProviderError {
+    ProviderError::Transport("Incomplete subscription response".into())
+}
+
+fn check_event(value: &Value) -> Result<(), ProviderError> {
+    if value.get("subtype").is_some_and(|s| s != "success")
+        || [&value["stats"], value].into_iter().any(|part| {
             terminal_conflict(part)
                 || part
                     .get("status")
                     .is_some_and(|s| !matches!(s.as_str(), Some("success" | "completed")))
         })
     {
-        return Err(ProviderError::Transport(
-            "Incomplete subscription response".into(),
-        ));
+        return Err(incomplete());
     }
-    if value
-        .pointer("/stats/tools/totalCalls")
-        .is_some_and(|n| n.as_u64() != Some(0))
+    if matches!(value["type"].as_str(), Some("tool_use" | "tool_result"))
+        || ["/stats/tools/totalCalls", "/stats/tool_calls"]
+            .iter()
+            .any(|path| value.pointer(path).is_some_and(|n| n.as_u64() != Some(0)))
         || value
             .get("permission_denials")
             .is_some_and(|v| v.as_array().is_none_or(|a| !a.is_empty()))
@@ -577,49 +572,118 @@ fn parse(
             "Unexpected tool call during text-only inference".into(),
         ));
     }
-    let text = value[if claude { "result" } else { "response" }]
-        .as_str()
+    Ok(())
+}
+
+// 0.74.1 emits init.model, echoed user input, assistant deltas and one
+// terminal result. StreamStats (including models) is nested in that result.
+fn gemini_stream(bytes: &[u8]) -> Result<(String, Value, Value), ProviderError> {
+    let mut init = None;
+    let mut text = String::new();
+    let mut result = None;
+    for line in std::str::from_utf8(bytes)
+        .map_err(|_| incomplete())?
+        .lines()
         .filter(|s| !s.trim().is_empty())
-        .ok_or_else(|| ProviderError::Transport("Missing CLI answer".into()))?;
-    let usage = if claude {
-        &value["modelUsage"]
+    {
+        if result.is_some() {
+            return Err(incomplete());
+        }
+        let mut event: Value = serde_json::from_str(line).map_err(|_| incomplete())?;
+        check_event(&event)?;
+        match event["type"].as_str() {
+            Some("init") if init.is_none() && text.is_empty() => {
+                init = Some(event["model"].take());
+            }
+            Some("message") if init.is_some() => {
+                let content = event["content"].as_str().ok_or_else(incomplete)?;
+                match event["role"].as_str() {
+                    Some("user") if text.is_empty() => {}
+                    Some("assistant") if event["delta"] == true => text.push_str(content),
+                    _ => return Err(incomplete()),
+                }
+            }
+            Some("result") if event["status"] == "success" && event["stats"].is_object() => {
+                result = Some(event["stats"]["models"].take());
+            }
+            _ => return Err(incomplete()),
+        }
+    }
+    Ok((
+        text,
+        init.ok_or_else(incomplete)?,
+        result.ok_or_else(incomplete)?,
+    ))
+}
+
+fn parse(
+    route: ProviderRoute,
+    model: &str,
+    bytes: &[u8],
+    start: Instant,
+) -> Result<StreamCompletionResult, ProviderError> {
+    let (text, reported, usage) = if route == GeminiCli {
+        gemini_stream(bytes)?
     } else {
-        &value["stats"]["models"]
+        let mut value: Value = serde_json::from_slice(bytes).map_err(|_| incomplete())?;
+        if !value["error"].is_null() || value.get("is_error").is_some_and(|flag| flag != false) {
+            return Err(failure(&value.to_string()));
+        }
+        check_event(&value)?;
+        if value["is_error"] != false
+            || value["subtype"] != "success"
+            || value.get("type").is_some_and(|kind| kind != "result")
+        {
+            return Err(incomplete());
+        }
+        (
+            value["result"].as_str().ok_or_else(incomplete)?.to_owned(),
+            value["model"].take(),
+            value["modelUsage"].take(),
+        )
     };
-    if (!value["model"].is_null() && !value["model"].is_string())
+    if text.trim().is_empty()
+        || (!reported.is_null() && !reported.is_string())
         || (!usage.is_null() && !usage.is_object())
     {
-        return Err(ProviderError::Transport(
-            "Invalid model identity in CLI JSON".into(),
-        ));
+        return Err(incomplete());
     }
-    let usage_model = (|| {
-        let models = usage.as_object()?;
-        // A failed attempt can appear next to the fallback that generated the
-        // answer. Never treat a zero-output entry as evidence for the selection.
-        let mut candidates = models
-            .iter()
-            .filter(|(_, stats)| {
-                stats
-                    .get("outputTokens")
-                    .or_else(|| stats.pointer("/tokens/candidates"))
-                    .is_none_or(|n| n.as_u64().is_some_and(|count| count > 0))
-            })
-            .map(|(id, _)| id.as_str());
-        let first = candidates.next()?;
-        candidates.next().is_none().then_some(first)
-    })();
-    let served = value["model"].as_str().or(usage_model);
-    if served.is_some_and(|s| !probe_model_matches(route, model, s))
-        || usage_model.is_some_and(|s| !probe_model_matches(route, model, s))
-        || (usage_model.is_none() && usage.as_object().is_some_and(|m| !m.is_empty()))
-    {
-        return Err(ProviderError::Config(
-            "Choose a model matching the serving identity.".into(),
-        ));
+    let mismatch = || ProviderError::Config("Choose a model matching the serving identity.".into());
+    let reported = reported.as_str();
+    if reported.is_some_and(|id| !probe_model_matches(route, model, id)) {
+        return Err(mismatch());
+    }
+    let mut served = None;
+    if let Some(models) = usage.as_object().filter(|m| !m.is_empty()) {
+        let key = if route == GeminiCli {
+            "output_tokens"
+        } else {
+            "outputTokens"
+        };
+        for (id, stats) in models {
+            // A failed attempt can appear next to the actual fallback.
+            if stats[key].as_u64().ok_or_else(incomplete)? == 0 {
+                continue;
+            }
+            let canonical = canonical_cli_model(route, id);
+            if !probe_model_matches(route, model, id)
+                || reported.is_some_and(|other| canonical_cli_model(route, other) != canonical)
+                || served.is_some_and(|other| other != canonical)
+            {
+                return Err(mismatch());
+            }
+            served = Some(canonical);
+        }
+        if served.is_none() {
+            return Err(mismatch());
+        }
+    } else if route == ClaudeCode {
+        // Gemini's init comes from config.getModel(). On its own it only
+        // identifies the selection, whereas Claude's result reports the ID.
+        served = reported;
     }
     Ok(StreamCompletionResult {
-        text: text.into(),
+        text,
         served_model: served.map(str::to_owned),
         completed_cleanly: true,
         latency_ms: start.elapsed().as_millis() as u32,
@@ -674,7 +738,7 @@ async fn run(
             "-p",
             "",
             "--output-format",
-            "json",
+            "stream-json",
             "--approval-mode",
             "plan",
             "--model",
@@ -893,7 +957,7 @@ mod tests {
         let reply = parse(
             ClaudeCode,
             "sonnet",
-            br#"{"result":"OK!","is_error":false,"subtype":"success","modelUsage":{"claude-sonnet-5-6":{}}}"#,
+            br#"{"result":"OK!","is_error":false,"subtype":"success","modelUsage":{"claude-sonnet-5-6":{"outputTokens":3}}}"#,
             Instant::now(),
         )
         .unwrap();
@@ -907,17 +971,85 @@ mod tests {
             )
             .is_err()
         );
-        let gemini = br#"{"response":"OK","finishReason":"STOP","stats":{"models":{"gemini-3.8-flash":{}}}}"#;
-        assert!(parse(GeminiCli, "foo", gemini, Instant::now()).is_err());
-        assert!(parse(GeminiCli, GeminiCli.default_model(), gemini, Instant::now()).is_ok());
-        assert!(
+    }
+
+    #[test]
+    fn a_family_alias_cannot_reconcile_conflicting_serving_models() {
+        let reply = r#"{"result":"OK","is_error":false,"subtype":"success","model":"claude-sonnet-5-5","modelUsage":{"claude-sonnet-5-6":{"outputTokens":3}}}"#;
+        let read = |s: &str| parse(ClaudeCode, "sonnet", s.as_bytes(), Instant::now());
+        assert!(read(reply).is_err());
+        assert!(read(&reply.replace("5-5", "5-6").replace(":3", ":0")).is_err());
+        let ok = reply.replace("claude-sonnet-5-5", "anthropic/claude-sonnet-5-6");
+        assert_eq!(
+            read(&ok).unwrap().served_model.as_deref(),
+            Some("claude-sonnet-5-6")
+        );
+    }
+
+    // Verbatim stream-json from the 0.74.1 CLI's built-in response replay.
+    const GEMINI: &str = r#"{"type":"init","timestamp":"2026-12-27T16:35:13.013Z","session_id":"cfdaf7eb-3582-41a3-943c-b1b582d70463","model":"gemini-3.8-flash"}
+{"type":"message","timestamp":"2026-12-27T16:35:13.014Z","role":"user","content":"Reply with OK."}
+{"type":"message","timestamp":"2026-12-27T16:35:13.026Z","role":"assistant","content":"O","delta":true}
+{"type":"message","timestamp":"2026-12-27T16:35:13.027Z","role":"assistant","content":"K","delta":true}
+{"type":"result","timestamp":"2026-12-27T16:35:13.029Z","status":"success","stats":{"total_tokens":16,"input_tokens":14,"output_tokens":2,"cached":0,"input":14,"duration_ms":16,"tool_calls":0,"models":{"gemini-3.8-flash":{"total_tokens":16,"input_tokens":14,"output_tokens":2,"cached":0,"input":14}}}}"#;
+
+    #[test]
+    fn gemini_0741_requires_one_final_success_and_only_assistant_text() {
+        let read = |s: &str| {
             parse(
                 GeminiCli,
-                "foo",
-                br#"{"response":"OK","stats":{"tools":{"totalCalls":1}}}"#,
-                Instant::now()
+                GeminiCli.default_model(),
+                s.as_bytes(),
+                Instant::now(),
             )
-            .is_err()
+        };
+        let answer = read(GEMINI).unwrap();
+        assert_eq!(answer.text, "OK");
+        assert_eq!(answer.served_model.as_deref(), Some("gemini-3.8-flash"));
+        assert!(parse(GeminiCli, "foo", GEMINI.as_bytes(), Instant::now()).is_err());
+        let (body, end) = GEMINI.rsplit_once('\n').unwrap();
+        assert!(read(body).is_err());
+        assert!(read(&GEMINI[..GEMINI.len() - 1]).is_err());
+        for bad in [
+            r#"{"type":"error","severity":"warning","message":"blocked"}"#,
+            r#"{"type":"tool_use","tool_name":"run_shell_command"}"#,
+            r#"{"type":"tool_result","status":"success"}"#,
+            end,
+        ] {
+            assert!(read(&format!("{body}\n{bad}\n{end}")).is_err());
+            assert!(read(&format!("{GEMINI}\n{bad}")).is_err());
+        }
+        for (key, value) in [
+            ("success", "error"),
+            ("success", "completed"),
+            (r#""status":"success","#, ""),
+            (r#""tool_calls":0"#, r#""tool_calls":1"#),
+            ("assistant", "user"),
+            (r#""output_tokens":2"#, r#""output_tokens":0"#),
+            (r#""gemini-3.8-flash":{"#, r#""gemini-4-neon":{"#),
+            (
+                r#""status":"success""#,
+                r#""status":"success","error":{"code":401}"#,
+            ),
+        ] {
+            assert!(
+                read(&GEMINI.replace(key, value)).is_err(),
+                "{key} => {value}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires SKYSTRIKE_TEST_GEMINI pointing to a signed-in Gemini CLI"]
+    async fn installed_gemini_verifies_a_text_only_turn() {
+        let binary = PathBuf::from(env::var_os("SKYSTRIKE_TEST_GEMINI").unwrap());
+        let model = GeminiCli.default_model();
+        let result = verify_gemini_identity(&binary, model).await;
+        println!("Gemini verification {result:?}");
+        assert!(
+            matches!(result, Verification::Verified { served_model: Some(ref id), .. }
+            if probe_model_matches(GeminiCli, model, id)),
+            "{result:?}"
         );
     }
 
@@ -1001,24 +1133,30 @@ const assert=require('node:assert/strict'),fs=require('node:fs');
 const flags=process.argv.slice(2);
 assert.ok(flags.every(arg=>!arg.includes('hello') && arg.length < 1024));
 const flag=name=>{assert.ok(flags.includes(name));return flags[flags.indexOf(name)+1]};
-assert.equal(flag('--output-format'),'json');
+assert.equal(flag('--output-format'), flags.includes('--print') ? 'json' : 'stream-json');
 assert.equal(Object.keys(process.env).filter(k=>k.endsWith('_API_KEY')).length,0);
 const model=flag('--model');
 if(flags.includes('--print')){
   for (const f of ['--no-session-persistence','--restricted','--strict-mcp-config','--disable-slash-commands']) assert.ok(flags.includes(f));
   assert.equal(flag('--effort'),'high');
   assert.equal(flag('--tools'),'');
-  console.log(JSON.stringify({result:fs.readFileSync(0,'utf8'),is_error:false,subtype:"success",modelUsage:{[model]:{}}}));
+  console.log(JSON.stringify({result:fs.readFileSync(0,'utf8'),is_error:false,subtype:"success",modelUsage:{[model]:{outputTokens:1}}}));
 } else {
   assert.equal(flag('--approval-mode'),'plan');
-  assert.equal(flag('--allowed-mcp-server-names'),'');
+  assert.equal(process.env.GEMINI_CLI_TRUST_WORKSPACE,'true');
+  assert.ok(!flags.includes('--allowed-mcp-server-names'));
   const rules=fs.readFileSync(flag('--admin-policy'),'utf8');
   assert.ok(rules.includes('toolName = "*"') && rules.includes('decision = "deny"'));
   const settings=JSON.parse(fs.readFileSync('.gemini/settings.json','utf8'));
   assert.deepEqual(settings.tools.core,[]);
   assert.equal(settings.security.auth.enforcedType,'oauth-personal');
   assert.equal(flag('-p'),'');
-  console.log(JSON.stringify({response:fs.readFileSync(0,'utf8'),finishReason:"STOP",stats:{models:{[model]:{}}}}));
+  assert.equal(settings.admin.mcp.enabled,false);
+  assert.equal(settings.admin.extensions.enabled,false);
+  const timestamp=new Date().toISOString();
+  console.log(JSON.stringify({type:"init",timestamp,session_id:"fixture",model}));
+  console.log(JSON.stringify({type:"message",timestamp,role:"assistant",content:fs.readFileSync(0,'utf8'),delta:true}));
+  console.log(JSON.stringify({type:"result",timestamp,status:"success",stats:{tool_calls:0,models:{[model]:{output_tokens:1}}}}));
 }
 "#).unwrap();
             let answer = run(
@@ -1056,6 +1194,7 @@ if(flags.includes('--print')){
 
     #[test]
     fn subscription_terminals_must_be_positive_and_consistent() {
+        let (body, _) = GEMINI.rsplit_once('\n').unwrap();
         for (route, valid, missing) in [
             (
                 ClaudeCode,
@@ -1064,11 +1203,19 @@ if(flags.includes('--print')){
             ),
             (
                 GeminiCli,
-                serde_json::json!({"response":"OK","finishReason":"STOP"}),
-                "finishReason",
+                serde_json::json!({"type":"result","status":"success","stats":{"tool_calls":0}}),
+                "status",
             ),
         ] {
-            let read = |bytes: &[u8]| parse(route, route.default_model(), bytes, Instant::now());
+            let read = |bytes: &[u8]| {
+                let mut stream = if route == GeminiCli {
+                    format!("{body}\n").into_bytes()
+                } else {
+                    Vec::new()
+                };
+                stream.extend_from_slice(bytes);
+                parse(route, route.default_model(), &stream, Instant::now())
+            };
             let bytes = serde_json::to_vec(&valid).unwrap();
             let answer = read(&bytes).unwrap();
             assert!(matches!(

@@ -46,12 +46,15 @@ use skystrike_voice::{
     neural_vad::{HybridVoiceDetector, SileroNeuralVad},
     tts::{TtsVoiceInfo, VoiceSpeaker, enumerate_tts_voices},
     vad::VadSignal,
-    wasapi::{WasapiCaptureStream, WasapiRenderStream, resample_mono_i16},
+    wasapi::{AudioStop, WasapiCaptureStream, WasapiRenderStream, resample_mono_i16},
 };
 use skystrike_win::{
     capture::{PatchDigest, capture_click_drift_patch, capture_target_patch},
     hooks::{AbortReason, PttEvent, SafetyHookState, current_cursor_pos, now_epoch_ms},
-    input::{LaunchReceipt, WinInputInjector, resolve_element_by_name, resolve_named_window},
+    input::{
+        LaunchReceipt, LaunchResolution, WinInputInjector, resolve_element_by_name,
+        resolve_named_window,
+    },
     uia_worker::{
         BoundPrivateWindow, ForegroundTarget, ForegroundWindowTracker, UiaPrefetchSupervisor,
         bind_private_window, capture_foreground_window, is_bound_window_still_valid,
@@ -450,6 +453,7 @@ pub enum LiveSessionCommand {
     SetPttPressed(bool),
     FeedTestAudioChunk(Vec<i16>),
     SubmitTextTurn(String),
+    BadgesDisplayed(Option<u64>),
     ClickBadge(BadgeTarget),
     SetTheme(ThemeChoice),
     SetEffort(ReasoningEffort),
@@ -560,6 +564,7 @@ pub struct LiveSessionSnapshot {
     pub auto_detecting_provider: bool,
     pub codex_available: bool,
     pub show_numbers: bool,
+    pub displayed_badge_generation: Option<u64>,
     pub last_transcript: String,
     pub turn_log: VecDeque<SessionTurnRecord>,
     pub latency: TurnLatencyMetrics,
@@ -609,6 +614,25 @@ fn whisper_endpoint() -> Option<String> {
 }
 
 impl LiveSessionSnapshot {
+    fn set_numbers_visible(&mut self, visible: bool) {
+        self.show_numbers = visible;
+        self.settings.show_numbers = visible;
+        if !visible {
+            self.displayed_badge_generation = None;
+        }
+    }
+
+    fn badges_displayed(&mut self, generation: Option<u64>) {
+        self.displayed_badge_generation = generation.filter(|&g| {
+            self.show_numbers
+                && !self.busy
+                && g != 0
+                && g == self.numbers.snapshot_generation
+                && self.numbers.window.is_some()
+                && !self.numbers.badges.is_empty()
+        });
+    }
+
     pub(crate) fn new(
         models_root: PathBuf,
         mode: Option<AgentMode>,
@@ -674,6 +698,7 @@ impl LiveSessionSnapshot {
             mode,
             permission: settings.permission,
             show_numbers: settings.show_numbers,
+            displayed_badge_generation: None,
             private_target,
             settings,
             candidate: None,
@@ -750,6 +775,7 @@ type Repaint = Arc<parking_lot::Mutex<Option<egui::Context>>>;
 #[derive(Default)]
 struct Shutdown {
     signal: Option<Arc<dyn Fn() + Send + Sync>>,
+    render_stop: Arc<AudioStop>,
     deadline: Option<Instant>,
 }
 
@@ -786,7 +812,8 @@ impl LiveSessionHandle {
                     {
                         Ok(rt) => {
                             rt.block_on(async move {
-                                let mut actor = Session::new(state, hooks, true);
+                                let render_stop = shared.lock().render_stop.clone();
+                                let mut actor = Session::new(state, hooks, Some(render_stop));
                                 shared.lock().signal = actor
                                     .desktop
                                     .supervisor
@@ -841,6 +868,15 @@ impl LiveSessionHandle {
     pub fn snapshot(&self) -> LiveSessionSnapshot {
         self.snapshot.lock().clone()
     }
+    #[cfg(test)]
+    pub(crate) fn capture_headless_commands(
+        &mut self,
+    ) -> mpsc::UnboundedReceiver<LiveSessionCommand> {
+        assert!(self.worker.is_none());
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.tx = tx;
+        rx
+    }
     pub fn safety_hooks(&self) -> &Arc<SafetyHookState> {
         &self.safety_hooks
     }
@@ -851,6 +887,7 @@ impl LiveSessionHandle {
         self.safety_hooks.abort_with(AbortReason::StopRequested);
         let mut shutdown = self.shutdown.lock();
         shutdown.deadline = Some(deadline);
+        shutdown.render_stop.signal();
         if let Some(signal) = &shutdown.signal {
             signal();
         }
@@ -1129,7 +1166,7 @@ struct Audio {
     retry: Option<(SpeechEngineKind, AcceleratorMode, bool)>,
     mic: Option<WasapiCaptureStream>,
     pcm: mpsc::UnboundedReceiver<Vec<i16>>,
-    opening: bool,
+    opening: Option<Arc<AudioStop>>,
     released_while_opening: bool,
     setup_generation: u64,
     setup_task: Option<AbortHandle>,
@@ -1146,15 +1183,15 @@ struct Audio {
 }
 
 impl Audio {
-    fn new(s: &LiveSessionSnapshot, live: bool) -> Self {
+    fn new(s: &LiveSessionSnapshot, render_stop: Option<Arc<AudioStop>>) -> Self {
         let (stop_tx, stop_rx) = mpsc::unbounded_channel();
         let playback_match = Arc::new(Mutex::new(PlaybackMatch::new()));
         let echo = Arc::new(Mutex::new(TranscriptEcho::new()));
-        let render = if live {
-            WasapiRenderStream::open_best_effort(playback_match.clone())
-        } else {
-            WasapiRenderStream::open_headless(playback_match.clone())
-        };
+        let render = render_stop
+            .and_then(|stop| {
+                WasapiRenderStream::open_cancellable(playback_match.clone(), stop).ok()
+            })
+            .unwrap_or_else(|| WasapiRenderStream::open_headless(playback_match.clone()));
         let render = Arc::new(render);
         let speaker = Arc::new(VoiceSpeaker::new(
             render.clone(),
@@ -1180,7 +1217,7 @@ impl Audio {
             retry: None,
             mic: None,
             pcm: mpsc::unbounded_channel().1,
-            opening: false,
+            opening: None,
             released_while_opening: false,
             setup_generation: 0,
             setup_task: None,
@@ -1384,6 +1421,7 @@ impl Desktop {
             self.focused = None;
             s.latest_ui_elements.clear();
             s.numbers = NumbersIndex::default();
+            s.displayed_badge_generation = None;
         }
         let (Some(uia), Some(t)) = (&self.supervisor, &self.target) else {
             return changed;
@@ -1395,15 +1433,22 @@ impl Desktop {
                 self.first_request = Some(request);
             }
         }
-        let (generation, hwnd, request_id, capture_ms, elements) = uia.latest_live_snapshot();
-        let valid = generation != 0
-            && hwnd as isize == t.hwnd
-            && self.first_request.is_none_or(|first| request_id >= first)
+        let capture = uia.latest_live_snapshot();
+        let captured_window = WindowIdentity {
+            hwnd: capture.hwnd as isize,
+            pid: capture.pid,
+            creation_time_100ns: capture.creation_time_100ns,
+        };
+        let valid = capture.generation != 0
+            && captured_window == target_id(t)
+            && self
+                .first_request
+                .is_none_or(|first| capture.request_id >= first)
             && uia.last_refresh_error().is_none()
             && now_epoch_ms()
-                .checked_sub(capture_ms)
+                .checked_sub(capture.capture_epoch_ms)
                 .is_some_and(|age| age <= 2000);
-        let generation = if valid { generation } else { 0 };
+        let generation = if valid { capture.generation } else { 0 };
         if generation == self.generation {
             return changed;
         }
@@ -1411,15 +1456,20 @@ impl Desktop {
             self.first_request = None;
         }
         self.generation = generation;
-        self.request_id = request_id;
-        self.capture_ms = capture_ms;
+        s.displayed_badge_generation = None;
+        self.request_id = capture.request_id;
+        self.capture_ms = capture.capture_epoch_ms;
         self.focused = if valid {
-            uia.focused_element_for(generation)
+            UiaPrefetchSupervisor::focused_element(&capture)
         } else {
             None
         };
         let (x, y, w, h) = crate::overlay::virtual_desktop_bounds();
-        s.latest_ui_elements = if valid { elements } else { Vec::new() };
+        s.latest_ui_elements = if valid {
+            skystrike_win::uia_worker::from_compact_nodes(&capture.nodes)
+        } else {
+            Vec::new()
+        };
         s.numbers = NumbersIndex::build_in_virtual_desktop(
             &s.latest_ui_elements,
             x,
@@ -1428,7 +1478,7 @@ impl Desktop {
             h as i32,
             generation,
         );
-        s.numbers.window = Some(target_id(t));
+        s.numbers.window = valid.then_some(captured_window);
         true
     }
 }
@@ -1463,10 +1513,15 @@ struct Session {
 }
 
 impl Session {
-    fn new(s: LiveSessionSnapshot, hooks: Arc<SafetyHookState>, live: bool) -> Self {
+    fn new(
+        s: LiveSessionSnapshot,
+        hooks: Arc<SafetyHookState>,
+        render_stop: Option<Arc<AudioStop>>,
+    ) -> Self {
+        let live = render_stop.is_some();
         let (events, rx) = mpsc::unbounded_channel();
         Self {
-            audio: Audio::new(&s, live),
+            audio: Audio::new(&s, render_stop),
             desktop: Desktop::new(live),
             settings_path: live.then(default_settings_path),
             s,
@@ -1576,6 +1631,9 @@ impl Session {
         let mut dirty = true;
         loop {
             if dirty {
+                if self.s.busy {
+                    self.s.displayed_badge_generation = None;
+                }
                 if self.s.voice_setup.is_ready() || self.s.text_only {
                     self.s.settings.onboarding_completed = true;
                 }
@@ -1896,6 +1954,7 @@ impl Session {
         match cmd {
             Shutdown | StopAll => self.stop("Stopped. Input and playback cancelled."),
             SubmitTextTurn(text) => self.submit(&text, "Typed", 0.),
+            BadgesDisplayed(generation) => self.s.badges_displayed(generation),
             ClickBadge(target) => self.submit_with_badge(
                 &format!("click {}", target.badge.index),
                 "Overlay",
@@ -1969,7 +2028,7 @@ impl Session {
                 self.s.mode = mode;
                 self.s.permission = permission;
                 self.s.private_target = private_target;
-                self.s.show_numbers = show_numbers;
+                self.s.set_numbers_visible(show_numbers);
                 if rebind {
                     self.bind_mode();
                 } else if !self.check_binding() {
@@ -2232,7 +2291,7 @@ impl Session {
             SetPttPressed(down) => self.hooks.record_ptt_key(down),
             FeedTestAudioChunk(samples) => self.audio_chunk(samples),
             SelectMicrophone(id) => {
-                let resume = self.s.listening || self.audio.opening;
+                let resume = self.s.listening || self.audio.opening.is_some();
                 let checking = self.s.safe_check;
                 self.close_mic();
                 self.s.settings.microphone = id;
@@ -2652,7 +2711,7 @@ impl Session {
             }
             Event::Loaded(id, result) if id == self.audio.setup_generation => self.loaded(result),
             Event::MicOpened(epoch, result) if epoch == self.audio.mic_epoch => {
-                self.audio.opening = false;
+                self.audio.opening = None;
                 match result {
                     Ok(mic) => {
                         self.audio.mic = Some(mic);
@@ -2819,7 +2878,7 @@ impl Session {
     }
 
     fn listen(&mut self) {
-        if self.audio.mic.is_some() || self.audio.opening {
+        if self.audio.mic.is_some() || self.audio.opening.is_some() {
             return;
         }
         if !self.s.voice_setup.is_ready() {
@@ -2827,7 +2886,8 @@ impl Session {
             self.s.safe_check = false;
             return;
         }
-        self.audio.opening = true;
+        let stop = Arc::new(AudioStop::default());
+        self.audio.opening = Some(stop.clone());
         let (tx, rx) = mpsc::unbounded_channel();
         self.audio.pcm = rx;
         let (events, epoch, device) = (
@@ -2837,7 +2897,7 @@ impl Session {
         );
         tokio::task::spawn_blocking(move || {
             let result =
-                WasapiCaptureStream::start_on_endpoint(tx, device).map_err(|e| e.to_string());
+                WasapiCaptureStream::start_cancellable(tx, device, stop).map_err(|e| e.to_string());
             let _ = events.send(Event::MicOpened(epoch, result));
         });
     }
@@ -2845,9 +2905,12 @@ impl Session {
     fn close_mic(&mut self) {
         self.audio.mic_epoch += 1;
         self.audio.transcription += 1;
-        self.audio.opening = false;
+        if let Some(stop) = self.audio.opening.take() {
+            stop.signal();
+        }
         self.audio.released_while_opening = false;
         if let Some(stream) = self.audio.mic.take() {
+            stream.signal_stop();
             tokio::task::spawn_blocking(move || drop(stream));
         }
         self.audio.vad.reset();
@@ -2879,9 +2942,9 @@ impl Session {
                 self.audio.vad.reset();
                 self.audio.held_pcm.clear();
                 self.listen();
-                self.s.ptt_pressed = self.audio.opening || self.s.listening;
+                self.s.ptt_pressed = self.audio.opening.is_some() || self.s.listening;
             }
-            PttEvent::Released if self.s.ptt_pressed && self.audio.opening => {
+            PttEvent::Released if self.s.ptt_pressed && self.audio.opening.is_some() => {
                 self.audio.released_while_opening = true;
                 self.s.status_message = "Transcribing...".into();
             }
@@ -3072,15 +3135,35 @@ impl Session {
             );
             return;
         }
-        if self.desktop.refreshing.is_some() {
+        let foreground = capture_foreground_window(std::process::id());
+        let resolution = self.resolve_transition(cmd, foreground.as_ref());
+        self.apply_transition_resolution(resolution);
+    }
+
+    fn apply_transition_resolution(&mut self, resolution: LaunchResolution) {
+        if self.desktop.transition.is_none() {
             return;
         }
-        let Some(target) = capture_foreground_window(std::process::id())
-            .filter(|t| self.transition_matches(cmd, t))
-        else {
-            return;
+        let target = match resolution {
+            LaunchResolution::Ambiguous(reason) => {
+                self.finish(reason, false);
+                return;
+            }
+            LaunchResolution::Pending => {
+                if self.desktop.refreshing.is_some() {
+                    self.cancel_turn(DRIFT);
+                }
+                return;
+            }
+            LaunchResolution::Verified(target) => target,
         };
-        self.origin = Some(target_id(&target));
+        if self.desktop.refreshing.is_some() {
+            if self.origin != Some(target) {
+                self.cancel_turn(DRIFT);
+            }
+            return;
+        }
+        self.origin = Some(target);
         self.desktop.poll(&mut self.s);
         self.desktop.refreshing = self.desktop.request(target.hwnd);
         if self.desktop.refreshing.is_none() {
@@ -3091,21 +3174,34 @@ impl Session {
         }
     }
 
-    fn transition_matches(&self, cmd: &ActionCommand, target: &ForegroundTarget) -> bool {
-        matches_transition(cmd, target)
-            && match cmd {
-                ActionCommand::LaunchApp { .. } => {
-                    self.desktop.launch.as_ref().is_some_and(|receipt| {
-                        receipt.attributes(target_id(target), &target.process_name)
-                    })
+    fn resolve_transition(
+        &self,
+        cmd: &ActionCommand,
+        foreground: Option<&ForegroundTarget>,
+    ) -> LaunchResolution {
+        let candidate = match cmd {
+            ActionCommand::LaunchApp { target } => {
+                let Some(receipt) = &self.desktop.launch else {
+                    return LaunchResolution::Pending;
+                };
+                match receipt.resolve(target) {
+                    LaunchResolution::Verified(id) => id,
+                    other => return other,
                 }
-                ActionCommand::FocusWindow { .. } => self
-                    .desktop
-                    .named
-                    .as_ref()
-                    .is_some_and(|w| w.identity() == target_id(target)),
-                _ => false,
             }
+            ActionCommand::FocusWindow { .. } => {
+                let Some(named) = &self.desktop.named else {
+                    return LaunchResolution::Pending;
+                };
+                named.identity()
+            }
+            _ => return LaunchResolution::Pending,
+        };
+        if foreground.is_some_and(|t| target_id(t) == candidate && matches_transition(cmd, t)) {
+            LaunchResolution::Verified(candidate)
+        } else {
+            LaunchResolution::Pending
+        }
     }
 
     fn tick(&mut self) -> bool {
@@ -3169,13 +3265,10 @@ impl Session {
                     self.cancel_turn(DRIFT);
                     return true;
                 }
+                // poll_transition checked the complete candidate set and foreground
+                // on this tick, including while waiting for the requested snapshot.
                 if let Some((cmd, _)) = self.desktop.transition.take() {
-                    if !capture_foreground_window(std::process::id()).is_some_and(|t| {
-                        Some(target_id(&t)) == self.origin && self.transition_matches(&cmd, &t)
-                    }) {
-                        self.cancel_turn(DRIFT);
-                        return true;
-                    }
+                    self.desktop.launch = None;
                     self.s.turn_log[0].commands_executed += 1;
                     let app = self.s.target_window_summary.as_deref().unwrap_or("window");
                     self.append(if matches!(cmd, ActionCommand::LaunchApp { .. }) {
@@ -3213,8 +3306,7 @@ impl Session {
         self.close_mic();
         self.cancel_turn(message);
         self.s.pending_annotations.clear();
-        self.s.show_numbers = false;
-        self.s.settings.show_numbers = false;
+        self.s.set_numbers_visible(false);
     }
     fn cancel_turn(&mut self, message: &str) {
         if self.s.busy {
@@ -3228,6 +3320,7 @@ impl Session {
         }
         self.desktop.refreshing = None;
         self.desktop.transition = None;
+        self.desktop.launch = None;
         self.hooks.disarm_approval();
         self.desktop.gate.cancel_pending_confirmation();
         self.desktop.pending = None;
@@ -3323,8 +3416,8 @@ impl Session {
         }
         let number = parse_number_command(text);
         if let Some(NumberCommand::Show | NumberCommand::Hide) = number {
-            self.s.show_numbers = number == Some(NumberCommand::Show);
-            self.s.settings.show_numbers = self.s.show_numbers;
+            self.s
+                .set_numbers_visible(number == Some(NumberCommand::Show));
             let msg = if !self.s.show_numbers {
                 "Numbers hidden"
             } else if self.s.numbers.badges.is_empty() {
@@ -3345,7 +3438,12 @@ impl Session {
         ) {
             Ok(cmd) => cmd,
             Err(()) => {
-                self.finish(NO_WINDOW.into(), false);
+                let message = if self.s.numbers.badges.is_empty() {
+                    NO_WINDOW
+                } else {
+                    "That number isn’t visible. Show numbers and try again."
+                };
+                self.finish(message.into(), false);
                 return;
             }
         };
@@ -3527,6 +3625,7 @@ impl Session {
         self.desktop.driving = false;
         self.desktop.refreshing = None;
         self.desktop.transition = None;
+        self.desktop.launch = None;
         self.plan.clear();
         self.s.busy = false;
         self.s.thinking_summary = None;
@@ -4022,7 +4121,12 @@ fn resolve_instant_target(
     } else {
         return Ok(instant);
     };
-    if target.window.is_none() || target.window != snapshot.numbers.window {
+    if !snapshot.show_numbers
+        || generation == 0
+        || snapshot.displayed_badge_generation != Some(generation)
+        || target.window.is_none()
+        || target.window != snapshot.numbers.window
+    {
         return Err(());
     }
     snapshot
@@ -4396,7 +4500,7 @@ mod tests {
     fn actor() -> Session {
         let mut s = LiveSessionSnapshot::new(std::env::temp_dir(), None, None, false);
         s.tts_muted = true;
-        Session::new(s, SafetyHookState::new(), false)
+        Session::new(s, SafetyHookState::new(), None)
     }
     fn verified(route: ProviderRoute) -> ActiveModelConfig {
         ActiveModelConfig {
@@ -5538,11 +5642,11 @@ mod tests {
     #[test]
     fn setup_withdrawal_ignores_late_events_and_early_release_is_preserved() {
         let mut session = actor();
-        session.audio.opening = true;
+        session.audio.opening = Some(Arc::default());
         session.s.ptt_pressed = true;
         session.ptt(PttEvent::Released);
         assert!(session.audio.released_while_opening);
-        session.audio.opening = false;
+        session.audio.opening = None;
         session.ptt(PttEvent::Released);
         assert!(session.s.status_message.contains("Didn't catch any audio"));
         let generation = session.audio.setup_generation;
@@ -5685,10 +5789,13 @@ mod tests {
         ));
         let mut session = actor();
         let mut window = desktop.target.unwrap();
-        assert!(!session.transition_matches(&launch, &window));
+        assert_eq!(
+            session.resolve_transition(&launch, Some(&window)),
+            LaunchResolution::Pending
+        );
         window.hwnd += 1;
         assert!(
-            !session.transition_matches(&launch, &window),
+            session.resolve_transition(&launch, Some(&window)) == LaunchResolution::Pending,
             "an uncorrelated new HWND cannot prove launch"
         );
         let focus = ActionCommand::FocusWindow {
@@ -5700,9 +5807,15 @@ mod tests {
             process_name: window.process_name.clone(),
             creation_time_100ns: 1,
         });
-        assert!(session.transition_matches(&focus, &window));
+        assert_eq!(
+            session.resolve_transition(&focus, Some(&window)),
+            LaunchResolution::Verified(target_id(&window))
+        );
         window.pid += 1;
-        assert!(!session.transition_matches(&focus, &window));
+        assert_eq!(
+            session.resolve_transition(&focus, Some(&window)),
+            LaunchResolution::Pending
+        );
     }
 
     #[test]
@@ -5960,7 +6073,7 @@ mod tests {
         session.s.tts_muted = false;
         session.s.available_voices = enumerate_tts_voices();
         session.s.selected_voice_id = session.s.available_voices.first().map(|v| v.id.clone());
-        session.audio = Audio::new(&session.s, true);
+        session.audio = Audio::new(&session.s, Some(Arc::default()));
         session.setup(SpeechEngineKind::ParakeetV3, AcceleratorMode::Auto, false);
         while session.audio.setup.is_some() {
             let event = tokio::time::timeout(Duration::from_secs(60), session.rx.recv())
@@ -6175,8 +6288,7 @@ mod tests {
         assert_eq!(session.s.mode, AgentMode::Drive);
     }
 
-    #[test]
-    fn explicit_click_and_type_share_raw_id_while_numbers_follow_spatial_order() {
+    fn reversed_number_snapshot() -> LiveSessionSnapshot {
         let mut s = actor().s;
         let editor = |id, y| UiElement {
             runtime_id: vec![3, id],
@@ -6197,6 +6309,49 @@ mod tests {
             pid: 4,
             creation_time_100ns: 1,
         });
+        s
+    }
+
+    #[test]
+    fn bare_numbers_require_visible_current_badges_but_raw_ids_do_not() {
+        let mut s = reversed_number_snapshot();
+        let resolve = |text: &str, s: &LiveSessionSnapshot| {
+            resolve_instant_target(
+                match_instant(text, &InstantContext::default()),
+                parse_number_command(text),
+                None,
+                &s.numbers,
+                s,
+                5,
+            )
+        };
+        s.set_numbers_visible(true);
+        assert!(resolve("click 2", &s).is_err());
+        s.badges_displayed(Some(4));
+        assert!(resolve("2", &s).is_err());
+        s.badges_displayed(Some(5));
+        assert_eq!(
+            resolve("click 2", &s).unwrap(),
+            Some(ActionCommand::ClickElement { id: 1 })
+        );
+        s.set_numbers_visible(false);
+        assert_eq!(s.displayed_badge_generation, None);
+        s.badges_displayed(Some(5));
+        assert!(resolve("click 2", &s).is_err());
+        assert!(resolve("2", &s).is_err());
+        assert_eq!(
+            resolve("click #2", &s).unwrap(),
+            Some(ActionCommand::ClickElement { id: 2 })
+        );
+        s.set_numbers_visible(true);
+        assert!(resolve("2", &s).is_err());
+    }
+
+    #[test]
+    fn explicit_click_and_type_share_raw_id_while_numbers_follow_spatial_order() {
+        let mut s = reversed_number_snapshot();
+        s.set_numbers_visible(true);
+        s.badges_displayed(Some(5));
         let previous = s.numbers.clone();
         let resolve = |text: &str, snap: &LiveSessionSnapshot| {
             resolve_instant_target(
@@ -6357,6 +6512,34 @@ mod tests {
             assert!(resolve_provider_api_key(&config, &session.keys).is_none());
             assert!(!session.s.allows(&config));
         }
+    }
+
+    #[test]
+    fn transient_launch_ambiguity_cannot_resume_the_queued_plan() {
+        let mut session = actor();
+        session.submit("say init", "Typed", 0.);
+        session.s.busy = true;
+        session.s.turn_log[0].action_summary.clear();
+        session.plan.push_back(ActionCommand::Type {
+            text: "never send".into(),
+        });
+        session.desktop.transition =
+            Some((parse_action_line("launch notepad").unwrap(), Instant::now()));
+        session.apply_transition_resolution(LaunchResolution::Pending);
+        assert_eq!(session.plan.len(), 1);
+        session.apply_transition_resolution(LaunchResolution::Ambiguous(
+            "Multiple windows matched".into(),
+        ));
+        session.apply_transition_resolution(LaunchResolution::Verified(WindowIdentity {
+            hwnd: 8,
+            pid: 4,
+            creation_time_100ns: 1,
+        }));
+        session.poll_transition();
+        assert!(session.plan.is_empty() && session.task.is_none() && !session.s.busy);
+        assert!(session.desktop.transition.is_none() && session.desktop.refreshing.is_none());
+        assert_eq!(session.s.turn_log[0].commands_executed, 0);
+        assert_eq!(session.s.status_message, "Multiple windows matched");
     }
 
     #[test]

@@ -2,7 +2,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use skyproto::shm::UiaShmArena;
+use skyproto::shm::{UiaShmArena, UiaSnapshot};
 use skyproto::uia_codec::{UiaCompactNode, UiaRole, node_flags};
 use skystrike_core::UiElement;
 
@@ -809,26 +809,14 @@ impl UiaPrefetchSupervisor {
     }
 
     /// Request id zero denotes an unsolicited capture. Compare the returned id,
-    /// HWND and capture start with the pending request before using it for approval.
-    pub fn latest_live_snapshot(&self) -> (u64, i64, u64, u64, Vec<UiElement>) {
-        self.arena
-            .read_snapshot()
-            .map(|s| {
-                (
-                    s.generation,
-                    s.hwnd,
-                    s.request_id,
-                    s.capture_epoch_ms,
-                    from_compact_nodes(&s.nodes),
-                )
-            })
-            .unwrap_or_default()
+    /// process identity and capture start with the request before approving input.
+    pub fn latest_live_snapshot(&self) -> UiaSnapshot {
+        self.arena.read_snapshot().unwrap_or_default()
     }
 
     /// Focus from the same UIA cache acquisition. Never substitute another generation.
-    pub fn focused_element_for(&self, generation: u64) -> Option<UiElement> {
-        let s = self.arena.read_snapshot().ok()?;
-        if generation == 0 || s.generation != generation {
+    pub fn focused_element(s: &UiaSnapshot) -> Option<UiElement> {
+        if s.generation == 0 {
             return None;
         }
         let mut focused = s
@@ -1302,7 +1290,14 @@ impl Drop for WinSupervisedWorker {
 #[cfg(windows)]
 fn publish_capture(arena: &UiaShmArena, s: &skyproto::shm::UiaSnapshot) -> Result<u64, String> {
     arena
-        .publish_snapshot(s.hwnd, s.request_id, s.capture_epoch_ms, &s.nodes)
+        .publish_snapshot(
+            s.hwnd,
+            s.pid,
+            s.creation_time_100ns,
+            s.request_id,
+            s.capture_epoch_ms,
+            &s.nodes,
+        )
         .map_err(|e| e.to_string())
 }
 
@@ -1319,6 +1314,8 @@ fn validate_capture(
         || s.generation != generation
         || s.request_id != request_id
         || s.hwnd == 0
+        || s.pid == 0
+        || s.creation_time_100ns == 0
         || s.capture_epoch_ms == 0
         || s.capture_epoch_ms < started
         || target.is_some_and(|h| h as i64 != s.hwnd)
@@ -1384,9 +1381,12 @@ fn supervised_capture(
     };
     let snap = worker.arena.read_snapshot().map_err(|e| e.to_string())?;
     validate_capture(&snap, target, request_id, started, generation, node_count)?;
-    if let Some(original) = identity
-        && window_identity(original.hwnd).as_ref() != Some(&original)
-    {
+    let captured = skystrike_core::WindowIdentity {
+        hwnd: snap.hwnd as isize,
+        pid: snap.pid,
+        creation_time_100ns: snap.creation_time_100ns,
+    };
+    if identity.is_some_and(|original| original.identity() != captured) || !same_window(captured) {
         return Err("UIA target changed during capture".into());
     }
     Ok(snap)
@@ -1777,9 +1777,7 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
                         let capture_epoch_ms = epoch_ms();
                         let target_hwnd = hwnd
                             .unwrap_or_else(|| unsafe { GetForegroundWindow().0 as isize as i64 });
-                        let resp = if target_hwnd == 0 {
-                            ControlResponse::Error("No foreground HWND".into())
-                        } else {
+                        let resp = if let Some(owner) = window_identity(target_hwnd as isize) {
                             let h = windows::Win32::Foundation::HWND(
                                 target_hwnd as isize as *mut std::ffi::c_void,
                             );
@@ -1803,23 +1801,33 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
                                         compact[idx].flags |= node_flags::FOCUSED;
                                     }
                                     let count = compact.len() as u32;
-                                    match arena.publish_snapshot(
-                                        target_hwnd,
-                                        request_id,
-                                        capture_epoch_ms,
-                                        &compact,
-                                    ) {
-                                        Ok(generation) => ControlResponse::SnapshotReady {
-                                            generation,
-                                            node_count: count,
-                                        },
-                                        Err(e) => ControlResponse::Error(e.to_string()),
+                                    if !same_window(owner.identity()) {
+                                        ControlResponse::Error(
+                                            "UIA window changed during capture".into(),
+                                        )
+                                    } else {
+                                        match arena.publish_snapshot(
+                                            target_hwnd,
+                                            owner.pid,
+                                            owner.creation_time_100ns,
+                                            request_id,
+                                            capture_epoch_ms,
+                                            &compact,
+                                        ) {
+                                            Ok(generation) => ControlResponse::SnapshotReady {
+                                                generation,
+                                                node_count: count,
+                                            },
+                                            Err(e) => ControlResponse::Error(e.to_string()),
+                                        }
                                     }
                                 }
                                 Err(e) => ControlResponse::Error(format!(
                                     "ElementFromHandleBuildCache: {e}"
                                 )),
                             }
+                        } else {
+                            ControlResponse::Error("Cannot identify UIA window owner".into())
                         };
                         let encoded = encode_control_response(&resp).map_err(|e| e.to_string())?;
                         let _ = server.write_message(&encoded, 1_100);
@@ -1892,6 +1900,7 @@ mod tests {
                 .allowed
         );
         let capture = std::thread::spawn(move || {
+            let owner = window_identity(hwnd).unwrap();
             let mut worker = Some(worker);
             let mut previous = 0;
             for _ in 0..3 {
@@ -1900,6 +1909,10 @@ mod tests {
                 let snap =
                     supervised_capture(&mut worker, Some(hwnd), request_id, Some(&gui)).unwrap();
                 assert_eq!((snap.hwnd, snap.request_id), (hwnd as i64, request_id));
+                assert_eq!(
+                    (snap.pid, snap.creation_time_100ns),
+                    (owner.pid, owner.creation_time_100ns)
+                );
                 assert!(snap.capture_epoch_ms >= started);
                 assert!(snap.generation > previous);
                 previous = snap.generation;
@@ -2133,8 +2146,22 @@ mod tests {
         let second = sup.request_fresh_snapshot_for_nonblocking(Some(88));
         assert!(second > first);
         assert_eq!(*sup.pending_request.lock().unwrap(), (second, Some(88)));
-        sup.arena.publish_snapshot(77, first, 1234, &[]).unwrap();
-        assert_eq!(sup.latest_live_snapshot(), (1, 77, first, 1234, vec![]));
+        sup.arena
+            .publish_snapshot(77, 41, 101, first, 1234, &[])
+            .unwrap();
+        let first_capture = sup.latest_live_snapshot();
+        assert_eq!(
+            (
+                first_capture.generation,
+                first_capture.hwnd,
+                first_capture.pid,
+                first_capture.creation_time_100ns,
+                first_capture.request_id,
+                first_capture.capture_epoch_ms
+            ),
+            (1, 77, 41, 101, first, 1234)
+        );
+        assert!(first_capture.nodes.is_empty());
         let node = UiaCompactNode {
             runtime_id: vec![42, -7, 1],
             id: 1,
@@ -2144,10 +2171,15 @@ mod tests {
             name: "Send".into(),
         };
         sup.arena
-            .publish_snapshot(88, second, 1235, &[node])
+            .publish_snapshot(88, 42, 102, second, 1235, &[node])
             .unwrap();
-        assert!(sup.focused_element_for(1).is_none());
-        assert_eq!(sup.focused_element_for(2).unwrap().name, "Send");
+        assert!(UiaPrefetchSupervisor::focused_element(&first_capture).is_none());
+        assert_eq!(
+            UiaPrefetchSupervisor::focused_element(&sup.latest_live_snapshot())
+                .unwrap()
+                .name,
+            "Send"
+        );
     }
 
     #[test]
@@ -2156,11 +2188,22 @@ mod tests {
         let snap = skyproto::shm::UiaSnapshot {
             generation: 3,
             hwnd: 77,
+            pid: 47,
+            creation_time_100ns: 123456789,
             request_id: 9,
             capture_epoch_ms: 100,
             nodes: Vec::new(),
         };
         assert!(validate_capture(&snap, Some(77), 9, 100, 3, 0).is_ok());
+        for (pid, creation_time_100ns) in [(0, 1), (47, 0)] {
+            let invalid = UiaSnapshot {
+                pid,
+                creation_time_100ns,
+                nodes: Vec::new(),
+                ..snap
+            };
+            assert!(validate_capture(&invalid, Some(77), 9, 100, 3, 0).is_err());
+        }
         for (hwnd, id, start, generation, count) in [
             (78, 9, 100, 3, 0),
             (77, 10, 100, 3, 0),

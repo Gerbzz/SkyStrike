@@ -410,16 +410,22 @@ fn parse_identified_turn(
         }
         let terminal = event["type"] == "turn.completed";
         let mut has_status = false;
-        for (index, part) in [&event, &event["turn"], &event["response"], &event["item"]]
-            .into_iter()
-            .enumerate()
+        for (index, part) in [
+            &event,
+            &event["turn"],
+            &event["response"],
+            &event["item"],
+            &event["usage"],
+        ]
+        .into_iter()
+        .enumerate()
         {
             if crate::cli_agents::terminal_conflict(part) {
                 return Err(invalid());
             }
             if let Some(status) = part.get("status") {
                 if status == "completed" {
-                    // An individual item's success cannot attest to the whole turn.
+                    // Item and usage metadata cannot attest to the whole turn.
                     has_status |= index < 3;
                 } else if terminal
                     || event["type"] == "item.completed"
@@ -429,7 +435,13 @@ fn parse_identified_turn(
                 }
             }
         }
-        if terminal && !has_status {
+        // exec 0.177.3 emits usage instead of a status. Explicit conflicting
+        // statuses were rejected above, even in the presence of usage.
+        if terminal
+            && event
+                .get("usage")
+                .map_or(!has_status, |usage| !usage.is_object())
+        {
             return Err(invalid());
         }
         for value in [
@@ -505,6 +517,77 @@ fn parse_identified_turn(
     Ok((answer.ok_or_else(invalid)?, served))
 }
 
+// exec 0.177.3 omits the serving ID from stdout. Its WebSocket receive trace
+// includes the server's completed Response. Bind that evidence to this child's
+// exact final answer. Request settings and warm-up calls cannot prove identity.
+fn confirm_codex_model(
+    stderr: &[u8],
+    requested: &str,
+    answer: &str,
+    mut served: Option<String>,
+) -> Result<Option<String>, ProviderError> {
+    let invalid = || ProviderError::Transport("Inconsistent Codex response identity".into());
+    let mut seen = false;
+    for line in stderr.split(|&b| b == b'\n') {
+        let Some((timestamp, trace)) = std::str::from_utf8(line)
+            .ok()
+            .and_then(|s| s.split_once(' '))
+        else {
+            continue;
+        };
+        let Some(payload) = trace.strip_prefix("TRACE tungstenite::protocol: Received message ")
+        else {
+            continue;
+        };
+        if !timestamp.ends_with('Z') || !payload.starts_with('{') {
+            continue;
+        }
+        let event: Value = serde_json::from_str(payload).map_err(|_| invalid())?;
+        match event["type"].as_str() {
+            Some("response.failed" | "response.incomplete" | "error") => return Err(invalid()),
+            Some("response.completed") => {}
+            _ => continue,
+        }
+        let response = &event["response"];
+        if response["status"] != "completed"
+            || crate::cli_agents::terminal_conflict(&event)
+            || crate::cli_agents::terminal_conflict(response)
+        {
+            return Err(invalid());
+        }
+        let output = response["output"].as_array().ok_or_else(invalid)?;
+        if output.is_empty() && response["generate"] == false {
+            continue;
+        }
+        let (message, earlier) = output.split_last().ok_or_else(invalid)?;
+        let model = response["model"].as_str().ok_or_else(invalid)?;
+        if seen
+            || earlier.iter().any(|item| {
+                !matches!(item["type"].as_str(), Some("reasoning" | "message"))
+                    || crate::cli_agents::terminal_conflict(item)
+            })
+            || crate::cli_agents::terminal_conflict(message)
+            || message["type"] != "message"
+            || message["role"] != "assistant"
+            || message["status"] != "completed"
+            || message
+                .get("phase")
+                .is_some_and(|p| !p.is_null() && p != "final_answer")
+            || message["content"].as_array().is_none_or(|parts| {
+                !matches!(parts.as_slice(), [part] if part["type"] == "output_text"
+                    && part["text"].as_str().map(str::trim) == Some(answer))
+            })
+            || !crate::streaming::probe_model_matches(ProviderRoute::ChatGptCodex, requested, model)
+            || served.as_deref().is_some_and(|id| id != model)
+        {
+            return Err(invalid());
+        }
+        seen = true;
+        served = Some(model.to_owned());
+    }
+    Ok(served)
+}
+
 /// One ephemeral text-only planning turn. The result still requires normal
 /// DSL parsing and safety review. Dropping this future kills the native child.
 pub async fn run_hardened_codex_turn(
@@ -552,6 +635,12 @@ pub async fn run_hardened_codex_turn_with_effort(
     }
     cmd.args(args)
         .env_clear()
+        // Receive messages on a private capped pipe. Never forward or store
+        // the trace, which can contain the full answer. Disable frame dumps.
+        .env(
+            "RUST_LOG",
+            "tungstenite::protocol=trace,tungstenite::protocol::frame=off",
+        )
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -598,7 +687,7 @@ pub async fn run_hardened_codex_turn_with_effort(
         let (_, stdout, mut stderr, status) = tokio::try_join!(
             write,
             read_capped(out, 2 * 1024 * 1024),
-            read_capped(err, 128 * 1024),
+            read_capped(err, 2 * 1024 * 1024),
             child.wait()
         )
         .map_err(|_| ProviderError::Transport("Codex process I/O failed".into()))?;
@@ -607,6 +696,7 @@ pub async fn run_hardened_codex_turn_with_effort(
             return Err(codex_failure(&String::from_utf8_lossy(&stderr)));
         }
         let (text, served_model) = parse_identified_turn(&stdout, model)?;
+        let served_model = confirm_codex_model(&stderr, model, &text, served_model)?;
         Ok(identified::StreamCompletionResult {
             text,
             completed_cleanly: true,
@@ -654,6 +744,31 @@ mod tests {
     use super::*;
 
     #[test]
+    fn exec_01773_usage_completes_a_turn_without_promoting_an_unknown_model() {
+        let events = br#"{"type":"thread.started","thread_id":"example"}
+{"type":"turn.started"}
+{"type":"item.completed","item":{"id":"item_1","type":"agent_message","text":"OK","phase":"final_answer"}}
+{"type":"turn.completed","usage":{"input_tokens":8259,"cached_input_tokens":6656,"cache_write_input_tokens":0,"output_tokens":5,"reasoning_output_tokens":0}}"#;
+        let model = "gpt-6.3-astra";
+        let (answer, id) = parse_identified_turn(events, model).unwrap();
+        assert_eq!(answer, "OK");
+        assert_eq!(confirm_codex_model(b"", model, &answer, id).unwrap(), None);
+        assert!(parse_exec_output(&events[..events.len() - 1]).is_err());
+        let trace = r#"2026-12-27T16:10:30.726495Z TRACE tungstenite::protocol: Received message {"type":"response.completed","response":{"generate":false,"model":"warmup","status":"completed","output":[]}}
+2026-12-27T16:10:32.493440Z TRACE tungstenite::protocol: Received message {"type":"response.completed","response":{"model":"gpt-6.3-astra","status":"completed","output":[{"type":"message","role":"assistant","phase":"final_answer","status":"completed","content":[{"type":"output_text","text":"OK"}]}]}}"#;
+        let confirm = |trace: &str| confirm_codex_model(trace.as_bytes(), model, &answer, None);
+        assert_eq!(confirm(trace).unwrap().as_deref(), Some(model));
+        assert!(confirm(&trace.replace("OK", "other answer")).is_err());
+        assert!(confirm(&trace.replace(model, "other-model")).is_err());
+        assert!(confirm(&trace.replace("\"completed\"", "\"failed\"")).is_err());
+        assert!(confirm(&format!("{trace}\n{trace}")).is_err());
+        assert!(
+            confirm_codex_model(trace.as_bytes(), model, &answer, Some("different".into()))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn exec_turn_requires_terminal_success_and_rejects_tools() {
         let events = concat!(
             "{\"type\":\"thread.started\"}\n{\"type\":\"turn.started\"}\n",
@@ -664,6 +779,15 @@ mod tests {
             format!("{events}{{\"type\":\"turn.completed\",\"status\":\"completed\"}}\n");
         for bad in [
             r#"{"type":"turn.completed"}"#,
+            r#"{"type":"turn.completed","usage":[]}"#,
+            r#"{"type":"turn.completed","usage":null,"status":"completed"}"#,
+            r#"{"type":"turn.completed","usage":{"status":"cancelled"}}"#,
+            r#"{"type":"turn.completed","usage":{},"failed":true}"#,
+            r#"{"type":"turn.completed","usage":{},"cancelled":true}"#,
+            r#"{"type":"turn.completed","usage":{},"status":"failed"}"#,
+            r#"{"type":"turn.completed","usage":{},"turn":{"status":"cancelled"}}"#,
+            r#"{"type":"turn.completed","usage":{},"error":{"message":"bad"}}"#,
+            r#"{"type":"error","usage":{}}"#,
             r#"{"type":"turn.completed","item":{"status":"completed"}}"#,
             r#"{"type":"turn.completed","status":"completed","response":{"status":"failed"}}"#,
             r#"{"type":"turn.completed","status":"completed","is_error":true}"#,
@@ -743,9 +867,11 @@ mod tests {
     async fn installed_codex_verifies_a_text_only_turn() {
         let binary = PathBuf::from(std::env::var_os("SKYSTRIKE_TEST_CODEX").unwrap());
         let model = crate::router::ProviderRoute::ChatGptCodex.default_model();
-        let result = verify_codex_connection(&binary, model).await;
+        let result = verify_codex_identity(&binary, model).await;
+        println!("Codex verification {result:?}");
         assert!(
-            matches!(result, ModelVerificationState::Verified { .. }),
+            matches!(&result, identified::ModelVerificationState::Verified { served_model: Some(id), .. }
+                if crate::streaming::probe_model_matches(ProviderRoute::ChatGptCodex, model, id)),
             "{result:?}"
         );
     }

@@ -859,6 +859,20 @@ fn ollama_alias(model: &str) -> &str {
     model.strip_suffix(":latest").unwrap_or(model)
 }
 
+// For two pieces of serving evidence only vendor namespace spelling may
+// differ. Never expand a family alias or discard a version or date here.
+pub(crate) fn canonical_cli_model(route: ProviderRoute, id: &str) -> &str {
+    let id = id.trim();
+    match route {
+        ProviderRoute::ClaudeCode => id.strip_prefix("anthropic/").unwrap_or(id),
+        ProviderRoute::GeminiCli => id
+            .strip_prefix("models/")
+            .or_else(|| id.strip_prefix("google/"))
+            .unwrap_or(id),
+        _ => id,
+    }
+}
+
 pub(crate) fn probe_model_matches(route: ProviderRoute, requested: &str, returned: &str) -> bool {
     use ProviderRoute::*;
     let requested = requested.trim();
@@ -879,7 +893,7 @@ pub(crate) fn probe_model_matches(route: ProviderRoute, requested: &str, returne
         return false;
     }
     if route == ClaudeCode && matches!(requested, "sonnet" | "opus" | "haiku" | "fable") {
-        return returned
+        return canonical_cli_model(route, returned)
             .strip_prefix(&format!("claude-{requested}-"))
             .is_some_and(|v| {
                 v.split('-')
