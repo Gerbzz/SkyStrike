@@ -40,13 +40,9 @@ pub fn enumerate_tts_voices() -> Vec<TtsVoiceInfo> {
     #[cfg(windows)]
     {
         use windows::Media::SpeechSynthesis::SpeechSynthesizer;
-        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
+        let _com = crate::wasapi::audio_com_scope();
         let Ok(list) = SpeechSynthesizer::AllVoices() else {
-            return default_fallback_voice();
+            return Vec::new();
         };
         let count = list.Size().unwrap_or(0);
         let mut out = Vec::with_capacity(count as usize);
@@ -70,24 +66,12 @@ pub fn enumerate_tts_voices() -> Vec<TtsVoiceInfo> {
                 }
             }
         }
-        if out.is_empty() {
-            default_fallback_voice()
-        } else {
-            out
-        }
+        out
     }
     #[cfg(not(windows))]
     {
-        default_fallback_voice()
+        Vec::new()
     }
-}
-
-fn default_fallback_voice() -> Vec<TtsVoiceInfo> {
-    vec![TtsVoiceInfo {
-        id: "default".to_string(),
-        display_name: "System Default Voice".to_string(),
-        language: "en-US".to_string(),
-    }]
 }
 
 /// Synthesizes `text` into `(sample_rate_hz, mono_pcm16)` via native WinRT `SpeechSynthesizer`.
@@ -105,12 +89,9 @@ pub fn synthesize_text_to_pcm16(
         use crate::packetizer::decode_wav_pcm16;
         use windows::Media::SpeechSynthesis::SpeechSynthesizer;
         use windows::Storage::Streams::DataReader;
-        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
         use windows::core::HSTRING;
 
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
+        let _com = crate::wasapi::audio_com_scope();
 
         let synth = SpeechSynthesizer::new().map_err(|e| {
             VoiceError::AudioDevice(format!("WinRT SpeechSynthesizer::new failed: {e}"))
@@ -414,6 +395,6 @@ mod tests {
         );
 
         let voices = enumerate_tts_voices();
-        assert!(!voices.is_empty());
+        assert!(voices.iter().all(|v| !v.id.is_empty() && v.id != "default"));
     }
 }

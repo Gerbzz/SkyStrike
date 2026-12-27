@@ -9,6 +9,23 @@ use tokio::sync::mpsc;
 use crate::VoiceError;
 use crate::echo::PlaybackMatch;
 
+/// Balance every successful CoInitializeEx (including S_FALSE) on its
+/// originating thread. An existing STA remains owned by the host.
+#[cfg(windows)]
+pub(crate) fn audio_com_scope() -> impl Drop {
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    struct ComScope(bool, std::marker::PhantomData<*mut ()>);
+    impl Drop for ComScope {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() }
+            }
+        }
+    }
+    let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    ComScope(initialized, std::marker::PhantomData)
+}
+
 // The COM objects live entirely on their worker. A stuck device driver must
 // not block HUD teardown. Leave margin within 250 ms for both audio workers.
 fn stop_audio_worker(stop: &AtomicBool, handle: &mut Option<std::thread::JoinHandle<()>>) {
@@ -93,20 +110,86 @@ pub fn downmix_i16_to_mono_i16(interleaved: &[i16], channels: u16) -> Vec<i16> {
     out
 }
 
+/// Read PKEY_Device_FriendlyName from IMMDevice::OpenPropertyStore(STGM_READ).
+/// The voice crate enables StructuredStorage but not the Shell PropertiesSystem
+/// feature. These two COM vtable prefixes are the corresponding Windows ABI.
+#[cfg(windows)]
+fn endpoint_friendly_name(device: &windows::Win32::Media::Audio::IMMDevice) -> Option<String> {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::{
+        CoTaskMemFree, STGM, STGM_READ,
+        StructuredStorage::{PROPVARIANT, PropVariantClear, PropVariantToStringAlloc},
+    };
+    use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
+
+    const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+        pid: 14,
+    };
+    #[repr(C)]
+    struct DeviceVtbl {
+        base: IUnknown_Vtbl,
+        activate: usize,
+        open_property_store:
+            unsafe extern "system" fn(*mut c_void, STGM, *mut *mut c_void) -> HRESULT,
+    }
+    #[repr(C)]
+    struct PropertyStoreVtbl {
+        base: IUnknown_Vtbl,
+        get_count: usize,
+        get_at: usize,
+        get_value:
+            unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *mut PROPVARIANT) -> HRESULT,
+    }
+
+    // SAFETY: both vtables start with IUnknown. The device owns the first,
+    // and the returned IPropertyStore reference keeps the second alive.
+    unsafe {
+        let vt = &**device.as_raw().cast::<*const DeviceVtbl>();
+        let mut raw = std::ptr::null_mut();
+        (vt.open_property_store)(device.as_raw(), STGM_READ, &mut raw)
+            .ok()
+            .ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let store = IUnknown::from_raw(raw);
+        let vt = &**store.as_raw().cast::<*const PropertyStoreVtbl>();
+        let mut value = PROPVARIANT::default();
+        let result = (vt.get_value)(store.as_raw(), &PKEY_DEVICE_FRIENDLY_NAME, &mut value);
+        let text = result.ok().and_then(|_| PropVariantToStringAlloc(&value));
+        let _ = PropVariantClear(&mut value);
+        let text = text.ok()?;
+        if text.is_null() {
+            return None;
+        }
+        let name = text.to_string().ok();
+        CoTaskMemFree(Some(text.0.cast()));
+        name.filter(|s| !s.trim().is_empty())
+    }
+}
+
 /// Lists active Windows WASAPI capture & render endpoints.
 pub fn enumerate_wasapi_endpoints() -> Result<Vec<AudioEndpointInfo>, VoiceError> {
     #[cfg(windows)]
     {
         use windows::Win32::Media::Audio::{
-            DEVICE_STATE_ACTIVE, EDataFlow, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture,
-            eConsole, eRender,
+            DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole,
+            eRender,
         };
-        use windows::Win32::System::Com::{
-            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+        let device_id = |dev: &windows::Win32::Media::Audio::IMMDevice| unsafe {
+            let pw = dev.GetId().ok()?;
+            if pw.is_null() {
+                return None;
+            }
+            let id = pw.to_string().ok();
+            CoTaskMemFree(Some(pw.0.cast()));
+            id.filter(|s| !s.is_empty())
         };
-
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _com = audio_com_scope();
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .map_err(|e| VoiceError::AudioDevice(format!("MMDeviceEnumerator: {e}")))?;
@@ -116,34 +199,23 @@ pub fn enumerate_wasapi_endpoints() -> Result<Vec<AudioEndpointInfo>, VoiceError
                 let default_id = enumerator
                     .GetDefaultAudioEndpoint(flow, eConsole)
                     .ok()
-                    .and_then(|dev| dev.GetId().ok())
-                    .map(|pw| {
-                        let s = pw.to_string().unwrap_or_default();
-                        CoTaskMemFree(Some(pw.0.cast()));
-                        s
-                    });
+                    .and_then(|dev| device_id(&dev));
 
                 let coll = enumerator
                     .EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)
                     .map_err(|e| VoiceError::AudioDevice(format!("EnumAudioEndpoints: {e}")))?;
-                let count = coll.GetCount().unwrap_or(0);
+                let count = coll
+                    .GetCount()
+                    .map_err(|e| VoiceError::AudioDevice(format!("Endpoint count: {e}")))?;
                 for i in 0..count {
-                    if let Ok(dev) = coll.Item(i) {
-                        let id = dev
-                            .GetId()
-                            .ok()
-                            .map(|pw| {
-                                let s = pw.to_string().unwrap_or_default();
-                                CoTaskMemFree(Some(pw.0.cast()));
-                                s
-                            })
-                            .unwrap_or_else(|| format!("wasapi-{i}"));
+                    if let Ok(dev) = coll.Item(i)
+                        && let Some(id) = device_id(&dev)
+                    {
                         let is_default = default_id.as_deref() == Some(id.as_str());
-                        let label = if is_capture {
-                            format!("Microphone #{}", i + 1)
-                        } else {
-                            format!("Speaker #{}", i + 1)
-                        };
+                        let label = endpoint_friendly_name(&dev).unwrap_or_else(|| {
+                            let kind = if is_capture { "Microphone" } else { "Speaker" };
+                            format!("{kind} ({id})")
+                        });
                         out.push(AudioEndpointInfo {
                             id,
                             name: label,
@@ -153,7 +225,6 @@ pub fn enumerate_wasapi_endpoints() -> Result<Vec<AudioEndpointInfo>, VoiceError
                     }
                 }
             }
-            let _ = EDataFlow::default();
             Ok(out)
         }
     }
@@ -183,11 +254,9 @@ pub fn probe_default_wasapi_mix_format() -> Result<(u32, u16), VoiceError> {
         use windows::Win32::Media::Audio::{
             IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole,
         };
-        use windows::Win32::System::Com::{
-            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-        };
+        use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _com = audio_com_scope();
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .map_err(|e| VoiceError::AudioDevice(format!("MMDeviceEnumerator: {e}")))?;
@@ -297,13 +366,10 @@ impl WasapiCaptureStream {
                         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, IAudioCaptureClient,
                         IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole,
                     };
-                    use windows::Win32::System::Com::{
-                        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-                        CoTaskMemFree,
-                    };
+                    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 
                     unsafe {
-                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                        let _com = audio_com_scope();
                         let init = (|| -> Result<(IAudioClient, IAudioCaptureClient, u32, u16, WasapiSampleFormat), VoiceError> {
                             let enumerator: IMMDeviceEnumerator =
                                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -527,13 +593,10 @@ impl WasapiRenderStream {
                         AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient,
                         IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
                     };
-                    use windows::Win32::System::Com::{
-                        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-                        CoTaskMemFree,
-                    };
+                    use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
 
                     unsafe {
-                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                        let _com = audio_com_scope();
                         let init = (|| -> Result<(IAudioClient, IAudioRenderClient, u32, u32, u16, WasapiSampleFormat), VoiceError> {
                             let enumerator: IMMDeviceEnumerator =
                                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -811,6 +874,17 @@ mod tests {
     #[test]
     #[ignore = "requires an active Windows audio output endpoint"]
     fn installed_render_drains_and_recovers_after_flush() {
+        let endpoints = enumerate_wasapi_endpoints().unwrap();
+        let render_endpoint = endpoints
+            .iter()
+            .find(|endpoint| !endpoint.is_capture && endpoint.is_default)
+            .expect("The output test requires a default render endpoint");
+        assert!(!render_endpoint.name.trim().is_empty());
+        assert_ne!(
+            render_endpoint.name,
+            format!("Speaker ({})", render_endpoint.id),
+            "Expected PKEY_Device_FriendlyName on the active output device"
+        );
         let render = WasapiRenderStream::open_with_playback_match(Arc::new(Mutex::new(
             PlaybackMatch::new(),
         )))
@@ -884,5 +958,21 @@ mod tests {
         render.flush_immediate();
         assert_eq!(render.queued_samples(), 0);
         assert_eq!(render.generation(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn endpoint_enumeration_uses_device_labels_without_recording_or_rendering() {
+        let Ok(endpoints) = enumerate_wasapi_endpoints() else {
+            return;
+        };
+        for endpoint in endpoints {
+            assert!(!endpoint.id.is_empty() && !endpoint.id.starts_with("wasapi-"));
+            assert!(!endpoint.name.trim().is_empty());
+            assert!(
+                !endpoint.name.starts_with("Microphone #")
+                    && !endpoint.name.starts_with("Speaker #")
+            );
+        }
     }
 }

@@ -8,6 +8,13 @@ pub mod router;
 pub mod streaming;
 pub mod vault;
 
+// Identity-aware result types. Existing module paths remain valid for clients
+// that construct the original results with struct literals.
+pub use router::{
+    ActiveModelConfig, ModelLocality,
+    identified::{DiscoveredModel, ModelVerificationState, StreamCompletionResult},
+};
+
 use thiserror::Error;
 
 /// Errors returned by provider routing, credential storage, streaming, or MCP calls.

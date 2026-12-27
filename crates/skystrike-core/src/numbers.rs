@@ -17,10 +17,19 @@ pub struct NumberBadge {
     pub label: String,
 }
 
+/// Send this identity with the overlay click instead of resolving a reused number.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BadgeTarget {
+    pub snapshot_generation: u64,
+    pub badge: NumberBadge,
+    pub element: UiElement,
+}
+
 /// Active `show numbers` session index.
 #[derive(Debug, Default, Clone)]
 pub struct NumbersIndex {
     pub badges: Vec<NumberBadge>,
+    pub snapshot_generation: u64,
     // Keep only the (at most 48) visible controls. Matching the centre alone
     // would accept a resized control or a different role at the same location.
     targets: Vec<UiElement>,
@@ -106,10 +115,31 @@ pub fn resolve_numbered_target(id: usize, elements: &[UiElement]) -> Option<&UiE
 impl NumbersIndex {
     /// Indexes visible enabled non-password UIA controls into non-overlapping numbered badges.
     pub fn build(elements: &[UiElement], screen_w: i32, screen_h: i32) -> Self {
+        Self::build_in_virtual_desktop(elements, 0, 0, screen_w, screen_h, 0)
+    }
+
+    /// Keep both target and badge in absolute screen coordinates, including
+    /// negative monitor origins. Only the renderer subtracts the desktop origin.
+    pub fn build_in_virtual_desktop(
+        elements: &[UiElement],
+        origin_x: i32,
+        origin_y: i32,
+        screen_w: i32,
+        screen_h: i32,
+        snapshot_generation: u64,
+    ) -> Self {
         const INSET: i32 = BADGE_HALF + 2;
         if screen_w < 2 * INSET || screen_h < 2 * INSET {
             return Self::default();
         }
+        let (Some(right), Some(bottom)) = (
+            origin_x.checked_add(screen_w),
+            origin_y.checked_add(screen_h),
+        ) else {
+            return Self::default();
+        };
+        let xs = origin_x + INSET..=right - INSET;
+        let ys = origin_y + INSET..=bottom - INSET;
         let mut candidates: Vec<(usize, &UiElement)> = elements
             .iter()
             .enumerate()
@@ -126,7 +156,7 @@ impl NumbersIndex {
             }
             let [l, t, r, b] = el.bounds;
             let (cx, cy) = el.center();
-            if !(0..screen_w).contains(&cx) || !(0..screen_h).contains(&cy) {
+            if !(origin_x..right).contains(&cx) || !(origin_y..bottom).contains(&cy) {
                 continue;
             }
             let candidates_pos = [
@@ -135,13 +165,13 @@ impl NumbersIndex {
                 (cx, b.saturating_add(BADGE_HALF + 3)),
                 (cx, t.saturating_sub(BADGE_HALF + 3)),
                 (
-                    l.clamp(INSET, screen_w - INSET),
-                    t.clamp(INSET, screen_h - INSET),
+                    l.clamp(*xs.start(), *xs.end()),
+                    t.clamp(*ys.start(), *ys.end()),
                 ),
             ];
             let Some(chosen) = candidates_pos.into_iter().find(|&(bx, by)| {
-                (INSET..=screen_w - INSET).contains(&bx)
-                    && (INSET..=screen_h - INSET).contains(&by)
+                xs.contains(&bx)
+                    && ys.contains(&by)
                     && !badges.iter().any(|prev: &NumberBadge| {
                         (prev.badge_x - bx).abs() < 33 && (prev.badge_y - by).abs() < 32
                     })
@@ -162,11 +192,40 @@ impl NumbersIndex {
             });
         }
 
-        Self { badges, targets }
+        Self {
+            badges,
+            targets,
+            snapshot_generation,
+        }
     }
 
     pub fn resolve(&self, badge_index: usize) -> Option<&NumberBadge> {
         self.badges.get(badge_index.checked_sub(1)?)
+    }
+
+    pub fn badge_target(&self, index: usize) -> Option<BadgeTarget> {
+        let badge = self.resolve(index)?.clone();
+        let element = self.targets.get(index - 1)?.clone();
+        Some(BadgeTarget {
+            snapshot_generation: self.snapshot_generation,
+            badge,
+            element,
+        })
+    }
+
+    pub fn resolve_click_for_snapshot(
+        &self,
+        displayed: &BadgeTarget,
+        live_generation: u64,
+        elements: &[UiElement],
+    ) -> Option<crate::ActionCommand> {
+        if live_generation == 0
+            || live_generation != self.snapshot_generation
+            || &self.badge_target(displayed.badge.index)? != displayed
+        {
+            return None;
+        }
+        self.resolve_click(displayed.badge.index, elements)
     }
 
     /// Translate a visible badge to an action only while its live target still matches.
@@ -271,5 +330,34 @@ mod tests {
             parse_number_command("hide numbers"),
             Some(NumberCommand::Hide)
         );
+    }
+
+    #[test]
+    fn negative_monitor_badges_reject_stale_generation_or_changed_bounds() {
+        let mut els = [UiElement {
+            name: "Export".into(),
+            control_type: "Button".into(),
+            bounds: [-640, -510, -560, -490],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        }];
+        let idx = NumbersIndex::build_in_virtual_desktop(&els, -1280, -720, 2560, 1440, 47);
+        let target = idx.badge_target(1).unwrap();
+        assert!(target.badge.badge_x < 0 && target.badge.badge_y < 0);
+        assert!(idx.resolve_click_for_snapshot(&target, 47, &els).is_some());
+        assert!(idx.resolve_click_for_snapshot(&target, 48, &els).is_none());
+        let next = NumbersIndex::build_in_virtual_desktop(&els, -1280, -720, 2560, 1440, 48);
+        assert!(next.resolve_click_for_snapshot(&target, 48, &els).is_none());
+        els[0].bounds = [-650, -510, -550, -490];
+        assert!(idx.resolve_click_for_snapshot(&target, 47, &els).is_none());
+        // Win32 right and bottom edges are exclusive, even left of the origin.
+        els[0].bounds = [-1, -1, 0, 0];
+        let idx = NumbersIndex::build_in_virtual_desktop(&els, -1280, -720, 1280, 720, 49);
+        let badge = idx.resolve(1).unwrap();
+        assert_eq!((badge.target_x, badge.target_y), (-1, -1));
+        assert!(badge.badge_x < 0 && badge.badge_y < 0);
     }
 }

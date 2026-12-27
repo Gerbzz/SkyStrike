@@ -62,7 +62,7 @@ impl ProviderRoute {
             Self::OpenAi => "OpenAI",
             Self::Anthropic => "Anthropic",
             Self::DeepSeek => "DeepSeek",
-            Self::Ollama => "Ollama (Local)",
+            Self::Ollama => "Ollama",
             Self::LmStudio => "LM Studio (Local)",
             Self::Vllm => "vLLM (Local)",
             Self::AzureOpenAi => "Azure OpenAI",
@@ -214,14 +214,9 @@ pub enum ModelVerificationState {
 }
 
 impl ModelVerificationState {
+    #[cfg(test)]
     pub(crate) fn verified(start: std::time::Instant) -> Self {
-        Self::Verified {
-            latency_ms: start.elapsed().as_millis().min(u32::MAX as u128) as u32,
-            verified_at_epoch_s: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs(),
-        }
+        identified::ModelVerificationState::verified(start, None).into()
     }
 }
 
@@ -230,6 +225,111 @@ pub struct PinnedModel {
     pub route: ProviderRoute,
     pub model_id: String,
     pub base_url: Option<String>,
+}
+
+/// Only an affirmatively local destination can skip cloud disclosure.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all = "snake_case")]
+pub enum ModelLocality {
+    Local,
+    #[default]
+    Unknown,
+    Cloud,
+}
+
+pub(crate) fn cloud_tag(id: &str) -> bool {
+    id.trim()
+        .to_ascii_lowercase()
+        .split([':', '-', '/'])
+        .any(|part| part == "cloud")
+}
+
+/// Rich results for callers that retain model identity. The parent module's
+/// original types remain constructible by older UI and CLI struct literals.
+pub mod identified {
+    use super::{ModelLocality, ProviderRoute};
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    pub struct DiscoveredModel {
+        pub route: ProviderRoute,
+        pub model_id: String,
+        pub owned_by: Option<String>,
+        #[serde(default)]
+        pub locality: ModelLocality,
+    }
+
+    impl From<DiscoveredModel> for super::DiscoveredModel {
+        fn from(m: DiscoveredModel) -> Self {
+            Self {
+                route: m.route,
+                model_id: m.model_id,
+                owned_by: m.owned_by,
+                is_local: m.locality == ModelLocality::Local,
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+    pub enum ModelVerificationState {
+        #[default]
+        Unconfigured,
+        ConfiguredUntested,
+        Testing,
+        Verified {
+            latency_ms: u32,
+            verified_at_epoch_s: u64,
+            #[serde(default)]
+            served_model: Option<String>,
+        },
+        AuthFailed(String),
+        ModelUnavailable(String),
+        Offline(String),
+    }
+
+    impl ModelVerificationState {
+        pub(crate) fn verified(start: std::time::Instant, served_model: Option<String>) -> Self {
+            Self::Verified {
+                latency_ms: start.elapsed().as_millis().min(u32::MAX as u128) as u32,
+                verified_at_epoch_s: std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_secs(),
+                served_model,
+            }
+        }
+    }
+    impl From<ModelVerificationState> for super::ModelVerificationState {
+        fn from(v: ModelVerificationState) -> Self {
+            use ModelVerificationState::*;
+            match v {
+                Unconfigured => Self::Unconfigured,
+                ConfiguredUntested => Self::ConfiguredUntested,
+                Testing => Self::Testing,
+                Verified {
+                    latency_ms,
+                    verified_at_epoch_s,
+                    ..
+                } => Self::Verified {
+                    latency_ms,
+                    verified_at_epoch_s,
+                },
+                AuthFailed(e) => Self::AuthFailed(e),
+                ModelUnavailable(e) => Self::ModelUnavailable(e),
+                Offline(e) => Self::Offline(e),
+            }
+        }
+    }
+
+    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+    #[must_use = "Never execute a plan unless completed_cleanly is true"]
+    pub struct StreamCompletionResult {
+        pub text: String,
+        pub completed_cleanly: bool,
+        pub latency_ms: u32,
+        #[serde(default)]
+        pub served_model: Option<String>,
+    }
 }
 
 /// No credentials are persisted here. Reset verification on selection/key
@@ -242,12 +342,18 @@ pub struct ActiveModelConfig {
     pub base_url: Option<String>,
     pub pinned_models: Vec<PinnedModel>,
     pub verification: ModelVerificationState,
+    #[serde(default)]
+    pub locality: ModelLocality,
+    #[serde(default)]
+    pub served_model: Option<String>,
 }
 
 impl ActiveModelConfig {
     /// Use when loading saved preferences, rotating credentials, or selecting
     /// another endpoint. An old successful probe cannot verify a new session.
     pub fn reset_verification(&mut self) {
+        self.served_model = None;
+        self.locality = ModelLocality::Unknown;
         self.verification = if self.configured() {
             ModelVerificationState::ConfiguredUntested
         } else {
@@ -266,22 +372,90 @@ impl ActiveModelConfig {
             .filter(|id| !id.is_empty())
             .unwrap_or("Choose a model");
         let name = route.display_name();
-        if route.is_local() && !self.is_local() {
-            return format!("{} (Remote) · {model}", name.trim_end_matches(" (Local)"));
+        if route.is_local() {
+            let label = match self.effective_locality() {
+                ModelLocality::Cloud => "Cloud",
+                ModelLocality::Unknown => "Unknown",
+                ModelLocality::Local => "Local",
+            };
+            return format!("{} ({label}) · {model}", name.trim_end_matches(" (Local)"));
         }
         format!("{name} · {model}")
     }
 
+    pub fn effective_locality(&self) -> ModelLocality {
+        let Some(route) = self.route else {
+            return ModelLocality::Unknown;
+        };
+        if !route.is_local() {
+            return ModelLocality::Cloud;
+        }
+        let Ok(base) = http_base(route, self.base_url.as_deref()) else {
+            return ModelLocality::Unknown;
+        };
+        if !skyproto::transport::is_loopback_url(base)
+            || self.locality == ModelLocality::Cloud
+            || route == ProviderRoute::Ollama
+                && [self.model_id.as_deref(), self.served_model.as_deref()]
+                    .into_iter()
+                    .flatten()
+                    .any(cloud_tag)
+        {
+            return ModelLocality::Cloud;
+        }
+        if self
+            .model_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+        {
+            return ModelLocality::Unknown;
+        }
+        if route == ProviderRoute::Ollama {
+            self.locality
+        } else {
+            ModelLocality::Local
+        }
+    }
+
     pub fn is_local(&self) -> bool {
-        self.route.is_some_and(|route| {
-            route.is_local()
-                && http_base(route, self.base_url.as_deref())
-                    .is_ok_and(skyproto::transport::is_loopback_url)
-        })
+        self.effective_locality() == ModelLocality::Local
+    }
+
+    pub fn apply_verification(&mut self, state: identified::ModelVerificationState) {
+        if let identified::ModelVerificationState::Verified { served_model, .. } = &state
+            && (!self.configured() || !self.serving_identity_matches(served_model.as_deref()))
+        {
+            self.served_model = None;
+            self.verification = ModelVerificationState::ModelUnavailable(
+                "Verification did not match the selected model".into(),
+            );
+            return;
+        }
+        self.served_model = match &state {
+            identified::ModelVerificationState::Verified { served_model, .. } => {
+                served_model.clone()
+            }
+            _ => None,
+        };
+        self.verification = state.into();
     }
 
     pub fn is_verified(&self) -> bool {
-        matches!(self.verification, ModelVerificationState::Verified { .. }) && self.configured()
+        matches!(self.verification, ModelVerificationState::Verified { .. })
+            && self.configured()
+            && (self.served_model.is_none()
+                || self.serving_identity_matches(self.served_model.as_deref()))
+    }
+
+    fn serving_identity_matches(&self, served: Option<&str>) -> bool {
+        match (self.route, self.model_id.as_deref(), served) {
+            (Some(route), Some(requested), Some(id)) => {
+                crate::streaming::probe_model_matches(route, requested, id)
+            }
+            // Some native Codex versions omit identity from their JSONL events.
+            (Some(ProviderRoute::ChatGptCodex), Some(_), None) => true,
+            _ => false,
+        }
     }
 
     fn configured(&self) -> bool {
@@ -448,7 +622,12 @@ mod tests {
         assert!(!config.is_local());
         assert!(!config.display_summary().contains("(Local)"));
         config.base_url = None;
+        assert_eq!(config.effective_locality(), ModelLocality::Unknown);
+        config.locality = ModelLocality::Local;
         assert!(config.is_local());
+        config.model_id = Some("llama:latest-cloud".into());
+        assert_eq!(config.effective_locality(), ModelLocality::Cloud);
+        assert!(!config.is_local());
         assert!(!config.is_verified());
     }
 
@@ -497,5 +676,43 @@ mod tests {
             redact_provider_text("Invalid key sk-or-v1-99887766 in header"),
             "Invalid key [REDACTED_KEY] in header"
         );
+    }
+
+    #[test]
+    fn old_verification_has_no_fabricated_serving_identity() {
+        let state: identified::ModelVerificationState =
+            serde_json::from_str(r#"{"Verified":{"latency_ms":17,"verified_at_epoch_s":42}}"#)
+                .unwrap();
+        assert!(matches!(
+            state,
+            identified::ModelVerificationState::Verified {
+                served_model: None,
+                ..
+            }
+        ));
+        let mut active = ActiveModelConfig {
+            route: Some(ProviderRoute::OpenAi),
+            model_id: Some("abc".into()),
+            ..Default::default()
+        };
+        active.apply_verification(state);
+        assert!(!active.is_verified());
+        active.apply_verification(identified::ModelVerificationState::verified(
+            std::time::Instant::now(),
+            Some("abc".into()),
+        ));
+        assert_eq!(active.served_model.as_deref(), Some("abc"));
+        assert!(active.is_verified());
+        active.model_id = Some("other".into());
+        assert!(!active.is_verified());
+        active.apply_verification(identified::ModelVerificationState::verified(
+            std::time::Instant::now(),
+            Some("abc".into()),
+        ));
+        assert!(!active.is_verified());
+        active.apply_verification(identified::ModelVerificationState::AuthFailed(
+            "Denied".into(),
+        ));
+        assert!(active.served_model.is_none());
     }
 }

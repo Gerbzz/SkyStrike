@@ -56,7 +56,7 @@ fn deny_patterns() -> &'static DenyPatterns {
             high_shell: rx(r"(?i)\b(?:cmd\.exe|winget|msiexec|/bin/sh|/bin/bash)\b"),
             piped_fetch: rx(r"(?i)\b(?:curl|wget)\b[^\r\n]*\|\s*(?:sh|bash|/bin/sh|/bin/bash|pwsh|powershell)"),
             irreversible_phrase: rx(
-                r"(?i)\b(?:place\s+order|send|pay|buy|checkout|purchase|delete|transfer|submit|confirm|remove)\b",
+                r"(?i)\b(?:place\s+order|send|pay|buy|checkout|purchase|delete|transfer|submit|confirm|remove|authorize)\b",
             ),
         }
     })
@@ -112,7 +112,23 @@ impl SafetyGate {
         reason: String,
         current_f8_seq: u64,
     ) -> Option<&PendingConfirmation> {
-        let element = action_element(&action, elements).ok()??;
+        self.arm_pending_with_context(action, elements, None, reason, current_f8_seq)
+    }
+
+    /// Bind keyboard approval to the exact focused control at prompt time.
+    pub fn arm_pending_with_context(
+        &mut self,
+        action: Action,
+        elements: &[UiElement],
+        focused_element: Option<&UiElement>,
+        reason: String,
+        current_f8_seq: u64,
+    ) -> Option<&PendingConfirmation> {
+        let element = if matches!(action, Action::Press { .. } | Action::Type { .. }) {
+            verified_focus(focused_element?, elements)?
+        } else {
+            action_element(&action, elements).ok()??
+        };
         self.arm(
             action,
             element.name.clone(),
@@ -160,15 +176,29 @@ impl SafetyGate {
         f8_press_seq: u64,
         elements: &[UiElement],
     ) -> Option<PendingConfirmation> {
+        self.approve_pending_with_f8_and_context(f8_press_seq, elements, None)
+    }
+
+    pub fn approve_pending_with_f8_and_context(
+        &mut self,
+        f8_press_seq: u64,
+        elements: &[UiElement],
+        focused_element: Option<&UiElement>,
+    ) -> Option<PendingConfirmation> {
         if f8_press_seq <= self.last_f8 {
             return None;
         }
         self.last_f8 = f8_press_seq;
         let (pending, target) = self.pending.take()?;
-        if let Some(original) = target
-            && action_element(&pending.action, elements).ok()?? != &original
-        {
-            return None;
+        if let Some(original) = target {
+            let current = if matches!(pending.action, Action::Press { .. } | Action::Type { .. }) {
+                verified_focus(focused_element?, elements)?
+            } else {
+                action_element(&pending.action, elements).ok()??
+            };
+            if current != &original {
+                return None;
+            }
         }
         Some(pending)
     }
@@ -232,6 +262,18 @@ impl SafetyGate {
         cmd: &ActionCommand,
         elements: &[UiElement],
     ) -> SafetyDecision {
+        self.evaluate_with_context(mode, permission, cmd, elements, None)
+    }
+
+    /// Pass the focused control from the same live snapshot as the supplied elements.
+    pub fn evaluate_with_context(
+        &self,
+        mode: AgentMode,
+        permission: PermissionMode,
+        cmd: &ActionCommand,
+        elements: &[UiElement],
+        focused_element: Option<&UiElement>,
+    ) -> SafetyDecision {
         if self.stopped {
             return SafetyDecision::Block {
                 reason: "Emergency stop".into(),
@@ -278,6 +320,29 @@ impl SafetyGate {
             _ => {}
         }
 
+        if matches!(
+            cmd,
+            ActionCommand::Type { .. } | ActionCommand::Press { .. }
+        ) && let Some(focus) = focused_element
+        {
+            if verified_focus(focus, elements).is_none() {
+                return SafetyDecision::Block {
+                    reason: "Missing, unsafe or ambiguous keyboard focus".into(),
+                };
+            }
+            if let ActionCommand::Press { combo } = cmd
+                && combo.split('+').any(|part| {
+                    matches!(
+                        crate::parser::canonical_key_name(part).as_str(),
+                        "enter" | "space" | "del"
+                    )
+                })
+                && is_irreversible_control(&focus.name)
+            {
+                return irreversible_decision(&focus.name);
+            }
+        }
+
         let (tier, reason) = classify_risk(cmd);
 
         if matches!(cmd, ActionCommand::RunPowershellSafe { .. }) {
@@ -304,6 +369,16 @@ impl SafetyGate {
             },
         }
     }
+}
+
+fn verified_focus<'a>(focus: &'a UiElement, elements: &[UiElement]) -> Option<&'a UiElement> {
+    (focus.is_enabled
+        && !focus.is_password
+        && !focus.name.trim().is_empty()
+        && focus.bounds[0] < focus.bounds[2]
+        && focus.bounds[1] < focus.bounds[3]
+        && (elements.is_empty() || elements.iter().filter(|el| *el == focus).count() == 1))
+        .then_some(focus)
 }
 
 fn irreversible_decision(name: &str) -> SafetyDecision {
@@ -431,7 +506,7 @@ fn classify_risk(cmd: &ActionCommand) -> (RiskTier, String) {
         ActionCommand::Press { combo } => {
             let tokens: Vec<String> = combo
                 .split('+')
-                .map(|t| t.trim().to_ascii_lowercase())
+                .map(crate::parser::canonical_key_name)
                 .filter(|t| !t.is_empty())
                 .collect();
             let has = |k: &str| tokens.iter().any(|t| t == k);
@@ -448,7 +523,13 @@ fn classify_risk(cmd: &ActionCommand) -> (RiskTier, String) {
                     format!("Privileged system shortcut ({combo})"),
                 );
             }
-            if (has("win") && has("v")) || (has("alt") && has("f4")) {
+            if has("alt") && has("f4") {
+                return (
+                    RiskTier::Tier3Critical,
+                    "Close active window (Alt+F4)".into(),
+                );
+            }
+            if has("win") && has("v") {
                 return (
                     RiskTier::Tier2High,
                     format!("Sensitive system shortcut ({combo})"),
@@ -485,7 +566,7 @@ fn classify_risk(cmd: &ActionCommand) -> (RiskTier, String) {
             (RiskTier::Tier1Low, format!("Focus window: {title}"))
         }
         ActionCommand::CloseWindow { title } => {
-            (RiskTier::Tier2High, format!("Close window: {title}"))
+            (RiskTier::Tier3Critical, format!("Close window: {title}"))
         }
         ActionCommand::OpenUrl { .. } => (RiskTier::Tier1Low, "Open HTTPS URL".into()),
         ActionCommand::LaunchApp { target } => {
@@ -948,5 +1029,154 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    #[test]
+    fn focused_activation_is_as_sensitive_as_click_and_auto_reviews_close() {
+        for name in [
+            "Send",
+            "Pay",
+            "Delete",
+            "Remove",
+            "Submit",
+            "Confirm",
+            "Purchase",
+            "Transfer",
+            "Buy",
+            "Authorize",
+        ] {
+            let focused = button(name, 10);
+            for combo in [
+                "Enter",
+                "Ctrl+Enter",
+                "control+return",
+                "Space",
+                "Delete",
+                "Del",
+            ] {
+                let cmd = ActionCommand::Press {
+                    combo: combo.into(),
+                };
+                assert!(
+                    matches!(
+                        SafetyGate.evaluate_with_context(
+                            AgentMode::Drive,
+                            PermissionMode::Auto,
+                            &cmd,
+                            &[],
+                            Some(&focused)
+                        ),
+                        SafetyDecision::RequireConfirm { .. }
+                    ),
+                    "{name} {combo}"
+                );
+                assert_eq!(
+                    SafetyGate.evaluate_with_elements(
+                        AgentMode::Drive,
+                        PermissionMode::Auto,
+                        &cmd,
+                        &[]
+                    ),
+                    SafetyDecision::Allow
+                );
+            }
+        }
+        assert!(matches!(
+            SafetyGate.evaluate_with_permission(
+                AgentMode::Drive,
+                PermissionMode::Auto,
+                &ActionCommand::CloseWindow {
+                    title: "Notes".into()
+                }
+            ),
+            SafetyDecision::RequireConfirm { .. }
+        ));
+    }
+
+    #[test]
+    fn activation_rejects_ambiguous_or_redacted_focus_and_wrapped_shortcuts_match() {
+        let focus = button("Pay", 0);
+        let action = Action::Press {
+            combo: "ctrl+enter".into(),
+        };
+        let mut gate = SafetyGate::default();
+        for elements in [vec![button("Help", 0)], vec![focus.clone(), focus.clone()]] {
+            assert!(matches!(
+                gate.evaluate_with_context(
+                    AgentMode::Drive,
+                    PermissionMode::Auto,
+                    &action,
+                    &elements,
+                    Some(&focus)
+                ),
+                SafetyDecision::Block { .. }
+            ));
+            assert!(
+                gate.arm_pending_with_context(
+                    action.clone(),
+                    &elements,
+                    Some(&focus),
+                    "Pay".into(),
+                    0
+                )
+                .is_none()
+            );
+        }
+        let mut password = focus.clone();
+        password.is_password = true;
+        assert!(matches!(
+            gate.evaluate_with_context(
+                AgentMode::Drive,
+                PermissionMode::Auto,
+                &action,
+                &[],
+                Some(&password)
+            ),
+            SafetyDecision::Block { .. }
+        ));
+        for combo in ["{menu}+{F4}", "alt+F04", "{Shift}+{Delete}", "command+R"] {
+            assert!(matches!(
+                gate.evaluate_with_elements(
+                    AgentMode::Drive,
+                    PermissionMode::Auto,
+                    &Action::Press {
+                        combo: combo.into()
+                    },
+                    &[]
+                ),
+                SafetyDecision::RequireConfirm { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn keyboard_approval_expires_on_focus_drift() {
+        let mut gate = SafetyGate::default();
+        let focus = button("Authorize", 10);
+        let cmd = Action::Press {
+            combo: "CTRL+{ENTER}".into(),
+        };
+        assert!(matches!(
+            gate.evaluate_with_context(
+                AgentMode::Drive,
+                PermissionMode::Auto,
+                &cmd,
+                &[],
+                Some(&focus)
+            ),
+            SafetyDecision::RequireConfirm { .. }
+        ));
+        gate.arm_pending_with_context(cmd.clone(), &[], Some(&focus), "Submit".into(), 10)
+            .unwrap();
+        assert!(
+            gate.approve_pending_with_f8_and_context(11, &[], Some(&button("Authorize", 40)))
+                .is_none()
+        );
+        gate.arm_pending_with_context(cmd, &[], Some(&focus), "Submit".into(), 11)
+            .unwrap();
+        assert!(
+            gate.approve_pending_with_f8_and_context(12, &[], Some(&focus))
+                .is_some()
+        );
     }
 }

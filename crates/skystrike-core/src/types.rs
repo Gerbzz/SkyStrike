@@ -91,8 +91,8 @@ pub struct UiElement {
 impl UiElement {
     pub fn center(&self) -> (i32, i32) {
         (
-            ((i64::from(self.bounds[0]) + i64::from(self.bounds[2])) / 2) as i32,
-            ((i64::from(self.bounds[1]) + i64::from(self.bounds[3])) / 2) as i32,
+            (i64::from(self.bounds[0]) + i64::from(self.bounds[2])).div_euclid(2) as i32,
+            (i64::from(self.bounds[1]) + i64::from(self.bounds[3])).div_euclid(2) as i32,
         )
     }
 }

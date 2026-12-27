@@ -172,6 +172,7 @@ pub struct ParakeetV3Engine {
 
 impl ParakeetV3Engine {
     pub fn load(models_root: &Path, accelerator: AcceleratorMode) -> Result<Self, VoiceError> {
+        crate::models::verify_cached_model(models_root, VoiceModelId::ParakeetV3Int8)?;
         let dir = model_dir(models_root, VoiceModelId::ParakeetV3Int8);
         let (model, accelerator) = load_onnx(models_root, accelerator, || {
             let mut model = ParakeetModel::load(&dir, &Quantization::Int8).map_err(|e| {
@@ -226,6 +227,7 @@ pub struct MoonshineEngine {
 
 impl MoonshineEngine {
     pub fn load(models_root: &Path, accelerator: AcceleratorMode) -> Result<Self, VoiceError> {
+        crate::models::verify_cached_model(models_root, VoiceModelId::MoonshineBase)?;
         let dir = model_dir(models_root, VoiceModelId::MoonshineBase);
         let (model, accelerator) = load_onnx(models_root, accelerator, || {
             let mut model = MoonshineModel::load(&dir, MoonshineVariant::Base, &Quantization::FP32)
@@ -300,6 +302,7 @@ impl WhisperFallbackEngine {
                     "Whisper sidecar or model file is missing".into(),
                 ));
             }
+            crate::models::verify_cached_model(&config.models_root, VoiceModelId::WhisperSmall)?;
             let gpu_flag = match config.accelerator {
                 AcceleratorMode::CpuOnly => "disable",
                 AcceleratorMode::Auto | AcceleratorMode::DirectMl | AcceleratorMode::Cuda => "auto",
@@ -589,6 +592,7 @@ impl LocalMultiEngineRecognizer {
             match preferred_status {
                 ModelInstallStatus::Missing => "Downloading or missing",
                 ModelInstallStatus::Partial { .. } => "Incomplete",
+                ModelInstallStatus::Corrupt { ref reason } => reason.as_str(),
                 ModelInstallStatus::Ready { .. } => "Ready",
             }
         )))

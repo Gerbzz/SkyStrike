@@ -254,6 +254,7 @@ pub const fn model_spec(id: VoiceModelId) -> ModelSpec {
 pub enum ModelInstallStatus {
     Ready { total_bytes: u64 },
     Partial { downloaded_bytes: u64 },
+    Corrupt { reason: String },
     Missing,
 }
 
@@ -433,24 +434,290 @@ pub fn model_dir(models_root: &Path, id: VoiceModelId) -> PathBuf {
     models_root.join(model_spec(id).subdir)
 }
 
+const MANIFEST: &str = "install-manifest.json";
+
+// SHA-256 of the regular files consumed by the engines, extracted only after
+// matching the compressed package SHA-256 in model_spec / ORT_RUNTIME_SHA256.
+// These also authenticate installations made before manifests were introduced.
+type FilePin = (&'static str, &'static str);
+const PARAKEET_FILES: &[FilePin] = &[
+    (
+        "encoder-model.int8.onnx",
+        "6139d2fa7e1b086097b277c7149725edbab89cc7c7ae64b23c741be4055aff09",
+    ),
+    (
+        "decoder_joint-model.int8.onnx",
+        "eea7483ee3d1a30375daedc8ed83e3960c91b098812127a0d99d1c8977667a70",
+    ),
+    (
+        "nemo128.onnx",
+        "a9fde1486ebfcc08f328d75ad4610c67835fea58c73ba57e3209a6f6cf019e9f",
+    ),
+    (
+        "vocab.txt",
+        "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d",
+    ),
+];
+const MOONSHINE_FILES: &[FilePin] = &[
+    (
+        "encoder_model.onnx",
+        "e6645050b45f5281214fd2788f3d6226cc94149a55c9d503f8b880acb99826a6",
+    ),
+    (
+        "decoder_model_merged.onnx",
+        "29bd47951f72e593e0d09aecb81905d20b7892d4574bf23d16e79c0cb2a91e82",
+    ),
+    (
+        "tokenizer.json",
+        "ad3a2ceb0e84e4da57451d86fa337f8116dcff5f5d106434f8aa0b0de89718b9",
+    ),
+];
+#[cfg(windows)]
+const RUNTIME_FILES: &[FilePin] = &[
+    (
+        "onnxruntime.dll",
+        "a2323bc49544645b911743052f1edce594e17df1e3423b71468c7386bc902f80",
+    ),
+    (
+        "onnxruntime_providers_shared.dll",
+        "8b33b30ac866c938aa3d946d4f92fc2ba70fff06ef45d5ce22e483f19ba2c896",
+    ),
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct FileDigest {
+    bytes: u64,
+    sha256: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstallManifest {
+    artifact: String,
+    source_sha256: Option<String>,
+    files: std::collections::BTreeMap<String, FileDigest>,
+}
+
+fn integrity_error(message: impl std::fmt::Display) -> VoiceError {
+    VoiceError::Bridge(format!(
+        "Cache integrity check failed ({message}). Reinstall this artifact."
+    ))
+}
+
+fn digest_file(path: &Path) -> Result<FileDigest, VoiceError> {
+    // Startup always hashes the contents. Avoid repeatedly hashing hundreds
+    // of MB on subsequent catalogue, setup and engine queries in this process.
+    type Stamp = (u64, std::time::SystemTime, Option<std::time::SystemTime>);
+    type Cache = std::collections::HashMap<PathBuf, (Stamp, FileDigest)>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let cache = CACHE.get_or_init(Mutex::default);
+    let stamp = || -> Result<Stamp, VoiceError> {
+        let meta = fs::symlink_metadata(path).map_err(integrity_error)?;
+        if !meta.is_file() || meta.len() == 0 {
+            return Err(integrity_error("empty or invalid file"));
+        }
+        Ok((
+            meta.len(),
+            meta.modified().map_err(integrity_error)?,
+            meta.created().ok(),
+        ))
+    };
+    let before = stamp()?;
+    if before.0 >= 1024 * 1024
+        && let Ok(cache) = cache.lock()
+        && let Some((saved, digest)) = cache.get(path)
+        && *saved == before
+    {
+        return Ok(digest.clone());
+    }
+    let mut reader = fs::File::open(path).map_err(integrity_error)?;
+    let mut hash = Sha256::new();
+    let bytes = std::io::copy(&mut reader, &mut hash).map_err(integrity_error)?;
+    if before != stamp()? || bytes != before.0 {
+        return Err(integrity_error("file changed while hashing"));
+    }
+    let digest = FileDigest {
+        bytes,
+        sha256: format!("{:x}", hash.finalize()),
+    };
+    if bytes >= 1024 * 1024
+        && let Ok(mut cache) = cache.lock()
+    {
+        cache.insert(path.to_path_buf(), (before, digest.clone()));
+    }
+    Ok(digest)
+}
+
+fn installation<'a>(
+    dir: &Path,
+    artifact: &str,
+    pin: Option<&str>,
+    names: impl IntoIterator<Item = &'a str>,
+) -> Result<InstallManifest, VoiceError> {
+    let mut files = std::collections::BTreeMap::new();
+    for name in names {
+        if name.is_empty()
+            || name.contains(['/', '\\', ':'])
+            || name == "."
+            || name == ".."
+            || name == MANIFEST
+        {
+            return Err(integrity_error("invalid filename"));
+        }
+        let digest = digest_file(&dir.join(name))?;
+        if files.insert(name.to_owned(), digest).is_some() {
+            return Err(integrity_error("duplicate filename"));
+        }
+    }
+    if files.is_empty() {
+        return Err(integrity_error("empty file list"));
+    }
+    Ok(InstallManifest {
+        artifact: artifact.into(),
+        source_sha256: pin.map(str::to_owned),
+        files,
+    })
+}
+
+fn write_manifest(dir: &Path, manifest: &InstallManifest) -> Result<(), VoiceError> {
+    let bytes = serde_json::to_vec_pretty(manifest).map_err(integrity_error)?;
+    install_file(&dir.join(MANIFEST), &mut bytes.as_slice())
+}
+
+fn read_manifest(dir: &Path) -> Result<InstallManifest, VoiceError> {
+    let path = dir.join(MANIFEST);
+    let meta = fs::symlink_metadata(&path).map_err(integrity_error)?;
+    if !meta.is_file() || meta.len() > 64 * 1024 {
+        return Err(integrity_error("invalid manifest"));
+    }
+    let data = fs::read(path).map_err(integrity_error)?;
+    serde_json::from_slice(&data).map_err(integrity_error)
+}
+
+fn check_files(actual: &InstallManifest, pins: &[FilePin]) -> Result<(), VoiceError> {
+    if actual.files.len() != pins.len() {
+        return Err(integrity_error("unexpected file list"));
+    }
+    for &(name, expected) in pins {
+        let file = actual
+            .files
+            .get(name)
+            .ok_or_else(|| integrity_error(name))?;
+        check_digest(&file.sha256, Some(expected), name).map_err(integrity_error)?;
+    }
+    Ok(())
+}
+
+fn model_installation(dir: &Path, spec: &ModelSpec) -> Result<InstallManifest, VoiceError> {
+    let manifest = installation(
+        dir,
+        spec.slug,
+        spec.expected_sha256,
+        spec.required_files.iter().copied(),
+    )?;
+    match spec.id {
+        VoiceModelId::ParakeetV3Int8 => check_files(&manifest, PARAKEET_FILES)?,
+        VoiceModelId::MoonshineBase => check_files(&manifest, MOONSHINE_FILES)?,
+        _ => {
+            let digest = &manifest.files[spec.required_files[0]];
+            check_digest(&digest.sha256, spec.expected_sha256, spec.slug)
+                .map_err(integrity_error)?;
+        }
+    }
+    Ok(manifest)
+}
+
+// Never rewrite a damaged manifest or adopt unsigned weights on first use.
+fn check_record(dir: &Path, actual: &InstallManifest, pinned: bool) -> Result<(), VoiceError> {
+    if pinned && !dir.join(MANIFEST).try_exists().map_err(integrity_error)? {
+        return Ok(());
+    }
+    if read_manifest(dir)? != *actual {
+        return Err(integrity_error(&actual.artifact));
+    }
+    Ok(())
+}
+
+pub(crate) fn verify_cached_model(root: &Path, id: VoiceModelId) -> Result<u64, VoiceError> {
+    let spec = model_spec(id);
+    let dir = model_dir(root, id);
+    let actual = model_installation(&dir, &spec)?;
+    check_record(&dir, &actual, spec.expected_sha256.is_some())?;
+    Ok(actual.files.values().map(|f| f.bytes).sum())
+}
+
+fn record_runtime(dir: &Path, extracted: &[PathBuf]) -> Result<(), VoiceError> {
+    let names = extracted
+        .iter()
+        .map(|p| {
+            p.file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| integrity_error("invalid library name"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    write_manifest(
+        dir,
+        &installation(dir, "onnxruntime", Some(ORT_RUNTIME_SHA256), names)?,
+    )
+}
+
+fn verified_runtime(file: &Path) -> bool {
+    let Some(dir) = file.parent() else {
+        return false;
+    };
+    let Some(name) = file.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        name.eq_ignore_ascii_case("onnxruntime.dll")
+            && installation(
+                dir,
+                "onnxruntime",
+                Some(ORT_RUNTIME_SHA256),
+                RUNTIME_FILES.iter().map(|&(file, _)| file),
+            )
+            .and_then(|actual| {
+                check_files(&actual, RUNTIME_FILES)?;
+                check_record(dir, &actual, true)
+            })
+            .is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let Ok(m) = read_manifest(dir) else {
+            return false;
+        };
+        m.files.contains_key(name)
+            && installation(
+                dir,
+                "onnxruntime",
+                Some(ORT_RUNTIME_SHA256),
+                m.files.keys().map(String::as_str),
+            )
+            .is_ok_and(|actual| actual == m)
+    }
+}
+
 /// Inspects on-disk presence and completeness for `id` inside `models_root`.
 pub fn inspect_model_status(models_root: &Path, id: VoiceModelId) -> ModelInstallStatus {
     let spec = model_spec(id);
     let dir = models_root.join(spec.subdir);
     let part_file = models_root.join(format!("{}.part", spec.slug));
 
-    let all_present = spec.required_files.iter().all(|rel| {
-        let p = dir.join(rel);
-        p.is_file() && fs::metadata(&p).is_ok_and(|m| m.len() > 0)
-    });
-
-    if all_present {
-        let total_bytes = spec
+    let installed = dir.join(MANIFEST).exists()
+        || spec
             .required_files
             .iter()
-            .filter_map(|rel| fs::metadata(dir.join(rel)).ok().map(|m| m.len()))
-            .sum();
-        return ModelInstallStatus::Ready { total_bytes };
+            .any(|name| dir.join(name).exists());
+    if installed {
+        return match verify_cached_model(models_root, id) {
+            Ok(total_bytes) => ModelInstallStatus::Ready { total_bytes },
+            Err(error) => ModelInstallStatus::Corrupt {
+                reason: error.to_string(),
+            },
+        };
     }
 
     if let Ok(meta) = fs::metadata(&part_file)
@@ -502,9 +769,20 @@ pub fn resolve_onnxruntime_dylib(models_root: &Path) -> Option<PathBuf> {
         "libonnxruntime.so"
     };
 
+    // ORT_DYLIB_PATH is also set by our own initializer. A cached runtime
+    // must not bypass its manifest merely because that variable is now set.
+    let trusted_external = |file: &Path| {
+        if !usable(file) {
+            return false;
+        }
+        let managed = file.starts_with(models_root)
+            || file.starts_with(default_runtime_dir(models_root))
+            || file.parent().is_some_and(|dir| dir.join(MANIFEST).exists());
+        !managed || verified_runtime(file)
+    };
     if let Some(env_path) = std::env::var_os("ORT_DYLIB_PATH") {
         let candidate = PathBuf::from(env_path);
-        if usable(&candidate) {
+        if trusted_external(&candidate) {
             return Some(candidate);
         }
     }
@@ -512,7 +790,7 @@ pub fn resolve_onnxruntime_dylib(models_root: &Path) -> Option<PathBuf> {
         && let Some(parent) = exe.parent()
     {
         let beside = parent.join(dylib_name);
-        if usable(&beside) {
+        if trusted_external(&beside) {
             return Some(beside);
         }
     }
@@ -537,7 +815,9 @@ pub fn resolve_onnxruntime_dylib(models_root: &Path) -> Option<PathBuf> {
                 .join(dylib_name),
         );
     }
-    candidates.into_iter().find(|candidate| usable(candidate))
+    candidates
+        .into_iter()
+        .find(|candidate| usable(candidate) && verified_runtime(candidate))
 }
 
 /// Initialize before any VAD or recognizer can trigger implicit ORT discovery.
@@ -610,7 +890,7 @@ pub fn delete_model_dir(models_root: &Path, id: VoiceModelId) -> Result<(), Voic
             }
         }
         ArtifactKind::SingleFile => {
-            for rel in spec.required_files {
+            for rel in spec.required_files.iter().copied().chain([MANIFEST]) {
                 let p = dir.join(rel);
                 if p.exists() {
                     fs::remove_file(&p)
@@ -723,6 +1003,14 @@ pub async fn download_onnxruntime_to<F>(
 where
     F: Fn(RuntimeDownloadProgress) + Send + Sync,
 {
+    ensure_runtime(models_root, on_progress, resolve_onnxruntime_dylib).await
+}
+
+async fn ensure_runtime(
+    models_root: &Path,
+    on_progress: impl Fn(RuntimeDownloadProgress) + Send + Sync,
+    resolve: impl Fn(&Path) -> Option<PathBuf>,
+) -> Result<PathBuf, VoiceError> {
     on_progress(RuntimeDownloadProgress {
         downloaded_bytes: 0,
         total_bytes: 0,
@@ -731,7 +1019,7 @@ where
         bytes_per_sec: 0.0,
         stage: "Checking".into(),
     });
-    if let Some(existing) = resolve_onnxruntime_dylib(models_root) {
+    if let Some(existing) = resolve(models_root) {
         on_progress(RuntimeDownloadProgress {
             downloaded_bytes: 0,
             total_bytes: 0,
@@ -777,14 +1065,15 @@ where
         stage: "Installing".into(),
     });
 
-    if cfg!(windows) {
-        extract_zip_win_x64_dlls(&part_path, &runtime_dir)?;
+    let libraries = if cfg!(windows) {
+        extract_zip_win_x64_dlls(&part_path, &runtime_dir)?
     } else {
-        extract_tar_lzma2_dlls(&part_path, &runtime_dir)?;
-    }
+        extract_tar_lzma2_dlls(&part_path, &runtime_dir)?
+    };
+    record_runtime(&runtime_dir, &libraries)?;
     let _ = fs::remove_file(&part_path);
 
-    let dylib = resolve_onnxruntime_dylib(models_root).ok_or_else(|| {
+    let dylib = resolve(models_root).ok_or_else(|| {
         VoiceError::Bridge("ONNX Runtime archive extracted without onnxruntime library".into())
     })?;
 
@@ -1062,7 +1351,14 @@ where
 
     match spec.artifact_kind {
         ArtifactKind::TarGzDirectory => {
-            extract_tar_gz_safe(&part_path, &target_dir)?;
+            let installed = extract_model_files(&part_path, &target_dir)?;
+            if !spec
+                .required_files
+                .iter()
+                .all(|file| installed.contains(&target_dir.join(file)))
+            {
+                return Err(integrity_error("incomplete model archive"));
+            }
             let _ = fs::remove_file(&part_path);
         }
         ArtifactKind::SingleFile => {
@@ -1073,13 +1369,9 @@ where
         }
     }
 
-    if !inspect_model_status(models_root, id).is_ready() {
-        return Err(VoiceError::Bridge(format!(
-            "Installed {} but required model files were missing in {}",
-            spec.slug,
-            target_dir.display()
-        )));
-    }
+    let manifest = model_installation(&target_dir, &spec)?;
+    write_manifest(&target_dir, &manifest)?;
+    verify_cached_model(models_root, id)?;
 
     on_progress(DownloadProgress {
         model_id: id,
@@ -1097,6 +1389,11 @@ where
 /// Safely extracts a `.tar.gz` archive into `dest_dir`, rejecting path traversal (`..` / absolute)
 /// and stripping a redundant single top-level wrapper folder when present.
 pub fn extract_tar_gz_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), VoiceError> {
+    extract_model_files(archive_path, dest_dir).map(|_| ())
+}
+
+fn extract_model_files(archive_path: &Path, dest_dir: &Path) -> Result<Vec<PathBuf>, VoiceError> {
+    let mut installed = Vec::new();
     fs::create_dir_all(dest_dir)
         .map_err(|e| VoiceError::Bridge(format!("Create extract dir failed: {e}")))?;
 
@@ -1176,9 +1473,10 @@ pub fn extract_tar_gz_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), V
                 .map_err(|e| VoiceError::Bridge(format!("Create parent dir failed: {e}")))?;
         }
         install_file(&out_path, &mut entry)?;
+        installed.push(out_path);
     }
 
-    Ok(())
+    Ok(installed)
 }
 
 /// Never expose a partial DLL or model under its final name. A failed
@@ -1208,24 +1506,15 @@ mod tests {
 
     #[tokio::test]
     async fn cached_runtime_emits_checking_then_cached_without_claiming_a_hash() {
-        let root =
-            std::env::temp_dir().join(format!("skystrike-cached-ort-{}", std::process::id()));
-        fs::create_dir(&root).unwrap();
-        let runtime = root
-            .join("ort")
-            .join(ORT_RUNTIME_VERSION)
-            .join("runtimes/win-x64/native");
-        fs::create_dir_all(&runtime).unwrap();
-        let name = format!(
-            "{}onnxruntime{}",
-            std::env::consts::DLL_PREFIX,
-            std::env::consts::DLL_SUFFIX
-        );
-        fs::write(runtime.join(name), b"stub").unwrap();
         let events = Mutex::new(Vec::new());
-        download_onnxruntime_to(&root, |e| events.lock().unwrap().push(e))
-            .await
-            .unwrap();
+        let path = ensure_runtime(
+            Path::new("models"),
+            |e| events.lock().unwrap().push(e),
+            |_| Some(PathBuf::from("cached-runtime")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(path, Path::new("cached-runtime"));
         let events = events.into_inner().unwrap();
         assert_eq!(events.len(), 2);
         assert_eq!((&*events[0].stage, events[0].percentage), ("Checking", 2.0));
@@ -1235,7 +1524,6 @@ mod tests {
                 .iter()
                 .all(|p| p.downloaded_bytes == 0 && !p.checksum_verified)
         );
-        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -1349,30 +1637,57 @@ mod tests {
 
         let target = model_dir(&temp_root, VoiceModelId::ParakeetV3Int8);
         extract_tar_gz_safe(&tar_path, &target).unwrap();
-
-        match inspect_model_status(&temp_root, VoiceModelId::ParakeetV3Int8) {
-            ModelInstallStatus::Ready { total_bytes } => assert!(total_bytes > 0),
-            other => panic!("Expected Ready, got {other:?}"),
-        }
+        assert!(matches!(
+            inspect_model_status(&temp_root, VoiceModelId::ParakeetV3Int8),
+            ModelInstallStatus::Corrupt { .. }
+        ));
+        let spec = model_spec(VoiceModelId::ParakeetV3Int8);
+        let record = installation(
+            &target,
+            spec.slug,
+            spec.expected_sha256,
+            spec.required_files.iter().copied(),
+        )
+        .unwrap();
+        write_manifest(&target, &record).unwrap();
+        check_record(&target, &record, false).unwrap();
+        // An internally consistent manifest cannot bless fake extracted files.
+        assert!(model_installation(&target, &spec).is_err());
 
         let catalog = inspect_catalog(&temp_root);
         assert_eq!(catalog.len(), 5);
-        assert!(catalog[0].status.is_ready());
+        assert!(matches!(
+            catalog[0].status,
+            ModelInstallStatus::Corrupt { .. }
+        ));
         assert_eq!(
             missing_setup_bytes(&temp_root, engine, false),
-            vad_bytes + ORT_DOWNLOAD_BYTES
+            speech_bytes + vad_bytes + ORT_DOWNLOAD_BYTES
         );
-        assert_eq!(missing_setup_bytes(&temp_root, engine, true), vad_bytes);
+        assert_eq!(
+            missing_setup_bytes(&temp_root, engine, true),
+            speech_bytes + vad_bytes
+        );
         let runtime_path = temp_root.join(format!(
             "{}onnxruntime{}",
             std::env::consts::DLL_PREFIX,
             std::env::consts::DLL_SUFFIX
         ));
-        fs::write(runtime_path, b"stub for discovery only").unwrap();
-        assert_eq!(
-            required_runtime_and_model_bytes(&temp_root, engine),
-            vad_bytes
-        );
+        fs::write(&runtime_path, b"stub for discovery only").unwrap();
+        record_runtime(&temp_root, std::slice::from_ref(&runtime_path)).unwrap();
+        assert_eq!(verified_runtime(&runtime_path), !cfg!(windows));
+
+        // Same-length tampering cannot pass a size-only check.
+        let file = target.join(spec.required_files[0]);
+        let mut modified = fs::read(&file).unwrap();
+        modified[0] ^= 1;
+        fs::write(&file, &modified).unwrap();
+        assert!(matches!(
+            inspect_model_status(&temp_root, spec.id),
+            ModelInstallStatus::Corrupt { .. }
+        ));
+        fs::write(target.join(MANIFEST), b"{}").unwrap();
+        assert!(!inspect_model_status(&temp_root, spec.id).is_ready());
 
         delete_model_dir(&temp_root, VoiceModelId::ParakeetV3Int8).unwrap();
         assert_eq!(
@@ -1424,7 +1739,11 @@ mod tests {
         let runtime_dir = default_runtime_dir(&models_root);
         let extracted = extract_tar_lzma2_dlls(&archive_path, &runtime_dir).unwrap();
         assert_eq!(extracted.len(), 1);
-        assert!(resolve_onnxruntime_dylib(&models_root).is_some());
+        assert!(!verified_runtime(&extracted[0]));
+        record_runtime(&runtime_dir, &extracted).unwrap();
+        assert_eq!(verified_runtime(&extracted[0]), !cfg!(windows));
+        fs::write(&extracted[0], b"corrupt").unwrap();
+        assert!(!verified_runtime(&extracted[0]));
 
         let _ = fs::remove_dir_all(&temp_root);
     }
@@ -1497,5 +1816,72 @@ mod tests {
         assert_eq!(fs::read(runtime_dir.join("onnxruntime.dll")).unwrap(), data);
 
         let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn archive_pins_cover_every_required_file() {
+        for (id, pins) in [
+            (VoiceModelId::ParakeetV3Int8, PARAKEET_FILES),
+            (VoiceModelId::MoonshineBase, MOONSHINE_FILES),
+        ] {
+            let spec = model_spec(id);
+            assert_eq!(pins.len(), spec.required_files.len());
+            for &(name, hash) in pins {
+                assert!(spec.required_files.contains(&name));
+                assert_eq!(hash.len(), 64);
+                assert!(hash.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+        }
+    }
+
+    #[test]
+    fn recorded_artifacts_require_manifest_size_and_contents_even_with_stale_part() {
+        let root = std::env::temp_dir().join(format!("skystrike-recorded-{}", std::process::id()));
+        let spec = model_spec(VoiceModelId::KokoroV1Onnx);
+        let dir = root.join(spec.subdir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(spec.required_files[0]);
+        fs::write(&path, b"weights").unwrap();
+        assert!(!inspect_model_status(&root, spec.id).is_ready());
+        let record = model_installation(&dir, &spec).unwrap();
+        write_manifest(&dir, &record).unwrap();
+        assert_eq!(
+            inspect_model_status(&root, spec.id),
+            ModelInstallStatus::Ready { total_bytes: 7 }
+        );
+        fs::write(root.join(format!("{}.part", spec.slug)), b"stale").unwrap();
+        for data in ["WEIGHTS", "short"] {
+            fs::write(&path, data).unwrap();
+            assert!(matches!(
+                inspect_model_status(&root, spec.id),
+                ModelInstallStatus::Corrupt { .. }
+            ));
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn single_file_pins_override_self_consistent_but_wrong_manifest() {
+        let root = std::env::temp_dir().join(format!("skystrike-voice-pin-{}", std::process::id()));
+        let spec = model_spec(VoiceModelId::SileroVadV4);
+        let dir = root.join(spec.subdir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(spec.required_files[0]), b"unverified").unwrap();
+        assert!(verify_cached_model(&root, spec.id).is_err());
+        let fake = installation(
+            &dir,
+            spec.slug,
+            spec.expected_sha256,
+            spec.required_files.iter().copied(),
+        )
+        .unwrap();
+        write_manifest(&dir, &fake).unwrap();
+        assert!(matches!(
+            inspect_model_status(&root, spec.id),
+            ModelInstallStatus::Corrupt { .. }
+        ));
+        delete_model_dir(&root, spec.id).unwrap();
+        assert!(!dir.join(MANIFEST).exists());
+        fs::remove_dir_all(root).unwrap();
     }
 }

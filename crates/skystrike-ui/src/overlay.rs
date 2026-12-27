@@ -1,7 +1,8 @@
-//! Win32 per-monitor `tiny-skia` layered HUD overlay (`UpdateLayeredWindowIndirect`) with
+//! Win32 virtual-desktop `tiny-skia` layered HUD overlay (`UpdateLayeredWindowIndirect`) with
 //! dirty vertical-band rasterization, `WDA_EXCLUDEFROMCAPTURE` self-exclusion readback,
-//! clickable Stop / Confirm floating pill (`WM_NCHITTEST` `HTCLIENT` vs `HTTRANSPARENT`), and
-//! `show numbers` UIA badge rendering.
+//! clickable Stop floating pill + non-clickable (`HTTRANSPARENT`) physical-`F8` confirmation
+//! indicator (`WM_NCHITTEST` `HTCLIENT` vs `HTTRANSPARENT`), and `show numbers` UIA badge
+//! rendering aligned to `SM_XVIRTUALSCREEN`/`SM_YVIRTUALSCREEN`.
 
 use std::sync::{
     Arc,
@@ -122,7 +123,56 @@ impl HitRect {
     }
 }
 
-/// Layout geometry for the floating Stop / Confirm HUD pill near the top center of an output.
+/// Queries the Windows virtual-desktop origin and dimensions
+/// (`SM_XVIRTUALSCREEN`, `SM_YVIRTUALSCREEN`, `SM_CXVIRTUALSCREEN`, `SM_CYVIRTUALSCREEN`).
+pub fn virtual_desktop_bounds() -> (i32, i32, u32, u32) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        };
+        unsafe {
+            let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if w > 0 && h > 0 {
+                return (x, y, w as u32, h as u32);
+            }
+        }
+    }
+    (0, 0, 1920, 1080)
+}
+
+/// Formats the non-clickable physical-keyboard confirmation indicator label, always preserving the
+/// `PRESS F8` instruction and appending exact target context when available.
+pub fn format_confirm_indicator_label(
+    confirmation_context: Option<&str>,
+    max_chars: usize,
+) -> String {
+    const PREFIX: &str = "PRESS F8";
+    let clean_ctx = confirmation_context
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty());
+    let full = match clean_ctx {
+        Some(ctx) => format!("{PREFIX} · {ctx}"),
+        None => PREFIX.to_string(),
+    };
+    let limit = max_chars.max(PREFIX.len());
+    let chars: Vec<char> = full.chars().collect();
+    if chars.len() <= limit {
+        full
+    } else if limit <= PREFIX.len() + 3 {
+        PREFIX.to_string()
+    } else {
+        let mut out: String = chars.into_iter().take(limit - 3).collect();
+        out.push_str("...");
+        out
+    }
+}
+
+/// Layout geometry for the floating Stop / physical-F8 indicator pill near the top center of an output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PillLayout {
     pub container: HitRect,
@@ -132,10 +182,27 @@ pub struct PillLayout {
 
 impl PillLayout {
     pub fn compute(frame_width: u32, show_confirm: bool) -> Option<Self> {
+        Self::compute_with_context(frame_width, show_confirm, None)
+    }
+
+    pub fn compute_with_context(
+        frame_width: u32,
+        show_confirm: bool,
+        confirmation_context: Option<&str>,
+    ) -> Option<Self> {
         if frame_width < 220 {
             return None;
         }
-        let total_w = if show_confirm { 236 } else { 132 };
+        let total_w = if show_confirm {
+            let max_total_w = (frame_width as i32 - 32).clamp(236, 760);
+            let avail_confirm_w = (max_total_w - 136).max(100);
+            let max_chars = ((avail_confirm_w - 20) / 7).max(8) as usize;
+            let label = format_confirm_indicator_label(confirmation_context, max_chars);
+            let confirm_w = (label.chars().count() as i32 * 7 + 20).clamp(100, avail_confirm_w);
+            130 + confirm_w + 6
+        } else {
+            132
+        };
         let left = (frame_width as i32 - total_w) / 2;
         let top = 14;
         let height = 34;
@@ -168,20 +235,19 @@ impl PillLayout {
         })
     }
 
+    /// Only the Stop button captures pointer input (`HTCLIENT`); the physical-F8 confirmation
+    /// indicator intentionally returns `OverlayAction::None` (`HTTRANSPARENT`) so mouse clicks
+    /// pass through and never silently fail.
     pub fn hit_test(self, x: i32, y: i32) -> OverlayAction {
         if self.stop_button.contains(x, y) {
             return OverlayAction::StopClicked;
-        }
-        if let Some(confirm) = self.confirm_button
-            && confirm.contains(x, y)
-        {
-            return OverlayAction::ConfirmClicked;
         }
         OverlayAction::None
     }
 }
 
-/// Hit-tests clickable regions (`WM_NCHITTEST` `HTCLIENT` vs `HTTRANSPARENT`).
+/// Hit-tests clickable regions (`WM_NCHITTEST` `HTCLIENT` vs `HTTRANSPARENT`) in overlay-local
+/// coordinates when the virtual desktop origin is `(0, 0)`.
 pub fn hit_test_overlay(
     frame_width: u32,
     show_pill: bool,
@@ -190,14 +256,50 @@ pub fn hit_test_overlay(
     x: i32,
     y: i32,
 ) -> OverlayAction {
-    if show_pill && let Some(pill) = PillLayout::compute(frame_width, show_confirm) {
+    hit_test_scene(
+        frame_width,
+        u32::MAX / 2,
+        0,
+        0,
+        show_pill,
+        show_confirm,
+        None,
+        badges,
+        x,
+        y,
+    )
+}
+
+/// Hit-tests clickable regions (`WM_NCHITTEST` `HTCLIENT` vs `HTTRANSPARENT`) in overlay-local
+/// coordinates aligned to the Windows virtual-desktop origin `(origin_x, origin_y)`.
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_scene(
+    frame_width: u32,
+    frame_height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    show_pill: bool,
+    show_confirm: bool,
+    confirmation_context: Option<&str>,
+    badges: &[NumberBadge],
+    x: i32,
+    y: i32,
+) -> OverlayAction {
+    if show_pill
+        && let Some(pill) =
+            PillLayout::compute_with_context(frame_width, show_confirm, confirmation_context)
+    {
         let action = pill.hit_test(x, y);
         if action != OverlayAction::None {
             return action;
         }
     }
     for badge in badges {
-        let [bx, by, bw, bh] = badge_rect(badge);
+        let Some([bx, by, bw, bh]) =
+            badge_rect_in_frame(badge, origin_x, origin_y, frame_width, frame_height)
+        else {
+            continue;
+        };
         let rect = HitRect {
             left: bx,
             top: by,
@@ -211,13 +313,32 @@ pub fn hit_test_overlay(
     OverlayAction::None
 }
 
-fn badge_rect(badge: &NumberBadge) -> [i32; 4] {
+fn badge_rect_in_frame(
+    badge: &NumberBadge,
+    origin_x: i32,
+    origin_y: i32,
+    frame_width: u32,
+    frame_height: u32,
+) -> Option<[i32; 4]> {
     let label = badge.index.to_string();
     let width = (label.len() as i32 * 8 + 10).max(24);
     let height = 20;
-    let x = (badge.badge_x - width / 2).max(2);
-    let y = (badge.badge_y - height / 2).max(2);
-    [x, y, width, height]
+    let local_bx = badge.badge_x.saturating_sub(origin_x);
+    let local_by = badge.badge_y.saturating_sub(origin_y);
+    let fw = frame_width.min(i32::MAX as u32) as i32;
+    let fh = frame_height.min(i32::MAX as u32) as i32;
+    if local_bx + width / 2 < 0
+        || local_by + height / 2 < 0
+        || local_bx - width / 2 >= fw
+        || local_by - height / 2 >= fh
+    {
+        return None;
+    }
+    let max_x = (fw - width - 2).max(2);
+    let max_y = (fh - height - 2).max(2);
+    let x = (local_bx - width / 2).clamp(2, max_x);
+    let y = (local_by - height / 2).clamp(2, max_y);
+    Some([x, y, width, height])
 }
 
 /// Dirty row range determined between previous and current overlay pixmap frames.
@@ -300,8 +421,8 @@ pub fn rgba_to_bgra_band(
     }
 }
 
-/// Renders all overlay shapes, optional `show numbers` badges, and the floating Stop/Confirm
-/// pill into a fresh premultiplied RGBA `tiny_skia::Pixmap`.
+/// Renders all overlay shapes, optional `show numbers` badges, and the floating Stop/F8
+/// indicator pill into a fresh premultiplied RGBA `tiny_skia::Pixmap`.
 pub fn render_annotations_pixmap(
     width: u32,
     height: u32,
@@ -311,21 +432,54 @@ pub fn render_annotations_pixmap(
     show_confirm: bool,
     active_status: &str,
 ) -> Option<Pixmap> {
+    render_scene_pixmap(
+        width,
+        height,
+        0,
+        0,
+        annotations,
+        badges,
+        show_pill,
+        show_confirm,
+        None,
+        active_status,
+    )
+}
+
+/// Renders all overlay shapes, `show numbers` badges, and the floating Stop / physical-F8
+/// indicator pill in overlay-local pixels shifted from the Windows virtual-desktop origin
+/// `(origin_x, origin_y)`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_pixmap(
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    annotations: &[OverlayAnnotation],
+    badges: &[NumberBadge],
+    show_pill: bool,
+    show_confirm: bool,
+    confirmation_context: Option<&str>,
+    active_status: &str,
+) -> Option<Pixmap> {
     if width == 0 || height == 0 {
         return None;
     }
     let mut pixmap = Pixmap::new(width, height)?;
 
     for ann in annotations {
-        draw_annotation(&mut pixmap, ann);
+        draw_annotation(&mut pixmap, ann, origin_x, origin_y);
     }
 
     for badge in badges {
-        draw_number_badge(&mut pixmap, badge);
+        draw_number_badge(&mut pixmap, badge, origin_x, origin_y, width, height);
     }
 
-    if show_pill && let Some(pill) = PillLayout::compute(width, show_confirm) {
-        draw_control_pill(&mut pixmap, pill, active_status);
+    if show_pill
+        && let Some(pill) =
+            PillLayout::compute_with_context(width, show_confirm, confirmation_context)
+    {
+        draw_control_pill(&mut pixmap, pill, confirmation_context, active_status);
     }
 
     Some(pixmap)
@@ -376,7 +530,9 @@ fn rounded_rect_path(
     pb.finish()
 }
 
-fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
+fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation, origin_x: i32, origin_y: i32) {
+    let ox = origin_x as f32;
+    let oy = origin_y as f32;
     let stroke = Stroke {
         width: ann.stroke_width.max(1.5),
         line_cap: LineCap::Round,
@@ -409,7 +565,9 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
             if *width <= 1.0 || *height <= 1.0 {
                 return;
             }
-            if let Some(fill_path) = rounded_rect_path(*x, *y, *width, *height, 8.0) {
+            let lx = *x - ox;
+            let ly = *y - oy;
+            if let Some(fill_path) = rounded_rect_path(lx, ly, *width, *height, 8.0) {
                 pixmap.fill_path(
                     &fill_path,
                     &fill_paint,
@@ -421,24 +579,24 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
             if *width >= 32.0 && *height >= 24.0 {
                 let leg = 14.0_f32.min(*width * 0.3).min(*height * 0.35);
                 let mut pb = PathBuilder::new();
-                let r = *x + *width;
-                let b = *y + *height;
+                let r = lx + *width;
+                let b = ly + *height;
                 // Top-left bracket
-                pb.move_to(*x, *y + leg);
-                pb.line_to(*x, *y);
-                pb.line_to(*x + leg, *y);
+                pb.move_to(lx, ly + leg);
+                pb.line_to(lx, ly);
+                pb.line_to(lx + leg, ly);
                 // Top-right bracket
-                pb.move_to(r - leg, *y);
-                pb.line_to(r, *y);
-                pb.line_to(r, *y + leg);
+                pb.move_to(r - leg, ly);
+                pb.line_to(r, ly);
+                pb.line_to(r, ly + leg);
                 // Bottom-right bracket
                 pb.move_to(r, b - leg);
                 pb.line_to(r, b);
                 pb.line_to(r - leg, b);
                 // Bottom-left bracket
-                pb.move_to(*x + leg, b);
-                pb.line_to(*x, b);
-                pb.line_to(*x, b - leg);
+                pb.move_to(lx + leg, b);
+                pb.line_to(lx, b);
+                pb.line_to(lx, b - leg);
                 if let Some(brackets) = pb.finish() {
                     pixmap.stroke_path(
                         &brackets,
@@ -455,7 +613,7 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
                         None,
                     );
                 }
-            } else if let Some(path) = rounded_rect_path(*x, *y, *width, *height, 6.0) {
+            } else if let Some(path) = rounded_rect_path(lx, ly, *width, *height, 6.0) {
                 pixmap.stroke_path(
                     &path,
                     &halo_paint,
@@ -470,7 +628,9 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
             if *radius <= 1.0 {
                 return;
             }
-            if let Some(path) = PathBuilder::from_circle(*cx, *cy, *radius) {
+            let lcx = *cx - ox;
+            let lcy = *cy - oy;
+            if let Some(path) = PathBuilder::from_circle(lcx, lcy, *radius) {
                 pixmap.fill_path(
                     &path,
                     &fill_paint,
@@ -487,7 +647,7 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
                 );
                 pixmap.stroke_path(&path, &edge_paint, &stroke, Transform::identity(), None);
             }
-            if let Some(dot) = PathBuilder::from_circle(*cx, *cy, 3.0) {
+            if let Some(dot) = PathBuilder::from_circle(lcx, lcy, 3.0) {
                 pixmap.fill_path(
                     &dot,
                     &edge_paint,
@@ -503,9 +663,13 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
             to_x,
             to_y,
         } => {
+            let lfx = *from_x - ox;
+            let lfy = *from_y - oy;
+            let ltx = *to_x - ox;
+            let lty = *to_y - oy;
             let mut pb = PathBuilder::new();
-            pb.move_to(*from_x, *from_y);
-            pb.line_to(*to_x, *to_y);
+            pb.move_to(lfx, lfy);
+            pb.line_to(ltx, lty);
             if let Some(shaft) = pb.finish() {
                 pixmap.stroke_path(
                     &shaft,
@@ -517,8 +681,8 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
                 pixmap.stroke_path(&shaft, &edge_paint, &stroke, Transform::identity(), None);
             }
 
-            let dx = to_x - from_x;
-            let dy = to_y - from_y;
+            let dx = ltx - lfx;
+            let dy = lty - lfy;
             let len = (dx * dx + dy * dy).sqrt();
             if len > 2.0 {
                 let ux = dx / len;
@@ -527,10 +691,10 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
                 let py = ux;
                 let head_len = 13.0;
                 let head_half = 6.0;
-                let bx = to_x - ux * head_len;
-                let by = to_y - uy * head_len;
+                let bx = ltx - ux * head_len;
+                let by = lty - uy * head_len;
                 let mut head = PathBuilder::new();
-                head.move_to(*to_x, *to_y);
+                head.move_to(ltx, lty);
                 head.line_to(bx + px * head_half, by + py * head_half);
                 head.line_to(bx - px * head_half, by - py * head_half);
                 head.close();
@@ -546,7 +710,9 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
             }
         }
         OverlayShape::Step { x, y, label } => {
-            if let Some(circle) = PathBuilder::from_circle(*x, *y, 12.0) {
+            let lx = *x - ox;
+            let ly = *y - oy;
+            if let Some(circle) = PathBuilder::from_circle(lx, ly, 12.0) {
                 pixmap.fill_path(
                     &circle,
                     &edge_paint,
@@ -558,16 +724,27 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
             draw_bitmap_text(
                 pixmap,
                 label,
-                (*x as i32) - (label.len() as i32 * 3),
-                (*y as i32) - 4,
+                (lx as i32) - (label.len() as i32 * 3),
+                (ly as i32) - 4,
                 [0x0b, 0x0d, 0x11, 0xff],
             );
         }
     }
 }
 
-fn draw_number_badge(pixmap: &mut Pixmap, badge: &NumberBadge) {
-    let [x, y, w, h] = badge_rect(badge);
+fn draw_number_badge(
+    pixmap: &mut Pixmap,
+    badge: &NumberBadge,
+    origin_x: i32,
+    origin_y: i32,
+    frame_width: u32,
+    frame_height: u32,
+) {
+    let Some([x, y, w, h]) =
+        badge_rect_in_frame(badge, origin_x, origin_y, frame_width, frame_height)
+    else {
+        return;
+    };
     let Some(path) = rounded_rect_path(x as f32, y as f32, w as f32, h as f32, 6.0) else {
         return;
     };
@@ -588,7 +765,12 @@ fn draw_number_badge(pixmap: &mut Pixmap, badge: &NumberBadge) {
     );
 }
 
-fn draw_control_pill(pixmap: &mut Pixmap, pill: PillLayout, _status: &str) {
+fn draw_control_pill(
+    pixmap: &mut Pixmap,
+    pill: PillLayout,
+    confirmation_context: Option<&str>,
+    _status: &str,
+) {
     let container_w = (pill.container.right - pill.container.left) as f32;
     let container_h = (pill.container.bottom - pill.container.top) as f32;
     if let Some(bg_path) = rounded_rect_path(
@@ -646,14 +828,11 @@ fn draw_control_pill(pixmap: &mut Pixmap, pill: PillLayout, _status: &str) {
     }
 
     if let Some(confirm) = pill.confirm_button {
+        let c_w = (confirm.right - confirm.left) as f32;
         let c_h = (confirm.bottom - confirm.top) as f32;
-        if let Some(c_path) = rounded_rect_path(
-            confirm.left as f32,
-            confirm.top as f32,
-            (confirm.right - confirm.left) as f32,
-            c_h,
-            c_h * 0.5,
-        ) {
+        if let Some(c_path) =
+            rounded_rect_path(confirm.left as f32, confirm.top as f32, c_w, c_h, c_h * 0.5)
+        {
             let c_paint = paint_rgba([0xf9, 0x73, 0x16, 0xf8]);
             pixmap.fill_path(
                 &c_path,
@@ -662,9 +841,11 @@ fn draw_control_pill(pixmap: &mut Pixmap, pill: PillLayout, _status: &str) {
                 Transform::identity(),
                 None,
             );
+            let max_chars = ((confirm.right - confirm.left - 20) / 7).max(8) as usize;
+            let label = format_confirm_indicator_label(confirmation_context, max_chars);
             draw_bitmap_text(
                 pixmap,
-                "CONFIRM F8",
+                &label,
                 confirm.left + 10,
                 confirm.top + 9,
                 [0x0b, 0x0d, 0x11, 0xff],
@@ -687,18 +868,53 @@ fn glyph_rows(ch: char) -> [u8; 7] {
         '7' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
         '8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
         '9' => [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+        'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+        'B' => [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
         'C' => [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
+        'D' => [0x1c, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1c],
         'E' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
         'F' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
+        'G' => [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
+        'H' => [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
         'I' => [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0c],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
         'M' => [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
         'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
         'O' => [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
         'P' => [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
+        'Q' => [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
         'R' => [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
         'S' => [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
         'T' => [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11],
         'X' => [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
+        '·' => [0x00, 0x00, 0x04, 0x0e, 0x04, 0x00, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        ':' => [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00],
+        '-' => [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '#' => [0x0a, 0x1f, 0x0a, 0x0a, 0x1f, 0x0a, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '[' => [0x0e, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0e],
+        ']' => [0x0e, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0e],
+        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        '"' => [0x0a, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '?' => [0x0e, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04],
+        '&' => [0x0c, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0d],
+        '=' => [0x00, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x00],
+        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
         ' ' => [0; 7],
         _ => [0x0e, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04],
     }
@@ -726,12 +942,15 @@ fn draw_bitmap_text(pixmap: &mut Pixmap, text: &str, x: i32, y: i32, color: [u8;
 /// Shared overlay scene state replicated to the native Win32 layered window thread.
 #[derive(Debug, Clone)]
 pub struct OverlaySceneState {
+    pub origin_x: i32,
+    pub origin_y: i32,
     pub width: u32,
     pub height: u32,
     pub annotations: Vec<OverlayAnnotation>,
     pub badges: Vec<NumberBadge>,
     pub show_pill: bool,
     pub show_confirm: bool,
+    pub confirmation_context: Option<String>,
     pub status_label: String,
     pub capture_excluded: bool,
 }
@@ -739,12 +958,15 @@ pub struct OverlaySceneState {
 impl Default for OverlaySceneState {
     fn default() -> Self {
         Self {
+            origin_x: 0,
+            origin_y: 0,
             width: 1920,
             height: 1080,
             annotations: Vec::new(),
             badges: Vec::new(),
             show_pill: false,
             show_confirm: false,
+            confirmation_context: None,
             status_label: String::from("READY"),
             capture_excluded: false,
         }
@@ -815,6 +1037,15 @@ impl OverlaySession {
         }
     }
 
+    /// Starts an overlay session initialized to the Windows virtual desktop bounds
+    /// (`SM_XVIRTUALSCREEN`, `SM_YVIRTUALSCREEN`, `SM_CXVIRTUALSCREEN`, `SM_CYVIRTUALSCREEN`).
+    pub fn start_virtual(spawn_native_window: bool) -> Self {
+        let (ox, oy, w, h) = virtual_desktop_bounds();
+        let session = Self::start(w, h, spawn_native_window);
+        session.set_virtual_origin(ox, oy);
+        session
+    }
+
     /// Update all visible layers together, without rasterizing an unchanged desktop.
     pub fn sync_scene(
         &self,
@@ -822,20 +1053,39 @@ impl OverlaySession {
         badges: &[NumberBadge],
         show_pill: bool,
         show_confirm: bool,
+        confirmation_context: Option<&str>,
     ) {
         let mut state = self.state.lock();
         if state.annotations == annotations
             && state.badges == badges
             && state.show_pill == show_pill
             && state.show_confirm == show_confirm
+            && state.confirmation_context.as_deref() == confirmation_context
         {
             return;
         }
         state.annotations = annotations.to_vec();
         state.badges = badges.to_vec();
         state.show_confirm = show_confirm;
+        state.confirmation_context = confirmation_context.map(str::to_owned);
         state.show_pill = show_pill;
         drop(state);
+        self.notify_redraw();
+    }
+
+    pub fn set_virtual_origin(&self, origin_x: i32, origin_y: i32) {
+        let mut state = self.state.lock();
+        if state.origin_x == origin_x && state.origin_y == origin_y {
+            return;
+        }
+        state.origin_x = origin_x;
+        state.origin_y = origin_y;
+        drop(state);
+        self.notify_redraw();
+    }
+
+    pub fn set_confirmation_context(&self, confirmation_context: Option<String>) {
+        self.state.lock().confirmation_context = confirmation_context;
         self.notify_redraw();
     }
 
@@ -866,13 +1116,16 @@ impl OverlaySession {
     /// Renders a local snapshot pixmap for previewing or offline verification.
     pub fn render_snapshot(&self) -> Option<Pixmap> {
         let st = self.state.lock();
-        render_annotations_pixmap(
+        render_scene_pixmap(
             st.width,
             st.height,
+            st.origin_x,
+            st.origin_y,
             &st.annotations,
             &st.badges,
             st.show_pill,
             st.show_confirm,
+            st.confirmation_context.as_deref(),
             &st.status_label,
         )
     }
@@ -940,14 +1193,12 @@ mod win_layered {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
-        MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXVIRTUALSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE,
-        SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        TranslateMessage, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow,
-        UpdateLayeredWindowIndirect, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-        WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        GetMessageW, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+        UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow, UpdateLayeredWindowIndirect, WM_APP,
+        WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_NCHITTEST,
+        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
     use windows::core::PCWSTR;
 
@@ -956,8 +1207,6 @@ mod win_layered {
     struct HostContext {
         state: Arc<Mutex<OverlaySceneState>>,
         actions: Arc<Mutex<Vec<OverlayAction>>>,
-        offset_x: i32,
-        offset_y: i32,
     }
 
     struct DibSurface {
@@ -1059,16 +1308,20 @@ mod win_layered {
             WM_NCHITTEST => {
                 if !ctx_ptr.is_null() {
                     let ctx = unsafe { &*ctx_ptr };
-                    let screen_x = signed_lo_word(lparam.0 as usize) - ctx.offset_x;
-                    let screen_y = signed_hi_word(lparam.0 as usize) - ctx.offset_y;
                     let st = ctx.state.lock();
-                    if hit_test_overlay(
+                    let local_x = signed_lo_word(lparam.0 as usize).saturating_sub(st.origin_x);
+                    let local_y = signed_hi_word(lparam.0 as usize).saturating_sub(st.origin_y);
+                    if hit_test_scene(
                         st.width,
+                        st.height,
+                        st.origin_x,
+                        st.origin_y,
                         st.show_pill,
                         st.show_confirm,
+                        st.confirmation_context.as_deref(),
                         &st.badges,
-                        screen_x,
-                        screen_y,
+                        local_x,
+                        local_y,
                     ) != OverlayAction::None
                     {
                         return LRESULT(HTCLIENT as isize);
@@ -1083,10 +1336,14 @@ mod win_layered {
                     let local_y = signed_hi_word(lparam.0 as usize);
                     let action = {
                         let st = ctx.state.lock();
-                        hit_test_overlay(
+                        hit_test_scene(
                             st.width,
+                            st.height,
+                            st.origin_x,
+                            st.origin_y,
                             st.show_pill,
                             st.show_confirm,
+                            st.confirmation_context.as_deref(),
                             &st.badges,
                             local_x,
                             local_y,
@@ -1127,13 +1384,14 @@ mod win_layered {
         shutdown: Arc<AtomicBool>,
         redraw_hwnd: Arc<Mutex<Option<isize>>>,
     ) {
-        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(640) as u32;
-        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(480) as u32;
+        let (mut vx, mut vy, raw_vw, raw_vh) = virtual_desktop_bounds();
+        let mut vw = raw_vw.max(640);
+        let mut vh = raw_vh.max(480);
 
         {
             let mut st = state.lock();
+            st.origin_x = vx;
+            st.origin_y = vy;
             st.width = vw;
             st.height = vh;
         }
@@ -1176,8 +1434,6 @@ mod win_layered {
         let host = Box::new(HostContext {
             state: Arc::clone(&state),
             actions,
-            offset_x: vx,
-            offset_y: vy,
         });
         let host_ptr = Box::into_raw(host);
         unsafe {
@@ -1218,6 +1474,37 @@ mod win_layered {
                 break;
             }
             if msg.message == WM_SKY_REDRAW {
+                let (nx, ny, nw_raw, nh_raw) = virtual_desktop_bounds();
+                let nw = nw_raw.max(640);
+                let nh = nh_raw.max(480);
+                if (nx, ny, nw, nh) != (vx, vy, vw, vh)
+                    && let Ok(new_dib) = DibSurface::new(nw, nh)
+                {
+                    vx = nx;
+                    vy = ny;
+                    vw = nw;
+                    vh = nh;
+                    dib = new_dib;
+                    prev_rgba = None;
+                    {
+                        let mut st = state.lock();
+                        st.origin_x = vx;
+                        st.origin_y = vy;
+                        st.width = vw;
+                        st.height = vh;
+                    }
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            vx,
+                            vy,
+                            vw as i32,
+                            vh as i32,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    }
+                }
                 present_scene(hwnd, &state, &mut dib, &mut prev_rgba, vx, vy);
                 continue;
             }
@@ -1243,13 +1530,16 @@ mod win_layered {
         offset_y: i32,
     ) {
         let st = state.lock().clone();
-        let Some(pixmap) = render_annotations_pixmap(
+        let Some(pixmap) = render_scene_pixmap(
             dib.width,
             dib.height,
+            offset_x,
+            offset_y,
             &st.annotations,
             &st.badges,
             st.show_pill,
             st.show_confirm,
+            st.confirmation_context.as_deref(),
             &st.status_label,
         ) else {
             return;
@@ -1361,27 +1651,126 @@ mod tests {
     }
 
     #[test]
-    fn pill_hit_test_is_click_through_outside_and_handles_buttons() {
-        let pill = PillLayout::compute(1280, true).unwrap();
+    fn pill_hit_test_is_click_through_outside_and_on_physical_f8_indicator() {
+        let ctx = Some("Notepad · Delete");
+        let pill = PillLayout::compute_with_context(1280, true, ctx).unwrap();
         let stop_x = (pill.stop_button.left + pill.stop_button.right) / 2;
         let stop_y = (pill.stop_button.top + pill.stop_button.bottom) / 2;
         assert_eq!(
-            hit_test_overlay(1280, true, true, &[], stop_x, stop_y),
+            hit_test_scene(1280, 720, 0, 0, true, true, ctx, &[], stop_x, stop_y),
             OverlayAction::StopClicked
         );
 
+        // The physical-F8 confirmation indicator must be non-clickable (HTTRANSPARENT -> None).
         let confirm = pill.confirm_button.unwrap();
         let cx = (confirm.left + confirm.right) / 2;
         let cy = (confirm.top + confirm.bottom) / 2;
         assert_eq!(
-            hit_test_overlay(1280, true, true, &[], cx, cy),
-            OverlayAction::ConfirmClicked
+            hit_test_scene(1280, 720, 0, 0, true, true, ctx, &[], cx, cy),
+            OverlayAction::None
         );
 
-        // Anywhere outside pill or badges is click-through (`None` -> `HTTRANSPARENT`).
+        // Anywhere outside Stop or badges is click-through (`None` -> `HTTRANSPARENT`).
         assert_eq!(
-            hit_test_overlay(1280, true, true, &[], 50, 500),
+            hit_test_scene(1280, 720, 0, 0, true, true, ctx, &[], 50, 500),
             OverlayAction::None
+        );
+    }
+
+    #[test]
+    fn confirm_indicator_label_includes_physical_f8_and_target_context() {
+        assert_eq!(format_confirm_indicator_label(None, 32), "PRESS F8");
+        assert_eq!(
+            format_confirm_indicator_label(Some("Notepad · Click Delete"), 48),
+            "PRESS F8 · Notepad · Click Delete"
+        );
+        let truncated = format_confirm_indicator_label(
+            Some("Very Long Application Title · Click Permanently Delete Account"),
+            24,
+        );
+        assert!(truncated.starts_with("PRESS F8 · "));
+        assert!(truncated.ends_with("..."));
+        assert!(truncated.chars().count() <= 24);
+    }
+
+    #[test]
+    fn virtual_desktop_negative_coordinates_align_rendering_and_badge_hit_testing() {
+        let origin_x = -1920;
+        let origin_y = -120;
+        let width = 3840;
+        let height = 1200;
+        let annotations = vec![OverlayAnnotation::strike_box(
+            "neg-box", -600.0, 120.0, 140.0, 48.0,
+        )];
+        let badges = vec![NumberBadge {
+            index: 7,
+            element_id: 7,
+            badge_x: -500,
+            badge_y: 180,
+            target_x: -500,
+            target_y: 200,
+            label: "Send".into(),
+        }];
+
+        // Screen (-500, 180) maps to overlay-local (1420, 300).
+        assert_eq!(
+            hit_test_scene(
+                width,
+                height,
+                origin_x,
+                origin_y,
+                true,
+                true,
+                Some("Mail · Click Send"),
+                &badges,
+                1420,
+                300,
+            ),
+            OverlayAction::BadgeClicked(7)
+        );
+        // Unshifted screen coordinate must not erroneously hit the shifted badge.
+        assert_eq!(
+            hit_test_scene(
+                width,
+                height,
+                origin_x,
+                origin_y,
+                true,
+                true,
+                Some("Mail · Click Send"),
+                &badges,
+                20,
+                180,
+            ),
+            OverlayAction::None
+        );
+
+        let pixmap = render_scene_pixmap(
+            width,
+            height,
+            origin_x,
+            origin_y,
+            &annotations,
+            &badges,
+            true,
+            true,
+            Some("Mail · Click Send"),
+            "CONFIRM",
+        )
+        .expect("virtual desktop pixmap");
+        // Check pixels around overlay-local (-600 - (-1920) = 1320, 120 - (-120) = 240).
+        let mut lit_in_target_region = 0usize;
+        for y in 236..292 {
+            for x in 1316..1464 {
+                let idx = (y * width as usize + x) * 4;
+                if pixmap.data()[idx + 3] > 0 {
+                    lit_in_target_region += 1;
+                }
+            }
+        }
+        assert!(
+            lit_in_target_region > 100,
+            "expected shifted annotation pixels in local region, found {lit_in_target_region}"
         );
     }
 

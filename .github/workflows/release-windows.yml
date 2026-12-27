@@ -90,19 +90,51 @@ jobs:
       - name: Run CLI runtime smoke tests
         shell: pwsh
         run: |
+          $ErrorActionPreference = 'Stop'
+
           .\target\release\skystrike-cli.exe proto-selftest
+          if ($LASTEXITCODE -ne 0) {
+            throw "proto-selftest failed with exit code $LASTEXITCODE"
+          }
+
           .\target\release\skystrike-cli.exe bench-ipc --iterations 1000
-          .\target\release\skystrike-cli.exe dry-run --line "scroll down"
+          if ($LASTEXITCODE -ne 0) {
+            throw "bench-ipc failed with exit code $LASTEXITCODE"
+          }
+
+          $dryRunOut = & .\target\release\skystrike-cli.exe dry-run --line "scroll 0 -360"
+          if ($LASTEXITCODE -ne 0) {
+            throw "dry-run failed with exit code $LASTEXITCODE: $dryRunOut"
+          }
+          $dryRunText = ($dryRunOut | Out-String)
+          $dryRunJson = $dryRunText | ConvertFrom-Json
+          if ($dryRunJson.blocked -ne $false -or $dryRunJson.results.Count -lt 1 -or $dryRunJson.results[0].decision -ne 'allow' -or $dryRunJson.results[0].detail -ne 'Allow') {
+            throw "dry-run did not return Allow for valid DSL command: $dryRunText"
+          }
+
           .\target\release\skystrike-cli.exe inspect
+          if ($LASTEXITCODE -ne 0) {
+            throw "inspect failed with exit code $LASTEXITCODE"
+          }
+
           .\target\release\skystrike-cli.exe e2e-verify --help
+          if ($LASTEXITCODE -ne 0) {
+            throw "e2e-verify --help failed with exit code $LASTEXITCODE"
+          }
+
+          # Isolate the expected non-zero refusal when --approve-downloads is omitted so no earlier failure can be masked.
+          $prevEap = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
           $noApproveOut = & .\target\release\skystrike-cli.exe e2e-verify 2>&1
-          if ($LASTEXITCODE -eq 0) {
+          $noApproveExit = $LASTEXITCODE
+          $ErrorActionPreference = $prevEap
+          if ($noApproveExit -eq 0) {
             throw "e2e-verify unexpectedly downloaded without --approve-downloads"
           }
           if (($noApproveOut | Out-String) -notmatch '--approve-downloads') {
             throw "e2e-verify refused without mentioning --approve-downloads: $noApproveOut"
           }
-          Write-Host "Verified e2e-verify consent gate refuses unapproved downloads cleanly."
+          Write-Host "Verified CLI smoke tests and e2e-verify consent gate cleanly."
           $global:LASTEXITCODE = 0
 
       - name: Capture six HUD screenshots and validate exact PNG dimensions

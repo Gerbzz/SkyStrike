@@ -21,20 +21,30 @@ pub enum UiaRole {
     Text = 10,
     Window = 11,
     Other = 255,
+    SplitButton = 12,
+    Document = 13,
+    TreeItem = 14,
+    List = 15,
+    Tree = 16,
 }
 
 impl UiaRole {
     pub fn from_role_str(role: &str) -> Self {
         match role.trim().to_ascii_lowercase().as_str() {
-            "button" | "splitbutton" => Self::Button,
-            "edit" | "document" => Self::Edit,
+            "button" => Self::Button,
+            "splitbutton" => Self::SplitButton,
+            "edit" => Self::Edit,
+            "document" => Self::Document,
             "link" | "hyperlink" => Self::Link,
             "tab" | "tabitem" => Self::Tab,
             "checkbox" => Self::CheckBox,
             "radio" | "radiobutton" => Self::RadioButton,
             "menuitem" => Self::MenuItem,
             "switch" | "toggleswitch" => Self::Switch,
-            "listitem" | "treeitem" => Self::ListItem,
+            "listitem" => Self::ListItem,
+            "treeitem" => Self::TreeItem,
+            "list" => Self::List,
+            "tree" => Self::Tree,
             "combobox" => Self::ComboBox,
             "text" => Self::Text,
             "window" => Self::Window,
@@ -57,6 +67,11 @@ impl UiaRole {
             Self::Text => "Text",
             Self::Window => "Window",
             Self::Other => "Other",
+            Self::SplitButton => "SplitButton",
+            Self::Document => "Document",
+            Self::TreeItem => "TreeItem",
+            Self::List => "List",
+            Self::Tree => "Tree",
         }
     }
 }
@@ -69,6 +84,9 @@ pub mod node_flags {
     pub const FOCUSABLE: u8 = 1 << 3;
     pub const EXPANDED: u8 = 1 << 4;
     pub const SELECTED: u8 = 1 << 5;
+    pub const FOCUSED: u8 = 1 << 6;
+    /// The capture lost names, bounds or part of its tree. Absence is unproven.
+    pub const INCOMPLETE: u8 = 1 << 7;
 }
 
 /// Delta operation type in [`UiaDeltaPacket`].

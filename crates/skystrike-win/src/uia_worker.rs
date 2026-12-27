@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -26,6 +26,19 @@ static GLOBAL_WINEVENT_SEQ: AtomicU64 = AtomicU64::new(0);
 #[cfg(windows)]
 static WORKER_PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
 
+static REQUEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn next_request_id() -> u64 {
+    REQUEST_SEQ.fetch_add(1, Ordering::Relaxed)
+}
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
 /// Known Windows shell chrome / overlay window classes ignored by foreground app tracking.
 const IGNORED_SHELL_CLASSES: &[&str] = &[
     "shell_traywnd",
@@ -49,6 +62,155 @@ pub struct ForegroundTarget {
     pub pid: u32,
     pub title: String,
     pub process_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BoundPrivateWindow {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub creation_time_100ns: u64,
+    pub process_name: String,
+}
+
+#[cfg(windows)]
+pub(crate) fn window_identity(hwnd: isize) -> Option<BoundPrivateWindow> {
+    use windows::Win32::Foundation::{CloseHandle, FILETIME, HWND};
+    use windows::Win32::System::Threading::{
+        GetProcessTimes, OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+        QueryFullProcessImageNameW,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, IsWindow};
+    use windows::core::PWSTR;
+    let h = HWND(hwnd as _);
+    unsafe {
+        let mut pid = 0;
+        if !IsWindow(Some(h)).as_bool()
+            || GetWindowThreadProcessId(h, Some(&mut pid)) == 0
+            || pid == 0
+        {
+            return None;
+        }
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        let valid = GetProcessTimes(
+            process,
+            &mut created,
+            &mut exited,
+            &mut FILETIME::default(),
+            &mut FILETIME::default(),
+        )
+        .is_ok()
+            && QueryFullProcessImageNameW(
+                process,
+                PROCESS_NAME_WIN32,
+                PWSTR(path.as_mut_ptr()),
+                &mut len,
+            )
+            .is_ok();
+        let mut current = 0;
+        let same_owner = IsWindow(Some(h)).as_bool()
+            && GetWindowThreadProcessId(h, Some(&mut current)) != 0
+            && pid == current;
+        let _ = CloseHandle(process);
+        let creation_time_100ns =
+            (u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime);
+        if !valid
+            || !same_owner
+            || creation_time_100ns == 0
+            || exited.dwLowDateTime != 0
+            || exited.dwHighDateTime != 0
+        {
+            return None;
+        }
+        let image = String::from_utf16(&path[..len as usize]).ok()?;
+        let process_name = image.rsplit(['\\', '/']).next()?.to_owned();
+        if process_name.is_empty() {
+            return None;
+        }
+        Some(BoundPrivateWindow {
+            hwnd,
+            pid,
+            creation_time_100ns,
+            process_name,
+        })
+    }
+}
+
+pub fn is_bound_window_still_valid(binding: &BoundPrivateWindow) -> bool {
+    #[cfg(windows)]
+    {
+        crate::wgc::validate_private_target_name(&binding.process_name).is_ok()
+            && binding.pid != std::process::id()
+            && window_identity(binding.hwnd).as_ref() == Some(binding)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = binding;
+        false
+    }
+}
+
+/// Refuse multiple visible windows rather than choosing by z-order.
+pub fn bind_private_window(app_name: &str) -> Result<BoundPrivateWindow, WinError> {
+    crate::wgc::validate_private_target_name(app_name).map_err(WinError::Os)?;
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, LPARAM};
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+        use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsWindowVisible};
+        use windows::core::BOOL;
+        unsafe extern "system" fn collect(h: HWND, param: LPARAM) -> BOOL {
+            unsafe {
+                let mut cloaked = 0u32;
+                if IsWindowVisible(h).as_bool()
+                    && DwmGetWindowAttribute(
+                        h,
+                        DWMWA_CLOAKED,
+                        (&mut cloaked as *mut u32).cast(),
+                        size_of::<u32>() as u32,
+                    )
+                    .is_ok()
+                    && cloaked == 0
+                {
+                    (*(param.0 as *mut Vec<isize>)).push(h.0 as isize);
+                }
+            }
+            BOOL(1)
+        }
+        let mut windows = Vec::<isize>::new();
+        unsafe {
+            EnumWindows(
+                Some(collect),
+                LPARAM(std::ptr::from_mut(&mut windows) as isize),
+            )
+        }
+        .map_err(|e| WinError::Os(format!("EnumWindows: {e}")))?;
+        let mut matches = windows.into_iter().filter_map(window_identity).filter(|b| {
+            b.pid != std::process::id()
+                && crate::wgc::matches_private_exe(&b.process_name, app_name)
+        });
+        let binding = matches.next().ok_or_else(|| {
+            WinError::Os("No visible private window matched the application".into())
+        })?;
+        if matches.next().is_some() {
+            return Err(WinError::Os(
+                "Multiple windows match this private application".into(),
+            ));
+        }
+        if !is_bound_window_still_valid(&binding) {
+            return Err(WinError::Os("Private window changed during binding".into()));
+        }
+        Ok(binding)
+    }
+    #[cfg(not(windows))]
+    {
+        Err(WinError::Os(
+            "Private window binding requires Windows".into(),
+        ))
+    }
 }
 
 /// Pure window filter used by [`capture_foreground_window`] to exclude SkyStrike's own PID,
@@ -433,6 +595,7 @@ pub fn uia_control_type_name(control_type_id: i32) -> &'static str {
         50013 => "RadioButton",
         50019 => "TabItem",
         50020 => "Text",
+        50023 => "Tree",
         50024 => "TreeItem",
         50030 => "Document",
         50031 => "SplitButton",
@@ -458,7 +621,13 @@ pub fn to_compact_nodes(elements: &[UiElement]) -> Vec<UiaCompactNode> {
         .take(u16::MAX as usize)
         .map(|(idx, el)| {
             let mut flags = 0u8;
-            if el.is_enabled {
+            // Never authorize a control from a truncated name or clamped
+            // bounding box. These entries remain available for description.
+            if el.name.chars().nth(96).is_some()
+                || el.bounds.iter().any(|v| i16::try_from(*v).is_err())
+            {
+                flags |= node_flags::INCOMPLETE;
+            } else if el.is_enabled {
                 flags |= node_flags::ENABLED;
             }
             if el.is_password {
@@ -561,11 +730,11 @@ struct BackgroundRefreshHandle {
 /// background UIA snapshots.
 pub struct UiaPrefetchSupervisor {
     shm_name: String,
-    arena: UiaShmArena,
+    arena: Arc<UiaShmArena>,
     dirty_events: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
-    refresh_request_seq: Arc<AtomicU64>,
-    requested_hwnd: Arc<AtomicIsize>,
+    // Coalesce requests as one pair. Never attach a new id to an older target.
+    pending_request: Arc<Mutex<(u64, Option<isize>)>>,
     wake_lock: Arc<(Mutex<u64>, Condvar)>,
     last_target: Arc<Mutex<Option<ForegroundTarget>>>,
     last_refresh_error: Arc<Mutex<Option<String>>>,
@@ -584,11 +753,10 @@ impl UiaPrefetchSupervisor {
         let arena = UiaShmArena::create_or_open(&shm_name).map_err(|e| e.to_string())?;
         Ok(Self {
             shm_name,
-            arena,
+            arena: Arc::new(arena),
             dirty_events: Arc::new(AtomicU64::new(0)),
             running: Arc::new(AtomicBool::new(true)),
-            refresh_request_seq: Arc::new(AtomicU64::new(0)),
-            requested_hwnd: Arc::new(AtomicIsize::new(0)),
+            pending_request: Arc::default(),
             wake_lock: Arc::new((Mutex::new(0), Condvar::new())),
             last_target: Arc::new(Mutex::new(None)),
             last_refresh_error: Arc::new(Mutex::new(None)),
@@ -614,6 +782,40 @@ impl UiaPrefetchSupervisor {
     pub fn latest_live_elements(&self) -> (u64, i64, Vec<UiElement>) {
         self.read_prefetched_snapshot()
             .unwrap_or_else(|_| (0, 0, Vec::new()))
+    }
+
+    /// Request id zero denotes an unsolicited capture. Compare the returned id,
+    /// HWND and capture start with the pending request before using it for approval.
+    pub fn latest_live_snapshot(&self) -> (u64, i64, u64, u64, Vec<UiElement>) {
+        self.arena
+            .read_snapshot()
+            .map(|s| {
+                (
+                    s.generation,
+                    s.hwnd,
+                    s.request_id,
+                    s.capture_epoch_ms,
+                    from_compact_nodes(&s.nodes),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    /// Focus from the same UIA cache acquisition. Never substitute another generation.
+    pub fn focused_element_for(&self, generation: u64) -> Option<UiElement> {
+        let s = self.arena.read_snapshot().ok()?;
+        if generation == 0 || s.generation != generation {
+            return None;
+        }
+        let mut focused = s
+            .nodes
+            .iter()
+            .filter(|n| n.flags & node_flags::FOCUSED != 0);
+        let node = focused.next()?;
+        if focused.next().is_some() || node.flags & node_flags::INCOMPLETE != 0 {
+            return None;
+        }
+        from_compact_nodes(std::slice::from_ref(node)).pop()
     }
 
     /// Returns the most recent non-SkyStrike foreground window observed by the background tracker.
@@ -652,11 +854,16 @@ impl UiaPrefetchSupervisor {
 
     /// Schedules an immediate non-blocking UIA refresh for `target_hwnd` (or tracked foreground
     /// window when `None`) without blocking the calling thread.
-    pub fn request_fresh_snapshot_for_nonblocking(&self, target_hwnd: Option<isize>) {
-        self.requested_hwnd
-            .store(target_hwnd.unwrap_or(0), Ordering::Release);
-        self.refresh_request_seq.fetch_add(1, Ordering::AcqRel);
+    pub fn request_fresh_snapshot_for_nonblocking(&self, target_hwnd: Option<isize>) -> u64 {
+        let mut pending = self
+            .pending_request
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let id = next_request_id();
+        *pending = (id, target_hwnd);
+        drop(pending);
         self.notify_background_worker();
+        id
     }
 
     fn notify_background_worker(&self) {
@@ -673,7 +880,11 @@ impl UiaPrefetchSupervisor {
         if self.bg_refresh.is_some() {
             return Ok(());
         }
-        self.running.store(true, Ordering::Release);
+        // A stopped thread may still be draining a timed-out pipe exchange.
+        // Restarting this supervisor must never wake that old producer.
+        if !self.running.load(Ordering::Acquire) {
+            self.running = Arc::new(AtomicBool::new(true));
+        }
 
         #[cfg(windows)]
         let (winevent_tid, winevent_finished, winevent_handle) = {
@@ -683,11 +894,11 @@ impl UiaPrefetchSupervisor {
             (tid, done, Some(handle))
         };
 
-        let shm_name = self.shm_name.clone();
+        #[cfg(windows)]
+        let bg_arena = Arc::clone(&self.arena);
         let running = Arc::clone(&self.running);
         let dirty_events = Arc::clone(&self.dirty_events);
-        let refresh_request_seq = Arc::clone(&self.refresh_request_seq);
-        let requested_hwnd = Arc::clone(&self.requested_hwnd);
+        let pending_request = Arc::clone(&self.pending_request);
         let wake_lock = Arc::clone(&self.wake_lock);
         let last_target = Arc::clone(&self.last_target);
         let last_refresh_error = Arc::clone(&self.last_refresh_error);
@@ -706,7 +917,6 @@ impl UiaPrefetchSupervisor {
                 let mut last_snap_hwnd: isize = 0;
                 #[cfg(windows)]
                 let mut bg_worker: Option<WinSupervisedWorker> = None;
-                let bg_arena = UiaShmArena::create_or_open(&shm_name).ok();
 
                 while running.load(Ordering::Acquire) {
                     let now = Instant::now();
@@ -731,7 +941,8 @@ impl UiaPrefetchSupervisor {
                         *g = Some(fg.clone());
                     }
 
-                    let cur_req = refresh_request_seq.load(Ordering::Acquire);
+                    let (cur_req, requested_hwnd) =
+                        *pending_request.lock().unwrap_or_else(|e| e.into_inner());
                     let explicit_req = cur_req != seen_req;
                     let fg_changed = polled
                         .as_ref()
@@ -740,9 +951,9 @@ impl UiaPrefetchSupervisor {
 
                     if should_snap {
                         seen_req = cur_req;
-                        let req_h = requested_hwnd.swap(0, Ordering::AcqRel);
-                        let target_hwnd = if req_h != 0 {
-                            Some(req_h)
+                        let request_id = if explicit_req { cur_req } else { 0 };
+                        let target_hwnd = if explicit_req && requested_hwnd.is_some() {
+                            requested_hwnd
                         } else {
                             polled
                                 .as_ref()
@@ -754,19 +965,21 @@ impl UiaPrefetchSupervisor {
                             last_snap_hwnd = hwnd;
                             #[cfg(windows)]
                             {
-                                let snap_res = capture_snapshot_into_shm_win(
-                                    &shm_name,
-                                    bg_arena.as_ref(),
-                                    &mut bg_worker,
-                                    hwnd,
-                                );
+                                let snap_res =
+                                    supervised_capture(&mut bg_worker, Some(hwnd), request_id)
+                                        .and_then(|s| {
+                                            if !running.load(Ordering::Acquire) {
+                                                return Err("UIA refresh stopped".into());
+                                            }
+                                            publish_capture(&bg_arena, &s)
+                                        });
                                 if let Ok(mut err_g) = last_refresh_error.lock() {
                                     *err_g = snap_res.err();
                                 }
                             }
                             #[cfg(not(windows))]
                             {
-                                let _ = (&bg_arena, &last_refresh_error, hwnd);
+                                let _ = (&last_refresh_error, hwnd, request_id);
                             }
                         }
                     }
@@ -851,13 +1064,24 @@ impl UiaPrefetchSupervisor {
     ) -> Result<(u64, i64, Vec<UiElement>), String> {
         #[cfg(windows)]
         {
-            self.request_supervised_win(target_hwnd)
+            let s = self.supervised_snapshot(target_hwnd)?;
+            Ok((s.generation, s.hwnd, from_compact_nodes(&s.nodes)))
         }
         #[cfg(not(windows))]
         {
             let _ = target_hwnd;
-            self.read_prefetched_snapshot()
+            Err("Supervised UIA capture requires Windows".into())
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn supervised_snapshot(
+        &mut self,
+        target: Option<isize>,
+    ) -> Result<skyproto::shm::UiaSnapshot, String> {
+        let mut snap = supervised_capture(&mut self.worker, target, next_request_id())?;
+        snap.generation = publish_capture(&self.arena, &snap)?;
+        Ok(snap)
     }
 
     /// Starts the `SetWinEventHook(WINEVENT_OUTOFCONTEXT)` background pump watching foreground,
@@ -952,7 +1176,9 @@ fn join_bounded(handle: std::thread::JoinHandle<()>, finished: &AtomicBool, dead
             // Detach cleanly rather than stalling Win32 shutdown beyond MAX_TEARDOWN_WAIT_MS.
             return;
         }
-        std::thread::sleep(Duration::from_millis(5));
+        std::thread::sleep(
+            Duration::from_millis(5).min(deadline.saturating_duration_since(Instant::now())),
+        );
     }
     let _ = handle.join();
 }
@@ -968,6 +1194,7 @@ struct WinSupervisedWorker {
     child: std::process::Child,
     pipe: skyproto::pipe::OverlappedPipeClient,
     job_handle: isize,
+    arena: UiaShmArena,
 }
 
 #[cfg(windows)]
@@ -982,112 +1209,98 @@ impl Drop for WinSupervisedWorker {
             }
             self.job_handle = 0;
         }
-        // Bounded child reap (<= 60 ms) so teardown can never stall app exit.
-        let deadline = Instant::now() + Duration::from_millis(60);
-        while Instant::now() < deadline {
-            match self.child.try_wait() {
-                Ok(Some(_)) | Err(_) => break,
-                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            }
-        }
+        // Windows releases the process handle on drop. Do not add another
+        // wait to the shared shutdown deadline.
     }
 }
 
 #[cfg(windows)]
-fn capture_snapshot_into_shm_win(
-    shm_name: &str,
-    fallback_arena: Option<&UiaShmArena>,
-    worker_slot: &mut Option<WinSupervisedWorker>,
-    target_hwnd: isize,
+fn publish_capture(arena: &UiaShmArena, s: &skyproto::shm::UiaSnapshot) -> Result<u64, String> {
+    arena
+        .publish_snapshot(s.hwnd, s.request_id, s.capture_epoch_ms, &s.nodes)
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(windows)]
+fn validate_capture(
+    s: &skyproto::shm::UiaSnapshot,
+    target: Option<isize>,
+    request_id: u64,
+    started: u64,
+    generation: u64,
+    node_count: u32,
 ) -> Result<(), String> {
-    use skyproto::pipe::{ControlRequest, ControlResponse};
-
-    if worker_slot.is_none() {
-        match spawn_uia_worker(shm_name) {
-            Ok(w) => *worker_slot = Some(w),
-            Err(spawn_err) => {
-                // Fallback for non-GUI hosts (e.g., CLI/test binaries without `--uia-worker`)
-                // inside this dedicated background thread so the UI thread is never blocked.
-                if let Some(arena) = fallback_arena {
-                    let elements = capture_uia_elements_for_hwnd(target_hwnd)
-                        .map_err(|e| format!("{spawn_err}; direct UIA fallback failed: {e}"))?;
-                    let compact = to_compact_nodes(&elements);
-                    arena
-                        .publish_nodes(target_hwnd as i64, &compact)
-                        .map_err(|e| e.to_string())?;
-                    return Ok(());
-                }
-                return Err(spawn_err);
-            }
-        }
+    if s.generation == 0
+        || s.generation != generation
+        || s.request_id != request_id
+        || s.hwnd == 0
+        || s.capture_epoch_ms == 0
+        || s.capture_epoch_ms < started
+        || target.is_some_and(|h| h as i64 != s.hwnd)
+        || s.nodes.len() != node_count as usize
+        || s.nodes.len() > MAX_UIA_ELEMENTS
+        || s.nodes
+            .iter()
+            .enumerate()
+            .any(|(idx, n)| usize::from(n.id) != idx + 1)
+    {
+        return Err("UIA snapshot does not match the requested capture".into());
     }
-
-    let exchange_res = {
-        let worker = worker_slot
-            .as_mut()
-            .ok_or_else(|| "UIA worker missing".to_string())?;
-        worker
-            .pipe
-            .exchange(
-                &ControlRequest::Snapshot {
-                    hwnd: Some(target_hwnd as i64),
-                },
-                UIA_WATCHDOG_TIMEOUT_MS as u32,
-            )
-            .map_err(|e| e.to_string())
-    };
-
-    match exchange_res {
-        Ok(ControlResponse::SnapshotReady { .. }) => Ok(()),
-        Ok(ControlResponse::Error(err)) => Err(err),
-        Ok(other) => Err(format!("Unexpected UIA worker response: {other:?}")),
-        Err(err) => {
-            *worker_slot = None;
-            Err(format!("UIA watchdog triggered ({err}); worker recycled"))
-        }
-    }
+    Ok(())
 }
 
+// Each child writes to a private staging mapping. Killing it mid-publication
+// cannot strand an odd sequence in the session's arena or expose a late result.
 #[cfg(windows)]
-impl UiaPrefetchSupervisor {
-    fn ensure_worker(&mut self) -> Result<&mut WinSupervisedWorker, String> {
-        if self.worker.is_none() {
-            let worker = spawn_uia_worker(&self.shm_name)?;
-            self.worker = Some(worker);
-        }
-        self.worker.as_mut().ok_or_else(|| "worker missing".into())
+fn supervised_capture(
+    worker_slot: &mut Option<WinSupervisedWorker>,
+    target: Option<isize>,
+    request_id: u64,
+) -> Result<skyproto::shm::UiaSnapshot, String> {
+    use skyproto::pipe::{ControlRequest, ControlResponse};
+    let identity = match target {
+        Some(hwnd) => Some(window_identity(hwnd).ok_or("UIA target unavailable")?),
+        None => None,
+    };
+    if worker_slot
+        .as_mut()
+        .is_some_and(|worker| !matches!(worker.child.try_wait(), Ok(None)))
+    {
+        *worker_slot = None;
     }
-
-    fn request_supervised_win(
-        &mut self,
-        target_hwnd: Option<isize>,
-    ) -> Result<(u64, i64, Vec<UiElement>), String> {
-        use skyproto::pipe::{ControlRequest, ControlResponse};
-
-        let exchange_res = {
-            let worker = self.ensure_worker()?;
-            worker
-                .pipe
-                .exchange(
-                    &ControlRequest::Snapshot {
-                        hwnd: target_hwnd.map(|h| h as i64),
-                    },
-                    UIA_WATCHDOG_TIMEOUT_MS as u32,
-                )
-                .map_err(|e| e.to_string())
-        };
-
-        match exchange_res {
-            Ok(ControlResponse::SnapshotReady { .. }) => self.read_prefetched_snapshot(),
-            Ok(ControlResponse::Error(err)) => Err(err),
-            Ok(other) => Err(format!("Unexpected UIA worker response: {other:?}")),
-            Err(err) => {
-                // Hard-kill hung or crashed worker; Job Object ensures child tree cleanup.
-                self.worker = None;
-                Err(format!("UIA watchdog triggered ({err}); worker recycled"))
-            }
-        }
+    if worker_slot.is_none() {
+        *worker_slot = Some(spawn_uia_worker()?);
     }
+    let worker = worker_slot.as_mut().ok_or("UIA worker missing")?;
+    let started = epoch_ms();
+    let result = worker.pipe.exchange(
+        &ControlRequest::SnapshotFor {
+            hwnd: target.map(|h| h as i64),
+            request_id,
+        },
+        UIA_WATCHDOG_TIMEOUT_MS as u32,
+    );
+    let (generation, node_count) = match result {
+        Ok(ControlResponse::SnapshotReady {
+            generation,
+            node_count,
+        }) => (generation, node_count),
+        Ok(ControlResponse::Error(err)) => return Err(err),
+        other => {
+            *worker_slot = None;
+            return Err(format!(
+                "UIA worker failed or timed out ({other:?}), worker recycled"
+            ));
+        }
+    };
+    let snap = worker.arena.read_snapshot().map_err(|e| e.to_string())?;
+    validate_capture(&snap, target, request_id, started, generation, node_count)?;
+    if let Some(original) = identity
+        && window_identity(original.hwnd).as_ref() != Some(&original)
+    {
+        return Err("UIA target changed during capture".into());
+    }
+    Ok(snap)
 }
 
 #[cfg(windows)]
@@ -1117,23 +1330,29 @@ fn create_kill_on_close_job() -> Option<isize> {
 }
 
 #[cfg(windows)]
-fn spawn_uia_worker(shm_name: &str) -> Result<WinSupervisedWorker, String> {
+fn spawn_uia_worker() -> Result<WinSupervisedWorker, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
+    spawn_uia_worker_from(&exe)
+}
+
+#[cfg(windows)]
+fn spawn_uia_worker_from(exe: &std::path::Path) -> Result<WinSupervisedWorker, String> {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::JobObjects::AssignProcessToJobObject;
 
-    let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
-    let job_handle = create_kill_on_close_job().unwrap_or(0);
     let seq = WORKER_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let shm_name = format!("Local\\SkyStrikeCapture-{}-{seq}", std::process::id());
+    let arena = UiaShmArena::create_or_open(&shm_name).map_err(|e| e.to_string())?;
     let temp_pipe = format!(
         "{}-{seq}",
         skyproto::pipe::control_pipe_name(std::process::id())
     );
 
     let mut child = Command::new(exe)
-        .args(["--uia-worker", "--pipe", &temp_pipe, "--shm", shm_name])
+        .args(["--uia-worker", "--pipe", &temp_pipe, "--shm", &shm_name])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -1141,16 +1360,21 @@ fn spawn_uia_worker(shm_name: &str) -> Result<WinSupervisedWorker, String> {
         .spawn()
         .map_err(|e| format!("failed to spawn --uia-worker: {e}"))?;
 
-    if job_handle != 0 {
-        unsafe {
-            let _ = AssignProcessToJobObject(
-                HANDLE(job_handle as *mut std::ffi::c_void),
-                HANDLE(child.as_raw_handle()),
-            );
-        }
+    let Some(job_handle) = create_kill_on_close_job() else {
+        let _ = child.kill();
+        return Err("Cannot supervise UIA worker".into());
+    };
+    if let Err(error) = unsafe {
+        AssignProcessToJobObject(
+            HANDLE(job_handle as *mut std::ffi::c_void),
+            HANDLE(child.as_raw_handle()),
+        )
+    } {
+        let _ = child.kill();
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(HANDLE(job_handle as _)) };
+        return Err(format!("Cannot supervise UIA worker: {error}"));
     }
 
-    let worker_pipe = skyproto::pipe::control_pipe_name(child.id());
     let mut last_err = String::new();
     for _ in 0..40 {
         if let Ok(Some(status)) = child.try_wait() {
@@ -1163,14 +1387,13 @@ fn spawn_uia_worker(shm_name: &str) -> Result<WinSupervisedWorker, String> {
             }
             return Err(format!("--uia-worker exited early with status {status}"));
         }
-        match skyproto::pipe::OverlappedPipeClient::connect(&temp_pipe)
-            .or_else(|_| skyproto::pipe::OverlappedPipeClient::connect(&worker_pipe))
-        {
+        match skyproto::pipe::OverlappedPipeClient::connect(&temp_pipe) {
             Ok(pipe) => {
                 return Ok(WinSupervisedWorker {
                     child,
                     pipe,
                     job_handle,
+                    arena,
                 });
             }
             Err(e) => {
@@ -1193,9 +1416,35 @@ fn spawn_uia_worker(shm_name: &str) -> Result<WinSupervisedWorker, String> {
     ))
 }
 
-/// Captures live UIA elements directly from `hwnd` (STA COM, never caching `Value.Value`,
-/// redacting password elements fail-closed). Intended for background worker threads and
-/// live `ExpectText`/`ExpectGone` checks.
+#[cfg(windows)]
+fn cache_request(
+    automation: &windows::Win32::UI::Accessibility::IUIAutomation,
+) -> windows::core::Result<windows::Win32::UI::Accessibility::IUIAutomationCacheRequest> {
+    use windows::Win32::UI::Accessibility::{
+        TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
+        UIA_HasKeyboardFocusPropertyId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+        UIA_IsPasswordPropertyId, UIA_NamePropertyId,
+    };
+    unsafe {
+        // Never bulk-cache Value.Value. A failed cache setup cannot prove absence.
+        let request = automation.CreateCacheRequest()?;
+        for property in [
+            UIA_NamePropertyId,
+            UIA_HasKeyboardFocusPropertyId,
+            UIA_ControlTypePropertyId,
+            UIA_BoundingRectanglePropertyId,
+            UIA_IsEnabledPropertyId,
+            UIA_IsOffscreenPropertyId,
+            UIA_IsPasswordPropertyId,
+        ] {
+            request.AddProperty(property)?;
+        }
+        request.SetTreeScope(TreeScope_Subtree)?;
+        Ok(request)
+    }
+}
+
+/// Direct COM capture for dedicated callers. Live postconditions use a supervised process.
 pub fn capture_uia_elements_for_hwnd(hwnd: isize) -> Result<Vec<UiElement>, WinError> {
     if !is_window_handle_valid(hwnd) {
         return Err(WinError::Os(format!(
@@ -1209,35 +1458,20 @@ pub fn capture_uia_elements_for_hwnd(hwnd: isize) -> Result<Vec<UiElement>, WinE
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
             CoUninitialize,
         };
-        use windows::Win32::UI::Accessibility::{
-            CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, TreeScope_Subtree,
-            UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId,
-            UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
-        };
+        use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
 
         let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
         let res = (|| -> Result<Vec<UiElement>, WinError> {
             let automation: IUIAutomation =
                 unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
                     .map_err(|e| WinError::Os(format!("CoCreateInstance(CUIAutomation): {e}")))?;
-            let cache_req: IUIAutomationCacheRequest =
-                unsafe { automation.CreateCacheRequest() }
-                    .map_err(|e| WinError::Os(format!("CreateCacheRequest: {e}")))?;
-            unsafe {
-                // Deliberately excludes UIA_ValueValuePropertyId from bulk cache.
-                let _ = cache_req.AddProperty(UIA_NamePropertyId);
-                let _ = cache_req.AddProperty(UIA_ControlTypePropertyId);
-                let _ = cache_req.AddProperty(UIA_BoundingRectanglePropertyId);
-                let _ = cache_req.AddProperty(UIA_IsEnabledPropertyId);
-                let _ = cache_req.AddProperty(UIA_IsOffscreenPropertyId);
-                let _ = cache_req.AddProperty(UIA_IsPasswordPropertyId);
-                let _ = cache_req.SetTreeScope(TreeScope_Subtree);
-            }
+            let cache_req = cache_request(&automation)
+                .map_err(|e| WinError::Os(format!("CreateCacheRequest: {e}")))?;
             let h = HWND(hwnd as *mut std::ffi::c_void);
             let root = unsafe { automation.ElementFromHandleBuildCache(h, &cache_req) }
                 .map_err(|e| WinError::Os(format!("ElementFromHandleBuildCache: {e}")))?;
             let mut elements = Vec::new();
-            unsafe { walk_cached_uia_element(&root, 0, &mut elements) };
+            unsafe { walk_cached_uia_element(&root, 0, &mut elements, &mut Vec::new()) };
             Ok(elements)
         })();
         if com_init {
@@ -1260,22 +1494,33 @@ unsafe fn walk_cached_uia_element(
     el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
     depth: usize,
     out: &mut Vec<UiElement>,
-) {
+    focused: &mut Vec<usize>,
+) -> bool {
     if depth > MAX_UIA_DEPTH || out.len() >= MAX_UIA_ELEMENTS {
-        return;
+        return false;
     }
+    let mut complete = true;
     let is_password = unsafe { el.CachedIsPassword() }
         .map(|b| b.as_bool())
-        .unwrap_or(true);
+        .unwrap_or_else(|_| {
+            complete = false;
+            true
+        });
     let is_offscreen = unsafe { el.CachedIsOffscreen() }
         .map(|b| b.as_bool())
-        .unwrap_or(false);
+        .unwrap_or_else(|_| {
+            complete = false;
+            true
+        });
     let is_enabled = unsafe { el.CachedIsEnabled() }
         .map(|b| b.as_bool())
         .unwrap_or(false);
     let bounds = unsafe { el.CachedBoundingRectangle() }
         .map(|r| [r.left, r.top, r.right, r.bottom])
-        .unwrap_or([0, 0, 0, 0]);
+        .unwrap_or_else(|_| {
+            complete = false;
+            [0, 0, 0, 0]
+        });
     let ct = unsafe { el.CachedControlType() }
         .map(|id| uia_control_type_name(id.0).to_string())
         .unwrap_or_else(|_| "Other".into());
@@ -1284,7 +1529,10 @@ unsafe fn walk_cached_uia_element(
     } else {
         unsafe { el.CachedName() }
             .map(|b| b.to_string())
-            .unwrap_or_default()
+            .unwrap_or_else(|_| {
+                complete = false;
+                String::new()
+            })
     };
     if is_password
         || (!is_offscreen
@@ -1292,6 +1540,9 @@ unsafe fn walk_cached_uia_element(
             && bounds[3] > bounds[1]
             && !name.trim().is_empty())
     {
+        if unsafe { el.CachedHasKeyboardFocus() }.is_ok_and(|b| b.as_bool()) {
+            focused.push(out.len());
+        }
         out.push(UiElement {
             name,
             control_type: ct,
@@ -1303,14 +1554,27 @@ unsafe fn walk_cached_uia_element(
             is_expanded: None,
         });
     }
-    if let Ok(children) = unsafe { el.GetCachedChildren() } {
-        let len = unsafe { children.Length() }.unwrap_or(0);
-        for i in 0..len {
-            if let Ok(child) = unsafe { children.GetElement(i) } {
-                unsafe { walk_cached_uia_element(&child, depth + 1, out) };
-            }
+    let children = match unsafe { el.GetCachedChildren() } {
+        Ok(children) => children,
+        // A successful call returning a null array for a leaf becomes
+        // Error::empty in windows-rs. A failing HRESULT is still an error.
+        Err(e) if e.code().is_ok() => return complete,
+        Err(_) => return false,
+    };
+    let Ok(len) = (unsafe { children.Length() }) else {
+        return false;
+    };
+    for i in 0..len {
+        if depth == MAX_UIA_DEPTH || out.len() >= MAX_UIA_ELEMENTS {
+            return false;
+        }
+        if let Ok(child) = unsafe { children.GetElement(i) } {
+            complete &= unsafe { walk_cached_uia_element(&child, depth + 1, out, focused) };
+        } else {
+            complete = false;
         }
     }
+    complete
 }
 
 /// Entry point executed inside `skystrike.exe --uia-worker --pipe <NAME> --shm <NAME>`.
@@ -1327,11 +1591,7 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
             CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
             CoUninitialize,
         };
-        use windows::Win32::UI::Accessibility::{
-            CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, TreeScope_Subtree,
-            UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId,
-            UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
-        };
+        use windows::Win32::UI::Accessibility::{CUIAutomation, IUIAutomation};
         use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
         unsafe {
@@ -1344,19 +1604,8 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
             let automation: IUIAutomation =
                 unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
                     .map_err(|e| format!("CoCreateInstance(CUIAutomation): {e}"))?;
-            let cache_req: IUIAutomationCacheRequest =
-                unsafe { automation.CreateCacheRequest() }
-                    .map_err(|e| format!("CreateCacheRequest: {e}"))?;
-            unsafe {
-                // Deliberately excludes UIA_ValueValuePropertyId from bulk cache.
-                let _ = cache_req.AddProperty(UIA_NamePropertyId);
-                let _ = cache_req.AddProperty(UIA_ControlTypePropertyId);
-                let _ = cache_req.AddProperty(UIA_BoundingRectanglePropertyId);
-                let _ = cache_req.AddProperty(UIA_IsEnabledPropertyId);
-                let _ = cache_req.AddProperty(UIA_IsOffscreenPropertyId);
-                let _ = cache_req.AddProperty(UIA_IsPasswordPropertyId);
-                let _ = cache_req.SetTreeScope(TreeScope_Subtree);
-            }
+            let cache_req =
+                cache_request(&automation).map_err(|e| format!("CreateCacheRequest: {e}"))?;
 
             let mut server = OverlappedPipeServer::create(pipe_name).map_err(|e| e.to_string())?;
             server.wait_for_client(5_000).map_err(|e| e.to_string())?;
@@ -1368,10 +1617,10 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
                     Err(_) => break,
                 };
                 let len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-                if raw.len() < 4 + len {
+                if raw.len() - 4 != len {
                     continue;
                 }
-                let req = match decode_control_request(&raw[4..4 + len]) {
+                let req = match decode_control_request(&raw[4..]) {
                     Ok(r) => r,
                     Err(_) => continue,
                 };
@@ -1389,7 +1638,13 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
                         let _ = server.write_message(&msg, 1_100);
                         break;
                     }
-                    ControlRequest::Snapshot { hwnd } => {
+                    ControlRequest::Snapshot { hwnd }
+                    | ControlRequest::SnapshotFor { hwnd, .. } => {
+                        let request_id = match req {
+                            ControlRequest::SnapshotFor { request_id, .. } => request_id,
+                            _ => 0,
+                        };
+                        let capture_epoch_ms = epoch_ms();
                         let target_hwnd = hwnd
                             .unwrap_or_else(|| unsafe { GetForegroundWindow().0 as isize as i64 });
                         let resp = if target_hwnd == 0 {
@@ -1401,10 +1656,29 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
                             match unsafe { automation.ElementFromHandleBuildCache(h, &cache_req) } {
                                 Ok(root) => {
                                     let mut elements = Vec::new();
-                                    unsafe { walk_cached_uia_element(&root, 0, &mut elements) };
-                                    let compact = to_compact_nodes(&elements);
+                                    let mut focused = Vec::new();
+                                    let complete = unsafe {
+                                        walk_cached_uia_element(
+                                            &root,
+                                            0,
+                                            &mut elements,
+                                            &mut focused,
+                                        )
+                                    };
+                                    let mut compact = to_compact_nodes(&elements);
+                                    if !complete && let Some(first) = compact.first_mut() {
+                                        first.flags |= node_flags::INCOMPLETE;
+                                    }
+                                    for idx in focused {
+                                        compact[idx].flags |= node_flags::FOCUSED;
+                                    }
                                     let count = compact.len() as u32;
-                                    match arena.publish_nodes(target_hwnd, &compact) {
+                                    match arena.publish_snapshot(
+                                        target_hwnd,
+                                        request_id,
+                                        capture_epoch_ms,
+                                        &compact,
+                                    ) {
                                         Ok(generation) => ControlResponse::SnapshotReady {
                                             generation,
                                             node_count: count,
@@ -1439,6 +1713,81 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exercise the real Job Object, named pipe, COM traversal and staging mapping.
+    /// Only the test's own hidden HWND is passed to the worker.
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "requires cargo build --bin skystrike and a Windows desktop"]
+    fn supervised_worker_captures_only_the_requested_test_window() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+            WS_POPUP,
+        };
+        use windows::core::w;
+        let exe = std::env::current_exe().unwrap();
+        let profile = exe
+            .ancestors()
+            .find(|path| {
+                matches!(
+                    path.file_name().and_then(|s| s.to_str()),
+                    Some("deps" | "build")
+                )
+            })
+            .and_then(|dir| dir.parent())
+            .unwrap();
+        let gui = profile.join("skystrike.exe");
+        let worker = spawn_uia_worker_from(&gui).unwrap();
+        let window = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("SkyStrike UIA fixture"),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                160,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let hwnd = window.0 as isize;
+        assert!(
+            crate::input::check_uipi_for_hwnd(Some(hwnd))
+                .unwrap()
+                .allowed
+        );
+        let capture = std::thread::spawn(move || {
+            let mut worker = Some(worker);
+            let mut previous = 0;
+            for _ in 0..3 {
+                let request_id = next_request_id();
+                let started = epoch_ms();
+                let snap = supervised_capture(&mut worker, Some(hwnd), request_id).unwrap();
+                assert_eq!((snap.hwnd, snap.request_id), (hwnd as i64, request_id));
+                assert!(snap.capture_epoch_ms >= started);
+                assert!(snap.generation > previous);
+                previous = snap.generation;
+            }
+        });
+        // Windows may synchronously ask the owner for accessibility information.
+        let mut msg = MSG::default();
+        while !capture.is_finished() {
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        unsafe { DestroyWindow(window) }.unwrap();
+        assert!(crate::input::check_uipi_for_hwnd(Some(hwnd)).is_none());
+        capture.join().unwrap();
+    }
 
     #[test]
     fn debouncer_coalesces_burst_inside_40ms_window() {
@@ -1639,5 +1988,85 @@ mod tests {
         assert_eq!(live_gen, 1);
         assert_eq!(live_hwnd, 0xBEEF);
         assert_eq!(live_out.len(), 2);
+    }
+
+    #[test]
+    fn requests_preserve_identity_across_late_publication() {
+        let sup = UiaPrefetchSupervisor::new(format!("Local\\RequestTest-{}", std::process::id()))
+            .unwrap();
+        let first = sup.request_fresh_snapshot_for_nonblocking(Some(77));
+        let second = sup.request_fresh_snapshot_for_nonblocking(Some(88));
+        assert!(second > first);
+        assert_eq!(*sup.pending_request.lock().unwrap(), (second, Some(88)));
+        sup.arena.publish_snapshot(77, first, 1234, &[]).unwrap();
+        assert_eq!(sup.latest_live_snapshot(), (1, 77, first, 1234, vec![]));
+        let node = UiaCompactNode {
+            id: 1,
+            role: UiaRole::Button,
+            flags: node_flags::FOCUSED,
+            bounds: [10, 10, 20, 20],
+            name: "Send".into(),
+        };
+        sup.arena
+            .publish_snapshot(88, second, 1235, &[node])
+            .unwrap();
+        assert!(sup.focused_element_for(1).is_none());
+        assert_eq!(sup.focused_element_for(2).unwrap().name, "Send");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn stale_wrong_or_truncated_worker_replies_are_rejected() {
+        let snap = skyproto::shm::UiaSnapshot {
+            generation: 3,
+            hwnd: 77,
+            request_id: 9,
+            capture_epoch_ms: 100,
+            nodes: Vec::new(),
+        };
+        assert!(validate_capture(&snap, Some(77), 9, 100, 3, 0).is_ok());
+        for (hwnd, id, start, generation, count) in [
+            (78, 9, 100, 3, 0),
+            (77, 10, 100, 3, 0),
+            (77, 9, 101, 3, 0),
+            (77, 9, 100, 4, 0),
+            (77, 9, 100, 3, 1),
+        ] {
+            assert!(validate_capture(&snap, Some(hwnd), id, start, generation, count).is_err());
+        }
+    }
+
+    #[test]
+    fn private_binding_rejects_hosts_and_dead_windows() {
+        for name in ["", "WindowsTerminal.exe", "ApplicationFrameHost"] {
+            assert!(bind_private_window(name).is_err());
+        }
+        assert!(!is_bound_window_still_valid(&BoundPrivateWindow {
+            hwnd: 0,
+            pid: 123,
+            creation_time_100ns: 1,
+            process_name: "unknown.exe".into()
+        }));
+    }
+
+    #[test]
+    fn lossy_compact_identity_cannot_authorize_a_control() {
+        let mut el = UiElement {
+            name: "a".repeat(97),
+            control_type: "Button".into(),
+            bounds: [10, 10, 20, 20],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        assert_eq!(
+            to_compact_nodes(&[el.clone()])[0].flags & node_flags::ENABLED,
+            0
+        );
+        el.name = "Save".into();
+        el.bounds = [-33000, 10, -32000, 20];
+        assert_eq!(to_compact_nodes(&[el])[0].flags & node_flags::ENABLED, 0);
     }
 }

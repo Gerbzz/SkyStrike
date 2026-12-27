@@ -13,6 +13,7 @@ pub enum ControlRequest {
     Ping,
     Snapshot { hwnd: Option<i64> },
     Shutdown,
+    SnapshotFor { hwnd: Option<i64>, request_id: u64 },
 }
 
 /// Control responses returned by the `--uia-worker` or sidecar.
@@ -51,8 +52,9 @@ pub fn decode_control_response(bytes: &[u8]) -> Result<ControlResponse, ProtoErr
 #[cfg(windows)]
 mod win_pipe {
     use super::*;
+    use std::cell::UnsafeCell;
     use windows::Win32::Foundation::{
-        CloseHandle, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, GetLastError, HANDLE,
+        CloseHandle, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE,
         INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
     };
     use windows::Win32::Storage::FileSystem::{
@@ -66,6 +68,78 @@ mod win_pipe {
     };
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows::core::PCWSTR;
+
+    /// One operation owns its event and stable OVERLAPPED address. The calling
+    /// pipe worker keeps its heap buffer alive through finish(), even on timeout.
+    struct Operation {
+        event: HANDLE,
+        // The kernel can still be mutating Internal/InternalHigh while we
+        // inspect the event. Never borrow the in-flight OVERLAPPED as &T.
+        state: Box<UnsafeCell<OVERLAPPED>>,
+    }
+
+    impl Operation {
+        fn new() -> Result<Self, ProtoError> {
+            let event = unsafe { CreateEventW(None, true, false, None) }
+                .map_err(|e| ProtoError::Ipc(format!("CreateEventW failed: {e}")))?;
+            Ok(Self {
+                event,
+                state: Box::new(UnsafeCell::new(OVERLAPPED {
+                    hEvent: event,
+                    ..Default::default()
+                })),
+            })
+        }
+
+        fn finish(
+            &self,
+            handle: HANDLE,
+            submitted: windows::core::Result<()>,
+            timeout_ms: u32,
+        ) -> Result<u32, ProtoError> {
+            let mut timed_out = false;
+            if let Err(e) = submitted {
+                if e.code() != ERROR_IO_PENDING.to_hresult() {
+                    return Err(ProtoError::Ipc(format!("Pipe I/O submission failed: {e}")));
+                }
+                if unsafe { WaitForSingleObject(self.event, timeout_ms) } != WAIT_OBJECT_0 {
+                    // CancelIoEx merely requests cancellation. Even ERROR_NOT_FOUND
+                    // may mean that a completion just won the race. Always drain.
+                    timed_out = true;
+                    let _ = unsafe { CancelIoEx(handle, Some(self.state.get())) };
+                }
+            }
+            let mut transferred = 0;
+            loop {
+                // The pipe's exclusive borrow, operation, manual-reset event
+                // and heap buffer all outlive this blocking completion wait.
+                let result = unsafe {
+                    GetOverlappedResult(handle, self.state.get(), &mut transferred, true)
+                };
+                if matches!(&result, Err(e) if e.code() == ERROR_IO_INCOMPLETE.to_hresult()
+                    || e.code() == ERROR_IO_PENDING.to_hresult())
+                {
+                    continue;
+                }
+                if timed_out {
+                    return Err(ProtoError::Ipc(format!(
+                        "Named pipe operation timed out after {timeout_ms} ms"
+                    )));
+                }
+                return result
+                    .map(|_| transferred)
+                    .map_err(|e| ProtoError::Ipc(format!("Pipe I/O failed: {e}")));
+            }
+        }
+    }
+
+    impl Drop for Operation {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.event);
+            }
+        }
+    }
 
     pub struct OverlappedPipeServer {
         handle: HANDLE,
@@ -101,42 +175,12 @@ mod win_pipe {
         }
 
         pub fn wait_for_client(&mut self, timeout_ms: u32) -> Result<(), ProtoError> {
-            let event = unsafe { CreateEventW(None, true, false, None) }
-                .map_err(|e| ProtoError::Ipc(format!("CreateEventW failed: {e}")))?;
-            let mut ov = OVERLAPPED {
-                hEvent: event,
-                ..Default::default()
-            };
-            let res = unsafe { ConnectNamedPipe(self.handle, Some(&mut ov)) };
-            let wait_res = match res {
-                Ok(()) => Ok(()),
-                Err(_) => {
-                    let err = unsafe { GetLastError() };
-                    if err == ERROR_PIPE_CONNECTED {
-                        Ok(())
-                    } else if err == ERROR_IO_PENDING {
-                        let w = unsafe { WaitForSingleObject(event, timeout_ms) };
-                        if w == WAIT_OBJECT_0 {
-                            let mut transferred = 0u32;
-                            unsafe {
-                                GetOverlappedResult(self.handle, &ov, &mut transferred, false)
-                            }
-                            .map_err(|e| ProtoError::Ipc(format!("GetOverlappedResult: {e}")))
-                        } else {
-                            unsafe {
-                                let _ = CancelIoEx(self.handle, Some(&ov));
-                            }
-                            Err(ProtoError::Ipc("Named pipe client wait timed out".into()))
-                        }
-                    } else {
-                        Err(ProtoError::Ipc(format!("ConnectNamedPipe failed: {err:?}")))
-                    }
-                }
-            };
-            unsafe {
-                let _ = CloseHandle(event);
+            let op = Operation::new()?;
+            let submitted = unsafe { ConnectNamedPipe(self.handle, Some(op.state.get())) };
+            if matches!(&submitted, Err(e) if e.code()==ERROR_PIPE_CONNECTED.to_hresult()) {
+                return Ok(());
             }
-            wait_res
+            op.finish(self.handle, submitted, timeout_ms).map(|_| ())
         }
 
         pub fn read_message(&mut self, timeout_ms: u32) -> Result<Vec<u8>, ProtoError> {
@@ -203,13 +247,10 @@ mod win_pipe {
                 });
             }
             let len = u32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]) as usize;
-            if raw.len() < 4 + len {
-                return Err(ProtoError::BufferTooSmall {
-                    expected: 4 + len,
-                    actual: raw.len(),
-                });
+            if raw.len() - 4 != len {
+                return Err(ProtoError::Ipc("Invalid pipe response length".into()));
             }
-            decode_control_response(&raw[4..4 + len])
+            decode_control_response(&raw[4..])
         }
     }
 
@@ -222,85 +263,23 @@ mod win_pipe {
     }
 
     fn read_overlapped(handle: HANDLE, timeout_ms: u32) -> Result<Vec<u8>, ProtoError> {
-        let event = unsafe { CreateEventW(None, true, false, None) }
-            .map_err(|e| ProtoError::Ipc(format!("CreateEventW failed: {e}")))?;
-        let mut ov = OVERLAPPED {
-            hEvent: event,
-            ..Default::default()
-        };
+        let op = Operation::new()?;
         let mut buf = vec![0u8; 65536];
-        let mut bytes_read = 0u32;
-        let res = unsafe { ReadFile(handle, Some(&mut buf), Some(&mut bytes_read), Some(&mut ov)) };
-        let result = match res {
-            Ok(()) => {
-                buf.truncate(bytes_read as usize);
-                Ok(buf)
-            }
-            Err(_) => {
-                let err = unsafe { GetLastError() };
-                if err == ERROR_IO_PENDING {
-                    let w = unsafe { WaitForSingleObject(event, timeout_ms) };
-                    if w == WAIT_OBJECT_0 {
-                        let mut transferred = 0u32;
-                        unsafe { GetOverlappedResult(handle, &ov, &mut transferred, false) }
-                            .map_err(|e| ProtoError::Ipc(format!("Read Overlapped: {e}")))?;
-                        buf.truncate(transferred as usize);
-                        Ok(buf)
-                    } else {
-                        unsafe {
-                            let _ = CancelIoEx(handle, Some(&ov));
-                        }
-                        Err(ProtoError::Ipc(format!(
-                            "Named pipe read timed out after {timeout_ms} ms"
-                        )))
-                    }
-                } else {
-                    Err(ProtoError::Ipc(format!("ReadFile failed: {err:?}")))
-                }
-            }
-        };
-        unsafe {
-            let _ = CloseHandle(event);
-        }
-        result
+        let submitted = unsafe { ReadFile(handle, Some(&mut buf), None, Some(op.state.get())) };
+        let read = op.finish(handle, submitted, timeout_ms)?;
+        buf.truncate(read as usize);
+        Ok(buf)
     }
 
     fn write_overlapped(handle: HANDLE, data: &[u8], timeout_ms: u32) -> Result<(), ProtoError> {
-        let event = unsafe { CreateEventW(None, true, false, None) }
-            .map_err(|e| ProtoError::Ipc(format!("CreateEventW failed: {e}")))?;
-        let mut ov = OVERLAPPED {
-            hEvent: event,
-            ..Default::default()
-        };
-        let mut written = 0u32;
-        let res = unsafe { WriteFile(handle, Some(data), Some(&mut written), Some(&mut ov)) };
-        let result = match res {
-            Ok(()) => Ok(()),
-            Err(_) => {
-                let err = unsafe { GetLastError() };
-                if err == ERROR_IO_PENDING {
-                    let w = unsafe { WaitForSingleObject(event, timeout_ms) };
-                    if w == WAIT_OBJECT_0 {
-                        let mut transferred = 0u32;
-                        unsafe { GetOverlappedResult(handle, &ov, &mut transferred, false) }
-                            .map_err(|e| ProtoError::Ipc(format!("Write Overlapped: {e}")))
-                    } else {
-                        unsafe {
-                            let _ = CancelIoEx(handle, Some(&ov));
-                        }
-                        Err(ProtoError::Ipc(format!(
-                            "Named pipe write timed out after {timeout_ms} ms"
-                        )))
-                    }
-                } else {
-                    Err(ProtoError::Ipc(format!("WriteFile failed: {err:?}")))
-                }
-            }
-        };
-        unsafe {
-            let _ = CloseHandle(event);
+        let op = Operation::new()?;
+        let buf = data.to_vec().into_boxed_slice();
+        let submitted = unsafe { WriteFile(handle, Some(&buf), None, Some(op.state.get())) };
+        let written = op.finish(handle, submitted, timeout_ms)?;
+        if written as usize != buf.len() {
+            return Err(ProtoError::Ipc("Incomplete named pipe write".into()));
         }
-        result
+        Ok(())
     }
 }
 
@@ -372,5 +351,33 @@ mod tests {
                 pid: std::process::id()
             }
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cancelled_connect_read_and_write_drain_before_reuse_or_drop() {
+        let name = format!("{}-cancel", control_pipe_name(std::process::id()));
+        let mut server = OverlappedPipeServer::create(&name).unwrap();
+        assert!(
+            server
+                .wait_for_client(1)
+                .unwrap_err()
+                .to_string()
+                .contains("timed out")
+        );
+        let client = OverlappedPipeClient::connect(&name).unwrap();
+        server.wait_for_client(500).unwrap();
+        for _ in 0..4 {
+            assert!(
+                server
+                    .read_message(1)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("timed out")
+            );
+        }
+        let error = server.write_message(&vec![1; 1024 * 1024], 1).unwrap_err();
+        assert!(error.to_string().contains("timed out"), "{error}");
+        drop(client);
     }
 }

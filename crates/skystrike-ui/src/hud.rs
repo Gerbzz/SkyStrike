@@ -45,7 +45,7 @@ use crate::{
     overlay::OverlaySession,
     session::{
         LiveSessionCommand, LiveSessionHandle, LiveSessionSnapshot, SessionTurnRecord,
-        TurnLatencyMetrics, VoiceSetupState, attribution, engine_name, provider_name, screen_size,
+        TurnLatencyMetrics, VoiceSetupState, attribution, engine_name, provider_name,
     },
     theme::{
         Palette, ThemeChoice, apply_studio_visuals, font_body, font_display, font_mono,
@@ -199,7 +199,7 @@ fn capture_state(s: &mut LiveSessionSnapshot, demo: DemoState) {
     s.settings.active_model.model_id = Some(ProviderRoute::Ollama.default_model().into());
     s.settings.active_model.verification = Verification::Verified {
         latency_ms: 82,
-        verified_at_epoch_s: 1,
+        verified_at_epoch_s: now_epoch_secs(),
     };
     for route in [ProviderRoute::Ollama, ProviderRoute::OpenAi] {
         let id = if route.is_local() {
@@ -269,6 +269,7 @@ pub struct SkyStrikeApp {
     last_turn: u64,
     overlay_enabled: bool,
     composer_rect: Rect,
+    switcher_rect: Rect,
     dsl_script: String,
     instant_preview: String,
     parsed_commands: Vec<ActionCommand>,
@@ -332,7 +333,16 @@ impl SkyStrikeApp {
         if capture {
             capture_state(&mut state, demo);
         }
-        let mode = state.mode;
+        let mode = if state.mode == AgentMode::Background
+            && config
+                .private_target
+                .as_deref()
+                .is_none_or(|t| t.trim().is_empty())
+        {
+            AgentMode::DryRun
+        } else {
+            state.mode
+        };
         let permission = state.permission;
         let theme = config.initial_theme.unwrap_or_default();
         let view = config.initial_view.unwrap_or(StudioView::Workspace);
@@ -346,14 +356,14 @@ impl SkyStrikeApp {
         } else {
             vec![]
         };
-        let uipi_status = check_uipi_integrity(0).unwrap_or(UipiCheckResult {
-            caller_rid: 0,
+        let caller_rid = check_uipi_integrity(0).map(|u| u.caller_rid).unwrap_or(0);
+        let uipi_status = UipiCheckResult {
+            caller_rid,
             target_rid: 0,
             allowed: false,
-        });
-        let (w, h) = screen_size();
+        };
         let overlay_enabled = config.enable_native_overlay && live;
-        let overlay = OverlaySession::start(w.max(1) as u32, h.max(1) as u32, overlay_enabled);
+        let overlay = OverlaySession::start_virtual(overlay_enabled);
         let sample_mcp_tools = vec![
             McpToolInfo {
                 name: "filesystem.read_file".into(),
@@ -400,6 +410,7 @@ impl SkyStrikeApp {
             key_route: None,
             anchors: [Rect::NOTHING; 3],
             composer_rect: Rect::NOTHING,
+            switcher_rect: Rect::NOTHING,
             last_turn: 0,
             overlay_enabled,
             dsl_script: "click norm1000 500 480\nwait 150\ntype Hello SkyStrike\npress Enter"
@@ -672,22 +683,19 @@ impl eframe::App for SkyStrikeApp {
         let snap = self.session.snapshot();
 
         self.show_numbers = snap.show_numbers;
-        self.overlay_visible = self.show_numbers || !snap.pending_annotations.is_empty();
+        self.overlay_visible = self.show_numbers
+            || !snap.pending_annotations.is_empty()
+            || snap.pending_confirmation.is_some();
         if self.overlay_enabled {
+            let confirmation_context = overlay_confirmation_context(&snap);
+            let visible_annotations = visible_overlay_annotations(&snap);
+            let visible_badges = visible_overlay_badges(&snap);
             self.overlay.sync_scene(
-                // Keep the overlay's clickable badges clear of the actual input target.
-                if snap.busy {
-                    &[]
-                } else {
-                    &snap.pending_annotations
-                },
-                if snap.show_numbers && !snap.busy {
-                    &snap.numbers.badges
-                } else {
-                    &[]
-                },
+                visible_annotations,
+                visible_badges,
                 snap.busy || snap.listening || snap.speaking || self.overlay_visible,
                 snap.pending_confirmation.is_some(),
+                confirmation_context.as_deref(),
             );
             if snap.busy || snap.listening || snap.speaking || self.overlay_visible {
                 ctx.request_repaint_after(std::time::Duration::from_millis(40));
@@ -704,13 +712,11 @@ impl eframe::App for SkyStrikeApp {
             use crate::overlay::OverlayAction::*;
             match action {
                 StopClicked => self.session.send(LiveSessionCommand::StopAll),
-                ConfirmClicked => self
-                    .session
-                    .send(LiveSessionCommand::ApprovePendingConfirmation),
+                // Physical F8 keyboard edge is required for confirmation; clicks never approve.
+                ConfirmClicked | None => {}
                 BadgeClicked(idx) => self
                     .session
                     .send(LiveSessionCommand::SubmitTextTurn(format!("click {idx}"))),
-                None => {}
             }
         }
 
@@ -740,6 +746,7 @@ impl eframe::App for SkyStrikeApp {
             self.render_switcher(&ctx, p, &snap);
         } else {
             self.switcher = None;
+            self.switcher_rect = Rect::NOTHING;
         }
         if self.palette_open {
             self.render_command_palette(&ctx, p, &snap);
@@ -1024,8 +1031,9 @@ impl SkyStrikeApp {
             if let Some(confirmation) = &s.pending_confirmation {
                 ui.horizontal(|ui| {
                     let target = confirmation.target_summary.replace(['\n', '\r'], " ");
-                    let prompt =
-                        format!("Confirm: {target} — Press F8 to run once, or Esc to cancel");
+                    let prompt = format!(
+                        "Confirm: {target} — Press physical F8 to run once, or Esc to cancel"
+                    );
                     let short = if target.chars().count() > 32 {
                         format!("{}…", target.chars().take(31).collect::<String>())
                     } else {
@@ -1034,7 +1042,7 @@ impl SkyStrikeApp {
                     ui.add(
                         egui::Label::new(
                             RichText::new(format!(
-                                "Confirm: {short} — Press F8 to run once, or Esc to cancel"
+                                "Confirm: {short} — Press physical F8 to run once, or Esc to cancel"
                             ))
                             .font(font_semibold(13.))
                             .color(p.warn_text),
@@ -1153,7 +1161,7 @@ impl SkyStrikeApp {
                 )
             },
         );
-        let (state, color) = verification_label(s, p);
+        let (tiers, color) = verification_tiers(s, p);
         let width = ui.available_width();
         let height = if compact { 48. } else { 56. };
         let location = if brain.is_local() || brain.route.is_none() {
@@ -1168,7 +1176,7 @@ impl SkyStrikeApp {
             "AI brain",
             &summary,
             color,
-            Some((location, &state)),
+            Some((location, &tiers)),
         );
         self.anchor(row, Switcher::Brain, 0);
         if !brain.pinned_models.is_empty() {
@@ -1186,8 +1194,19 @@ impl SkyStrikeApp {
                             let active = brain.route == Some(pin.route)
                                 && brain.model_id.as_ref() == Some(&pin.model_id)
                                 && brain.base_url == pin.base_url;
-                            if quiet_pill_button(ui, p, &pin.model_id, active)
-                                .on_hover_text(provider_name(pin.route))
+                            let is_local = pin_is_local(pin, &s.discovered_models);
+                            let chip_label = pin_chip_label(pin, is_local);
+                            let hover = if is_local {
+                                format!("{} · {} (Local)", provider_name(pin.route), pin.model_id)
+                            } else {
+                                format!(
+                                    "{} · {} (Cloud) — {DISCLOSURE}",
+                                    provider_name(pin.route),
+                                    pin.model_id
+                                )
+                            };
+                            if quiet_pill_button(ui, p, &chip_label, active)
+                                .on_hover_text(hover)
                                 .clicked()
                             {
                                 self.pick(pin.clone());
@@ -1601,22 +1620,52 @@ impl SkyStrikeApp {
     }
 
     fn render_switcher(&mut self, ctx: &egui::Context, p: &Palette, s: &LiveSessionSnapshot) {
-        let Some(kind) = self.switcher else { return };
-        let (index, title, height) = match kind {
-            Switcher::Brain => (0, "Choose your AI brain", 540.),
-            Switcher::Listening => (1, "Listening", 380.),
-            Switcher::Speaking => (2, "Spoken replies", 380.),
-            Switcher::Keys => (0, "Manage keys", 390.),
+        let Some(kind) = self.switcher else {
+            self.switcher_rect = Rect::NOTHING;
+            return;
+        };
+        let (index, title, desired_height): (usize, &str, f32) = match kind {
+            Switcher::Brain => (0, "Choose your AI brain", 540.0),
+            Switcher::Listening => (1, "Listening", 380.0),
+            Switcher::Speaking => (2, "Spoken replies", 380.0),
+            Switcher::Keys => (0, "Manage keys", 390.0),
         };
         let anchor = self.anchors[index];
         let screen = ctx.content_rect().shrink(12.);
-        let width = screen.width().min(550.);
-        let height = screen.height().min(height);
+        let stage_anchor = self.anchors[0];
+        let stage_width = if stage_anchor.is_positive() {
+            stage_anchor.width()
+        } else {
+            STAGE_MAX_WIDTH
+        };
+        let width = match kind {
+            Switcher::Brain | Switcher::Keys => screen.width().min(stage_width),
+            Switcher::Listening | Switcher::Speaking => screen.width().min(stage_width.min(550.)),
+        };
+        let max_bottom = if self.composer_rect.is_positive() {
+            screen.bottom().min(self.composer_rect.top() - 8.0)
+        } else {
+            screen.bottom()
+        };
+        let below_anchor_top = (anchor.bottom() + 4.0).max(screen.top());
+        let space_below = max_bottom - below_anchor_top;
+        let (pos_y, height) = if space_below >= 220.0 {
+            (below_anchor_top, desired_height.min(space_below))
+        } else {
+            let max_avail = (max_bottom - screen.top()).max(160.0);
+            let clamped_h = desired_height.min(max_avail);
+            let y = below_anchor_top
+                .min(max_bottom - clamped_h)
+                .max(screen.top());
+            (y, clamped_h.min((max_bottom - y).max(120.0)))
+        };
+        let preferred_x = match kind {
+            Switcher::Brain | Switcher::Keys if stage_anchor.is_positive() => stage_anchor.left(),
+            _ => anchor.left(),
+        };
         let pos = Pos2::new(
-            anchor.left().min(screen.right() - width).max(screen.left()),
-            (anchor.bottom() + 4.)
-                .min(screen.bottom() - height)
-                .max(screen.top()),
+            preferred_x.min(screen.right() - width).max(screen.left()),
+            pos_y,
         );
         let popup = egui::Area::new(Id::new(("stack-switcher", kind as u8)))
             .fixed_pos(pos)
@@ -1629,7 +1678,8 @@ impl SkyStrikeApp {
                     .inner_margin(14)
                     .corner_radius(12)
                     .show(ui, |ui| {
-                        ui.set_width(width - 30.);
+                        ui.set_width((width - 30.).max(220.));
+                        ui.set_max_height((height - 28.).max(120.));
                         ui.spacing_mut().item_spacing = Vec2::new(8., 6.);
                         ui.horizontal(|ui| {
                             ui.label(RichText::new(title).font(font_display(18.)).color(p.text));
@@ -1643,7 +1693,7 @@ impl SkyStrikeApp {
                             self.brain_menu(ui, p, s, height);
                         } else {
                             egui::ScrollArea::vertical()
-                                .max_height(height - 85.)
+                                .max_height((height - 88.).max(56.))
                                 .auto_shrink([false, true])
                                 .show(ui, |ui| match kind {
                                     Switcher::Listening => self.listening_menu(ui, p, s),
@@ -1654,6 +1704,7 @@ impl SkyStrikeApp {
                         }
                     });
             });
+        self.switcher_rect = popup.response.rect;
         if !egui::Popup::is_any_open(ctx)
             && ctx.input(|i| {
                 i.pointer.any_pressed()
@@ -1678,7 +1729,7 @@ impl SkyStrikeApp {
         use ProviderRoute::*;
         egui::ScrollArea::vertical()
             .id_salt("models")
-            .max_height(height - 208.)
+            .max_height((height - 216.).max(56.))
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if visible("Instant commands only")
@@ -1764,14 +1815,14 @@ impl SkyStrikeApp {
                                 && s.active_model.model_id.as_deref() == Some(id);
                             ui.push_id((route, id), |ui| {
                                 ui.horizontal(|ui| {
-                                    let (status, col) = if active {
-                                        verification_label(s, p)
+                                    let (tiers, col) = if active {
+                                        verification_tiers(s, p)
                                     } else if s.configured_routes.contains(&route) {
-                                        ("Test".into(), p.text_secondary)
+                                        (VerificationTiers::single("Test"), p.text_secondary)
                                     } else if route == ChatGptCodex {
-                                        ("Sign in".into(), p.text_secondary)
+                                        (VerificationTiers::single("Sign in"), p.text_secondary)
                                     } else {
-                                        ("Add key".into(), p.text_secondary)
+                                        (VerificationTiers::single("Add key"), p.text_secondary)
                                     };
                                     let (rect, r) = ui.allocate_exact_size(
                                         Vec2::new(ui.available_width() - 43., 28.),
@@ -1793,22 +1844,41 @@ impl SkyStrikeApp {
                                             col,
                                         );
                                     }
-                                    let right = painter.text(
-                                        rect.right_center() - Vec2::new(8., 0.),
-                                        egui::Align2::RIGHT_CENTER,
-                                        &status,
+                                    let row_label = format!("{name} · {id}");
+                                    let label_left = rect.left() + 20.;
+                                    let right_edge = rect.right() - 8.;
+                                    let label_w =
+                                        measure_text_width(ui, &row_label, font_semibold(14.));
+                                    let avail_for_status =
+                                        (right_edge - label_left - label_w - 12.).max(0.);
+                                    let chosen_status = select_fitting_status(
+                                        ui,
+                                        avail_for_status,
+                                        &tiers,
                                         font_body(12.),
-                                        col,
                                     );
+                                    let label_max_w = if let Some(status_text) = chosen_status {
+                                        let right = painter.text(
+                                            Pos2::new(right_edge, rect.center().y),
+                                            egui::Align2::RIGHT_CENTER,
+                                            status_text,
+                                            font_body(12.),
+                                            col,
+                                        );
+                                        right.left() - label_left - 10.
+                                    } else {
+                                        right_edge - label_left
+                                    };
                                     fit_label(
                                         ui,
-                                        rect.left_center() + Vec2::new(20., 0.),
-                                        right.left() - rect.left() - 36.,
-                                        &format!("{name} · {id}"),
+                                        Pos2::new(label_left, rect.center().y),
+                                        label_max_w,
+                                        &row_label,
                                         p.text,
                                     );
+                                    let hover_detail = format!("{row_label} · {}", tiers.full);
                                     if r.on_hover_cursor(egui::CursorIcon::PointingHand)
-                                        .on_hover_text(id)
+                                        .on_hover_text(hover_detail)
                                         .clicked()
                                     {
                                         self.pick(pin.clone());
@@ -2056,7 +2126,24 @@ impl SkyStrikeApp {
                     .font(font_display(20.))
                     .color(p.text),
             );
-            if quiet_pill_button(ui, p, "Run setup again", false).clicked() {
+            let resume = ui
+                .add_enabled_ui(!s.onboarding_completed, |ui| {
+                    quiet_pill_button(ui, p, "Resume setup", false)
+                })
+                .inner
+                .on_hover_text("Return to the setup checklist without clearing completed steps")
+                .on_disabled_hover_text(
+                    "Setup is already complete — use Reset setup to start over",
+                );
+            if !s.onboarding_completed && resume.clicked() {
+                self.session
+                    .send(LiveSessionCommand::SetOnboardingDismissed(false));
+                self.view = StudioView::Workspace;
+            }
+            if quiet_pill_button(ui, p, "Reset setup", false)
+                .on_hover_text("Clear completed setup checks and start onboarding from scratch")
+                .clicked()
+            {
                 self.session.send(LiveSessionCommand::RestartOnboarding);
                 self.view = StudioView::Workspace;
             }
@@ -2184,7 +2271,7 @@ impl SkyStrikeApp {
                                 });
                             }
                             StudioView::Providers => self.render_providers_view(ui, p, snap),
-                            StudioView::Safety => self.render_safety_view(ui, p),
+                            StudioView::Safety => self.render_safety_view(ui, p, snap),
                             StudioView::Workflows | StudioView::McpTools => {
                                 self.render_workflows_view(ui, p);
                                 ui.add_space(14.0);
@@ -2283,7 +2370,7 @@ impl SkyStrikeApp {
         });
     }
 
-    fn render_safety_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn render_safety_view(&mut self, ui: &mut egui::Ui, p: &Palette, snap: &LiveSessionSnapshot) {
         ui.label(
             RichText::new("Safety and privacy")
                 .font(font_display(20.0))
@@ -2298,6 +2385,11 @@ impl SkyStrikeApp {
         );
         ui.add_space(12.0);
 
+        let has_private_target = self
+            .private_target
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+
         studio_card(ui, p, "Execution mode and safety", |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
@@ -2311,7 +2403,16 @@ impl SkyStrikeApp {
                     (AgentMode::Background, "Background (--private APP)"),
                     (AgentMode::DryRun, "Dry-Run (preview)"),
                 ] {
-                    if quiet_pill_button(ui, p, label, self.mode == mode).clicked() {
+                    let enabled = mode != AgentMode::Background || has_private_target;
+                    let btn = ui
+                        .add_enabled_ui(enabled, |ui| {
+                            quiet_pill_button(ui, p, label, self.mode == mode)
+                        })
+                        .inner
+                        .on_disabled_hover_text(
+                            "Enter a target app name (e.g. notepad.exe) to enable Background mode",
+                        );
+                    if enabled && btn.clicked() {
                         self.mode = mode;
                         self.evaluate_dsl();
                         self.push_policy_to_session();
@@ -2347,39 +2448,51 @@ impl SkyStrikeApp {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.private_app_input)
                         .desired_width(180.0)
-                        .hint_text("notepad, code, chrome..."),
+                        .hint_text("notepad.exe, code.exe..."),
                 );
-                if primary_button(ui, p, "Bind app").clicked() {
+                let can_bind = !self.private_app_input.trim().is_empty();
+                if ui
+                    .add_enabled_ui(can_bind, |ui| primary_button(ui, p, "Bind app"))
+                    .inner
+                    .clicked()
+                {
                     let trimmed = self.private_app_input.trim().to_string();
-                    self.private_target = (!trimmed.is_empty()).then_some(trimmed);
-                    if self.private_target.is_some() {
+                    if !trimmed.is_empty() {
+                        self.private_target = Some(trimmed);
                         self.mode = AgentMode::Background;
+                        self.evaluate_dsl();
+                        self.push_policy_to_session();
+                    }
+                }
+                if has_private_target && quiet_pill_button(ui, p, "Clear", false).clicked() {
+                    self.private_target = None;
+                    self.private_app_input.clear();
+                    if self.mode == AgentMode::Background {
+                        self.mode = AgentMode::DryRun;
+                        self.evaluate_dsl();
                     }
                     self.push_policy_to_session();
                 }
-                if self.private_target.is_some()
-                    && quiet_pill_button(ui, p, "Clear", false).clicked()
-                {
-                    self.private_target = None;
-                    self.private_app_input.clear();
-                    self.push_policy_to_session();
-                }
             });
+            if !has_private_target {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Enter a target app name (e.g. notepad.exe) to enable Background mode",
+                    )
+                    .font(font_body(12.0))
+                    .color(p.weak_text),
+                );
+            }
         });
 
         ui.add_space(12.0);
         studio_card(ui, p, "Windows hooks and integrity levels", |ui| {
-            ui.label(
-                RichText::new(format!(
-                    "Caller RID 0x{:04X}  ·  Target RID 0x{:04X}  ·  UIPI Allowed: {}  ·  Drift Guard <= {:.1}%",
-                    self.uipi_status.caller_rid,
-                    self.uipi_status.target_rid,
-                    self.uipi_status.allowed,
-                    MAX_CHANGED_FRACTION * 100.0
-                ))
-                .font(font_mono(12.0))
-                .color(p.text),
+            let uipi_line = format_uipi_diagnostic_line(
+                &self.uipi_status,
+                snap.target_window_summary.is_some(),
             );
+            ui.label(RichText::new(uipi_line).font(font_mono(12.0)).color(p.text));
             ui.add_space(8.0);
             ui.horizontal(|ui| {
                 ui.label(
@@ -2988,29 +3101,219 @@ fn model_pin(route: ProviderRoute, id: &str, s: &LiveSessionSnapshot) -> PinnedM
     }
 }
 
-fn verification_label(s: &LiveSessionSnapshot, p: &Palette) -> (String, Color32) {
+fn now_epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+fn format_verification_age(verified_at_epoch_s: u64, now_epoch_s: u64) -> Option<String> {
+    if verified_at_epoch_s == 0 {
+        return None;
+    }
+    let elapsed = now_epoch_s.saturating_sub(verified_at_epoch_s);
+    if elapsed < 45 {
+        Some("just now".into())
+    } else if elapsed < 3600 {
+        Some(format!("{}m ago", (elapsed / 60).max(1)))
+    } else if elapsed < 86_400 {
+        Some(format!("{}h ago", elapsed / 3600))
+    } else {
+        Some(format!("{}d ago", elapsed / 86_400))
+    }
+}
+
+/// Progressive status strings ordered from richest to most compact so long exact model IDs stay
+/// readable by dropping verification age first, then latency, then status text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VerificationTiers {
+    full: String,
+    without_age: Option<String>,
+    compact: Option<String>,
+}
+
+impl VerificationTiers {
+    fn single(label: impl Into<String>) -> Self {
+        Self {
+            full: label.into(),
+            without_age: None,
+            compact: None,
+        }
+    }
+
+    fn candidates(&self) -> impl Iterator<Item = &str> {
+        std::iter::once(self.full.as_str())
+            .chain(self.without_age.as_deref())
+            .chain(self.compact.as_deref())
+    }
+}
+
+fn verification_tiers(s: &LiveSessionSnapshot, p: &Palette) -> (VerificationTiers, Color32) {
     if s.active_model.route.is_none() {
-        return ("On this PC".into(), p.weak_text);
+        return (VerificationTiers::single("On this PC"), p.weak_text);
     }
     match &s.active_model.verification {
-        Verification::Verified { latency_ms, .. } if s.active_model.is_verified() => {
-            (format!("Verified · {latency_ms} ms"), p.ok_dot)
+        Verification::Verified {
+            latency_ms,
+            verified_at_epoch_s,
+        } if s.active_model.is_verified() => {
+            let without_age = format!("Verified · {latency_ms} ms");
+            let full = match format_verification_age(*verified_at_epoch_s, now_epoch_secs()) {
+                Some(age) => format!("{without_age} · {age}"),
+                None => without_age.clone(),
+            };
+            (
+                VerificationTiers {
+                    full,
+                    without_age: Some(without_age),
+                    compact: Some("Verified".into()),
+                },
+                p.ok_dot,
+            )
         }
-        Verification::ConfiguredUntested => ("Configured · Not tested".into(), p.warn_text),
-        Verification::Testing => ("Testing…".into(), p.sky_accent),
+        Verification::ConfiguredUntested => (
+            VerificationTiers {
+                full: "Configured · Not tested".into(),
+                without_age: Some("Not tested".into()),
+                compact: None,
+            },
+            p.warn_text,
+        ),
+        Verification::Testing => (VerificationTiers::single("Testing…"), p.sky_accent),
         Verification::AuthFailed(message) if message == "Enter an API key" => {
-            ("Add a key".into(), p.warn_text)
+            (VerificationTiers::single("Add a key"), p.warn_text)
         }
         Verification::AuthFailed(_)
             if s.active_model.route == Some(ProviderRoute::ChatGptCodex) =>
         {
-            ("Sign in".into(), p.warn_text)
+            (VerificationTiers::single("Sign in"), p.warn_text)
         }
-        Verification::AuthFailed(_) => ("Key rejected".into(), p.error_text),
-        Verification::ModelUnavailable(_) => ("Model unavailable".into(), p.error_text),
-        Verification::Offline(_) => ("Offline".into(), p.error_text),
-        _ => ("Needs setup".into(), p.warn_text),
+        Verification::AuthFailed(_) => (VerificationTiers::single("Key rejected"), p.error_text),
+        Verification::ModelUnavailable(_) => {
+            (VerificationTiers::single("Model unavailable"), p.error_text)
+        }
+        Verification::Offline(_) => (VerificationTiers::single("Offline"), p.error_text),
+        _ => (VerificationTiers::single("Needs setup"), p.warn_text),
     }
+}
+
+fn verification_label(s: &LiveSessionSnapshot, p: &Palette) -> (String, Color32) {
+    let (tiers, col) = verification_tiers(s, p);
+    (tiers.full, col)
+}
+
+fn pin_is_local(pin: &PinnedModel, discovered: &[DiscoveredModel]) -> bool {
+    if !pin.route.is_local() {
+        return false;
+    }
+    if let Some(url) = pin.base_url.as_deref()
+        && !skyproto::transport::is_loopback_url(url)
+    {
+        return false;
+    }
+    if let Some(found) = discovered
+        .iter()
+        .find(|m| m.route == pin.route && m.model_id == pin.model_id)
+    {
+        return found.is_local;
+    }
+    true
+}
+
+fn pin_chip_label(pin: &PinnedModel, is_local: bool) -> String {
+    let locality = if is_local { "Local" } else { "Cloud" };
+    format!(
+        "{} · {} ({locality})",
+        provider_name(pin.route),
+        pin.model_id
+    )
+}
+
+fn visible_overlay_annotations(snap: &LiveSessionSnapshot) -> &[crate::overlay::OverlayAnnotation] {
+    if !snap.busy || snap.pending_confirmation.is_some() {
+        &snap.pending_annotations
+    } else {
+        &[]
+    }
+}
+
+fn visible_overlay_badges(snap: &LiveSessionSnapshot) -> &[skystrike_core::numbers::NumberBadge] {
+    if snap.show_numbers && !snap.busy {
+        &snap.numbers.badges
+    } else {
+        &[]
+    }
+}
+
+fn overlay_confirmation_context(snap: &LiveSessionSnapshot) -> Option<String> {
+    let confirmation = snap.pending_confirmation.as_ref()?;
+    let target = confirmation
+        .target_summary
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    match snap
+        .target_window_summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|w| !w.is_empty())
+    {
+        Some(app)
+            if !target
+                .to_ascii_lowercase()
+                .contains(&app.to_ascii_lowercase()) =>
+        {
+            Some(format!("{app} · {target}"))
+        }
+        _ => Some(target),
+    }
+}
+
+fn format_uipi_diagnostic_line(status: &UipiCheckResult, has_tracked_target: bool) -> String {
+    if status.target_rid == 0 || !has_tracked_target {
+        if status.caller_rid != 0 {
+            format!(
+                "Caller RID 0x{:04X}  ·  Target: No target tested  ·  Drift Guard <= {:.1}%",
+                status.caller_rid,
+                MAX_CHANGED_FRACTION * 100.0
+            )
+        } else {
+            format!(
+                "Target: No target tested  ·  Drift Guard <= {:.1}%",
+                MAX_CHANGED_FRACTION * 100.0
+            )
+        }
+    } else {
+        format!(
+            "Caller RID 0x{:04X}  ·  Target RID 0x{:04X}  ·  UIPI Allowed: {}  ·  Drift Guard <= {:.1}%",
+            status.caller_rid,
+            status.target_rid,
+            status.allowed,
+            MAX_CHANGED_FRACTION * 100.0
+        )
+    }
+}
+
+fn measure_text_width(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 {
+    ui.painter()
+        .layout_no_wrap(text.to_owned(), font, Color32::WHITE)
+        .size()
+        .x
+}
+
+fn select_fitting_status<'a>(
+    ui: &egui::Ui,
+    available_width: f32,
+    tiers: &'a VerificationTiers,
+    font: egui::FontId,
+) -> Option<&'a str> {
+    if available_width <= 0.0 {
+        return None;
+    }
+    tiers
+        .candidates()
+        .find(|candidate| measure_text_width(ui, candidate, font.clone()) <= available_width)
 }
 
 fn fit_label(ui: &egui::Ui, pos: Pos2, width: f32, text: &str, col: Color32) {
@@ -3030,7 +3333,7 @@ fn stack_card(
     title: &str,
     value: &str,
     col: Color32,
-    brain: Option<(&str, &str)>,
+    brain: Option<(&str, &VerificationTiers)>,
 ) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(size, Sense::click());
     let painter = ui.painter();
@@ -3056,39 +3359,78 @@ fn stack_card(
         Stroke::new(1.6, p.text_secondary),
     ));
     let left = rect.left_center() + Vec2::new(15., 0.);
+    let origin = left + Vec2::new(4., 9.);
+    let value_left = origin.x + 12.;
+    let right_edge = c.x - 16.;
+    let value_w = measure_text_width(ui, value, font_semibold(14.));
+    let mut end = right_edge;
+    let mut title_text = title.to_string();
+    let mut hover_text = value.to_string();
+
+    if let Some((location, tiers)) = brain {
+        hover_text = format!("{value} · {location} · {}", tiers.full);
+        const PILL_W: f32 = 54.0;
+        const PILL_GAP: f32 = 10.0;
+        let spare_for_right = (right_edge - value_left - value_w - 14.0).max(0.0);
+        // Prioritize preserving the full exact model ID: drop age, then latency, then status text,
+        // and only move the Local/Cloud cue to the title line if even the pill would clip the ID.
+        if let Some(status_text) = select_fitting_status(
+            ui,
+            spare_for_right - PILL_W - PILL_GAP,
+            tiers,
+            font_body(12.5),
+        ) {
+            let status = painter.text(
+                Pos2::new(right_edge, c.y),
+                egui::Align2::RIGHT_CENTER,
+                status_text,
+                font_body(12.5),
+                p.text_secondary,
+            );
+            let pill = Rect::from_center_size(
+                Pos2::new(status.left() - PILL_GAP - PILL_W * 0.5, c.y),
+                Vec2::new(PILL_W, 23.),
+            );
+            painter.rect_filled(pill, 12, p.control);
+            painter.text(
+                pill.center(),
+                egui::Align2::CENTER_CENTER,
+                location,
+                font_semibold(12.),
+                p.text_secondary,
+            );
+            end = pill.left() - 8.;
+        } else if spare_for_right >= PILL_W {
+            let pill = Rect::from_center_size(
+                Pos2::new(right_edge - PILL_W * 0.5, c.y),
+                Vec2::new(PILL_W, 23.),
+            );
+            painter.rect_filled(pill, 12, p.control);
+            painter.text(
+                pill.center(),
+                egui::Align2::CENTER_CENTER,
+                location,
+                font_semibold(12.),
+                p.text_secondary,
+            );
+            end = pill.left() - 8.;
+        } else {
+            title_text = format!("{title} · {location}");
+        }
+    }
+
     painter.text(
         left - Vec2::new(0., 10.),
         egui::Align2::LEFT_CENTER,
-        title,
+        &title_text,
         font_body(12.),
         p.text_secondary,
     );
-    let mut end = c.x - 16.;
-    if let Some((location, state)) = brain {
-        let status = painter.text(
-            Pos2::new(end, c.y),
-            egui::Align2::RIGHT_CENTER,
-            state,
-            font_body(12.5),
-            p.text_secondary,
-        );
-        let pill = Rect::from_center_size(Pos2::new(status.left() - 40., c.y), Vec2::new(54., 23.));
-        painter.rect_filled(pill, 12, p.control);
-        painter.text(
-            pill.center(),
-            egui::Align2::CENTER_CENTER,
-            location,
-            font_semibold(12.),
-            p.text_secondary,
-        );
-        end = pill.left() - 8.;
-    }
-    let origin = left + Vec2::new(4., 9.);
     painter.circle_filled(origin, 3.6, col);
     fit_label(
         ui,
-        origin + Vec2::new(12., 0.),
-        end - origin.x - 12.,
+        Pos2::new(value_left, origin.y),
+        end - value_left,
         value,
         p.text,
     );
@@ -3096,7 +3438,7 @@ fn stack_card(
         egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{title} · {value}"))
     });
     r.on_hover_cursor(egui::CursorIcon::PointingHand)
-        .on_hover_text(value)
+        .on_hover_text(hover_text)
 }
 fn pin_button(ui: &mut egui::Ui, p: &Palette, pinned: bool) -> egui::Response {
     let (rect, r) = ui.allocate_exact_size(Vec2::splat(26.), Sense::click());
@@ -3390,10 +3732,152 @@ mod tests {
                         app.switcher == Some(Switcher::Brain),
                         demo == DemoState::Switcher
                     );
+                    if demo == DemoState::Switcher {
+                        assert!(
+                            app.switcher_rect.is_positive(),
+                            "switcher rect missing for {size:?}"
+                        );
+                        assert!(
+                            app.switcher_rect.bottom() <= app.composer_rect.top() - 7.5,
+                            "switcher {:?} overlapped composer {:?} at {size:?}",
+                            app.switcher_rect,
+                            app.composer_rect
+                        );
+                        assert!(
+                            (app.switcher_rect.left() - brain.left()).abs() <= 2.0,
+                            "switcher {:?} not stage-aligned with brain {:?} at {size:?}",
+                            app.switcher_rect,
+                            brain
+                        );
+                    }
                     assert!(app.session.snapshot().latest_ui_elements.is_empty());
                 }
             }
         }
+    }
+
+    #[test]
+    fn verification_age_and_narrow_tier_degradation_preserve_model_ids() {
+        assert_eq!(format_verification_age(0, 1_700_000_000), None);
+        assert_eq!(
+            format_verification_age(1_700_000_000, 1_700_000_020).as_deref(),
+            Some("just now")
+        );
+        assert_eq!(
+            format_verification_age(1_700_000_000, 1_700_000_125).as_deref(),
+            Some("2m ago")
+        );
+        assert_eq!(
+            format_verification_age(1_700_000_000, 1_700_007_200).as_deref(),
+            Some("2h ago")
+        );
+
+        let tiers = VerificationTiers {
+            full: "Verified · 82 ms · just now".into(),
+            without_age: Some("Verified · 82 ms".into()),
+            compact: Some("Verified".into()),
+        };
+        let ctx = egui::Context::default();
+        apply_studio_visuals(&ctx);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let font = font_body(12.5);
+            let full_w = measure_text_width(ui, &tiers.full, font.clone());
+            let no_age_w =
+                measure_text_width(ui, tiers.without_age.as_deref().unwrap(), font.clone());
+            let compact_w = measure_text_width(ui, tiers.compact.as_deref().unwrap(), font.clone());
+
+            assert_eq!(
+                select_fitting_status(ui, full_w + 4.0, &tiers, font.clone()),
+                Some("Verified · 82 ms · just now")
+            );
+            assert_eq!(
+                select_fitting_status(ui, (full_w + no_age_w) * 0.5, &tiers, font.clone()),
+                Some("Verified · 82 ms")
+            );
+            assert_eq!(
+                select_fitting_status(ui, (no_age_w + compact_w) * 0.5, &tiers, font.clone()),
+                Some("Verified")
+            );
+            assert_eq!(
+                select_fitting_status(ui, compact_w * 0.5, &tiers, font),
+                None
+            );
+        });
+        out.textures_delta.clear();
+    }
+
+    #[test]
+    fn pinned_chip_labels_always_distinguish_local_and_cloud() {
+        let local_pin = PinnedModel {
+            route: ProviderRoute::Ollama,
+            model_id: "llama3.2:3b".into(),
+            base_url: None,
+        };
+        let cloud_pin = PinnedModel {
+            route: ProviderRoute::OpenAi,
+            model_id: "gpt-5.4-mini".into(),
+            base_url: None,
+        };
+        let remote_ollama_pin = PinnedModel {
+            route: ProviderRoute::Ollama,
+            model_id: "qwen3-coder:480b-cloud".into(),
+            base_url: Some("https://ollama.example.com".into()),
+        };
+        assert!(pin_is_local(&local_pin, &[]));
+        assert!(!pin_is_local(&cloud_pin, &[]));
+        assert!(!pin_is_local(&remote_ollama_pin, &[]));
+        assert_eq!(
+            pin_chip_label(&local_pin, true),
+            "Ollama · llama3.2:3b (Local)"
+        );
+        assert_eq!(
+            pin_chip_label(&cloud_pin, false),
+            "OpenAI · gpt-5.4-mini (Cloud)"
+        );
+        assert_eq!(
+            pin_chip_label(&remote_ollama_pin, false),
+            "Ollama · qwen3-coder:480b-cloud (Cloud)"
+        );
+    }
+
+    #[test]
+    fn pending_confirmation_preserves_overlay_annotations_and_formats_uipi_honestly() {
+        let mut snap = LiveSessionSnapshot::new(default_models_root(), None, None, false);
+        snap.pending_annotations
+            .push(crate::overlay::OverlayAnnotation::strike_box(
+                "target", 10.0, 20.0, 100.0, 40.0,
+            ));
+        snap.show_numbers = true;
+        snap.busy = true;
+        assert!(visible_overlay_annotations(&snap).is_empty());
+        assert!(visible_overlay_badges(&snap).is_empty());
+
+        snap.target_window_summary = Some("Notepad".into());
+        snap.pending_confirmation = Some(crate::session::Confirmation {
+            target_summary: "Click Delete".into(),
+            reason: "Sensitive control".into(),
+        });
+        assert_eq!(visible_overlay_annotations(&snap).len(), 1);
+        assert!(visible_overlay_badges(&snap).is_empty());
+        assert_eq!(
+            overlay_confirmation_context(&snap).as_deref(),
+            Some("Notepad · Click Delete")
+        );
+
+        let untested = UipiCheckResult {
+            caller_rid: 0x2000,
+            target_rid: 0,
+            allowed: false,
+        };
+        assert!(format_uipi_diagnostic_line(&untested, false).contains("No target tested"));
+        assert!(format_uipi_diagnostic_line(&untested, true).contains("No target tested"));
+        let tested = UipiCheckResult {
+            caller_rid: 0x2000,
+            target_rid: 0x2000,
+            allowed: true,
+        };
+        assert!(format_uipi_diagnostic_line(&tested, false).contains("No target tested"));
+        assert!(format_uipi_diagnostic_line(&tested, true).contains("Target RID 0x2000"));
     }
 
     #[test]

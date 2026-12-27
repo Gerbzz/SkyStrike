@@ -50,6 +50,11 @@ pub struct SileroNeuralVad {
 impl SileroNeuralVad {
     pub fn load(model_path: &Path, threshold: f32) -> Result<Self, VoiceError> {
         let root = model_path.parent().and_then(Path::parent);
+        if let Some(root) = root
+            && model_path == root.join("vad/silero_vad_v4.onnx")
+        {
+            crate::models::verify_cached_model(root, crate::models::VoiceModelId::SileroVadV4)?;
+        }
         if let Some(root) = root.filter(|r| crate::models::resolve_onnxruntime_dylib(r).is_some()) {
             crate::models::ensure_ort_for_root(root)?;
         } else {

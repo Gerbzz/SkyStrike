@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::ProviderError;
-use crate::router::ModelVerificationState;
+use crate::router::{ModelVerificationState, ProviderRoute, identified};
 
 pub const CODEX_TOOL_NAME: &str = "skystrike_commands";
 pub const MAX_LINES_PER_CALL: usize = 24;
@@ -383,9 +383,18 @@ fn codex_failure(diagnostic: &str) -> ProviderError {
     }
 }
 
+#[cfg(test)]
 fn parse_exec_output(stdout: &[u8]) -> Result<String, ProviderError> {
+    parse_identified_turn(stdout, "test").map(|(answer, _)| answer)
+}
+
+fn parse_identified_turn(
+    stdout: &[u8],
+    requested: &str,
+) -> Result<(String, Option<String>), ProviderError> {
     let invalid = || ProviderError::Transport("Incomplete or malformed Codex turn".into());
     let mut answer = None;
+    let mut served: Option<String> = None;
     let mut thread_seen = false;
     let mut started = false;
     let mut complete = false;
@@ -397,6 +406,24 @@ fn parse_exec_output(stdout: &[u8]) -> Result<String, ProviderError> {
         let event: Value = serde_json::from_str(line).map_err(|_| invalid())?;
         if !event["error"].is_null() {
             return Err(codex_failure(line));
+        }
+        for value in [
+            event.get("model"),
+            event.pointer("/turn/model"),
+            event.pointer("/response/model"),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let model = value.as_str().ok_or_else(invalid)?.trim();
+            if !crate::streaming::probe_model_matches(ProviderRoute::ChatGptCodex, requested, model)
+                || served.as_deref().is_some_and(|old| old != model)
+            {
+                return Err(ProviderError::Transport(
+                    "Unexpected serving model in Codex turn".into(),
+                ));
+            }
+            served = Some(model.to_owned());
         }
         match event["type"].as_str() {
             Some("thread.started") if !thread_seen && !started => thread_seen = true,
@@ -453,7 +480,7 @@ fn parse_exec_output(stdout: &[u8]) -> Result<String, ProviderError> {
     if !complete {
         return Err(invalid());
     }
-    answer.ok_or_else(invalid)
+    Ok((answer.ok_or_else(invalid)?, served))
 }
 
 /// One ephemeral text-only planning turn. The result still requires normal
@@ -463,6 +490,19 @@ pub async fn run_hardened_codex_turn(
     model: &str,
     prompt: &str,
 ) -> Result<String, ProviderError> {
+    run_hardened_codex_turn_identified(binary_path, model, prompt)
+        .await
+        .map(|result| result.text)
+}
+
+/// Preserve any identity the CLI actually reports. A missing CLI model is
+/// left unknown, never copied from the requested --model argument.
+pub async fn run_hardened_codex_turn_identified(
+    binary_path: &Path,
+    model: &str,
+    prompt: &str,
+) -> Result<identified::StreamCompletionResult, ProviderError> {
+    let start = Instant::now();
     let binary = native_executable(binary_path)?;
     let mut cmd = tokio::process::Command::new(binary);
     cmd.args(exec_args(model)?)
@@ -527,28 +567,50 @@ pub async fn run_hardened_codex_turn(
             stderr.extend_from_slice(&stdout);
             return Err(codex_failure(&String::from_utf8_lossy(&stderr)));
         }
-        parse_exec_output(&stdout)
+        let (text, served_model) = parse_identified_turn(&stdout, model)?;
+        Ok(identified::StreamCompletionResult {
+            text,
+            completed_cleanly: true,
+            latency_ms: start.elapsed().as_millis().min(u32::MAX as u128) as u32,
+            served_model,
+        })
     };
     tokio::time::timeout(Duration::from_secs(60), run)
         .await
         .map_err(|_| ProviderError::Transport("Codex turn timed out".into()))?
 }
 
+fn is_probe_ok(text: &str) -> bool {
+    text.trim()
+        .trim_end_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
+        .eq_ignore_ascii_case("OK")
+}
+
 /// Presence of a binary or auth file alone can never mark a model verified.
 pub async fn verify_codex_connection(binary_path: &Path, model: &str) -> ModelVerificationState {
-    use ModelVerificationState::*;
+    verify_codex_identity(binary_path, model).await.into()
+}
+
+pub async fn verify_codex_identity(
+    binary_path: &Path,
+    model: &str,
+) -> identified::ModelVerificationState {
+    use identified::ModelVerificationState::*;
     let start = Instant::now();
     match tokio::time::timeout(
-        Duration::from_secs(10),
-        run_hardened_codex_turn(binary_path, model, "Reply with OK."),
+        Duration::from_secs(25),
+        run_hardened_codex_turn_identified(binary_path, model, "Reply with OK."),
     )
     .await
     {
-        Ok(Ok(text)) if text.trim_end_matches('.').eq_ignore_ascii_case("OK") => {
-            ModelVerificationState::verified(start)
+        Ok(Ok(result)) if is_probe_ok(&result.text) => {
+            identified::ModelVerificationState::verified(start, result.served_model)
         }
         Ok(Ok(_)) => Offline("Unexpected Codex verification response".into()),
         Ok(Err(ProviderError::Config(msg))) if msg.starts_with("Sign in") => AuthFailed(msg),
+        Ok(Err(ProviderError::Config(msg))) if msg.starts_with("Choose a model") => {
+            ModelUnavailable(msg)
+        }
         Ok(Err(err)) => Offline(err.to_string()),
         Err(_) => Offline("Codex verification timed out".into()),
     }
@@ -567,6 +629,24 @@ mod tests {
         assert!(parse_exec_output(events.as_bytes()).is_err());
         let complete = format!("{events}{{\"type\":\"turn.completed\"}}\n");
         assert_eq!(parse_exec_output(complete.as_bytes()).unwrap(), "OK");
+        assert_eq!(
+            parse_identified_turn(complete.as_bytes(), "gpt-5.4")
+                .unwrap()
+                .1,
+            None
+        );
+        let identified = complete.replace(
+            "\"turn.started\"",
+            r#""turn.started","model":"gpt-5.4-2026-01-02""#,
+        );
+        assert_eq!(
+            parse_identified_turn(identified.as_bytes(), "gpt-5.4")
+                .unwrap()
+                .1
+                .as_deref(),
+            Some("gpt-5.4-2026-01-02")
+        );
+        assert!(parse_identified_turn(identified.as_bytes(), "gpt-5.4-mini").is_err());
         let notice = r#"{"type":"item.completed","item":{"type":"error","message":"Under-development features enabled: skip_host_skill_discovery."}}"#;
         let with_notice = complete.replacen('\n', &format!("\n{notice}\n"), 1);
         assert_eq!(parse_exec_output(with_notice.as_bytes()).unwrap(), "OK");
@@ -677,5 +757,15 @@ mod tests {
 
         assert!(validate_thread_item_type("dynamicToolCall").is_ok());
         assert!(validate_thread_item_type("commandExecution").is_err());
+    }
+
+    #[test]
+    fn punctuation_and_whitespace_are_allowed_only_after_ok() {
+        for reply in ["OK.", " ok! ", "OK\r\n", "ok"] {
+            assert!(is_probe_ok(reply));
+        }
+        for reply in ["", "OK do this", "okay", "Not OK", "!OK"] {
+            assert!(!is_probe_ok(reply));
+        }
     }
 }

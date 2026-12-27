@@ -15,6 +15,8 @@ const MAX_NOTCHES: i32 = 30;
 #[derive(Debug, Clone, Default)]
 pub struct InstantContext {
     pub active_app: Option<String>,
+    /// Sampled at command time in virtual desktop coordinates.
+    pub cursor_pos: Option<(i32, i32)>,
     pub last_scroll: Option<(f64, i32, i32)>,
     pub now_secs: f64,
 }
@@ -344,6 +346,20 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         });
     }
 
+    if let Some((verb, rest)) = clean.split_once(char::is_whitespace)
+        && (verb.eq_ignore_ascii_case("type") || verb.eq_ignore_ascii_case("click"))
+        && crate::parser::looks_like_element(rest)
+    {
+        return crate::parser::parse_action_line(&clean)
+            .ok()
+            .filter(|action| {
+                matches!(
+                    action,
+                    ActionCommand::TypeElement { .. } | ActionCommand::ClickElement { .. }
+                )
+            });
+    }
+
     let mut caps = pats.click_el.create_captures();
     pats.click_el.captures(&clean, &mut caps);
     if caps.is_match()
@@ -355,16 +371,17 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
     let mut caps = pats.click.create_captures();
     pats.click.captures(&clean, &mut caps);
     if caps.is_match() {
+        let (x, y) = ctx.cursor_pos.filter(|pos| *pos != (0, 0))?;
         return match caps
             .get_group(1)
             .map(|sp| clean[sp.range()].to_ascii_lowercase())
             .as_deref()
         {
-            Some("double") => Some(ActionCommand::DoubleClick { x: 0, y: 0 }),
-            Some("right") => Some(ActionCommand::RightClick { x: 0, y: 0 }),
+            Some("double") => Some(ActionCommand::DoubleClick { x, y }),
+            Some("right") => Some(ActionCommand::RightClick { x, y }),
             _ => Some(ActionCommand::Click {
-                x: 0,
-                y: 0,
+                x,
+                y,
                 button: MouseButton::Left,
                 count: 1,
             }),
@@ -375,7 +392,12 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
     pats.press_chord.captures(&clean, &mut caps);
     if caps.is_match() {
         let raw_combo = &clean[caps.get_group(1)?.range()];
-        if let Ok(norm) = crate::parser::normalize_combo(&raw_combo.replace(' ', "+")) {
+        let combo = if raw_combo.contains('+') {
+            raw_combo.to_owned()
+        } else {
+            raw_combo.split_whitespace().collect::<Vec<_>>().join("+")
+        };
+        if let Ok(norm) = crate::parser::normalize_combo(&combo) {
             return Some(ActionCommand::Press { combo: norm });
         }
     }
@@ -386,9 +408,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         let body = clean[caps.get_group(1)?.range()].trim();
         let lower = body.to_ascii_lowercase();
         if !lower.starts_with("a ") && !lower.starts_with("an ") && !lower.starts_with("the ") {
-            return Some(ActionCommand::Type {
-                text: body.to_string(),
-            });
+            return crate::parser::parse_action_line(&clean).ok();
         }
     }
 
@@ -543,6 +563,7 @@ mod tests {
             active_app: Some("msedge.exe".into()),
             last_scroll: Some((10.0, 0, -360)),
             now_secs: 15.0,
+            cursor_pos: None,
         };
 
         assert_eq!(
@@ -614,5 +635,49 @@ mod tests {
         );
         assert_eq!(match_instant("type a reply to Anna", &ctx), None);
         assert_eq!(match_instant("what is on my screen?", &ctx), None);
+    }
+
+    #[test]
+    fn cursor_clicks_and_targeted_dictation_do_not_guess() {
+        let mut ctx = InstantContext::default();
+        for pos in [None, Some((0, 0))] {
+            ctx.cursor_pos = pos;
+            for click in ["click here", "right click", "double click there"] {
+                assert_eq!(match_instant(click, &ctx), None);
+            }
+        }
+        ctx.cursor_pos = Some((-45, 230));
+        assert!(matches!(
+            match_instant("click here", &ctx),
+            Some(ActionCommand::Click { x: -45, y: 230, .. })
+        ));
+        assert_eq!(
+            match_instant("type #7 hello", &ctx),
+            Some(ActionCommand::TypeElement {
+                id: 7,
+                text: "hello".into()
+            })
+        );
+        assert_eq!(
+            match_instant("please click #123", &ctx),
+            Some(ActionCommand::ClickElement { id: 123 })
+        );
+        assert_eq!(match_instant("type #0 hi", &ctx), None);
+        for invalid in [
+            "type #-1 hello",
+            "type # 7 hello",
+            "type #7",
+            "type #7x hello",
+        ] {
+            assert_eq!(match_instant(invalid, &ctx), None);
+        }
+        assert_eq!(
+            match_instant(&format!("type {}", "x".repeat(2001)), &ctx),
+            None
+        );
+        assert!(matches!(
+            match_instant("type {ENTER}", &ctx),
+            Some(ActionCommand::Press { .. })
+        ));
     }
 }
