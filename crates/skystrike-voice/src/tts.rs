@@ -315,16 +315,15 @@ mod tests {
         assert_eq!(render.queued_samples(), 0);
 
         speaker.set_muted(true);
-        speaker.speak_async("Opening Notepad now.");
+        speaker.speak_async("Opening Notepad application right now.");
         assert_eq!(
             speaker.last_spoken_text().as_deref(),
-            Some("Opening Notepad now.")
+            Some("Opening Notepad application right now.")
         );
-        let is_echo = speaker
-            .transcript_echo()
-            .lock()
-            .unwrap()
-            .is_self_echo("opening notepad now", speaker.now_secs() + 0.05);
+        let is_echo = speaker.transcript_echo().lock().unwrap().is_self_echo(
+            "opening notepad application right now",
+            speaker.now_secs() + 0.05,
+        );
         assert!(is_echo);
 
         let voices = enumerate_tts_voices();
