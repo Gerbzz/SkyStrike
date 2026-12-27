@@ -117,9 +117,19 @@ jobs:
             @{ file = 'dist/screenshots/skystrike-hud-settings.png'; theme = 'dark';  view = 'settings'; w = 1280; h = 800 }
           )
           foreach ($c in $cases) {
-            & .\target\release\skystrike.exe --theme $c.theme --view $c.view --width $c.w --height $c.h --capture $c.file
-            if ($LASTEXITCODE -ne 0) {
-              throw "HUD capture exited with $LASTEXITCODE for $($c.file)"
+            $proc = Start-Process -FilePath .\target\release\skystrike.exe -ArgumentList @(
+              '--theme', $c.theme,
+              '--view', $c.view,
+              '--width', "$($c.w)",
+              '--height', "$($c.h)",
+              '--capture', $c.file
+            ) -Wait -PassThru -NoNewWindow
+            if ($proc.ExitCode -ne 0) {
+              $errLog = "$($c.file).log"
+              if (Test-Path $errLog) {
+                Get-Content $errLog
+              }
+              throw "HUD capture exited with $($proc.ExitCode) for $($c.file)"
             }
           }
           python -c @"

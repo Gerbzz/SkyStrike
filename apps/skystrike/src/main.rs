@@ -156,6 +156,42 @@ fn build_viewport(width: f32, height: f32) -> egui::ViewportBuilder {
     viewport
 }
 
+fn build_wgpu_options() -> eframe::WgpuConfiguration {
+    let mut wgpu_options = eframe::WgpuConfiguration::default()
+        .with_surface_config(eframe::SurfaceConfig::LOW_LATENCY);
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) = wgpu_options.wgpu_setup {
+        create_new.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+            let mut compatible: Vec<&eframe::wgpu::Adapter> = adapters
+                .iter()
+                .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+                .collect();
+            compatible.sort_by_key(|a| {
+                let info = a.get_info();
+                let type_score = match info.device_type {
+                    eframe::wgpu::DeviceType::DiscreteGpu => 0,
+                    eframe::wgpu::DeviceType::IntegratedGpu => 1,
+                    eframe::wgpu::DeviceType::VirtualGpu => 2,
+                    eframe::wgpu::DeviceType::Other => 3,
+                    eframe::wgpu::DeviceType::Cpu => 4,
+                };
+                let backend_score = match info.backend {
+                    eframe::wgpu::Backend::Dx12 => 0,
+                    eframe::wgpu::Backend::Vulkan => 1,
+                    eframe::wgpu::Backend::Gl => 2,
+                    _ => 3,
+                };
+                (type_score, backend_score)
+            });
+            compatible
+                .into_iter()
+                .next()
+                .cloned()
+                .ok_or_else(|| "No compatible wgpu adapter available".to_string())
+        }));
+    }
+    wgpu_options
+}
+
 fn run_gui_with_renderer(
     renderer: eframe::Renderer,
     width: f32,
@@ -167,6 +203,7 @@ fn run_gui_with_renderer(
         viewport: build_viewport(width, height),
         renderer,
         persist_window,
+        wgpu_options: build_wgpu_options(),
         ..Default::default()
     };
     eframe::run_native(
@@ -177,6 +214,16 @@ fn run_gui_with_renderer(
             Ok(Box::new(SkyStrikeApp::new(config)))
         }),
     )
+}
+
+fn write_capture_error_log(capture_path: &std::path::Path, msg: &str) {
+    let log_path = PathBuf::from(format!("{}.log", capture_path.display()));
+    if let Some(parent) = log_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(log_path, msg);
 }
 
 fn main() -> eframe::Result {
@@ -208,6 +255,7 @@ fn main() -> eframe::Result {
             preferred_renderer,
         } => {
             warmup_instant_grammar();
+            let capture_path_for_log = capture_out.clone();
             let is_capture = capture_out.is_some();
             let config = HudLaunchConfig {
                 capture_out,
@@ -225,8 +273,32 @@ fn main() -> eframe::Result {
             }
 
             if is_capture {
-                // WGPU DX12 WARP works reliably on headless Windows runners as well as physical GPUs.
-                return run_gui_with_renderer(eframe::Renderer::Wgpu, width, height, config);
+                let fallback_config = config.clone();
+                // WGPU DX12 (including WARP CPU fallback) works reliably on headless Windows runners.
+                return match run_gui_with_renderer(eframe::Renderer::Wgpu, width, height, config) {
+                    Ok(()) => Ok(()),
+                    Err(wgpu_err) => {
+                        match run_gui_with_renderer(
+                            eframe::Renderer::Glow,
+                            width,
+                            height,
+                            fallback_config,
+                        ) {
+                            Ok(()) => Ok(()),
+                            Err(glow_err) => {
+                                if let Some(ref cap_path) = capture_path_for_log {
+                                    write_capture_error_log(
+                                        cap_path,
+                                        &format!(
+                                            "wgpu capture failed: {wgpu_err}\nglow fallback failed: {glow_err}\n"
+                                        ),
+                                    );
+                                }
+                                Err(glow_err)
+                            }
+                        }
+                    }
+                };
             }
 
             let fallback_config = config.clone();

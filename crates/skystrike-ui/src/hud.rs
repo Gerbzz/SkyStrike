@@ -580,9 +580,8 @@ impl SkyStrikeApp {
         if self.capture_frames >= 4 && !self.screenshot_requested {
             self.screenshot_requested = true;
             ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
-        } else {
-            ctx.request_repaint();
         }
+        ctx.request_repaint();
     }
 }
 
