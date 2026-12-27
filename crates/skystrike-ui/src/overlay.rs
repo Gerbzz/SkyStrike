@@ -338,19 +338,64 @@ fn paint_rgba(color: [u8; 4]) -> Paint<'static> {
     paint
 }
 
+fn rounded_rect_path(
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    radius: f32,
+) -> Option<tiny_skia::Path> {
+    if width <= 0.5 || height <= 0.5 {
+        return None;
+    }
+    let r = radius.clamp(0.0, (width * 0.5).min(height * 0.5));
+    if r <= 0.25 {
+        return Rect::from_xywh(x, y, width, height).map(PathBuilder::from_rect);
+    }
+    let k = 0.552_284_8 * r;
+    let right = x + width;
+    let bottom = y + height;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + r, y);
+    pb.line_to(right - r, y);
+    pb.cubic_to(right - r + k, y, right, y + r - k, right, y + r);
+    pb.line_to(right, bottom - r);
+    pb.cubic_to(
+        right,
+        bottom - r + k,
+        right - r + k,
+        bottom,
+        right - r,
+        bottom,
+    );
+    pb.line_to(x + r, bottom);
+    pb.cubic_to(x + r - k, bottom, x, bottom - r + k, x, bottom - r);
+    pb.line_to(x, y + r);
+    pb.cubic_to(x, y + r - k, x + r - k, y, x + r, y);
+    pb.close();
+    pb.finish()
+}
+
 fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
     let stroke = Stroke {
-        width: ann.stroke_width.max(1.0),
+        width: ann.stroke_width.max(1.5),
         line_cap: LineCap::Round,
         line_join: LineJoin::Round,
         ..Default::default()
     };
+    let halo_stroke = Stroke {
+        width: ann.stroke_width.max(1.5) + 2.5,
+        line_cap: LineCap::Round,
+        line_join: LineJoin::Round,
+        ..Default::default()
+    };
+    let halo_paint = paint_rgba([0x0b, 0x0d, 0x11, 0xb8]);
     let edge_paint = paint_rgba(ann.color);
     let fill_color = [
         ann.color[0],
         ann.color[1],
         ann.color[2],
-        (ann.color[3] / 10).max(12),
+        (ann.color[3] / 12).max(14),
     ];
     let fill_paint = paint_rgba(fill_color);
 
@@ -364,9 +409,60 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
             if *width <= 1.0 || *height <= 1.0 {
                 return;
             }
-            if let Some(rect) = Rect::from_xywh(*x, *y, *width, *height) {
-                pixmap.fill_rect(rect, &fill_paint, Transform::identity(), None);
-                let path = PathBuilder::from_rect(rect);
+            if let Some(fill_path) = rounded_rect_path(*x, *y, *width, *height, 8.0) {
+                pixmap.fill_path(
+                    &fill_path,
+                    &fill_paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+            if *width >= 32.0 && *height >= 24.0 {
+                let leg = 14.0_f32.min(*width * 0.3).min(*height * 0.35);
+                let mut pb = PathBuilder::new();
+                let r = *x + *width;
+                let b = *y + *height;
+                // Top-left bracket
+                pb.move_to(*x, *y + leg);
+                pb.line_to(*x, *y);
+                pb.line_to(*x + leg, *y);
+                // Top-right bracket
+                pb.move_to(r - leg, *y);
+                pb.line_to(r, *y);
+                pb.line_to(r, *y + leg);
+                // Bottom-right bracket
+                pb.move_to(r, b - leg);
+                pb.line_to(r, b);
+                pb.line_to(r - leg, b);
+                // Bottom-left bracket
+                pb.move_to(*x + leg, b);
+                pb.line_to(*x, b);
+                pb.line_to(*x, b - leg);
+                if let Some(brackets) = pb.finish() {
+                    pixmap.stroke_path(
+                        &brackets,
+                        &halo_paint,
+                        &halo_stroke,
+                        Transform::identity(),
+                        None,
+                    );
+                    pixmap.stroke_path(
+                        &brackets,
+                        &edge_paint,
+                        &stroke,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            } else if let Some(path) = rounded_rect_path(*x, *y, *width, *height, 6.0) {
+                pixmap.stroke_path(
+                    &path,
+                    &halo_paint,
+                    &halo_stroke,
+                    Transform::identity(),
+                    None,
+                );
                 pixmap.stroke_path(&path, &edge_paint, &stroke, Transform::identity(), None);
             }
         }
@@ -382,7 +478,23 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
                     Transform::identity(),
                     None,
                 );
+                pixmap.stroke_path(
+                    &path,
+                    &halo_paint,
+                    &halo_stroke,
+                    Transform::identity(),
+                    None,
+                );
                 pixmap.stroke_path(&path, &edge_paint, &stroke, Transform::identity(), None);
+            }
+            if let Some(dot) = PathBuilder::from_circle(*cx, *cy, 3.0) {
+                pixmap.fill_path(
+                    &dot,
+                    &edge_paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
             }
         }
         OverlayShape::Arrow {
@@ -395,6 +507,13 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
             pb.move_to(*from_x, *from_y);
             pb.line_to(*to_x, *to_y);
             if let Some(shaft) = pb.finish() {
+                pixmap.stroke_path(
+                    &shaft,
+                    &halo_paint,
+                    &halo_stroke,
+                    Transform::identity(),
+                    None,
+                );
                 pixmap.stroke_path(&shaft, &edge_paint, &stroke, Transform::identity(), None);
             }
 
@@ -406,8 +525,8 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
                 let uy = dy / len;
                 let px = -uy;
                 let py = ux;
-                let head_len = 12.0;
-                let head_half = 5.5;
+                let head_len = 13.0;
+                let head_half = 6.0;
                 let bx = to_x - ux * head_len;
                 let by = to_y - uy * head_len;
                 let mut head = PathBuilder::new();
@@ -427,7 +546,7 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
             }
         }
         OverlayShape::Step { x, y, label } => {
-            if let Some(circle) = PathBuilder::from_circle(*x, *y, 11.0) {
+            if let Some(circle) = PathBuilder::from_circle(*x, *y, 12.0) {
                 pixmap.fill_path(
                     &circle,
                     &edge_paint,
@@ -449,48 +568,51 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
 
 fn draw_number_badge(pixmap: &mut Pixmap, badge: &NumberBadge) {
     let [x, y, w, h] = badge_rect(badge);
-    let Some(rect) = Rect::from_xywh(x as f32, y as f32, w as f32, h as f32) else {
+    let Some(path) = rounded_rect_path(x as f32, y as f32, w as f32, h as f32, 6.0) else {
         return;
     };
-    let bg = paint_rgba([0x18, 0x1b, 0x22, 0xee]);
+    let bg = paint_rgba([0x11, 0x13, 0x18, 0xf2]);
     let border = paint_rgba([0xf9, 0x73, 0x16, 0xff]);
-    pixmap.fill_rect(rect, &bg, Transform::identity(), None);
+    pixmap.fill_path(&path, &bg, FillRule::Winding, Transform::identity(), None);
     let stroke = Stroke {
         width: 1.5,
         ..Default::default()
     };
-    pixmap.stroke_path(
-        &PathBuilder::from_rect(rect),
-        &border,
-        &stroke,
-        Transform::identity(),
-        None,
-    );
+    pixmap.stroke_path(&path, &border, &stroke, Transform::identity(), None);
     draw_bitmap_text(
         pixmap,
         &badge.index.to_string(),
-        x + 5,
-        y + 5,
+        x + 6,
+        y + 6,
         [0xf5, 0xf7, 0xfa, 0xff],
     );
 }
 
 fn draw_control_pill(pixmap: &mut Pixmap, pill: PillLayout, _status: &str) {
-    if let Some(bg_rect) = Rect::from_xywh(
+    let container_w = (pill.container.right - pill.container.left) as f32;
+    let container_h = (pill.container.bottom - pill.container.top) as f32;
+    if let Some(bg_path) = rounded_rect_path(
         pill.container.left as f32,
         pill.container.top as f32,
-        (pill.container.right - pill.container.left) as f32,
-        (pill.container.bottom - pill.container.top) as f32,
+        container_w,
+        container_h,
+        container_h * 0.5,
     ) {
-        let shell_paint = paint_rgba([0x18, 0x1b, 0x22, 0xeb]);
-        let border_paint = paint_rgba([0x31, 0x38, 0x47, 0xff]);
-        pixmap.fill_rect(bg_rect, &shell_paint, Transform::identity(), None);
+        let shell_paint = paint_rgba([0x18, 0x1b, 0x22, 0xf2]);
+        let border_paint = paint_rgba([0x33, 0x3b, 0x4c, 0xff]);
+        pixmap.fill_path(
+            &bg_path,
+            &shell_paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
         let stroke = Stroke {
             width: 1.2,
             ..Default::default()
         };
         pixmap.stroke_path(
-            &PathBuilder::from_rect(bg_rect),
+            &bg_path,
             &border_paint,
             &stroke,
             Transform::identity(),
@@ -498,14 +620,22 @@ fn draw_control_pill(pixmap: &mut Pixmap, pill: PillLayout, _status: &str) {
         );
     }
 
-    if let Some(stop_rect) = Rect::from_xywh(
+    let stop_h = (pill.stop_button.bottom - pill.stop_button.top) as f32;
+    if let Some(stop_path) = rounded_rect_path(
         pill.stop_button.left as f32,
         pill.stop_button.top as f32,
         (pill.stop_button.right - pill.stop_button.left) as f32,
-        (pill.stop_button.bottom - pill.stop_button.top) as f32,
+        stop_h,
+        stop_h * 0.5,
     ) {
-        let stop_paint = paint_rgba([0xef, 0x44, 0x44, 0xf0]);
-        pixmap.fill_rect(stop_rect, &stop_paint, Transform::identity(), None);
+        let stop_paint = paint_rgba([0xdc, 0x26, 0x26, 0xf5]);
+        pixmap.fill_path(
+            &stop_path,
+            &stop_paint,
+            FillRule::Winding,
+            Transform::identity(),
+            None,
+        );
         draw_bitmap_text(
             pixmap,
             "STOP ESCx2",
@@ -515,23 +645,31 @@ fn draw_control_pill(pixmap: &mut Pixmap, pill: PillLayout, _status: &str) {
         );
     }
 
-    if let Some(confirm) = pill.confirm_button
-        && let Some(c_rect) = Rect::from_xywh(
+    if let Some(confirm) = pill.confirm_button {
+        let c_h = (confirm.bottom - confirm.top) as f32;
+        if let Some(c_path) = rounded_rect_path(
             confirm.left as f32,
             confirm.top as f32,
             (confirm.right - confirm.left) as f32,
-            (confirm.bottom - confirm.top) as f32,
-        )
-    {
-        let c_paint = paint_rgba([0xf9, 0x73, 0x16, 0xf5]);
-        pixmap.fill_rect(c_rect, &c_paint, Transform::identity(), None);
-        draw_bitmap_text(
-            pixmap,
-            "CONFIRM F8",
-            confirm.left + 10,
-            confirm.top + 9,
-            [0x0b, 0x0d, 0x11, 0xff],
-        );
+            c_h,
+            c_h * 0.5,
+        ) {
+            let c_paint = paint_rgba([0xf9, 0x73, 0x16, 0xf8]);
+            pixmap.fill_path(
+                &c_path,
+                &c_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+            draw_bitmap_text(
+                pixmap,
+                "CONFIRM F8",
+                confirm.left + 10,
+                confirm.top + 9,
+                [0x0b, 0x0d, 0x11, 0xff],
+            );
+        }
     }
 }
 
@@ -619,6 +757,8 @@ pub struct OverlaySession {
     actions: Arc<Mutex<Vec<OverlayAction>>>,
     shutdown: Arc<AtomicBool>,
     #[cfg(windows)]
+    worker_done: Arc<AtomicBool>,
+    #[cfg(windows)]
     redraw_hwnd: Arc<Mutex<Option<isize>>>,
     #[cfg(windows)]
     thread: Option<std::thread::JoinHandle<()>>,
@@ -640,13 +780,16 @@ impl OverlaySession {
         #[cfg(windows)]
         {
             let redraw_hwnd = Arc::new(Mutex::new(None));
+            let worker_done = Arc::new(AtomicBool::new(!spawn_native_window));
             let thread = if spawn_native_window {
                 let s = Arc::clone(&state);
                 let a = Arc::clone(&actions);
                 let stop = Arc::clone(&shutdown);
                 let h = Arc::clone(&redraw_hwnd);
+                let done = Arc::clone(&worker_done);
                 Some(std::thread::spawn(move || {
                     win_layered::run_layered_overlay_thread(s, a, stop, h);
+                    done.store(true, Ordering::Release);
                 }))
             } else {
                 None
@@ -655,6 +798,7 @@ impl OverlaySession {
                 state,
                 actions,
                 shutdown,
+                worker_done,
                 redraw_hwnd,
                 thread,
             }
@@ -731,19 +875,27 @@ impl Drop for OverlaySession {
         self.shutdown.store(true, Ordering::SeqCst);
         #[cfg(windows)]
         {
-            if let Some(raw_hwnd) = *self.redraw_hwnd.lock() {
-                use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-                use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
-                unsafe {
-                    let _ = PostMessageW(
-                        Some(HWND(raw_hwnd as *mut core::ffi::c_void)),
-                        WM_CLOSE,
-                        WPARAM(0),
-                        LPARAM(0),
-                    );
+            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+            use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
+            while !self.worker_done.load(Ordering::Acquire) && std::time::Instant::now() < deadline
+            {
+                if let Some(raw_hwnd) = *self.redraw_hwnd.lock() {
+                    unsafe {
+                        let _ = PostMessageW(
+                            Some(HWND(raw_hwnd as *mut core::ffi::c_void)),
+                            WM_CLOSE,
+                            WPARAM(0),
+                            LPARAM(0),
+                        );
+                    }
                 }
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            if let Some(handle) = self.thread.take() {
+            if self.worker_done.load(Ordering::Acquire)
+                && let Some(handle) = self.thread.take()
+            {
                 let _ = handle.join();
             }
         }

@@ -22,7 +22,7 @@ default-members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 license = "MIT"
 rust-version = "1.95"
@@ -38,13 +38,14 @@ skystrike-ui = { path = "crates/skystrike-ui" }
 base64 = "0.22"
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
-eframe = { version = "=0.36.2", default-features = false, features = ["default_fonts", "glow", "accesskit", "wayland", "x11"] }
+eframe = { version = "=0.36.2", default-features = false, features = ["default_fonts", "glow", "wgpu", "accesskit", "wayland", "x11"] }
 egui = "=0.36.2"
 earshot = "2.0.0"
 flate2 = "1"
 futures-util = { version = "0.3", features = ["sink"] }
 half = "2"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg"] }
+lzma-rust2 = "0.15.8"
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "load-dynamic", "directml", "cuda"] }
 parking_lot = "0.12"
 postcard = { version = "1", features = ["alloc", "use-std"] }

@@ -1,6 +1,6 @@
-# SkyStrike v0.2.0
+# SkyStrike v0.3.0
 
-Ultra-low-latency native Windows desktop perception, Handy-powered local voice AI, two-way spoken TTS, WebRTC media, safety, and automation studio — built in pure Rust for the **PWDS Strike Suite**.
+Ultra-low-latency native Windows voice companion and desktop automation cockpit — consent-first local Parakeet V3 speech, two-way spoken TTS, 4-lane SkyProto transport, hardware-enforced safety, and PWDS 2026 Dark-Studio UX.
 
 ## Architecture Crates
 
@@ -9,8 +9,8 @@ Ultra-low-latency native Windows desktop perception, Handy-powered local voice A
 - **`crates/skystrike-win`**: DXGI Desktop Duplication pre-copy `GetFrameDirtyRects` 0-ms idle skip, persistent staging texture, scRGB FP16 HDR→SDR LUT, pre-JPEG `#000000` password-manager & `IsPassword + 4px` redaction, verified `WDA_EXCLUDEFROMCAPTURE` readback, WGC `--private APP` capture, Job-Object `--uia-worker` (`1,100 ms` watchdog) + `SetWinEventHook` speculative UIA prefetch, adaptive 32-UTF16 `SendInput` (`15 ms/char` `RichEditD2DPT` fallback) + `ClipCursor` 1×1 borrow + UIPI `TokenIntegrityLevel` + `--private APP` Background UIA/`PostMessageW` delivery, and `THREAD_PRIORITY_HIGHEST` LL hooks (`<= 400 ms` `Esc×2`, `let_go_records`, physical `F8`).
 - **`crates/skystrike-voice`**: Handy-powered multi-engine local STT via `transcribe-rs` / ONNX Runtime `load-dynamic` (`Parakeet V3 INT8` default ~20× RT, `Moonshine Base` edge fallback, `Whisper` 100+ language fallback), hybrid `earshot` + Silero v4 neural VAD (`120 ms` early-STT, `260 ms` shortcut pause, `1.0 s` partial intent), verified `%LOCALAPPDATA%\PWDS\SkyStrike\models\` downloader (including optional `Kokoro-82M` ONNX slot), live WASAPI capture/render streams, native Windows two-way spoken TTS voice-back, and `PlaybackMatch` + `TranscriptEcho` barge-in suppression.
 - **`crates/skystrike-providers`**: 9+ route BYOK key-prefix auto-router + env-var scrubbing, Windows Credential Manager DPAPI vault (`CredWriteW` / `CredReadW`), hardened ChatGPT `codex app-server` launcher, OpenAI Realtime / Gemini Live / keep-alive SSE client, and guarded MCP JSON-RPC 2.0 stdio client.
-- **`crates/skystrike-ui`**: PWDS 2026 Dark-Studio `eframe`/`egui` HUD (`#111318` / `#181b22` / `#20242e` / `#0c0e13` / `#f97316`), interactive Live Voice & Agent Loop orchestrator (`Start Listening`, `Push-to-Talk`, `Stop (Esc×2)`, `Dry-Run`, `--private APP`, `Show Numbers`, live VU meter, `STT/UIA/Wire/E2E` latency readout, two-way TTS Voice/Mute controls, and `[STT] Models & Speech Engine` panel), Light/System toggle, WCAG AA contrast checks, `Ctrl+Shift+P`/`F1` Command Palette, `--capture OUT.png` exporter, and Win32 per-monitor `tiny-skia` `UpdateLayeredWindowIndirect` click-through overlay.
-- **`apps/skystrike` & `apps/skystrike-cli`**: Windows GUI desktop host (`skystrike.exe`, `--uia-worker`, `--private`, `--capture`, `--mode`, `--overlay`) and console diagnostics CLI (`skystrike-cli.exe` `inspect`, `bench-ipc`, `dry-run`, `verify-uipi`, `proto-selftest`).
+- **`crates/skystrike-ui`**: PWDS 2026 Dark-Studio `eframe`/`egui` single-screen Voice Companion HUD (`#111318` / `#181b22` / `#20242e` / `#0c0e13` / `#f97316` + `#38bdf8` telemetry), custom-painted animated Voice Orb, consent-first 1-click offline voice setup (`~680 MB`), provider auto-detection + inline AI onboarding, clean `Settings` drawer, Light/System toggle, WCAG AA contrast checks, `Ctrl+Shift+P`/`F1` Command Palette, `--capture OUT.png` exporter, and Win32 per-monitor `tiny-skia` `UpdateLayeredWindowIndirect` click-through overlay.
+- **`apps/skystrike` & `apps/skystrike-cli`**: Windows GUI desktop host (`skystrike.exe`, `--uia-worker`, `--private`, `--capture`, `--theme`, `--view`, `--width`, `--height`, `--mode`, `--overlay`) and console diagnostics CLI (`skystrike-cli.exe` `inspect`, `bench-ipc`, `dry-run`, `verify-uipi`, `proto-selftest`, `e2e-verify --approve-downloads`).
 
 ## CLI Quick Start
 
@@ -20,6 +20,7 @@ skystrike-cli.exe proto-selftest
 skystrike-cli.exe bench-ipc --iterations 20000
 skystrike-cli.exe dry-run --line "scroll down"
 skystrike-cli.exe verify-uipi
+skystrike-cli.exe e2e-verify --approve-downloads
 ```
 
 ## Build & Verification (Windows)

@@ -3,10 +3,10 @@
 use std::path::PathBuf;
 
 use skystrike_core::{AgentMode, instant::warmup_instant_grammar};
-use skystrike_ui::{SkyStrikeApp, hud::HudLaunchConfig, window_icon};
+use skystrike_ui::{SkyStrikeApp, StudioView, ThemeChoice, hud::HudLaunchConfig, window_icon};
 use skystrike_win::{uia_worker::run_uia_worker_loop, wgc::validate_private_target_name};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 enum LaunchCommand {
     UiaWorker {
         pipe: String,
@@ -16,7 +16,12 @@ enum LaunchCommand {
         capture_out: Option<PathBuf>,
         private_target: Option<String>,
         initial_mode: Option<AgentMode>,
+        initial_theme: Option<ThemeChoice>,
+        initial_view: Option<StudioView>,
+        width: f32,
+        height: f32,
         enable_overlay: bool,
+        preferred_renderer: Option<eframe::Renderer>,
     },
 }
 
@@ -31,7 +36,12 @@ where
     let mut capture_out = None;
     let mut private_target = None;
     let mut initial_mode = None;
+    let mut initial_theme = None;
+    let mut initial_view = None;
+    let mut width = 1280.0f32;
+    let mut height = 800.0f32;
     let mut enable_overlay = false;
+    let mut preferred_renderer = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -67,6 +77,47 @@ where
                     other => return Err(format!("unknown agent mode: {other}")),
                 });
             }
+            "--theme" => {
+                let t = iter.next().ok_or("--theme requires dark|light|system")?;
+                initial_theme = Some(match t.to_ascii_lowercase().as_str() {
+                    "dark" => ThemeChoice::Dark,
+                    "light" => ThemeChoice::Light,
+                    "system" | "sys" => ThemeChoice::System,
+                    other => return Err(format!("unknown theme: {other}")),
+                });
+            }
+            "--view" => {
+                let v = iter.next().ok_or(
+                    "--view requires main|settings|providers|safety|workflows|diagnostics",
+                )?;
+                initial_view = Some(match v.to_ascii_lowercase().as_str() {
+                    "main" | "workspace" | "home" => StudioView::Workspace,
+                    "settings" | "voice" | "models" => StudioView::ModelsSpeech,
+                    "providers" | "keys" => StudioView::Providers,
+                    "safety" | "privacy" => StudioView::Safety,
+                    "workflows" | "tools" => StudioView::Workflows,
+                    "diagnostics" | "skyproto" => StudioView::SkyProto,
+                    other => return Err(format!("unknown view: {other}")),
+                });
+            }
+            "--width" => {
+                let raw = iter.next().ok_or("--width requires a pixel value")?;
+                let parsed: f32 = raw.parse().map_err(|_| format!("invalid width: {raw}"))?;
+                width = parsed.clamp(640.0, 3840.0);
+            }
+            "--height" => {
+                let raw = iter.next().ok_or("--height requires a pixel value")?;
+                let parsed: f32 = raw.parse().map_err(|_| format!("invalid height: {raw}"))?;
+                height = parsed.clamp(480.0, 2160.0);
+            }
+            "--renderer" => {
+                let r = iter.next().ok_or("--renderer requires glow|wgpu")?;
+                preferred_renderer = Some(match r.to_ascii_lowercase().as_str() {
+                    "glow" | "gl" => eframe::Renderer::Glow,
+                    "wgpu" | "dx12" => eframe::Renderer::Wgpu,
+                    other => return Err(format!("unknown renderer: {other}")),
+                });
+            }
             other => {
                 return Err(format!("unknown flag: {other}"));
             }
@@ -85,8 +136,94 @@ where
         capture_out,
         private_target,
         initial_mode,
+        initial_theme,
+        initial_view,
+        width,
+        height,
         enable_overlay,
+        preferred_renderer,
     })
+}
+
+fn build_viewport(width: f32, height: f32) -> egui::ViewportBuilder {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("SkyStrike")
+        .with_inner_size([width, height])
+        .with_min_inner_size([640.0, 480.0]);
+    if let Some(icon) = window_icon() {
+        viewport = viewport.with_icon(icon);
+    }
+    viewport
+}
+
+fn build_wgpu_options() -> eframe::WgpuConfiguration {
+    let mut wgpu_options = eframe::WgpuConfiguration::default()
+        .with_surface_config(eframe::SurfaceConfig::LOW_LATENCY);
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut create_new) = wgpu_options.wgpu_setup {
+        create_new.native_adapter_selector = Some(std::sync::Arc::new(|adapters, surface| {
+            let mut compatible: Vec<&eframe::wgpu::Adapter> = adapters
+                .iter()
+                .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
+                .collect();
+            compatible.sort_by_key(|a| {
+                let info = a.get_info();
+                let type_score = match info.device_type {
+                    eframe::wgpu::DeviceType::DiscreteGpu => 0,
+                    eframe::wgpu::DeviceType::IntegratedGpu => 1,
+                    eframe::wgpu::DeviceType::VirtualGpu => 2,
+                    eframe::wgpu::DeviceType::Other => 3,
+                    eframe::wgpu::DeviceType::Cpu => 4,
+                };
+                let backend_score = match info.backend {
+                    eframe::wgpu::Backend::Dx12 => 0,
+                    eframe::wgpu::Backend::Vulkan => 1,
+                    eframe::wgpu::Backend::Gl => 2,
+                    _ => 3,
+                };
+                (type_score, backend_score)
+            });
+            compatible
+                .into_iter()
+                .next()
+                .cloned()
+                .ok_or_else(|| "No compatible wgpu adapter available".to_string())
+        }));
+    }
+    wgpu_options
+}
+
+fn run_gui_with_renderer(
+    renderer: eframe::Renderer,
+    width: f32,
+    height: f32,
+    config: HudLaunchConfig,
+) -> eframe::Result {
+    let persist_window = config.capture_out.is_none();
+    let native_options = eframe::NativeOptions {
+        viewport: build_viewport(width, height),
+        renderer,
+        persist_window,
+        wgpu_options: build_wgpu_options(),
+        ..Default::default()
+    };
+    eframe::run_native(
+        "SkyStrike",
+        native_options,
+        Box::new(move |cc| {
+            skystrike_ui::theme::apply_studio_visuals(&cc.egui_ctx);
+            Ok(Box::new(SkyStrikeApp::new(config)))
+        }),
+    )
+}
+
+fn write_capture_error_log(capture_path: &std::path::Path, msg: &str) {
+    let log_path = PathBuf::from(format!("{}.log", capture_path.display()));
+    if let Some(parent) = log_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(log_path, msg);
 }
 
 fn main() -> eframe::Result {
@@ -110,36 +247,67 @@ fn main() -> eframe::Result {
             capture_out,
             private_target,
             initial_mode,
+            initial_theme,
+            initial_view,
+            width,
+            height,
             enable_overlay,
+            preferred_renderer,
         } => {
             warmup_instant_grammar();
-            let mut viewport = egui::ViewportBuilder::default()
-                .with_title("SkyStrike — PWDS Studio")
-                .with_inner_size([1240.0, 820.0])
-                .with_min_inner_size([860.0, 580.0]);
-            if let Some(icon) = window_icon() {
-                viewport = viewport.with_icon(icon);
-            }
-
-            let native_options = eframe::NativeOptions {
-                viewport,
-                ..Default::default()
-            };
-
-            let enable_hooks = capture_out.is_none();
+            let capture_path_for_log = capture_out.clone();
+            let is_capture = capture_out.is_some();
             let config = HudLaunchConfig {
                 capture_out,
                 private_target,
                 initial_mode,
+                initial_theme,
+                initial_view,
                 enable_native_overlay: enable_overlay,
-                enable_hooks,
+                enable_hooks: !is_capture,
+                auto_setup_voice: !is_capture,
             };
 
-            eframe::run_native(
-                "SkyStrike",
-                native_options,
-                Box::new(move |_cc| Ok(Box::new(SkyStrikeApp::new(config)))),
-            )
+            if let Some(renderer) = preferred_renderer {
+                return run_gui_with_renderer(renderer, width, height, config);
+            }
+
+            if is_capture {
+                let fallback_config = config.clone();
+                // WGPU DX12 (including WARP CPU fallback) works reliably on headless Windows runners.
+                return match run_gui_with_renderer(eframe::Renderer::Wgpu, width, height, config) {
+                    Ok(()) => Ok(()),
+                    Err(wgpu_err) => {
+                        match run_gui_with_renderer(
+                            eframe::Renderer::Glow,
+                            width,
+                            height,
+                            fallback_config,
+                        ) {
+                            Ok(()) => Ok(()),
+                            Err(glow_err) => {
+                                if let Some(ref cap_path) = capture_path_for_log {
+                                    write_capture_error_log(
+                                        cap_path,
+                                        &format!(
+                                            "wgpu capture failed: {wgpu_err}\nglow fallback failed: {glow_err}\n"
+                                        ),
+                                    );
+                                }
+                                Err(glow_err)
+                            }
+                        }
+                    }
+                };
+            }
+
+            let fallback_config = config.clone();
+            match run_gui_with_renderer(eframe::Renderer::Glow, width, height, config) {
+                Ok(()) => Ok(()),
+                Err(_) => {
+                    run_gui_with_renderer(eframe::Renderer::Wgpu, width, height, fallback_config)
+                }
+            }
         }
     }
 }
@@ -175,6 +343,14 @@ mod tests {
             "notepad.exe".into(),
             "--mode".into(),
             "background".into(),
+            "--theme".into(),
+            "light".into(),
+            "--view".into(),
+            "settings".into(),
+            "--width".into(),
+            "960".into(),
+            "--height".into(),
+            "640".into(),
             "--overlay".into(),
         ])
         .unwrap();
@@ -184,7 +360,12 @@ mod tests {
                 capture_out: Some(PathBuf::from("proof.png")),
                 private_target: Some("notepad.exe".into()),
                 initial_mode: Some(AgentMode::Background),
+                initial_theme: Some(ThemeChoice::Light),
+                initial_view: Some(StudioView::ModelsSpeech),
+                width: 960.0,
+                height: 640.0,
                 enable_overlay: true,
+                preferred_renderer: None,
             }
         );
     }

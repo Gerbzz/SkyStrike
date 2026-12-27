@@ -1,9 +1,9 @@
 use std::sync::Arc;
 
-use eframe::egui::{self, Color32, CornerRadius, Margin, Stroke, Theme};
+use eframe::egui::{self, Color32, CornerRadius, FontFamily, FontId, Id, Margin, Stroke, Theme};
 use serde::{Deserialize, Serialize};
 
-/// Persisted UI theme preference matching `NoteStrike` PWDS Strike Studio conventions.
+/// Persisted UI theme preference matching PWDS Strike Studio conventions.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ThemeChoice {
@@ -29,6 +29,7 @@ pub fn theme_preference(choice: ThemeChoice) -> egui::ThemePreference {
 /// - `#20242e` elevated surfaces
 /// - `#0c0e13` optical viewport
 /// - `#f97316` Strike orange primary accent with `#0b0d11` obsidian ink
+/// - `#38bdf8` telemetry sky accent for voice readiness, setup progress, and voice-back
 /// - `#f3f5f8` / `#b0b8c6` / `#8b95a7` WCAG AA-verified text hierarchy
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
@@ -47,9 +48,12 @@ pub struct Palette {
     pub accent_ink: Color32,
     pub accent_text: Color32,
     pub accent_soft: Color32,
+    pub sky_accent: Color32,
+    pub sky_soft: Color32,
     pub ok_dot: Color32,
     pub warn_text: Color32,
     pub error_text: Color32,
+    pub danger_fill: Color32,
     pub selection_bg: Color32,
 }
 
@@ -68,10 +72,13 @@ pub const DARK: Palette = Palette {
     accent: Color32::from_rgb(0xF9, 0x73, 0x16),
     accent_ink: Color32::from_rgb(0x0B, 0x0D, 0x11),
     accent_text: Color32::from_rgb(0xFB, 0x92, 0x3C),
-    accent_soft: Color32::from_rgba_unmultiplied_const(0xF9, 0x73, 0x16, 40),
+    accent_soft: Color32::from_rgba_unmultiplied_const(0xF9, 0x73, 0x16, 42),
+    sky_accent: Color32::from_rgb(0x38, 0xBD, 0xF8),
+    sky_soft: Color32::from_rgba_unmultiplied_const(0x38, 0xBD, 0xF8, 36),
     ok_dot: Color32::from_rgb(0x22, 0xC5, 0x5E),
     warn_text: Color32::from_rgb(0xFB, 0xBF, 0x24),
     error_text: Color32::from_rgb(0xF8, 0x71, 0x71),
+    danger_fill: Color32::from_rgb(0xDC, 0x26, 0x26),
     selection_bg: Color32::from_rgba_unmultiplied_const(0xF9, 0x73, 0x16, 76),
 };
 
@@ -91,9 +98,12 @@ pub const LIGHT: Palette = Palette {
     accent_ink: Color32::WHITE,
     accent_text: Color32::from_rgb(0x9A, 0x34, 0x12),
     accent_soft: Color32::from_rgba_unmultiplied_const(0xEA, 0x58, 0x0C, 28),
+    sky_accent: Color32::from_rgb(0x03, 0x69, 0xA1),
+    sky_soft: Color32::from_rgba_unmultiplied_const(0x03, 0x69, 0xA1, 24),
     ok_dot: Color32::from_rgb(0x14, 0x7A, 0x38),
     warn_text: Color32::from_rgb(0x9A, 0x34, 0x12),
     error_text: Color32::from_rgb(0xB9, 0x1C, 0x1C),
+    danger_fill: Color32::from_rgb(0xB9, 0x1C, 0x1C),
     selection_bg: Color32::from_rgba_unmultiplied_const(0xEA, 0x58, 0x0C, 54),
 };
 
@@ -109,38 +119,69 @@ pub mod palette {
     }
 }
 
-/// Applies PWDS 2026 Dark-Studio & Light visuals to an `egui::Context`.
+pub fn font_display(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(Arc::from("display")))
+}
+
+pub fn font_semibold(size: f32) -> FontId {
+    FontId::new(size, FontFamily::Name(Arc::from("semibold")))
+}
+
+pub fn font_body(size: f32) -> FontId {
+    FontId::proportional(size)
+}
+
+pub fn font_mono(size: f32) -> FontId {
+    FontId::monospace(size)
+}
+
+/// Returns `true` when custom `semibold` and `display` font families are active in the current pass.
+pub fn active_fonts_ready(ui: &egui::Ui) -> bool {
+    ui.fonts(|f| {
+        let families = &f.definitions().families;
+        families.contains_key(&FontFamily::Name(Arc::from("semibold")))
+            && families.contains_key(&FontFamily::Name(Arc::from("display")))
+    })
+}
+
+/// Applies PWDS 2026 Dark-Studio & Light visuals and system typography once per `egui::Context`.
 pub fn apply_studio_visuals(ctx: &egui::Context) {
+    let setup_id = Id::new("skystrike-studio-visuals-v030");
+    let already_applied = ctx.data(|d| d.get_temp::<bool>(setup_id)).unwrap_or(false);
+    if already_applied {
+        return;
+    }
+
     install_system_fonts(ctx);
     for theme in [Theme::Light, Theme::Dark] {
         let p = palette::for_theme(theme);
         ctx.style_mut_of(theme, |style| {
-            style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-            style.spacing.button_padding = egui::vec2(10.0, 5.0);
+            style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+            style.spacing.button_padding = egui::vec2(12.0, 6.0);
             style.spacing.menu_margin = Margin::same(8);
             style.spacing.window_margin = Margin::same(16);
             style
                 .text_styles
-                .insert(egui::TextStyle::Body, egui::FontId::proportional(13.5));
+                .insert(egui::TextStyle::Body, font_body(14.0));
             style
                 .text_styles
-                .insert(egui::TextStyle::Button, egui::FontId::proportional(13.0));
+                .insert(egui::TextStyle::Button, font_semibold(13.5));
             style
                 .text_styles
-                .insert(egui::TextStyle::Small, egui::FontId::proportional(11.5));
+                .insert(egui::TextStyle::Small, font_body(12.0));
             style
                 .text_styles
-                .insert(egui::TextStyle::Heading, egui::FontId::proportional(18.0));
+                .insert(egui::TextStyle::Heading, font_semibold(18.0));
             style
                 .text_styles
-                .insert(egui::TextStyle::Monospace, egui::FontId::monospace(12.5));
+                .insert(egui::TextStyle::Monospace, font_mono(12.5));
 
             let v = &mut style.visuals;
             v.panel_fill = p.panel;
             v.window_fill = p.surface;
             v.window_stroke = Stroke::new(1.0, p.border);
-            v.window_corner_radius = CornerRadius::same(8);
-            v.menu_corner_radius = CornerRadius::same(6);
+            v.window_corner_radius = CornerRadius::same(12);
+            v.menu_corner_radius = CornerRadius::same(8);
             v.extreme_bg_color = p.canvas;
             v.faint_bg_color = p.surface;
             v.code_bg_color = p.control;
@@ -156,81 +197,142 @@ pub fn apply_studio_visuals(ctx: &egui::Context) {
             v.widgets.noninteractive.weak_bg_fill = p.panel;
             v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, p.border);
             v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, p.text);
-            v.widgets.noninteractive.corner_radius = CornerRadius::same(5);
+            v.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
             v.widgets.inactive.bg_fill = p.control;
             v.widgets.inactive.weak_bg_fill = p.control;
             v.widgets.inactive.bg_stroke = Stroke::new(1.0, p.border);
             v.widgets.inactive.fg_stroke = Stroke::new(1.0, p.text);
-            v.widgets.inactive.corner_radius = CornerRadius::same(5);
+            v.widgets.inactive.corner_radius = CornerRadius::same(8);
 
             v.widgets.hovered.bg_fill = p.control_hover;
             v.widgets.hovered.weak_bg_fill = p.control_hover;
             v.widgets.hovered.bg_stroke = Stroke::new(1.0, p.accent);
             v.widgets.hovered.fg_stroke = Stroke::new(1.2, p.text);
-            v.widgets.hovered.corner_radius = CornerRadius::same(5);
+            v.widgets.hovered.corner_radius = CornerRadius::same(8);
 
             v.widgets.active.bg_fill = p.control_active;
             v.widgets.active.weak_bg_fill = p.control_active;
             v.widgets.active.bg_stroke = Stroke::new(1.2, p.accent);
             v.widgets.active.fg_stroke = Stroke::new(1.5, p.text);
-            v.widgets.active.corner_radius = CornerRadius::same(5);
+            v.widgets.active.corner_radius = CornerRadius::same(8);
         });
     }
+    ctx.data_mut(|d| d.insert_temp(setup_id, true));
 }
 
-type FontCandidates = [(&'static str, &'static [&'static str], egui::FontFamily); 2];
+#[derive(Clone)]
+struct FontCandidate {
+    name: &'static str,
+    paths: &'static [&'static str],
+    family_name: Option<&'static str>,
+    base_family: egui::FontFamily,
+}
 
 #[cfg(windows)]
-const SYSTEM_FONTS: FontCandidates = [
-    (
-        "system-ui",
-        &["C:\\Windows\\Fonts\\segoeui.ttf"],
-        egui::FontFamily::Proportional,
-    ),
-    (
-        "system-mono",
-        &[
+const SYSTEM_FONTS: &[FontCandidate] = &[
+    FontCandidate {
+        name: "system-ui-regular",
+        paths: &["C:\\Windows\\Fonts\\segoeui.ttf"],
+        family_name: None,
+        base_family: egui::FontFamily::Proportional,
+    },
+    FontCandidate {
+        name: "system-ui-semibold",
+        paths: &[
+            "C:\\Windows\\Fonts\\seguisb.ttf",
+            "C:\\Windows\\Fonts\\segoeuib.ttf",
+            "C:\\Windows\\Fonts\\segoeui.ttf",
+        ],
+        family_name: Some("semibold"),
+        base_family: egui::FontFamily::Proportional,
+    },
+    FontCandidate {
+        name: "system-ui-bold",
+        paths: &[
+            "C:\\Windows\\Fonts\\segoeuib.ttf",
+            "C:\\Windows\\Fonts\\seguisb.ttf",
+            "C:\\Windows\\Fonts\\segoeui.ttf",
+        ],
+        family_name: Some("display"),
+        base_family: egui::FontFamily::Proportional,
+    },
+    FontCandidate {
+        name: "system-mono",
+        paths: &[
             "C:\\Windows\\Fonts\\CascadiaMono.ttf",
             "C:\\Windows\\Fonts\\consola.ttf",
         ],
-        egui::FontFamily::Monospace,
-    ),
+        family_name: None,
+        base_family: egui::FontFamily::Monospace,
+    },
 ];
 
 #[cfg(not(windows))]
-const SYSTEM_FONTS: FontCandidates = [
-    (
-        "system-ui",
-        &["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"],
-        egui::FontFamily::Proportional,
-    ),
-    (
-        "system-mono",
-        &["/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"],
-        egui::FontFamily::Monospace,
-    ),
+const SYSTEM_FONTS: &[FontCandidate] = &[
+    FontCandidate {
+        name: "system-ui-regular",
+        paths: &["/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"],
+        family_name: None,
+        base_family: egui::FontFamily::Proportional,
+    },
+    FontCandidate {
+        name: "system-ui-semibold",
+        paths: &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ],
+        family_name: Some("semibold"),
+        base_family: egui::FontFamily::Proportional,
+    },
+    FontCandidate {
+        name: "system-ui-bold",
+        paths: &[
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        ],
+        family_name: Some("display"),
+        base_family: egui::FontFamily::Proportional,
+    },
+    FontCandidate {
+        name: "system-mono",
+        paths: &["/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"],
+        family_name: None,
+        base_family: egui::FontFamily::Monospace,
+    },
 ];
 
 fn install_system_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let mut changed = false;
-    for (name, paths, family) in SYSTEM_FONTS {
-        if let Some(bytes) = paths.iter().find_map(|p| std::fs::read(p).ok()) {
-            fonts
-                .font_data
-                .insert(name.into(), Arc::new(egui::FontData::from_owned(bytes)));
+    let default_prop = fonts
+        .families
+        .get(&egui::FontFamily::Proportional)
+        .cloned()
+        .unwrap_or_default();
+
+    for spec in SYSTEM_FONTS {
+        if let Some(bytes) = spec.paths.iter().find_map(|p| std::fs::read(p).ok()) {
+            fonts.font_data.insert(
+                spec.name.into(),
+                Arc::new(egui::FontData::from_owned(bytes)),
+            );
+            let target_family = match spec.family_name {
+                Some(custom) => egui::FontFamily::Name(Arc::from(custom)),
+                None => spec.base_family.clone(),
+            };
+            let list = fonts.families.entry(target_family).or_default();
+            if spec.family_name.is_some() && list.is_empty() {
+                list.extend(default_prop.iter().cloned());
+            }
+            list.insert(0, spec.name.into());
+        } else if let Some(custom) = spec.family_name {
             fonts
                 .families
-                .entry(family)
-                .or_default()
-                .insert(0, name.into());
-            changed = true;
+                .entry(egui::FontFamily::Name(Arc::from(custom)))
+                .or_insert_with(|| default_prop.clone());
         }
     }
-    if changed {
-        ctx.set_fonts(fonts);
-    }
+    ctx.set_fonts(fonts);
 }
 
 #[cfg(test)]
@@ -273,9 +375,12 @@ mod tests {
                 ("accent text on panel", p.accent_text, p.panel),
                 ("accent text on surface", p.accent_text, p.surface),
                 ("accent ink on accent button", p.accent_ink, p.accent),
+                ("sky accent on canvas", p.sky_accent, p.canvas),
+                ("sky accent on surface", p.sky_accent, p.surface),
                 ("ok status dot on surface", p.ok_dot, p.surface),
                 ("warn text on panel", v.warn_fg_color, p.panel),
                 ("error text on surface", v.error_fg_color, p.surface),
+                ("white text on danger button", Color32::WHITE, p.danger_fill),
                 ("button text on control", p.text, p.control),
             ];
             for (what, fg, bg) in text_pairs {
@@ -292,5 +397,30 @@ mod tests {
                 assert!(ratio >= 3.0, "{theme:?}: {what} contrast {ratio:.2} < 3.0");
             }
         }
+    }
+
+    #[test]
+    fn custom_display_and_semibold_families_exist_in_font_definitions() {
+        let ctx = egui::Context::default();
+        apply_studio_visuals(&ctx);
+        let style = ctx.global_style();
+        assert!(style.text_styles[&egui::TextStyle::Body].size >= 14.0);
+        assert!(style.text_styles[&egui::TextStyle::Heading].size >= 18.0);
+        assert_eq!(
+            font_display(22.0).family,
+            FontFamily::Name(Arc::from("display"))
+        );
+        assert_eq!(
+            font_semibold(16.0).family,
+            FontFamily::Name(Arc::from("semibold"))
+        );
+
+        let mut frame_rendered = false;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(active_fonts_ready(ui));
+            frame_rendered = true;
+        });
+        out.textures_delta.clear();
+        assert!(frame_rendered);
     }
 }

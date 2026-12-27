@@ -4,7 +4,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,7 @@ use crate::models::{
 };
 use crate::packetizer::encode_wav_pcm16;
 
-static ORT_INIT_RESULT: OnceLock<Result<Option<PathBuf>, String>> = OnceLock::new();
+static ORT_INITIALIZED_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Runtime configuration for SkyStrike's multi-engine local recognizer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -65,32 +65,36 @@ pub fn pcm16_to_f32(samples: &[i16]) -> Vec<f32> {
 
 /// Dynamically loads `onnxruntime.dll` (via `ort`'s `load-dynamic`) and configures `transcribe-rs`'s
 /// active hardware accelerator (`Auto` / `DirectML` / `CUDA` / `CPU`).
+///
+/// Safe to re-invoke after `onnxruntime.dll` finishes downloading in the background: it only caches
+/// a successful load, never caching an absent library permanently.
 pub fn ensure_ort_initialized(
     models_root: &Path,
     accelerator: AcceleratorMode,
 ) -> Result<Option<PathBuf>, VoiceError> {
     transcribe_rs::set_ort_accelerator(accelerator.to_ort_accelerator());
 
-    let res = ORT_INIT_RESULT.get_or_init(|| {
-        if let Some(dylib_path) = resolve_onnxruntime_dylib(models_root) {
-            match ort::init_from(&dylib_path) {
-                Ok(builder) => {
-                    let _ = builder.commit();
-                    Ok(Some(dylib_path))
-                }
-                Err(err) => Err(format!(
-                    "Failed loading ONNX Runtime dynamic library {}: {err}",
-                    dylib_path.display()
-                )),
-            }
-        } else {
-            Ok(None)
-        }
-    });
+    let mut guard = ORT_INITIALIZED_PATH
+        .lock()
+        .map_err(|_| VoiceError::Bridge("ONNX Runtime initialization lock poisoned".into()))?;
+    if let Some(existing) = guard.as_ref() {
+        return Ok(Some(existing.clone()));
+    }
 
-    match res {
-        Ok(path) => Ok(path.clone()),
-        Err(msg) => Err(VoiceError::Bridge(msg.clone())),
+    let Some(dylib_path) = resolve_onnxruntime_dylib(models_root) else {
+        return Ok(None);
+    };
+
+    match ort::init_from(&dylib_path) {
+        Ok(builder) => {
+            let _ = builder.commit();
+            *guard = Some(dylib_path.clone());
+            Ok(Some(dylib_path))
+        }
+        Err(err) => Err(VoiceError::Bridge(format!(
+            "Failed loading ONNX Runtime {}: {err}",
+            dylib_path.display()
+        ))),
     }
 }
 
@@ -377,15 +381,35 @@ impl LocalMultiEngineRecognizer {
         }
 
         Err(VoiceError::Bridge(format!(
-            "{} model is not installed in {} (status: {}). Open [STT] Models & Speech Engine in the HUD and click Download.",
+            "{} voice model is not downloaded yet (status: {})",
             model_spec(preferred.model_id()).title,
-            model_dir(&self.config.models_root, preferred.model_id()).display(),
             match preferred_status {
-                ModelInstallStatus::Missing => "Missing",
+                ModelInstallStatus::Missing => "Downloading or missing",
                 ModelInstallStatus::Partial { .. } => "Incomplete",
                 ModelInstallStatus::Ready { .. } => "Ready",
             }
         )))
+    }
+
+    /// Hot-loads the active speech model in-process as soon as ONNX Runtime and weights arrive.
+    pub fn warmup_active_engine(&mut self) -> Result<SpeechEngineKind, VoiceError> {
+        let target_kind = self.resolve_ready_engine()?;
+        let need_reload = self.loaded.as_ref().is_none_or(|(k, _)| *k != target_kind);
+        if need_reload {
+            let engine: Box<dyn SkyStrikeSpeechEngine> = match target_kind {
+                SpeechEngineKind::ParakeetV3 => Box::new(ParakeetV3Engine::load(
+                    &self.config.models_root,
+                    self.config.accelerator,
+                )?),
+                SpeechEngineKind::Moonshine => Box::new(MoonshineEngine::load(
+                    &self.config.models_root,
+                    self.config.accelerator,
+                )?),
+                SpeechEngineKind::Whisper => Box::new(WhisperFallbackEngine::load(&self.config)?),
+            };
+            self.loaded = Some((target_kind, engine));
+        }
+        Ok(target_kind)
     }
 
     /// Loads (or reuses) the selected speech engine and transcribes `16 kHz` mono PCM16 audio.
@@ -402,23 +426,7 @@ impl LocalMultiEngineRecognizer {
             });
         }
 
-        let target_kind = self.resolve_ready_engine()?;
-        let need_reload = self.loaded.as_ref().is_none_or(|(k, _)| *k != target_kind);
-
-        if need_reload {
-            let engine: Box<dyn SkyStrikeSpeechEngine> = match target_kind {
-                SpeechEngineKind::ParakeetV3 => Box::new(ParakeetV3Engine::load(
-                    &self.config.models_root,
-                    self.config.accelerator,
-                )?),
-                SpeechEngineKind::Moonshine => Box::new(MoonshineEngine::load(
-                    &self.config.models_root,
-                    self.config.accelerator,
-                )?),
-                SpeechEngineKind::Whisper => Box::new(WhisperFallbackEngine::load(&self.config)?),
-            };
-            self.loaded = Some((target_kind, engine));
-        }
+        let target_kind = self.warmup_active_engine()?;
 
         let start = Instant::now();
         let lang = self.config.language.as_deref();
