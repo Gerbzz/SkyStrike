@@ -436,8 +436,8 @@ impl ShmRingBuffer {
     }
 }
 
-// UIA5 separates publication order from window/content generation.
-const ARENA_MAGIC: u32 = 0x5549_4135;
+// UIA6 widens compact node flags from a raw byte to a postcard u16.
+const ARENA_MAGIC: u32 = 0x5549_4136;
 const MAX_ARENA_SLOT_BYTES: usize = 256 * 1024;
 
 #[repr(C)]
@@ -489,7 +489,9 @@ impl UiaShmArena {
             arena.control().magic.store(ARENA_MAGIC, Ordering::Release);
         }
         if arena.control().magic.load(Ordering::Acquire) != ARENA_MAGIC {
-            return Err(ProtoError::Ipc("UiaShmArena magic mismatch".into()));
+            return Err(ProtoError::Ipc(
+                "UIA arena schema mismatch (expected UIA6)".into(),
+            ));
         }
         Ok(arena)
     }
@@ -649,6 +651,18 @@ mod tests {
             assert_eq!(popped, msg);
         }
         assert_eq!(reader.used_bytes(), 0);
+    }
+
+    #[test]
+    fn rejects_uia5_arena_before_reading_legacy_flags() {
+        let name = format!("Local\\SkyStrikeLegacyArena-{}", std::process::id());
+        let legacy = UiaShmArena::create_or_open(&name).unwrap();
+        legacy.control().magic.store(0x5549_4135, Ordering::Release);
+        assert!(matches!(
+            UiaShmArena::create_or_open(&name),
+            Err(ProtoError::Ipc(message)) if message.contains("schema mismatch")
+        ));
+        assert_eq!(legacy.control().magic.load(Ordering::Acquire), 0x5549_4135);
     }
 
     #[test]

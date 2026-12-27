@@ -178,13 +178,25 @@ pub fn virtual_desktop_bounds() -> (i32, i32, u32, u32) {
     (0, 0, 1920, 1080)
 }
 
+const CONFIRM_PREFIX: &str = "PRESS F8";
+
+fn confirm_width(frame_width: u32) -> i32 {
+    ((frame_width as i32 - 32).clamp(236, 760) - 136).max(100)
+}
+
+/// Reserve the keyboard hint, separator and padding before fitting drag labels.
+pub(crate) fn confirmation_context_capacity(frame_width: u32) -> usize {
+    let chars = ((confirm_width(frame_width) - 20) / 7) as usize;
+    chars.saturating_sub(CONFIRM_PREFIX.len() + 3)
+}
+
 /// Formats the non-clickable physical-keyboard confirmation indicator label, always preserving the
 /// `PRESS F8` instruction and appending exact target context when available.
 pub fn format_confirm_indicator_label(
     confirmation_context: Option<&str>,
     max_chars: usize,
 ) -> String {
-    const PREFIX: &str = "PRESS F8";
+    const PREFIX: &str = CONFIRM_PREFIX;
     let clean_ctx = confirmation_context
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|s| !s.is_empty());
@@ -227,8 +239,7 @@ impl PillLayout {
             return None;
         }
         let total_w = if show_confirm {
-            let max_total_w = (frame_width as i32 - 32).clamp(236, 760);
-            let avail_confirm_w = (max_total_w - 136).max(100);
+            let avail_confirm_w = confirm_width(frame_width);
             let max_chars = ((avail_confirm_w - 20) / 7).max(8) as usize;
             let label = format_confirm_indicator_label(confirmation_context, max_chars);
             let confirm_w = (label.chars().count() as i32 * 7 + 20).clamp(100, avail_confirm_w);
@@ -887,10 +898,18 @@ fn draw_control_pill(
     }
 }
 
-/// Compact 5x7 crisp bitmap font renderer for overlay badges and pill labels without runtime
-/// font loading dependencies.
-fn glyph_rows(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
+const QUESTION_MARK: [u8; 7] = [0x0e, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04];
+
+// Whitespace in UIA labels is normalized to spaces before drawing.
+pub(crate) fn supports_label(label: &str) -> bool {
+    label
+        .chars()
+        .all(|ch| ch.is_whitespace() || glyph_rows(ch).is_some())
+}
+
+/// Compact 5x7 bitmap font for overlay badges and pill labels.
+fn glyph_rows(ch: char) -> Option<[u8; 7]> {
+    Some(match ch.to_ascii_uppercase() {
         '0' => [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
         '1' => [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
         '2' => [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
@@ -943,21 +962,21 @@ fn glyph_rows(ch: char) -> [u8; 7] {
         '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
         '"' => [0x0a, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00],
         '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
-        '?' => [0x0e, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04],
+        '?' => QUESTION_MARK,
         '&' => [0x0c, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0d],
         '=' => [0x00, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x00],
         '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
         '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
         ' ' => [0; 7],
-        _ => [0x0e, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04],
-    }
+        _ => return None,
+    })
 }
 
 fn draw_bitmap_text(pixmap: &mut Pixmap, text: &str, x: i32, y: i32, color: [u8; 4]) {
     let paint = paint_rgba(color);
     let mut cursor_x = x;
     for ch in text.chars() {
-        let rows = glyph_rows(ch);
+        let rows = glyph_rows(ch).unwrap_or(QUESTION_MARK);
         for (ry, bits) in rows.iter().enumerate() {
             for col in 0..5 {
                 if (bits >> (4 - col)) & 1 == 1

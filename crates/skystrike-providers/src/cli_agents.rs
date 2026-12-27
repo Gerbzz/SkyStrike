@@ -515,7 +515,7 @@ fn failure(msg: &str) -> ProviderError {
 }
 
 pub(crate) fn terminal_conflict(value: &Value) -> bool {
-    !value["error"].is_null()
+    error_diagnostic(value).is_some()
         || !value["incomplete_details"].is_null()
         || ["failed", "cancelled", "canceled"]
             .iter()
@@ -1008,7 +1008,7 @@ mod tests {
         let reply = parse(
             ClaudeCode,
             "sonnet",
-            br#"{"result":"OK!","is_error":false,"subtype":"success","modelUsage":{"claude-sonnet-5-6":{"outputTokens":3}}}"#,
+            br#"{"result":"OK!","error":false,"is_error":false,"subtype":"success","modelUsage":{"claude-sonnet-5-6":{"outputTokens":3}}}"#,
             Instant::now(),
         )
         .unwrap();

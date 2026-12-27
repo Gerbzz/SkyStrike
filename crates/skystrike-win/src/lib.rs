@@ -33,4 +33,6 @@ pub enum WinError {
     UiaTimeout(u64),
     #[error("aborted: {0}")]
     Aborted(String),
+    #[error("{sent} of {total} clicks sent. {reason}")]
+    PartialGesture { sent: u8, total: u8, reason: String },
 }

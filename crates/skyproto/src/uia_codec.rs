@@ -278,14 +278,26 @@ pub fn build_uia_delta_packet(
     }
 }
 
+// Version only the UIA payload. In a legacy packet the first two ASCII bytes
+// would consume generation and hwnd, leaving 'A' as an invalid full_sync bool.
+const UIA_WIRE_VERSION: [u8; 4] = *b"UIA6";
+
 /// Encodes a [`UiaDeltaPacket`] using compact binary `postcard`.
 pub fn encode_uia_delta(packet: &UiaDeltaPacket) -> Result<Vec<u8>, ProtoError> {
-    postcard::to_allocvec(packet).map_err(|e| ProtoError::Codec(e.to_string()))
+    postcard::to_allocvec(&(UIA_WIRE_VERSION, packet)).map_err(|e| ProtoError::Codec(e.to_string()))
 }
 
 /// Decodes a [`UiaDeltaPacket`] from `postcard` bytes.
 pub fn decode_uia_delta(bytes: &[u8]) -> Result<UiaDeltaPacket, ProtoError> {
-    postcard::from_bytes(bytes).map_err(|e| ProtoError::Codec(e.to_string()))
+    let payload = bytes
+        .strip_prefix(&UIA_WIRE_VERSION)
+        .ok_or_else(|| ProtoError::Codec("UIA delta schema mismatch (expected UIA6)".into()))?;
+    let (packet, trailing) =
+        postcard::take_from_bytes(payload).map_err(|e| ProtoError::Codec(e.to_string()))?;
+    if !trailing.is_empty() {
+        return Err(ProtoError::Codec("UIA delta length mismatch".into()));
+    }
+    Ok(packet)
 }
 
 #[cfg(test)]
@@ -301,6 +313,20 @@ mod tests {
             bounds,
             name: name.to_string(),
         }
+    }
+
+    #[test]
+    fn uia6_and_legacy_deltas_cannot_be_misread_in_either_direction() {
+        let packet = build_uia_delta_packet(&[], &[], 1, 42);
+        let legacy = postcard::to_allocvec(&packet).unwrap();
+        assert!(
+            matches!(decode_uia_delta(&legacy), Err(ProtoError::Codec(e)) if e.contains("schema mismatch"))
+        );
+        let mut current = encode_uia_delta(&packet).unwrap();
+        assert!(current.starts_with(b"UIA6"));
+        assert!(postcard::from_bytes::<UiaDeltaPacket>(&current).is_err());
+        current.push(0);
+        assert!(decode_uia_delta(&current).is_err());
     }
 
     #[test]

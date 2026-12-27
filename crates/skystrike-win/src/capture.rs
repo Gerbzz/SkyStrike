@@ -243,18 +243,26 @@ pub fn capture_target_patch(rect: CaptureRect) -> Result<PatchDigest, WinError> 
             let _ = DeleteDC(mem_dc);
             let _ = ReleaseDC(None, screen_dc);
 
-            let mut bgra = bgra?;
-            let masks = visible_password_manager_rects_win();
-            let redacted = redact_region(&mut bgra, rect, &masks);
-            let mut digest = PatchDigest::from_bgra(rect, bgra)?;
-            digest.redacted = redacted;
-            Ok(digest)
+            masked_patch(rect, bgra?, visible_password_manager_rects_win())
         }
     }
     #[cfg(not(windows))]
     {
         Err(WinError::Os("capture_target_patch requires Windows".into()))
     }
+}
+
+#[cfg(any(windows, test))]
+fn masked_patch(
+    rect: CaptureRect,
+    mut bgra: Vec<u8>,
+    inventory: Result<Vec<[i32; 4]>, String>,
+) -> Result<PatchDigest, WinError> {
+    let masks = inventory.map_err(WinError::PrivacyBlocked)?;
+    let redacted = redact_region(&mut bgra, rect, &masks);
+    let mut digest = PatchDigest::from_bgra(rect, bgra)?;
+    digest.redacted = redacted;
+    Ok(digest)
 }
 
 /// Captures a `size × size` `BGRA8888` patch centered around `(x, y)` for visual drift checks.
@@ -917,7 +925,11 @@ impl DxgiScreenCapture {
 
             // Pre-JPEG blackout: UIA IsPassword rects (+4px) + visible password-manager HWNDs.
             let mut local_redactions: Vec<[i32; 4]> = Vec::new();
-            if let Ok(pw_rects) = self.password_rects.read() {
+            {
+                let pw_rects = self
+                    .password_rects
+                    .read()
+                    .map_err(|_| "Password masks unavailable")?;
                 for r in pw_rects.iter() {
                     local_redactions.push([
                         r[0].saturating_sub(state.origin[0]),
@@ -927,7 +939,7 @@ impl DxgiScreenCapture {
                     ]);
                 }
             }
-            for pm_rect in visible_password_manager_rects_win() {
+            for pm_rect in visible_password_manager_rects_win()? {
                 local_redactions.push([
                     pm_rect[0].saturating_sub(state.origin[0]),
                     pm_rect[1].saturating_sub(state.origin[1]),
@@ -962,12 +974,17 @@ impl DxgiScreenCapture {
         unsafe {
             let _ = state.duplication.ReleaseFrame();
         }
+        // A failed mask scan must never leave raw pixels available via latest_bgra.
+        if result.is_err() {
+            state.bgra_buf.clear();
+            state.frame_redactions.clear();
+        }
         result
     }
 }
 
 #[cfg(windows)]
-pub fn visible_password_manager_rects_win() -> Vec<[i32; 4]> {
+pub fn visible_password_manager_rects_win() -> Result<Vec<[i32; 4]>, String> {
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::Graphics::Dwm::{
         DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
@@ -982,9 +999,14 @@ pub fn visible_password_manager_rects_win() -> Vec<[i32; 4]> {
     };
     use windows::core::{BOOL, PWSTR};
 
-    let mut rects = Vec::new();
+    #[derive(Default)]
+    struct Inventory {
+        rects: Vec<[i32; 4]>,
+        missing_bounds: bool,
+    }
+    let mut inventory = Inventory::default();
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        let out = unsafe { &mut *(lparam.0 as *mut Vec<[i32; 4]>) };
+        let out = unsafe { &mut *(lparam.0 as *mut Inventory) };
         unsafe {
             if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
                 return BOOL(1);
@@ -1029,32 +1051,36 @@ pub fn visible_password_manager_rects_win() -> Vec<[i32; 4]> {
             };
             if is_password_manager_window(&exe, &title) {
                 let mut r = RECT::default();
-                if DwmGetWindowAttribute(
+                let valid = |r: &RECT| r.right > r.left && r.bottom > r.top;
+                let extended = DwmGetWindowAttribute(
                     hwnd,
                     DWMWA_EXTENDED_FRAME_BOUNDS,
                     (&mut r as *mut RECT).cast(),
                     std::mem::size_of::<RECT>() as u32,
                 )
-                .is_err()
-                    && GetWindowRect(hwnd, &mut r).is_err()
-                {
-                    return BOOL(1);
+                .is_ok()
+                    && valid(&r);
+                if !extended && (GetWindowRect(hwnd, &mut r).is_err() || !valid(&r)) {
+                    out.missing_bounds = true;
+                    return BOOL(0);
                 }
-                if r.right > r.left && r.bottom > r.top {
-                    out.push([r.left, r.top, r.right, r.bottom]);
-                }
+                out.rects.push([r.left, r.top, r.right, r.bottom]);
             }
         }
         BOOL(1)
     }
 
-    unsafe {
-        let _ = EnumWindows(
+    let result = unsafe {
+        EnumWindows(
             Some(enum_proc),
-            LPARAM(&mut rects as *mut Vec<[i32; 4]> as isize),
-        );
+            LPARAM(&mut inventory as *mut Inventory as isize),
+        )
+    };
+    if inventory.missing_bounds {
+        return Err("Cannot determine password-manager window bounds".into());
     }
-    rects
+    result.map_err(|e| format!("Cannot enumerate password-manager windows: {e}"))?;
+    Ok(inventory.rects)
 }
 
 #[cfg(windows)]
@@ -1169,6 +1195,22 @@ pub(crate) fn encode_bgra_jpeg_wic(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_mask_inventory_cannot_produce_a_clean_patch() {
+        let rect = CaptureRect::centered_around(50, 50, 2, 2);
+        for reason in ["EnumWindows failed", "Missing protected window bounds"] {
+            assert!(matches!(
+                masked_patch(rect, vec![0; 16], Err(reason.into())),
+                Err(WinError::PrivacyBlocked(message)) if message == reason
+            ));
+        }
+        assert!(
+            !masked_patch(rect, vec![0; 16], Ok(vec![]))
+                .unwrap()
+                .redacted
+        );
+    }
 
     #[test]
     fn any_padded_blackout_invalidates_even_identical_black_pixels() {

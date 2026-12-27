@@ -1259,23 +1259,13 @@ impl SkyStrikeApp {
                 }
             }
             if let Some(confirmation) = &s.pending_confirmation {
-                ui.horizontal(|ui| {
-                    let target = overlay_confirmation_context(s).unwrap_or_default();
-                    let prompt = format!(
-                        "Confirm: {target} — Press physical F8 to run once, or Esc to cancel"
-                    );
-                    let short = if target.chars().count() > 32 {
-                        format!("{}…", target.chars().take(31).collect::<String>())
-                    } else {
-                        target
-                    };
+                ui.horizontal_wrapped(|ui| {
+                    let prompt = hud_confirmation_prompt(s);
                     ui.add(
                         egui::Label::new(
-                            RichText::new(format!(
-                                "Confirm: {short} — Press physical F8 to run once, or Esc to cancel"
-                            ))
-                            .font(font_semibold(13.))
-                            .color(p.warn_text),
+                            RichText::new(&prompt)
+                                .font(font_semibold(13.))
+                                .color(p.warn_text),
                         )
                         .wrap(),
                     )
@@ -3938,6 +3928,11 @@ fn visible_overlay_badges(snap: &LiveSessionSnapshot) -> &[skystrike_core::numbe
     }
 }
 
+fn hud_confirmation_prompt(snap: &LiveSessionSnapshot) -> String {
+    let target = overlay_confirmation_context(snap).unwrap_or_default();
+    format!("Confirm {target} · Press physical F8 to run once, or Esc to cancel")
+}
+
 fn overlay_confirmation_context(snap: &LiveSessionSnapshot) -> Option<String> {
     let confirmation = snap.pending_confirmation.as_ref()?;
     let target = confirmation
@@ -4659,6 +4654,127 @@ mod tests {
             pin_chip_label(&remote_ollama_pin, ModelLocality::Cloud),
             "Ollama · qwen3-coder:480b-cloud (Cloud)"
         );
+    }
+
+    #[test]
+    fn drag_confirmation_keeps_delete_visible_on_overlay_and_wrapped_hud() {
+        use crate::overlay::{PillLayout, format_confirm_indicator_label, supports_label};
+        use skystrike_core::{ActionCommand, UiElement, safety::SafetyGate};
+        let ctx = egui::Context::default();
+        apply_studio_visuals(&ctx);
+        let mut app = SkyStrikeApp::new(HudLaunchConfig::default());
+        let mut snap = LiveSessionSnapshot::new(default_models_root(), None, None, false);
+        let drag = ActionCommand::Drag {
+            x1: 1240,
+            y1: 745,
+            x2: 1050,
+            y2: 443,
+        };
+        let source = UiElement {
+            runtime_id: vec![42, 1],
+            name: "Quarterly report revised.docx".into(),
+            control_type: "ListItem".into(),
+            bounds: [1200, 700, 1300, 800],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        let destination = UiElement {
+            runtime_id: vec![42, 2],
+            name: "Delete".into(),
+            control_type: "Button".into(),
+            bounds: [1000, 400, 1100, 500],
+            ..source.clone()
+        };
+        for width in [1280, 640] {
+            for name in [source.name.clone(), "Quarterly report ".repeat(20)] {
+                let elements = [
+                    UiElement {
+                        name,
+                        ..source.clone()
+                    },
+                    destination.clone(),
+                ];
+                let mut gate = SafetyGate::default();
+                let pending = gate
+                    .arm_pending_with_elements(drag.clone(), &elements, "Delete".into(), 0)
+                    .unwrap();
+                assert!(
+                    pending
+                        .target_summary
+                        .ends_with(r#" -> "Delete" (1240,745 -> 1050,443)"#)
+                );
+                snap.pending_confirmation = crate::session::Confirmation::from_pending(
+                    pending,
+                    Some("explorer".into()),
+                    width,
+                );
+                let confirmation = snap.pending_confirmation.as_ref().unwrap();
+                assert!(confirmation.fits_overlay(width));
+                if width == 1280 && elements[0].name.len() > 86 {
+                    assert!(!confirmation.fits_overlay(640));
+                }
+                let context = overlay_confirmation_context(&snap).unwrap();
+                let pill = PillLayout::compute_with_context(width, true, Some(&context))
+                    .unwrap()
+                    .confirm_button
+                    .unwrap();
+                let limit = ((pill.right - pill.left - 20) / 7) as usize;
+                let banner = format_confirm_indicator_label(Some(&context), limit);
+                assert!(banner.starts_with("PRESS F8") && banner.chars().count() <= 86);
+                assert!(supports_label(&banner) && !banner.contains('?'), "{banner}");
+                let hud = hud_confirmation_prompt(&snap);
+                assert!(hud.contains("physical F8"));
+                let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width as f32 - 32., 220.));
+                let mut output = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| app.render_companion_stage(ui, palette::for_dark(true), &snap),
+                );
+                output.textures_delta.clear();
+                assert!(
+                    output.shapes.iter().any(|shape| {
+                        let egui::Shape::Text(text) = &shape.shape else {
+                            return false;
+                        };
+                        text.galley.text() == hud
+                            && !text.galley.elided
+                            && shape
+                                .clip_rect
+                                .intersect(screen)
+                                .expand(1.)
+                                .contains_rect(text.visual_bounding_rect())
+                    }),
+                    "Clipped HUD at {width}: {hud}"
+                );
+                for text in [banner, hud] {
+                    assert!(
+                        text.contains(r#"drag "Quarterly"#) && text.contains(r#" -> "Delete""#),
+                        "{text}"
+                    );
+                }
+            }
+        }
+        for name in [format!("Delete {}", "x".repeat(86)), "Delete résumé".into()] {
+            let unreadable = UiElement {
+                name,
+                ..destination.clone()
+            };
+            let mut gate = SafetyGate::default();
+            let pending = gate
+                .arm_pending_with_elements(
+                    drag.clone(),
+                    &[source.clone(), unreadable],
+                    "Review".into(),
+                    0,
+                )
+                .unwrap();
+            assert!(crate::session::Confirmation::from_pending(pending, None, 1280).is_none());
+        }
     }
 
     #[test]

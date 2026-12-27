@@ -135,16 +135,8 @@ impl SafetyGate {
         current_f8_seq: u64,
     ) -> Option<&PendingConfirmation> {
         let targets = ActionTargets::for_review(&action, elements, focused_element)?;
-        let summary = if matches!(action, Action::Drag { .. }) {
-            let label = |el: &Option<UiElement>| {
-                el.as_ref()
-                    .map_or_else(|| "unidentified surface".to_owned(), |el| el.name.clone())
-            };
-            format!(
-                "{} → {}",
-                label(&targets.primary),
-                label(&targets.destination)
-            )
+        let summary = if let Action::Drag { x1, y1, x2, y2 } = action {
+            targets.drag_summary((x1, y1), (x2, y2), usize::MAX)?
         } else {
             let element = targets.primary.as_ref()?;
             if element.name.trim().is_empty() {
@@ -364,12 +356,6 @@ impl SafetyGate {
                 return irreversible_decision(&el.name);
             }
         }
-        if matches!(cmd, Action::Drag { .. }) && targets.needs_drag_review() {
-            return SafetyDecision::RequireConfirm {
-                tier: RiskTier::Tier3Critical,
-                reason: "The drag crosses an unidentified surface. Check both endpoints.".into(),
-            };
-        }
 
         if mode != AgentMode::DryRun
             && matches!(
@@ -499,8 +485,7 @@ pub fn is_coordinate_gesture(cmd: &Action) -> bool {
     )
 }
 
-/// Both endpoint identities survive the F8 round trip. A missing drag identity
-/// requires explicit review and visual verification at the injector.
+/// Both drag endpoints must identify distinct controls throughout the F8 round trip.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActionTargets {
     pub primary: Option<UiElement>,
@@ -508,6 +493,32 @@ pub struct ActionTargets {
 }
 
 impl ActionTargets {
+    /// Fit the operation and both identities first. Never shorten a sensitive
+    /// label or authorize a drag whose destination cannot be shown in full.
+    pub fn drag_summary(&self, from: (i32, i32), to: (i32, i32), limit: usize) -> Option<String> {
+        let label = |el: &UiElement| el.name.split_whitespace().collect::<Vec<_>>().join(" ");
+        let source = label(self.primary.as_ref()?);
+        let destination = label(self.destination.as_ref()?);
+        let mut summary = format!(r#"drag "{source}" -> "{destination}""#);
+        let length = summary.chars().count();
+        if length > limit {
+            if is_irreversible_control(&source) {
+                return None;
+            }
+            let keep = source.chars().count().checked_sub(length - limit + 3)?;
+            if keep == 0 {
+                return None;
+            }
+            let short = source.chars().take(keep).collect::<String>();
+            return Some(format!(r#"drag "{short}..." -> "{destination}""#));
+        }
+        let coords = format!(" ({},{} -> {},{})", from.0, from.1, to.0, to.1);
+        if length + coords.len() <= limit {
+            summary.push_str(&coords);
+        }
+        Some(summary)
+    }
+
     pub fn needs_drag_review(&self) -> bool {
         [&self.primary, &self.destination].into_iter().any(|point| {
             point
@@ -570,6 +581,9 @@ fn point_element(
         if !is_irreversible_control(&el.name) && !(drag && discrete && !el.name.trim().is_empty()) {
             continue;
         }
+        if drag && !discrete {
+            return Err("A drag needs identifiable source and destination controls".into());
+        }
         if !el.is_enabled || el.runtime_id.is_empty() || target.replace(el).is_some() {
             return Err("Ambiguous or unverifiable pointer target".into());
         }
@@ -582,10 +596,15 @@ pub fn action_targets(cmd: &Action, elements: &[UiElement]) -> Result<ActionTarg
         Action::Click { x, y, .. } | Action::DoubleClick { x, y } | Action::RightClick { x, y } => {
             (point_element(elements, x, y, false)?, None)
         }
-        Action::Drag { x1, y1, x2, y2 } => (
-            point_element(elements, x1, y1, true)?,
-            point_element(elements, x2, y2, true)?,
-        ),
+        Action::Drag { x1, y1, x2, y2 } => {
+            let missing = "A drag needs identifiable source and destination controls";
+            let source = point_element(elements, x1, y1, true)?.ok_or(missing)?;
+            let destination = point_element(elements, x2, y2, true)?.ok_or(missing)?;
+            if source.runtime_id == destination.runtime_id {
+                return Err("A drag needs two distinct controls".into());
+            }
+            (Some(source), Some(destination))
+        }
         _ => (action_element(cmd, elements)?.cloned(), None),
     };
     if let Some(element) = &primary
@@ -1030,6 +1049,39 @@ mod tests {
     }
 
     #[test]
+    fn raw_or_indistinguishable_drag_endpoints_cannot_be_approved() {
+        let cmd = Action::Drag {
+            x1: 55,
+            y1: 5,
+            x2: 55,
+            y2: 55,
+        };
+        let source = button("File", 0);
+        let mut duplicate = button("Folder", 50);
+        duplicate.runtime_id.clone_from(&source.runtime_id);
+        let mut surface = button("Delete", 50);
+        surface.control_type = "Custom".into();
+        for els in [
+            vec![],
+            vec![source.clone()],
+            vec![button("Delete", 50)],
+            vec![source.clone(), button("", 50)],
+            vec![source.clone(), surface],
+            vec![source, duplicate],
+        ] {
+            let mut gate = SafetyGate::default();
+            assert!(matches!(
+                gate.evaluate_with_elements(AgentMode::Drive, PermissionMode::Turbo, &cmd, &els),
+                SafetyDecision::Block { .. }
+            ));
+            assert!(
+                gate.arm_pending_with_elements(cmd.clone(), &els, "Review".into(), 0)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn drag_review_binds_both_ends_and_rejects_replacements() {
         let cmd = Action::Drag {
             x1: 55,
@@ -1038,7 +1090,7 @@ mod tests {
             y2: 55,
         };
         for permission in [PermissionMode::Auto, PermissionMode::Turbo] {
-            for name in ["Delete", "Payment", ""] {
+            for name in ["Delete", "Payment"] {
                 let els = [button("File", 0), button(name, 50)];
                 let mut gate = SafetyGate::default();
                 assert!(matches!(
@@ -1051,9 +1103,6 @@ mod tests {
                 for idx in [0, 1] {
                     let mut changed = els.clone();
                     changed[idx].runtime_id.push(99);
-                    if changed[idx].name.is_empty() {
-                        changed[idx].name = "New control".into();
-                    }
                     gate.arm_pending_with_elements(cmd.clone(), &els, "Review".into(), idx as u64)
                         .unwrap();
                     assert!(
@@ -1071,7 +1120,7 @@ mod tests {
                         .destination
                         .as_ref()
                         .map(|e| e.name.as_str()),
-                    (!name.is_empty()).then_some(name)
+                    Some(name)
                 );
             }
             assert_eq!(

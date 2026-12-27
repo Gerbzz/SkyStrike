@@ -395,10 +395,30 @@ fn parse_identified_turn(
         .filter(|s| !s.trim().is_empty())
     {
         let event: Value = serde_json::from_str(line).map_err(|_| invalid())?;
-        if !event["error"].is_null()
-            || matches!(event["type"].as_str(), Some("turn.failed" | "error"))
-        {
-            return Err(codex_failure(&error_diagnostic(&event).unwrap_or_default()));
+        if let Some(diagnostic) = error_diagnostic(&event) {
+            // CLI 0.177 emits one configuration warning as a startup error
+            // item. Never let it mask another field such as an HTTP failure.
+            let item = &event["item"];
+            if thread_seen
+                && !started
+                && event["type"] == "item.completed"
+                && item["type"] == "error"
+                && item["message"].as_str().is_some_and(|msg| {
+                    msg.starts_with(
+                        "Under-development features enabled: skip_host_skill_discovery.",
+                    )
+                })
+                && event
+                    .as_object()
+                    .is_some_and(|o| o.keys().all(|k| matches!(k.as_str(), "type" | "item")))
+                && item.as_object().is_some_and(|o| {
+                    o.keys()
+                        .all(|k| matches!(k.as_str(), "type" | "id" | "message"))
+                })
+            {
+                continue;
+            }
+            return Err(codex_failure(&diagnostic));
         }
         let terminal = event["type"] == "turn.completed";
         let mut has_status = false;
@@ -457,18 +477,6 @@ fn parse_identified_turn(
         }
         match event["type"].as_str() {
             Some("thread.started") if !thread_seen && !started => thread_seen = true,
-            // CLI 0.177 reports this configuration notice as an error item.
-            // Allow only this notice before the turn. Actual errors, tool
-            // attempts and interrupted turns remain fatal.
-            Some("item.completed")
-                if thread_seen
-                    && !started
-                    && event["item"]["type"] == "error"
-                    && event["item"]["message"].as_str().is_some_and(|msg| {
-                        msg.starts_with(
-                            "Under-development features enabled: skip_host_skill_discovery.",
-                        )
-                    }) => {}
             Some("turn.started") if !started => started = true,
             Some("item.started" | "item.updated" | "item.completed") if started && !complete => {
                 let item = &event["item"];
@@ -806,6 +814,20 @@ transport disconnected"#;
     }
 
     #[test]
+    fn identified_turn_rejects_terminal_http_failure_even_with_usage() {
+        let events = r#"{"type":"thread.started"}
+{"type":"turn.started","model":"test"}
+{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}
+{"type":"turn.completed","usage":{},"status_code":403}"#;
+        assert!(matches!(
+            parse_identified_turn(events.as_bytes(), "test"),
+            Err(ProviderError::Config(message)) if message.contains("Sign in")
+        ));
+        let success = events.replace(r#""status_code":403"#, r#""error":false"#);
+        assert_eq!(parse_exec_output(success.as_bytes()).unwrap(), "OK");
+    }
+
+    #[test]
     fn exec_turn_requires_terminal_success_and_rejects_tools() {
         let events = concat!(
             "{\"type\":\"thread.started\"}\n{\"type\":\"turn.started\"}\n",
@@ -819,6 +841,8 @@ transport disconnected"#;
             r#"{"type":"turn.completed","usage":[]}"#,
             r#"{"type":"turn.completed","usage":null,"status":"completed"}"#,
             r#"{"type":"turn.completed","usage":{"status":"cancelled"}}"#,
+            r#"{"type":"turn.completed","usage":{"statusCode":500}}"#,
+            r#"{"type":"turn.completed","usage":{},"response":{"http_status":403}}"#,
             r#"{"type":"turn.completed","usage":{},"failed":true}"#,
             r#"{"type":"turn.completed","usage":{},"cancelled":true}"#,
             r#"{"type":"turn.completed","usage":{},"status":"failed"}"#,
@@ -855,6 +879,8 @@ transport disconnected"#;
         let notice = r#"{"type":"item.completed","item":{"type":"error","message":"Under-development features enabled: skip_host_skill_discovery."}}"#;
         let with_notice = complete.replacen('\n', &format!("\n{notice}\n"), 1);
         assert_eq!(parse_exec_output(with_notice.as_bytes()).unwrap(), "OK");
+        let conflict = with_notice.replacen(r#""item":"#, r#""status_code":403,"item":"#, 1);
+        assert!(parse_exec_output(conflict.as_bytes()).is_err());
         assert!(
             parse_exec_output(
                 with_notice

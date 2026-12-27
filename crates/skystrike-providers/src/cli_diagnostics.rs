@@ -31,7 +31,7 @@ pub(crate) fn error_diagnostic(event: &Value) -> Option<String> {
         });
     let error = if event["error"] == true {
         event
-    } else if !event["error"].is_null() {
+    } else if !event["error"].is_null() && event["error"] != Value::Bool(false) {
         &event["error"]
     } else if event["item"]["type"] == "error" {
         &event["item"]
@@ -72,7 +72,7 @@ pub(crate) fn error_diagnostic(event: &Value) -> Option<String> {
     }
     // Claude also uses result for a terminal error without a separate message.
     if event["is_error"] == true
-        && event["error"].is_null()
+        && (event["error"].is_null() || event["error"] == false)
         && event["message"].is_null()
         && let Some(message) = event["result"].as_str()
     {
@@ -145,6 +145,13 @@ pub fn auth_failure(diagnostic: &str) -> bool {
             )
         })
     })
+}
+
+#[test]
+fn false_error_flag_is_benign_but_does_not_override_http_failure() {
+    assert!(error_diagnostic(&serde_json::json!({"error": false, "status": 200})).is_none());
+    let error = error_diagnostic(&serde_json::json!({"error": false, "status_code": 403})).unwrap();
+    assert!(auth_failure(&error));
 }
 
 #[test]
