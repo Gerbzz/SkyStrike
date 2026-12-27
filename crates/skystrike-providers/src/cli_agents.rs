@@ -72,6 +72,10 @@ pub fn find_claude_binary() -> Option<PathBuf> {
             Some(PathBuf::from(env::var_os("USERPROFILE")?).join(".local/bin/claude.exe"))
                 .filter(|p| p.is_file())
         })
+        .or_else(|| {
+            Some(PathBuf::from(env::var_os("APPDATA")?).join("npm/claude.cmd"))
+                .filter(|p| p.is_file())
+        })
         .or_else(|| newest_claude(&PathBuf::from(env::var_os("LOCALAPPDATA")?).join("Claude-Data")))
 }
 
@@ -79,6 +83,230 @@ pub fn find_gemini_binary() -> Option<PathBuf> {
     on_path(&["gemini.cmd", "gemini.exe"]).or_else(|| {
         Some(PathBuf::from(env::var_os("APPDATA")?).join("npm/gemini.cmd")).filter(|p| p.is_file())
     })
+}
+
+fn profile() -> Option<PathBuf> {
+    env::var_os("USERPROFILE")
+        .or_else(|| env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+fn read_catalog(path: &Path) -> Option<Value> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 16 * 1024 * 1024 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    serde_json::from_slice(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes)).ok()
+}
+
+fn push_id(ids: &mut Vec<String>, id: &str) {
+    let id = id.trim();
+    if !id.is_empty()
+        && id.len() <= 256
+        && !id.starts_with('-')
+        && !id.chars().any(|c| c.is_control() || c.is_whitespace())
+        && !ids.iter().any(|s| s == id)
+    {
+        ids.push(id.into());
+    }
+}
+
+fn suggestions(route: ProviderRoute) -> Vec<String> {
+    route
+        .curated_models()
+        .iter()
+        .map(|s| (*s).to_owned())
+        .collect()
+}
+
+pub fn codex_utility(id: &str) -> bool {
+    matches!(id, "codex-auto-review" | "gpt-reserve")
+}
+
+fn codex_ids(cache: &Value) -> Vec<String> {
+    let mut ids = Vec::new();
+    for (list, field) in [("models", "slug"), ("data", "id")] {
+        for entry in cache[list].as_array().into_iter().flatten() {
+            if let Some(id) = entry[field].as_str() {
+                push_id(&mut ids, id);
+            }
+        }
+    }
+    // Keep utilities searchable, but never recommend them as the first chat model.
+    ids.sort_by_key(|id| codex_utility(id));
+    if ids.iter().all(|id| codex_utility(id)) {
+        let mut fallback = suggestions(ProviderRoute::ChatGptCodex);
+        fallback.extend(ids);
+        return fallback;
+    }
+    ids
+}
+
+fn codex_catalog(home: Option<&Path>) -> Vec<String> {
+    let cache = home.and_then(|p| read_catalog(&p.join(".codex/models_cache.json")));
+    codex_ids(&cache.unwrap_or_default())
+}
+
+pub fn discover_codex_models() -> Vec<String> {
+    codex_catalog(profile().as_deref())
+}
+
+fn merge_claude(ids: &mut Vec<String>, cache: &Value) {
+    let catalog = &cache["catalog"];
+    if catalog["surface"].as_str().is_some_and(|s| s != "cc") {
+        return;
+    }
+    for model in catalog["config"]["models"].as_array().into_iter().flatten() {
+        if model["section"] != "deprecated"
+            && let Some(id) = model["id"].as_str()
+        {
+            push_id(ids, id);
+        }
+    }
+}
+
+pub fn discover_claude_models() -> Vec<String> {
+    let mut ids = suggestions(ClaudeCode);
+    if let Some(entries) =
+        profile().and_then(|p| fs::read_dir(p.join(".claude/cache/model-catalog")).ok())
+    {
+        let mut files: Vec<_> = entries
+            .flatten()
+            .filter(|e| e.path().extension().is_some_and(|s| s == "json"))
+            .collect();
+        files.sort_by_key(|f| std::cmp::Reverse(f.metadata().and_then(|m| m.modified()).ok()));
+        for file in files {
+            if let Some(cache) = read_catalog(&file.path()) {
+                merge_claude(&mut ids, &cache);
+            }
+        }
+    }
+    ids
+}
+
+// Read literal IDs, never evaluate the bundle. Exclude package names, file
+// paths, test placeholders and tools that cannot serve a text conversation.
+fn gemini_literals(source: &str, ids: &mut Vec<String>) {
+    for (offset, _) in source.match_indices("gemini-") {
+        // The API can use a models/ resource prefix. The CLI expects the bare ID.
+        let before = &source[..offset];
+        let before = before.strip_suffix("models/").unwrap_or(before);
+        let Some(&quote @ (b'\'' | b'"' | b'`')) = before.as_bytes().last() else {
+            continue;
+        };
+        let tail = &source[offset..];
+        let len = tail
+            .bytes()
+            .take(128)
+            .take_while(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-')
+            })
+            .count();
+        if tail.as_bytes().get(len) != Some(&quote) {
+            continue;
+        }
+        let id = &tail[..len];
+        let Some((version, family)) = id[7..].split_once('-') else {
+            // Named releases (e.g. gemini-helium) can also be assigned to
+            // model constants. Ignore unversioned CLI package and option names.
+            let prefix = &before[..before.len() - 1];
+            let context = prefix
+                .rsplit(['\n', ';', ',', '{'])
+                .next()
+                .unwrap_or_default()
+                .trim_end();
+            let model_field = context.strip_suffix(['=', ':']).is_some_and(|key| {
+                let key = key
+                    .trim_end()
+                    .trim_matches(['\'', '"'])
+                    .to_ascii_lowercase();
+                key.ends_with("model") || key.ends_with("modelid") || key.ends_with("model_id")
+            });
+            if model_field
+                && id != "gemini-cli"
+                && id[7..].bytes().all(|b| b.is_ascii_lowercase())
+                && id.len() > 8
+            {
+                push_id(ids, id);
+            }
+            continue;
+        };
+        if version.len() <= 6
+            && version.matches('.').count() <= 1
+            && version
+                .split('.')
+                .all(|v| !v.is_empty() && v.len() <= 2 && v.bytes().all(|b| b.is_ascii_digit()))
+            && !family.is_empty()
+            && !family.ends_with("-base")
+            && !family.split('-').any(|part| {
+                matches!(
+                    part,
+                    "live" | "image" | "embedding" | "computer" | "customtools" | "audio" | "tts"
+                )
+            })
+        {
+            push_id(ids, id);
+        }
+    }
+}
+
+fn gemini_version(id: &str) -> (u32, u32) {
+    let mut parts = id[7..].split(['.', '-']);
+    (
+        parts.next().and_then(|s| s.parse().ok()).unwrap_or(4),
+        parts
+            .next()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or_default(),
+    )
+}
+
+pub fn discover_gemini_cli_models() -> Vec<String> {
+    // A standalone executable can precede the global npm shim on PATH.
+    let binary = find_gemini_binary();
+    let npm = env::var_os("APPDATA").map(|p| PathBuf::from(p).join("npm"));
+    let package = binary
+        .as_deref()
+        .and_then(Path::parent)
+        .into_iter()
+        .chain(npm.as_deref())
+        .map(|dir| dir.join("node_modules/@google/gemini-cli"))
+        .find(|dir| dir.join("bundle").is_dir() || dir.join("dist").is_dir());
+    package.map_or_else(|| suggestions(GeminiCli), |p| gemini_package_ids(&p))
+}
+
+fn gemini_package_ids(package: &Path) -> Vec<String> {
+    let mut ids = suggestions(GeminiCli);
+    for folder in [
+        "bundle",
+        "bundle/chunks",
+        "dist",
+        "dist/chunks",
+        "dist/src/config",
+    ] {
+        let Ok(entries) = fs::read_dir(package.join(folder)) else {
+            continue;
+        };
+        // Keep equal-version rows stable across Refresh on different filesystems.
+        let mut chunks: Vec<_> = entries.flatten().collect();
+        chunks.sort_by_key(|f| f.file_name());
+        for entry in chunks {
+            let path = entry.path();
+            if path
+                .extension()
+                .is_some_and(|ext| ext == "js" || ext == "mjs" || ext == "cjs")
+                && entry
+                    .metadata()
+                    .is_ok_and(|m| m.is_file() && m.len() <= 64 * 1024 * 1024)
+                && let Ok(source) = fs::read_to_string(path)
+            {
+                gemini_literals(&source, &mut ids);
+            }
+        }
+    }
+    ids.sort_by_key(|id| std::cmp::Reverse(gemini_version(id)));
+    ids
 }
 
 fn command(binary: &Path, route: ProviderRoute) -> Result<Command, ProviderError> {
@@ -157,6 +385,23 @@ fn command(binary: &Path, route: ProviderRoute) -> Result<Command, ProviderError
         }
     }
     Ok(cmd)
+}
+
+/// Ask the installed CLI about the local account without making a model request.
+pub async fn claude_signed_in(binary: &Path) -> bool {
+    let Ok(mut cmd) = command(binary, ClaudeCode) else {
+        return false;
+    };
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000);
+    let Ok(work) = Scratch::new() else {
+        return false;
+    };
+    cmd.current_dir(&work.0)
+        .args(["auth", "status", "--json"])
+        .stdin(Stdio::null());
+    matches!(tokio::time::timeout(Duration::from_secs(3), cmd.output()).await,
+        Ok(Ok(out)) if out.status.success() && serde_json::from_slice::<Value>(&out.stdout).is_ok_and(|value| value["loggedIn"] == true))
 }
 
 /// The interactive process owns its console and account sign-in UI.
@@ -377,6 +622,7 @@ async fn run(
     let work = Scratch::new().map_err(io_error)?;
     let mut cmd = command(binary, route)?;
     cmd.current_dir(&work.0)
+        .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     if route == ClaudeCode {
@@ -392,23 +638,23 @@ async fn run(
             "--disable-slash-commands",
             "--model",
             model,
-        ])
-        .stdin(Stdio::piped());
+        ]);
         if let Some(level) = effort {
             cmd.args(["--effort", level.as_str()]);
         }
     } else {
         cmd.args([
+            // Non-interactive mode appends -p to stdin. Keep the entire
+            // prompt out of Windows' command line and process listings.
             "-p",
-            prompt,
+            "",
             "--output-format",
             "json",
             "--approval-mode",
             "plan",
             "--model",
             model,
-        ])
-        .stdin(Stdio::null());
+        ]);
         work.restrict_gemini(&mut cmd).map_err(io_error)?;
     }
     #[cfg(windows)]
@@ -511,15 +757,123 @@ mod tests {
     use super::*;
 
     #[test]
+    fn codex_refresh_rereads_the_cache_and_recovers_from_interrupted_writes() {
+        let home = Scratch::new().unwrap();
+        let cache = home.0.join(".codex/models_cache.json");
+        let refresh = || codex_catalog(Some(&home.0));
+        fs::create_dir(cache.parent().unwrap()).unwrap();
+        let defaults = suggestions(ProviderRoute::ChatGptCodex);
+        assert_eq!(refresh(), defaults);
+        fs::write(&cache, r#"{"models":[{"slug":"gpt-reserve"}]}"#).unwrap();
+        assert_eq!(refresh()[0], "gpt-6.3-astra");
+        fs::write(&cache, r#"{"models":[{"slug":"fresh-model"}]}"#).unwrap();
+        assert_eq!(refresh(), ["fresh-model"]);
+        fs::write(&cache, "{").unwrap();
+        assert_eq!(refresh(), defaults);
+        fs::write(&cache, "\u{feff}{\"data\":[{\"id\":\"new-id\"}]}").unwrap();
+        assert_eq!(refresh(), ["new-id"]);
+    }
+
+    #[test]
+    fn catalogs_keep_order_and_filter_non_models() {
+        let ids = codex_ids(&serde_json::json!({
+            "models":[{"slug":"codex-auto-review"},{"slug":"new-model"},{"slug":"new-model"}],
+            "data":[{"id":"gpt-reserve"},{"id":"next-model"},{"id":"bad id"}]
+        }));
+        assert_eq!(
+            ids,
+            [
+                "new-model",
+                "next-model",
+                "codex-auto-review",
+                "gpt-reserve"
+            ]
+        );
+        assert_eq!(codex_ids(&Value::Null)[0], "gpt-6.3-astra");
+        let mut ids = vec![];
+        merge_claude(
+            &mut ids,
+            &serde_json::json!({"catalog":{"config":{"models":[
+                {"id":"claude-fable-5-2"}, {"id":"old", "section":"deprecated"}
+            ]}}}),
+        );
+        assert_eq!(ids, ["claude-fable-5-2"]);
+        let mut ids = suggestions(GeminiCli);
+        gemini_literals(
+            r#"'gemini-4-neon' "gemini-5.1-pro" "gemini-9001-super-duper" 'gemini-cli' "gemini-3.1-flash-live-preview" "#,
+            &mut ids,
+        );
+        ids.sort_by_key(|id| std::cmp::Reverse(gemini_version(id)));
+        assert_eq!(ids.len(), GeminiCli.curated_models().len() + 1);
+        assert_eq!(ids[0], "gemini-5.1-pro");
+        let mut named = vec![];
+        gemini_literals(
+            r#"const NEXT_MODEL="gemini-example";{"modelId":"gemini-other", "name":"gemini-cli"};
+               const nextModel = "models/gemini-named"; 'gemini-3.2-tts'; 'gemini-3.2.2-test'"#,
+            &mut named,
+        );
+        assert_eq!(named, ["gemini-example", "gemini-other", "gemini-named"]);
+    }
+
+    #[test]
+    fn gemini_refresh_reloads_split_bundles_and_preserves_suggestions() {
+        let root = Scratch::new().unwrap();
+        let bundle = root.0.join("bundle");
+        fs::create_dir(&bundle).unwrap();
+        let chunk = bundle.join("models.mjs");
+        fs::write(&chunk, "'gemini-3.8-flash', 'gemini-5.2-pro'").unwrap();
+        fs::write(bundle.join("main.js"), "'gemini-5.2-pro'").unwrap();
+        fs::write(bundle.join("main.js.map"), "'gemini-9-ignored'").unwrap();
+        let ids = gemini_package_ids(&root.0);
+        assert_eq!(ids[0], "gemini-5.2-pro");
+        assert_eq!(ids.len(), GeminiCli.curated_models().len() + 1);
+        fs::write(chunk, "'gemini-5.3-flash'").unwrap();
+        let updated = gemini_package_ids(&root.0);
+        assert_eq!(updated[0], "gemini-5.3-flash");
+        assert_eq!(updated[1], "gemini-5.2-pro");
+        assert_eq!(updated[2], "gemini-4-neon");
+        fs::create_dir(bundle.join("chunks")).unwrap();
+        fs::write(
+            bundle.join("chunks/ids.cjs"),
+            "'models/gemini-5.10-pro', 'gemini-5.3-flash'",
+        )
+        .unwrap();
+        let updated = gemini_package_ids(&root.0);
+        assert_eq!(updated[0], "gemini-5.10-pro");
+        assert_eq!(updated.len(), GeminiCli.curated_models().len() + 3);
+    }
+
+    #[tokio::test]
+    async fn installed_subscription_catalogs() {
+        let client = crate::streaming::StreamingProviderClient::new();
+        for route in [ProviderRoute::ChatGptCodex, ClaudeCode, GeminiCli] {
+            let models = client
+                .discover_models_with_locality(route, None, None)
+                .await
+                .unwrap();
+            assert!(!models.is_empty());
+            assert!(
+                models
+                    .iter()
+                    .all(|m| m.route == route && m.locality == crate::ModelLocality::Cloud)
+            );
+            println!(
+                "{route:?} {:?}",
+                models.iter().map(|m| &m.model_id).collect::<Vec<_>>()
+            );
+        }
+    }
+
+    #[test]
     fn subscription_json_requires_success_and_matching_identity() {
         let reply = parse(
             ClaudeCode,
             "sonnet",
-            br#"{"result":"OK!","is_error":false,"modelUsage":{"claude-sonnet-4-6":{}}}"#,
+            br#"{"result":"OK!","is_error":false,"modelUsage":{"claude-sonnet-5-6":{}}}"#,
             Instant::now(),
         )
         .unwrap();
-        assert_eq!(reply.served_model.as_deref(), Some("claude-sonnet-4-6"));
+        assert_eq!(reply.served_model.as_deref(), Some("claude-sonnet-5-6"));
         assert!(
             parse(
                 ClaudeCode,
@@ -529,7 +883,7 @@ mod tests {
             )
             .is_err()
         );
-        let gemini = br#"{"response":"OK","stats":{"models":{"gemini-2.5-flash":{}}}}"#;
+        let gemini = br#"{"response":"OK","stats":{"models":{"gemini-4-neon":{}}}}"#;
         assert!(parse(GeminiCli, "foo", gemini, Instant::now()).is_err());
         assert!(parse(GeminiCli, GeminiCli.default_model(), gemini, Instant::now()).is_ok());
         assert!(
@@ -560,7 +914,7 @@ mod tests {
             assert!(
                 parse(
                     GeminiCli,
-                    "gemini-2.5-flash",
+                    "gemini-4-neon",
                     response.as_bytes(),
                     Instant::now()
                 )
@@ -607,7 +961,7 @@ mod tests {
     async fn subscription_processes_preserve_prompt_and_restrict_tools() {
         let temp = Scratch::new().unwrap();
         let npm = temp.0.join("Neil's Room");
-        let prompt = "hello & <actions>\nwait 1\n</actions> \"test\"";
+        let prompt = &"hello & <actions>\nwait 1\n</actions> \"test\" 🪐".repeat(2048);
         for (route, shim, script) in [
             (ClaudeCode, "claude.cmd", "@anthropic-ai/claude-code/cli.js"),
             (
@@ -621,6 +975,7 @@ mod tests {
             fs::write(&path,r#"
 const assert=require('node:assert/strict'),fs=require('node:fs');
 const flags=process.argv.slice(2);
+assert.ok(flags.every(arg=>!arg.includes('hello') && arg.length < 1024));
 const flag=name=>{assert.ok(flags.includes(name));return flags[flags.indexOf(name)+1]};
 assert.equal(flag('--output-format'),'json');
 assert.equal(Object.keys(process.env).filter(k=>k.endsWith('_API_KEY')).length,0);
@@ -638,7 +993,8 @@ if(flags.includes('--print')){
   const settings=JSON.parse(fs.readFileSync('.gemini/settings.json','utf8'));
   assert.deepEqual(settings.tools.core,[]);
   assert.equal(settings.security.auth.enforcedType,'oauth-personal');
-  console.log(JSON.stringify({response:flag('-p'),stats:{models:{[model]:{}}}}));
+  assert.equal(flag('-p'),'');
+  console.log(JSON.stringify({response:fs.readFileSync(0,'utf8'),stats:{models:{[model]:{}}}}));
 }
 "#).unwrap();
             let answer = run(
@@ -650,7 +1006,7 @@ if(flags.includes('--print')){
             )
             .await
             .unwrap();
-            assert_eq!(answer.text, prompt);
+            assert_eq!(&answer.text, prompt);
             assert_eq!(answer.served_model.as_deref(), Some(route.default_model()));
         }
     }

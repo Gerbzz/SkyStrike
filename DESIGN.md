@@ -78,10 +78,10 @@ components:
     rounded: "{rounded.sm}"
     padding: "8px 16px"
   composer-bar:
-    backgroundColor: "{colors.studio-surface}"
+    backgroundColor: "{colors.studio-panel}"
     textColor: "{colors.ink-primary}"
-    rounded: "{rounded.lg}"
-    padding: "10px 14px"
+    rounded: "16px"
+    padding: "12px"
   status-pill:
     backgroundColor: "{colors.studio-panel}"
     textColor: "{colors.ink-secondary}"
@@ -91,29 +91,27 @@ components:
 
 # SkyStrike v0.3.1 design system
 
-## Voice Companion
+## Voice companion
 
-The native Windows workspace uses PWDS 2026 Dark-Studio with Dark, Light and System themes. Use one compact microphone orb, one persistent Active Stack, one conversation feed and one bottom composer. Keep engineering controls in Settings. Use sentence case, plain-language actions and accessible status text beside color indicators.
+This is an operating surface for a Windows desktop. The primary task is to speak or type a request. Use the existing Dark-Studio palette with Dark, Light and System choices in Settings. Put advanced configuration behind the controls that use it.
 
 ## Layout
 
-- The top bar carries the brand, current state, execution mode, spoken-reply toggle, theme and Settings. Compact widths keep mute available through Speaking.
-- Center the workspace within 740 logical pixels. Use the 108 px orb above its prompt on the ready screen. First run and compact windows use an 88 or 70 px orb beside the prompt. Sky blue marks voice readiness and progress. Orange marks the primary action and live input.
-- Keep the Active Stack above the scrolling region. The first row shows **AI brain**, provider, exact model, Local or Cloud and test status. Place pinned shortcuts directly underneath in a single horizontally scrollable strip. Listening and Speaking share equal widths on the second row. Each button includes a semantic dot, text and a chevron.
-- Use a 12 px corner radius, 1 px border and 8 px horizontal gap for stack cards. Use 56 and 54 px row heights, tightening to 48 and 46 px for compact windows. Keep model and voice names legible and expose long values on hover.
-- The feed scrolls independently of the stack and composer. Conversational replies carry 12 px attribution. At 640×480 use flat conversation rows and preserve starter commands. Test 960×640 and 1280×800 as well.
-- The bottom dock keeps typed input, Numbers, Run or Stop, target and keyboard hints reachable. New users start with Dry-Run previews. During confirmation, keep the summary and F8 and Escape instructions in view.
+- The header contains the SkyStrike mark, wordmark, a small status dot with readable state, the execution mode and Settings. Drive requires an explicit selection. Keep physical F8 and Escape instructions visible during confirmation.
+- The empty workspace centers a microphone orb and the Right Ctrl hint. A single optional local voice offer shows the remaining download size. Progress replaces the offer during setup. Once ready, the offer disappears. The former checklist and starter commands competed with the input. Keep tests and previews available in the microphone and speaker menus.
+- Recede the orb with a short ease-out when the first turn arrives. Center the independently scrolling feed within 720 logical pixels. Align user requests right. Keep replies flat, with the actual model or command path, input and playback attribution below each answer. Detailed timing and provider information are available on hover.
+- Center one rounded composer within 864 logical pixels. Use 16 px outer gutters and a 16 px radius. Place the input and orange **Run** action above three 30 px controls for model, listening and speaking. The right side contains the tracked target, Numbers and Stop. Move these controls to a separate line when their measured widths require it.
+- Open the model picker immediately above the composer. A 168 px column shows Favorites, installed or configured providers, Instant only and Add provider. Search all available providers. Keep the search field, custom ID, effort, Test, Refresh and cloud disclosure in view while the list scrolls. Show the provider beside the exact model ID in mixed results. Use a separate pane for setup. Preserve long values on hover.
 
-## Interaction and states
+## Interaction
 
-- Anchor switchers to the corresponding stack control. One click selects a model or voice. Close on Escape or outside click. Brain includes search, grouped local and cloud choices, pins, test, refresh and key management. A failed test displays the reason and an explicit rollback when available.
-- Show **Configured · Not tested** after restoring a model, **Testing…** during inference and **Verified** with measured latency only after success. Distinguish missing or rejected credentials, unavailable models and offline services.
-- Show “Cloud models receive your prompt and visible window context.” before first cloud use. Keep the disclosure visible for cloud selections.
-- Inline setup covers optional AI, local listening and a safe microphone and playback check. Keep the composer usable while files download. Display measured remaining MB and staged progress from checking through ONNX Runtime, Silero VAD, speech weights and loading. Allow dismissal and resumption from Settings.
-- Report the engine and accelerator that loaded. List installed Windows voices and mute. Mic failures offer Windows microphone settings and retry. The native overlay shows real numbered controls and action highlights.
+- Model selection takes effect on click. Show measured verification latency after a successful inference. A failed request offers a return to the previous choice. Discovery and saved preferences alone cannot establish verification.
+- Show “Cloud models receive your prompt and visible window context.” beside model selection. Selecting a Cloud row approves its displayed destination. Require separate approval for an automatic cloud choice or an unknown location.
+- Use the same 1.5 px vector stroke for the microphone, speaker, star, plus, check and chevrons. Use full tints and outlines for selection and visible focus. Focus search on opening the picker. Return focus to the composer on selection or dismissal. Escape or an outside click dismisses a picker. Keep settings for voice, providers, safety, workflows and diagnostics separate from the feed.
+- Check both themes at 1280×800, 960×640 and 640×480. Validate the empty workspace, a conversation, active input, missing devices, failed requests, setup progress and keyboard focus. Screenshot fixtures are isolated from live sessions.
 
 ## Color and typography
 
-Dark and light stack panels use `#181b22` and `#f3f4f6` with `#2a303d` and `#d1d5db` borders. Reserve Strike orange (`#f97316` dark, `#c2410c` light) for active controls and telemetry sky (`#38bdf8` dark, `#0369a1` light) for voice and selection. Pair status dots with explicit labels. Target WCAG AA contrast of 4.5∶1 for text and 3∶1 for functional graphics in both palettes.
+Use Strike orange `#f97316` with obsidian ink for Run in either theme. Sky blue marks voice and selected controls. Pair semantic dots with text. Target WCAG AA contrast of 4.5∶1 for body and placeholder text and 3∶1 for functional graphics in both themes.
 
-Load Segoe UI, Semibold and Bold once per context. Use 18–21 px display text, 14 px model and conversation text, 12–13.5 px controls and 12 px captions. Reserve Cascadia Mono or Consolas for technical diagnostics. Use restrained borders, vector microphone and chevron glyphs, rounded buttons and shallow elevation for popovers.
+Load Segoe UI, Semibold and Bold once per context. Use 16–20 px headings, 14–15 px model and conversation text, 13 px controls and 12 px captions. Reserve Cascadia Mono or Consolas for technical diagnostics.

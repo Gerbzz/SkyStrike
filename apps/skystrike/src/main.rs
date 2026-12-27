@@ -142,7 +142,11 @@ where
     if demo_state.is_some() && (capture_out.is_none() || uia_worker) {
         return Err("--demo-state requires a GUI --capture".into());
     }
-    enable_overlay &= capture_out.is_none();
+    if capture_out.is_some() {
+        // Evidence uses a fixed fixture and scale, independent of personal settings.
+        demo_state.get_or_insert(DemoState::Ready);
+        enable_overlay = false;
+    }
     if uia_worker {
         let pid = std::process::id();
         return Ok(LaunchCommand::UiaWorker {
@@ -395,7 +399,7 @@ mod tests {
                 width: 960.0,
                 height: 640.0,
                 enable_overlay: false,
-                demo_state: None,
+                demo_state: Some(DemoState::Ready),
                 preferred_renderer: None,
             }
         );

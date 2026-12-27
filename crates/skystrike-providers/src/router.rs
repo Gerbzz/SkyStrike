@@ -117,7 +117,10 @@ impl ProviderRoute {
     }
 
     pub const fn default_model(self) -> &'static str {
-        self.curated_models()[0]
+        match self {
+            Self::ClaudeCode => "claude-sonnet-5-6",
+            _ => self.curated_models()[0],
+        }
     }
 
     /// Suggestions only. Discovery is authoritative for installed models and
@@ -125,35 +128,61 @@ impl ProviderRoute {
     pub const fn curated_models(self) -> &'static [&'static str] {
         match self {
             Self::OpenRouter | Self::TrustedRouter => &[
-                "anthropic/claude-haiku-4.5",
-                "anthropic/claude-sonnet-4.6",
-                "openai/gpt-5.4-mini",
+                "google/gemini-4-neon",
+                "anthropic/claude-sonnet-5-6",
+                "anthropic/claude-opus-5-6",
+                "openai/gpt-6.3-astra",
+                "openai/gpt-6.2-sol",
             ],
-            Self::Google => &["gemini-3.1-flash-lite", "gemini-3.6-flash"],
-            Self::VercelGateway => &["openai/gpt-5.4-mini", "anthropic/claude-haiku-4.5"],
-            Self::OpenAi | Self::AzureOpenAi => &["gpt-5.4-mini", "gpt-5.4", "gpt-5.4-nano"],
+            Self::Google | Self::GeminiCli => &[
+                "gemini-4-neon",
+                "gemini-4-carbon",
+                "gemini-4-hydrogen",
+                "gemini-helium",
+                "gemini-3.8-flash",
+                "gemini-3.5-flash",
+                "gemini-3.1-pro-preview",
+                "gemini-3-pro-preview",
+                "gemini-3-flash-preview",
+                "gemini-3.1-flash-lite",
+            ],
+            Self::VercelGateway => &[
+                "google/gemini-4-neon",
+                "anthropic/claude-sonnet-5-6",
+                "openai/gpt-6.3-astra",
+            ],
+            Self::OpenAi | Self::AzureOpenAi => &[
+                "gpt-6.3-astra",
+                "gpt-6.2-sol",
+                "gpt-5.6-sol",
+                "gpt-5.4-mini",
+                "gpt-5.4",
+            ],
             Self::Anthropic => &[
-                "claude-haiku-4-5-20251001",
-                "claude-sonnet-4-6",
+                "claude-sonnet-5-6",
+                "claude-opus-5-6",
                 "claude-haiku-5-5",
+                "claude-sonnet-5-5",
             ],
-            Self::DeepSeek => &["deepseek-flash", "deepseek-v4-pro"],
+            Self::DeepSeek => &["deepseek-v4-pro", "deepseek-flash", "deepseek-chat"],
             Self::Ollama => &["qwen3-vl:2b-instruct", "llama3.2:3b", "gemma3:4b"],
             Self::LmStudio => &["qwen/qwen3-vl-2b", "google/gemma-3-4b"],
             Self::Vllm => &["Qwen/Qwen3-VL-2B-Instruct", "Qwen/Qwen3-8B"],
-            Self::ChatGptCodex => &["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.2-astra"],
-            Self::ClaudeCode => &[
-                "claude-sonnet-4-6",
-                "claude-opus-4-6",
-                "claude-haiku-4-5-20251001",
-                "sonnet",
-                "opus",
-                "haiku",
+            Self::ChatGptCodex => &[
+                "gpt-6.3-astra",
+                "gpt-6.2-astra",
+                "gpt-6.2-sol",
+                "gpt-6.1-terra",
+                "gpt-6.1-sol",
             ],
-            Self::GeminiCli => &[
-                "gemini-2.5-flash",
-                "gemini-2.5-pro",
-                "gemini-2.5-flash-lite",
+            Self::ClaudeCode => &[
+                "claude-opus-5-6",
+                "claude-sonnet-5-6",
+                "claude-sonnet-5-5",
+                "claude-haiku-5-5",
+                "opus",
+                "sonnet",
+                "fable",
             ],
         }
     }
@@ -654,9 +683,14 @@ mod tests {
             Google.default_base_url(),
             "https://generativelanguage.googleapis.com/v1beta/openai"
         );
-        assert_eq!(Anthropic.default_model(), "claude-haiku-4-5-20251001");
-        assert_eq!(TrustedRouter.default_model(), "anthropic/claude-haiku-4.5");
-        assert_eq!(OpenRouter.default_model(), "anthropic/claude-haiku-4.5");
+        assert_eq!(Anthropic.default_model(), "claude-sonnet-5-6");
+        assert_eq!(ClaudeCode.default_model(), "claude-sonnet-5-6");
+        assert_eq!(ClaudeCode.curated_models()[0], "claude-opus-5-6");
+        assert_eq!(ChatGptCodex.default_model(), "gpt-6.3-astra");
+        assert_eq!(Google.curated_models(), GeminiCli.curated_models());
+        assert_eq!(GeminiCli.default_model(), "gemini-4-neon");
+        assert_eq!(TrustedRouter.default_model(), "google/gemini-4-neon");
+        assert_eq!(OpenRouter.default_model(), "google/gemini-4-neon");
         assert_eq!(DeepSeek.default_base_url(), "https://api.deepseek.com");
         assert!(is_placeholder_base_url(
             "https://%65xample.openai.azure.com/openai/v1"

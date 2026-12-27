@@ -351,7 +351,7 @@ impl StreamingProviderClient {
         })
     }
 
-    /// Discovery never treats the curated fallback as a list of installed models.
+    /// Subscription catalogs are local suggestions. Only inference can establish access.
     pub async fn discover_models(
         &self,
         route: ProviderRoute,
@@ -372,6 +372,30 @@ impl StreamingProviderClient {
         base_url: Option<&str>,
         api_key: Option<&str>,
     ) -> Result<Vec<identified::DiscoveredModel>, ProviderError> {
+        if route.is_subscription() {
+            use crate::cli_agents::{
+                discover_claude_models, discover_codex_models, discover_gemini_cli_models,
+            };
+            let read = match route {
+                ProviderRoute::ChatGptCodex => discover_codex_models,
+                ProviderRoute::ClaudeCode => discover_claude_models,
+                ProviderRoute::GeminiCli => discover_gemini_cli_models,
+                _ => unreachable!(),
+            };
+            let ids = tokio::task::spawn_blocking(read).await.map_err(|_| {
+                ProviderError::Config("Could not read the installed CLI catalog.".into())
+            })?;
+            return Ok(ids
+                .into_iter()
+                .map(|model_id| identified::DiscoveredModel {
+                    route,
+                    model_id,
+                    owned_by: None,
+                    locality: ModelLocality::Cloud,
+                    remote_origin: None,
+                })
+                .collect());
+        }
         let resp = self
             .request(route, base_url, api_key, None)?
             .timeout(PROBE_TIMEOUT)
@@ -844,7 +868,7 @@ pub(crate) fn probe_model_matches(route: ProviderRoute, requested: &str, returne
     if requested == returned {
         return true;
     }
-    if route == ClaudeCode && matches!(requested, "sonnet" | "opus" | "haiku") {
+    if route == ClaudeCode && matches!(requested, "sonnet" | "opus" | "haiku" | "fable") {
         return returned
             .strip_prefix(&format!("claude-{requested}-"))
             .is_some_and(|v| v.as_bytes().first().is_some_and(u8::is_ascii_digit));

@@ -94,6 +94,7 @@ pub struct UserSettings {
     pub voice_accepted: bool,
     pub mic_checked: bool,
     pub azure_base_url: Option<String>,
+    pub local_endpoints: HashMap<ProviderRoute, String>,
 }
 
 pub type CustomModelEntry = PinnedModel;
@@ -119,6 +120,11 @@ pub(crate) fn destination(config: &ActiveModelConfig) -> String {
             target.push_str(" → ");
             target.push_str(host);
         }
+        if config.effective_locality() == ModelLocality::Unknown {
+            // A previously badged Cloud row is not disclosure for a tag we
+            // can no longer inspect, even if neither response included a host.
+            target.push_str(" → Unknown destination");
+        }
         target
     } else {
         format!("{} · {base}", route.id())
@@ -126,6 +132,37 @@ pub(crate) fn destination(config: &ActiveModelConfig) -> String {
 }
 
 impl UserSettings {
+    pub(crate) fn catalog_base(&self, route: ProviderRoute) -> Option<String> {
+        if route.requires_custom_base_url() {
+            return self.azure_base_url.clone();
+        }
+        if route.is_local() {
+            if let Some(url) = self.local_endpoints.get(&route) {
+                return Some(url.clone());
+            }
+            if self.active_model.route == Some(route) {
+                return self
+                    .active_model
+                    .base_url
+                    .clone()
+                    .filter(|url| valid_server(url));
+            }
+        }
+        None
+    }
+
+    // A favorite or a custom ID belongs to the endpoint where it was saved.
+    // Changing a server must not silently reroute the old choice or its key.
+    pub(crate) fn in_catalog(&self, pin: &PinnedModel) -> bool {
+        let default = pin.route.default_base_url();
+        let base = self.catalog_base(pin.route);
+        pin.base_url
+            .as_deref()
+            .unwrap_or(default)
+            .trim_end_matches('/')
+            == base.as_deref().unwrap_or(default).trim_end_matches('/')
+    }
+
     pub fn allows(&self, model: &ActiveModelConfig) -> bool {
         model.route.is_none()
             || model.effective_locality() == ModelLocality::Local
@@ -161,9 +198,18 @@ pub fn load_user_settings_from(path: &Path) -> UserSettings {
             serde_json::from_value::<UserSettings>(value).ok()
         })
         .unwrap_or_default();
+    settings
+        .local_endpoints
+        .retain(|route, url| route.is_local() && valid_server(url));
     settings.active_model.reset_verification();
-    if settings.active_model.route == Some(ProviderRoute::AzureOpenAi)
-        && !valid_azure(settings.active_model.base_url.as_deref())
+    if settings.active_model.route.is_some()
+        && (settings
+            .active_model
+            .model_id
+            .as_deref()
+            .is_none_or(|id| id.trim().is_empty())
+            || settings.active_model.route == Some(ProviderRoute::AzureOpenAi)
+                && !valid_azure(settings.active_model.base_url.as_deref()))
     {
         settings.active_model.route = None;
         settings.active_model.model_id = None;
@@ -194,9 +240,24 @@ pub fn load_user_settings_from(path: &Path) -> UserSettings {
     settings
 }
 
+fn valid_server(url: &str) -> bool {
+    skyproto::transport::is_loopback_url(url)
+        && !url.contains(['\\', ' '])
+        && !url.chars().any(char::is_control)
+        && reqwest::Url::parse(url).is_ok_and(|u| {
+            matches!(u.scheme(), "http" | "https")
+                && u.username().is_empty()
+                && u.password().is_none()
+                && u.fragment().is_none()
+                && u.query().is_none()
+        })
+}
+
 pub(crate) fn valid_azure(url: Option<&str>) -> bool {
     url.is_some_and(|s| {
         !is_placeholder_base_url(s)
+            && !s.contains(['\\', ' '])
+            && !s.chars().any(char::is_control)
             && reqwest::Url::parse(s).is_ok_and(|u| {
                 u.scheme() == "https"
                     && u.host_str().is_some()
@@ -413,6 +474,12 @@ pub enum LiveSessionCommand {
         route: ProviderRoute,
     },
     SetAzureEndpoint(String),
+    SetLocalEndpoint(ProviderRoute, String),
+    PickModel {
+        pin: PinnedModel,
+        disclosed_destination: Option<String>,
+    },
+    SwitchBack,
     LaunchCodexSignIn,
     SelectActiveModel {
         route: Option<ProviderRoute>,
@@ -479,6 +546,7 @@ pub struct LiveSessionSnapshot {
     pub permission: PermissionMode,
     pub private_target: Option<String>,
     pub candidate: Option<ActiveModelConfig>,
+    pub previous_model: Option<ActiveModelConfig>,
     pub target_hwnd: Option<isize>,
     pub discovered_models: Vec<DiscoveredModel>,
     pub configured_routes: Vec<ProviderRoute>,
@@ -603,6 +671,7 @@ impl LiveSessionSnapshot {
             private_target,
             settings,
             candidate: None,
+            previous_model: None,
             target_hwnd: None,
             discovered_models: vec![],
             configured_routes: vec![],
@@ -648,24 +717,11 @@ impl LiveSessionSnapshot {
             reasoning_effort: self.reasoning_effort,
             ..Default::default()
         };
-        if let Some(same) = [Some(&self.active_model), self.candidate.as_ref()]
-            .into_iter()
-            .flatten()
-            .find(|m| same_model(m, &cfg))
-        {
-            return same.clone();
+        if same_model(&self.active_model, &cfg) {
+            return self.active_model.clone();
         }
-        let default_base = pin.route.default_base_url();
-        let catalog_base =
-            if self.active_model.route == Some(pin.route) && self.active_model.is_local() {
-                self.active_model
-                    .base_url
-                    .as_deref()
-                    .unwrap_or(default_base)
-            } else {
-                default_base
-            };
-        if pin.base_url.as_deref().unwrap_or(default_base) == catalog_base
+        cfg.reset_verification();
+        if self.in_catalog(pin)
             && let Some(found) = self
                 .discovered_models
                 .iter()
@@ -677,17 +733,8 @@ impl LiveSessionSnapshot {
         cfg.locality = cfg.effective_locality();
         cfg
     }
-    pub fn steps(&self) -> [bool; 3] {
-        [
-            self.brain_chosen
-                && (self.active_model.route.is_none()
-                    || self.active_model.is_verified() && self.allows(&self.active_model)),
-            self.text_only || self.actual_engine_label != "Text only",
-            (self.mic_checked || self.text_only) && (self.voice_accepted || self.tts_muted),
-        ]
-    }
     pub fn setup_visible(&self) -> bool {
-        !self.onboarding_completed && !self.onboarding_dismissed
+        !self.voice_setup.is_ready() && !self.onboarding_dismissed && !self.text_only
     }
 }
 
@@ -830,6 +877,7 @@ fn resolve_provider_api_key(
     route: ProviderRoute,
     session_keys: &HashMap<ProviderRoute, String>,
 ) -> Option<String> {
+    let var = route.env_var_name()?;
     if let Some(cached) = session_keys.get(&route)
         && !cached.trim().is_empty()
     {
@@ -840,8 +888,7 @@ fn resolve_provider_api_key(
     {
         return Some(secret);
     }
-    if let Some(var) = route.env_var_name()
-        && let Ok(val) = std::env::var(var)
+    if let Ok(val) = std::env::var(var)
         && !val.trim().is_empty()
     {
         return Some(val);
@@ -855,14 +902,14 @@ fn same_model(a: &ActiveModelConfig, b: &ActiveModelConfig) -> bool {
 
 fn subscription_binary(route: ProviderRoute) -> Option<PathBuf> {
     match route {
-        ProviderRoute::ChatGptCodex => find_codex_binary_and_auth().0,
+        ProviderRoute::ChatGptCodex => find_codex_binary(),
         ProviderRoute::ClaudeCode => find_claude_binary(),
         ProviderRoute::GeminiCli => find_gemini_binary(),
         _ => None,
     }
 }
 
-fn find_codex_binary_and_auth() -> (Option<PathBuf>, bool) {
+fn find_codex_binary() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
@@ -882,13 +929,23 @@ fn find_codex_binary_and_auth() -> (Option<PathBuf>, bool) {
         candidates.push(home_dir.join(".local").join("bin").join("codex"));
     }
 
-    let bin = candidates.into_iter().find(|p| p.is_file());
-    let auth_exists = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(|h| PathBuf::from(h).join(".codex").join("auth.json").is_file())
-        .unwrap_or(false);
+    candidates
+        .into_iter()
+        .find(|p| p.is_absolute() && p.is_file())
+}
 
-    (bin, auth_exists)
+// Only first-launch ranking needs a sign-in hint. CLI invocation and
+// discovery after a saved choice do not need to read the user's auth file.
+fn codex_signed_in() -> bool {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .and_then(|h| std::fs::read(PathBuf::from(h).join(".codex/auth.json")).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .is_some_and(|auth| {
+            auth["tokens"]["access_token"]
+                .as_str()
+                .is_some_and(|v| !v.is_empty())
+        })
 }
 
 #[derive(Default)]
@@ -896,80 +953,143 @@ struct Discovery {
     routes: Vec<ProviderRoute>,
     models: Vec<DiscoveredModel>,
     codex_available: bool,
+    codex_signed_in: bool,
+    claude_signed_in: bool,
+}
+
+impl Discovery {
+    fn preferred(&self, settings: &UserSettings) -> Option<PinnedModel> {
+        use ProviderRoute::*;
+        if let Some(model) = self.models.iter().find(|m| {
+            m.route == Ollama
+                && m.locality == ModelLocality::Local
+                && !m.model_id.to_ascii_lowercase().contains("embed")
+        }) {
+            return Some(PinnedModel {
+                route: Ollama,
+                model_id: model.model_id.clone(),
+                base_url: settings.catalog_base(Ollama),
+            });
+        }
+        let route = if self.codex_signed_in {
+            ChatGptCodex
+        } else if self.claude_signed_in {
+            ClaudeCode
+        } else if self.routes.contains(&GeminiCli) {
+            GeminiCli
+        } else {
+            // An Azure key needs a deployment ID for this exact endpoint.
+            let provider = *self.routes.iter().find(|r| r.env_var_name().is_some())?;
+            if provider.requires_custom_base_url() {
+                return settings
+                    .custom_models
+                    .iter()
+                    .chain(&settings.pinned_models)
+                    .find(|pin| pin.route == provider && settings.in_catalog(pin))
+                    .cloned();
+            }
+            provider
+        };
+        let model = self.models.iter().find(|m| {
+            m.route == route
+                && !cli_agents::codex_utility(&m.model_id)
+                && (route == ChatGptCodex || m.model_id == route.default_model())
+        });
+        Some(PinnedModel {
+            route,
+            model_id: model
+                .map_or_else(|| route.default_model().to_string(), |m| m.model_id.clone()),
+            base_url: settings.catalog_base(route),
+        })
+    }
 }
 
 async fn discover(
     keys: HashMap<ProviderRoute, String>,
-    azure: Option<String>,
-    active: ActiveModelConfig,
+    settings: UserSettings,
     refresh_cloud: bool,
-    consents: Vec<String>,
+    generation: u64,
+    events: &Events,
 ) -> Discovery {
-    let (bin, auth) = find_codex_binary_and_auth();
+    let auto_select = !settings.brain_chosen && settings.active_model.route.is_none();
+    let codex_available = find_codex_binary().is_some();
     let mut d = Discovery {
-        codex_available: bin.is_some(),
+        codex_available,
+        codex_signed_in: auto_select && codex_available && codex_signed_in(),
         ..Default::default()
     };
+    let claude = find_claude_binary();
     let mut requests = tokio::task::JoinSet::new();
     for &r in ProviderRoute::ALL {
-        if r == ProviderRoute::ChatGptCodex {
-            if auth && d.codex_available {
-                d.routes.push(r)
-            }
+        let base = settings.catalog_base(r);
+        if r.requires_custom_base_url() && !valid_azure(base.as_deref()) {
             continue;
         }
+        let mut key = None;
         if r.is_subscription() {
-            // A binary alone says nothing about account access.
-            if active.route == Some(r) && active.is_verified() {
-                d.routes.push(r);
+            let installed = match r {
+                ProviderRoute::ChatGptCodex => d.codex_available,
+                ProviderRoute::ClaudeCode => claude.is_some(),
+                _ => find_gemini_binary().is_some(),
+            };
+            if !installed {
+                continue;
             }
-            continue;
-        }
-        if r.requires_custom_base_url() && !valid_azure(azure.as_deref()) {
-            continue;
-        }
-        let key = resolve_provider_api_key(r, &keys);
-        if !r.is_local() {
+            d.routes.push(r);
+        } else if !r.is_local() {
+            key = resolve_provider_api_key(r, &keys);
             if key.is_none() {
                 continue;
             }
             d.routes.push(r);
             if !refresh_cloud
-                || !consents.contains(&destination(&ActiveModelConfig {
+                || !settings.allows(&ActiveModelConfig {
                     route: Some(r),
-                    base_url: r
-                        .requires_custom_base_url()
-                        .then(|| azure.clone())
-                        .flatten(),
+                    base_url: base.clone(),
                     ..Default::default()
-                }))
+                })
             {
                 continue;
             }
+        } else if base.is_some() {
+            d.routes.push(r);
         }
-        let base = if r.requires_custom_base_url() {
-            azure.clone()
-        } else if Some(r) == active.route && active.is_local() {
-            active.base_url.clone()
-        } else {
-            None
-        };
+        let tx = events.clone();
         requests.spawn(async move {
-            StreamingProviderClient::new()
-                .discover_models_with_locality(r, base.as_deref(), key.as_deref())
-                .await
-                .map(|models| (r, models))
+            let client = StreamingProviderClient::new();
+            let request = client.discover_models_with_locality(r, base.as_deref(), key.as_deref());
+            let models = if r.is_local() && !refresh_cloud {
+                // A server that accepts connections but isn't serving models
+                // should not stall first launch. Refresh uses the full timeout.
+                tokio::time::timeout(Duration::from_secs(2), request)
+                    .await
+                    .ok()?
+                    .ok()?
+            } else {
+                request.await.ok()?
+            };
+            if r.is_subscription() {
+                // Publish each installed catalog as it arrives. Only the final
+                // result may choose a default, independent of completion order.
+                let _ = tx.send(Event::Installed(generation, r, models.clone()));
+            }
+            Some((r, models))
         });
     }
+    if auto_select
+        && !d.codex_signed_in
+        && let Some(bin) = claude
+    {
+        d.claude_signed_in = cli_agents::claude_signed_in(&bin).await;
+    }
     while let Some(result) = requests.join_next().await {
-        if let Ok(Ok((r, models))) = result {
+        if let Ok(Some((r, models))) = result {
             if !d.routes.contains(&r) {
                 d.routes.push(r)
             }
             d.models.extend(models);
         }
     }
-    d.models.sort_by(|a, b| a.model_id.cmp(&b.model_id));
     d
 }
 
@@ -984,9 +1104,10 @@ struct Loaded {
 }
 enum Event {
     Catalog(u64, bool, Vec<ModelCatalogEntry>, bool),
+    Installed(u64, ProviderRoute, Vec<DiscoveredModel>),
     Discovered(u64, Discovery),
     Verified(u64, ModelLocality, Option<String>, ProbeResult),
-    Locality(u64, ModelLocality, Option<String>),
+    DestinationChanged(u64, ModelLocality, Option<String>),
     Delta(u64, String),
     Planned(u64, Result<StreamCompletionResult, String>),
     Executed(u64, Result<(), String>),
@@ -1427,7 +1548,7 @@ impl Session {
         let mut dirty = true;
         loop {
             if dirty {
-                if self.s.setup_visible() && self.s.steps() == [true; 3] {
+                if self.s.voice_setup.is_ready() || self.s.text_only {
                     self.s.settings.onboarding_completed = true;
                 }
                 if self.s.settings != saved
@@ -1494,19 +1615,17 @@ impl Session {
     fn discover(&mut self, refresh: bool) {
         self.cancel_discovery();
         self.s.auto_detecting_provider = true;
-        let (id, tx, keys, azure, active) = (
+        let (id, tx, keys, settings) = (
             self.discovery,
             self.events.clone(),
             self.keys.clone(),
-            self.s.azure_base_url.clone(),
-            self.s.active_model.clone(),
+            self.s.settings.clone(),
         );
-        let consents = self.s.cloud_consent_destinations.clone();
         self.discovery_task = Some(
             tokio::spawn(async move {
                 let _ = tx.send(Event::Discovered(
                     id,
-                    discover(keys, azure, active, refresh, consents).await,
+                    discover(keys, settings, refresh, id, &tx).await,
                 ));
             })
             .abort_handle(),
@@ -1521,29 +1640,45 @@ impl Session {
         self.s.candidate = None;
     }
 
+    fn change_endpoint(&mut self, route: ProviderRoute, base: &str) {
+        let old = self.s.catalog_base(route);
+        if old
+            .as_deref()
+            .unwrap_or(route.default_base_url())
+            .trim_end_matches('/')
+            != base
+        {
+            // Only one key is stored per route. Never reuse an old deployment
+            // with the next key, including through Switch back.
+            if self.s.active_model.route == Some(route) {
+                self.select(None, None, None);
+            }
+            if self
+                .s
+                .previous_model
+                .as_ref()
+                .is_some_and(|m| m.route == Some(route))
+            {
+                self.s.previous_model = None;
+            }
+            self.s.discovered_models.retain(|m| m.route != route);
+        }
+        if route.requires_custom_base_url() {
+            self.s.settings.azure_base_url = Some(base.into());
+        } else {
+            self.s.settings.local_endpoints.insert(route, base.into());
+        }
+        self.discover(false);
+    }
+
     fn select(
         &mut self,
         route: Option<ProviderRoute>,
         model_id: Option<String>,
         base_url: Option<String>,
     ) {
-        let base_url = base_url.filter(|url| !url.trim().is_empty());
-        if route == Some(ProviderRoute::AzureOpenAi) && !valid_azure(base_url.as_deref()) {
-            self.s.provider_notice = Some("Enter your Azure deployment endpoint first.".into());
-            return;
-        }
-        self.invalidate_probe();
-        self.s.provider_notice = None;
         let Some(route) = route else {
-            if self.s.busy {
-                self.cancel_turn("Model changed");
-            }
-            self.history.clear();
-            self.s.settings.active_model = ActiveModelConfig {
-                reasoning_effort: self.s.reasoning_effort,
-                ..Default::default()
-            };
-            self.s.settings.brain_chosen = true;
+            self.activate(ActiveModelConfig::default(), None);
             return;
         };
         let pin = PinnedModel {
@@ -1551,14 +1686,47 @@ impl Session {
             model_id: model_id
                 .filter(|m| !m.trim().is_empty())
                 .unwrap_or_else(|| route.default_model().into()),
-            base_url,
+            base_url: base_url.filter(|url| !url.trim().is_empty()),
         };
-        self.s.candidate = Some(self.s.model_config(&pin));
+        self.activate(self.s.model_config(&pin), None);
+    }
+
+    fn activate(&mut self, mut model: ActiveModelConfig, disclosed: Option<String>) {
+        if model.route == Some(ProviderRoute::AzureOpenAi)
+            && !valid_azure(model.base_url.as_deref())
+        {
+            self.s.provider_notice = Some("Enter your Azure deployment endpoint first.".into());
+            return;
+        }
+        self.invalidate_probe();
+        self.s.provider_notice = None;
+        if !same_model(&model, &self.s.active_model) {
+            if self.s.busy {
+                self.cancel_turn("Model changed");
+            }
+            self.history.clear();
+            self.s.previous_model = Some(self.s.active_model.clone());
+        }
+        model.reasoning_effort = self.s.reasoning_effort;
+        // Consent belongs to the exact Cloud row drawn at click time. Discovery,
+        // key storage and indeterminate loopback tags never grant it.
+        if let Some(dest) = disclosed
+            && model.effective_locality() == ModelLocality::Cloud
+            && dest == destination(&model)
+            && !self.s.allows(&model)
+        {
+            self.s.settings.cloud_consent_destinations.push(dest);
+        }
+        self.s.settings.active_model = model;
+        self.s.settings.brain_chosen = true;
         self.test_model();
     }
 
     fn test_model(&mut self) {
-        let mut candidate = self.s.selection().clone();
+        if self.s.busy && self.model_turn {
+            return;
+        }
+        let mut candidate = self.s.active_model.clone();
         let Some(route) = candidate.route else { return };
         self.invalidate_probe();
         let id = self.verification;
@@ -1625,50 +1793,28 @@ impl Session {
         let Some(mut candidate) = self.s.candidate.take() else {
             return;
         };
-        let same = same_model(&candidate, &self.s.active_model);
+        if !same_model(&candidate, &self.s.active_model) {
+            return;
+        }
         let Some(route) = candidate.route else { return };
+        if candidate.remote_origin != origin || candidate.effective_locality() != locality {
+            self.history.clear();
+        }
         candidate.locality = locality;
         candidate.remote_origin = origin;
         candidate.apply_verification(result);
         if candidate.is_verified() && self.s.allows(&candidate) {
-            if !same || destination(&candidate) != destination(&self.s.active_model) {
-                if self.s.busy {
-                    self.cancel_turn("Model changed");
-                }
-                self.history.clear();
-            }
             if !self.s.configured_routes.contains(&route) {
                 self.s.configured_routes.push(route);
             }
-            candidate.reasoning_effort = self.s.reasoning_effort;
-            self.s.settings.active_model = candidate;
-            self.s.settings.brain_chosen = true;
-            self.s.provider_notice = None;
-        } else {
-            let message = match &candidate.verification {
-                Verification::AuthFailed(e)
-                | Verification::ModelUnavailable(e)
-                | Verification::Offline(e) => Some(e.clone()),
-                _ => None,
-            };
-            if matches!(candidate.verification, Verification::AuthFailed(_)) {
-                self.s.configured_routes.retain(|r| *r != route);
-            }
-            if same {
-                self.s.settings.active_model = candidate.clone();
-            }
-            // Only a disclosure prompt needs to retain a pending selection.
-            // A failed probe cannot hijack Test connection or a later sign-in.
-            if let Some(error) = message {
-                let model = candidate.model_id.as_deref().unwrap_or("model");
-                self.s.provider_notice =
-                    Some(format!("{} / {model} · {error}", provider_name(route)));
-            } else if !self.s.allows(&candidate) {
-                self.s.candidate = Some(candidate);
-            } else {
-                self.s.provider_notice = Some("Choose a configured model and try again.".into());
-            }
+        } else if let Verification::AuthFailed(e)
+        | Verification::ModelUnavailable(e)
+        | Verification::Offline(e) = &candidate.verification
+        {
+            let model = candidate.model_id.as_deref().unwrap_or("model");
+            self.s.provider_notice = Some(format!("{} / {model} · {e}", provider_name(route)));
         }
+        self.s.settings.active_model = candidate;
     }
 
     fn command(&mut self, cmd: LiveSessionCommand) {
@@ -1701,7 +1847,7 @@ impl Session {
                 }
                 let tx = self.events.clone();
                 self.s.provider_notice =
-                    Some("Complete sign-in in the CLI, then test the model.".into());
+                    Some("Finish signing in through the CLI, then choose a model.".into());
                 tokio::spawn(async move {
                     let result = if let Some(bin) = subscription_binary(route) {
                         cli_agents::login(&bin, route).await
@@ -1737,6 +1883,45 @@ impl Session {
                     self.s.status_message = NO_WINDOW.into();
                 }
             }
+            SetLocalEndpoint(route, url) => {
+                let url = url.trim().trim_end_matches('/');
+                if route.is_local() && valid_server(url) {
+                    self.change_endpoint(route, url);
+                    self.s.provider_notice = Some(format!(
+                        "{} server saved. Choose a model.",
+                        provider_name(route)
+                    ));
+                } else {
+                    self.s.provider_notice = Some(
+                        "Enter a loopback server URL without credentials, query or fragment."
+                            .into(),
+                    );
+                }
+            }
+            PickModel {
+                pin,
+                disclosed_destination,
+            } => {
+                if self.s.in_catalog(&pin) {
+                    self.activate(self.s.model_config(&pin), disclosed_destination);
+                } else {
+                    self.s.provider_notice =
+                        Some("The server changed. Choose a model from the new server.".into());
+                }
+            }
+            SwitchBack => {
+                if let Some(mut model) = self.s.previous_model.take() {
+                    model.reset_verification();
+                    if let (Some(route), Some(model_id)) = (model.route, &model.model_id) {
+                        model = self.s.model_config(&PinnedModel {
+                            route,
+                            model_id: model_id.clone(),
+                            base_url: model.base_url,
+                        });
+                    }
+                    self.activate(model, None);
+                }
+            }
             SelectActiveModel {
                 route,
                 model_id,
@@ -1757,9 +1942,13 @@ impl Session {
             }
             SetAzureEndpoint(url) => {
                 if valid_azure(Some(url.trim())) {
-                    self.s.settings.azure_base_url = Some(url.trim().into());
-                    self.s.provider_notice =
-                        Some("Azure endpoint configured. Choose the deployment to test it.".into());
+                    self.change_endpoint(
+                        ProviderRoute::AzureOpenAi,
+                        url.trim().trim_end_matches('/'),
+                    );
+                    self.s.provider_notice = Some(
+                        "Azure endpoint saved. Use your deployment name as the model ID.".into(),
+                    );
                 } else {
                     self.s.provider_notice = Some("Use a custom Azure HTTPS endpoint.".into());
                 }
@@ -1806,6 +1995,7 @@ impl Session {
                     if self.s.busy {
                         self.cancel_turn("Credentials changed");
                     }
+                    self.history.clear();
                     self.s.settings.active_model.reset_verification();
                 }
                 self.keys.insert(route, key);
@@ -1814,7 +2004,9 @@ impl Session {
                 } else {
                     None
                 };
-                self.select(Some(route), model, base);
+                if !route.requires_custom_base_url() || model.is_some() {
+                    self.select(Some(route), model, base);
+                }
                 self.s.provider_notice = Some(format!("{} key {note}.", provider_name(route)));
                 self.discover(false);
             }
@@ -1828,6 +2020,7 @@ impl Session {
                     if self.s.busy {
                         self.cancel_turn("Credentials changed");
                     }
+                    self.history.clear();
                     self.s.settings.active_model.reset_verification();
                 }
                 if self.s.selection().route == Some(route) {
@@ -1880,14 +2073,19 @@ impl Session {
             }
             SetOnboardingDismissed(value) => self.s.settings.onboarding_dismissed = value,
             CompleteOnboarding => {
-                if self.s.steps() == [true; 3] {
+                if self.s.voice_setup.is_ready() || self.s.text_only {
                     self.s.settings.onboarding_completed = true;
                 }
             }
             RestartOnboarding => {
                 self.s.settings.onboarding_completed = false;
                 self.s.settings.onboarding_dismissed = false;
-                self.s.settings.brain_chosen = false;
+                if self.s.text_only {
+                    self.s.settings.text_only = false;
+                    self.s.voice_setup = VoiceSetupState::NeedsDownload {
+                        reason: "Choose a speech engine to talk.".into(),
+                    };
+                }
             }
             AcceptVoice => {
                 if self.s.sample_played {
@@ -2093,23 +2291,39 @@ impl Session {
                     }
                 }
             }
+            Event::Installed(id, route, models)
+                if id == self.discovery && self.s.auto_detecting_provider =>
+            {
+                if !self.s.configured_routes.contains(&route) {
+                    self.s.configured_routes.push(route);
+                }
+                self.s.discovered_models.retain(|m| m.route != route);
+                self.s.discovered_models.extend(models);
+            }
             Event::Discovered(id, d) if id == self.discovery => {
                 self.discovery_task = None;
                 self.s.auto_detecting_provider = false;
+                let preferred = if !self.s.brain_chosen && self.s.active_model.route.is_none() {
+                    d.preferred(&self.s.settings)
+                } else {
+                    None
+                };
                 self.s.discovered_models = d.models;
                 self.s.configured_routes = d.routes;
-                if let Some(active) = self.s.active_model.route
-                    && self.s.active_model.is_verified()
-                    && !self.s.configured_routes.contains(&active)
-                {
-                    self.s.configured_routes.push(active);
-                }
                 self.s.codex_available = d.codex_available;
+                if let Some(pin) = preferred {
+                    // A first-run scan can finish while an instant command is
+                    // running. It has no model to replace or history to clear.
+                    self.s.previous_model = Some(self.s.active_model.clone());
+                    self.s.settings.active_model = self.s.model_config(&pin);
+                    self.s.settings.brain_chosen = true;
+                    self.test_model();
+                }
             }
             Event::Login(route, result) => {
                 let success = result.is_ok();
                 self.s.provider_notice = Some(match result {
-                    Ok(()) => "Sign-in finished. Select a model to verify access.".into(),
+                    Ok(()) => "Sign-in finished. Choose a model.".into(),
                     Err(e) => e,
                 });
                 self.discover(false);
@@ -2120,15 +2334,21 @@ impl Session {
             Event::Verified(id, locality, origin, v) if id == self.verification => {
                 self.verified_candidate(locality, origin, v)
             }
-            Event::Locality(id, locality, origin)
+            Event::DestinationChanged(id, locality, origin)
                 if id == self.turn && self.s.thinking_summary.is_some() =>
             {
-                if self.s.active_model.remote_origin != origin {
-                    self.history.clear();
-                    self.s.settings.active_model.reset_verification();
-                }
+                self.task = None;
+                self.history.clear();
+                self.s.settings.active_model.reset_verification();
                 self.s.settings.active_model.locality = locality;
                 self.s.settings.active_model.remote_origin = origin;
+                self.s.turn_log[0].path_summary = "Kept on this PC".into();
+                let message = if self.s.allows(&self.s.active_model) {
+                    "The destination changed. Review the model and retry."
+                } else {
+                    "Review cloud sharing for this destination. Nothing was sent."
+                };
+                self.finish(message.into(), false);
             }
             Event::Delta(id, delta) if id == self.turn && self.s.thinking_summary.is_some() => {
                 if self.s.stream_preview.len() < 8192 {
@@ -2139,16 +2359,32 @@ impl Session {
                 self.s.thinking_summary = None;
                 self.s.stream_preview.clear();
                 self.task = None;
+                self.invalidate_probe();
                 match result {
                     Ok(reply) if reply.completed_cleanly && !reply.text.trim().is_empty() => {
                         self.s.turn_log[0].latency.wire_ms = reply.latency_ms as f64;
+                        if self.s.active_model.route.is_some() {
+                            self.s.settings.active_model.apply_verification(
+                                ProbeResult::Verified {
+                                    latency_ms: reply.latency_ms,
+                                    verified_at_epoch_s: now_epoch_ms() / 1000,
+                                    served_model: reply.served_model.clone(),
+                                },
+                            );
+                            if !self.s.active_model.is_verified() {
+                                self.model_failure(ProbeResult::ModelUnavailable(
+                                    "Unexpected serving model. No actions ran.".into(),
+                                ));
+                                return;
+                            }
+                            self.s.provider_notice = None;
+                        }
                         if let Some(served) = reply.served_model
                             && let Some(route) = self.s.active_model.route
                         {
                             self.s.turn_log[0].path_summary =
                                 format!("{} / {served}", provider_name(route));
-                            self.s.turn_log[0].served_model = Some(served.clone());
-                            self.s.settings.active_model.served_model = Some(served);
+                            self.s.turn_log[0].served_model = Some(served);
                         }
                         match parse_planner_response(&reply.text) {
                             Ok(PlannerResponse::Actions(commands)) => {
@@ -2168,10 +2404,9 @@ impl Session {
                             }
                         }
                     }
-                    Ok(_) => self.finish(
+                    Ok(_) => self.model_failure(ProbeResult::Offline(
                         "The model response was incomplete. No actions ran.".into(),
-                        false,
-                    ),
+                    )),
                     Err(e) => {
                         let message = e.to_ascii_lowercase();
                         let auth = ["401", "403", "sign in", "auth", "api key"]
@@ -2188,26 +2423,13 @@ impl Session {
                         ]
                         .iter()
                         .any(|p| message.contains(p));
-                        if auth || unavailable {
-                            if self
-                                .s
-                                .candidate
-                                .as_ref()
-                                .is_some_and(|c| same_model(c, &self.s.active_model))
-                            {
-                                self.invalidate_probe();
-                            }
-                            let failure = if auth {
-                                if let Some(r) = self.s.active_model.route {
-                                    self.s.configured_routes.retain(|route| *route != r);
-                                }
-                                ProbeResult::AuthFailed(e.clone())
-                            } else {
-                                ProbeResult::ModelUnavailable(e.clone())
-                            };
-                            self.s.settings.active_model.apply_verification(failure);
-                        }
-                        self.finish(format!("Model request failed: {e}"), false)
+                        self.model_failure(if auth {
+                            ProbeResult::AuthFailed(e)
+                        } else if unavailable {
+                            ProbeResult::ModelUnavailable(e)
+                        } else {
+                            ProbeResult::Offline(e)
+                        });
                     }
                 }
             }
@@ -2336,7 +2558,7 @@ impl Session {
                         }
                         if sample {
                             self.s.sample_played = true;
-                            self.s.status_message = "Sample played. How did it sound?".into();
+                            self.s.status_message = "Sample played.".into();
                         }
                     }
                     Err(e) => {
@@ -2843,6 +3065,7 @@ impl Session {
 
     fn stop(&mut self, message: &str) {
         self.hooks.abort_with(AbortReason::StopRequested);
+        self.invalidate_probe();
         self.desktop.gate.emergency_stop();
         self.interrupt_speech();
         self.s.speaking = false;
@@ -3006,12 +3229,29 @@ impl Session {
         self.advance();
     }
 
+    fn model_failure(&mut self, failure: ProbeResult) {
+        if self.s.active_model.route.is_some() && self.s.previous_model.is_none() {
+            // A restored model can fail before the first manual switch.
+            self.s.previous_model = Some(ActiveModelConfig::default());
+        }
+        let reason = match &failure {
+            ProbeResult::AuthFailed(e)
+            | ProbeResult::ModelUnavailable(e)
+            | ProbeResult::Offline(e) => e.as_str(),
+            _ => "No answer received.",
+        };
+        let message = format!("Model request failed: {reason}");
+        self.s.settings.active_model.apply_verification(failure);
+        self.s.provider_notice = Some(message.clone());
+        self.finish(message, false);
+    }
+
     fn plan_with_model(&mut self, text: &str) {
         let mut model = self.s.active_model.clone();
         let Some(route) = model.route else {
             self.s.turn_log[0].path_summary = "Local commands only".into();
             self.finish(
-                "Choose an AI brain for this request. Instant commands work offline.".into(),
+                "Choose a model for this request. Instant commands work offline.".into(),
                 false,
             );
             return;
@@ -3025,14 +3265,9 @@ impl Session {
             );
             return;
         }
-        if !model.is_verified() {
-            self.s.turn_log[0].path_summary = "No model request sent".into();
-            self.finish(
-                "Test the selected brain before using it for a task.".into(),
-                false,
-            );
-            return;
-        }
+        // An actual turn supersedes a lightweight probe, including late replies.
+        self.invalidate_probe();
+        self.s.provider_notice = None;
         let name = model.model_id.clone().unwrap_or_default();
         let path = format!("{} / {name}", provider_name(route));
         self.model_turn = true;
@@ -3065,16 +3300,18 @@ impl Session {
                 let client =
                     StreamingProviderClient::new().with_reasoning_effort(model.reasoning_effort);
                 let previous_origin = model.remote_origin.clone();
+                let previous_locality = model.effective_locality();
                 let _ = client.refresh_locality(&mut model, key.as_deref()).await;
                 let locality = model.effective_locality();
-                let _ = tx.send(Event::Locality(id, locality, model.remote_origin.clone()));
-                let result = if locality != ModelLocality::Local
-                    && !consents.contains(&destination(&model))
+                if model.remote_origin != previous_origin
+                    || locality != previous_locality
+                    || (locality != ModelLocality::Local
+                        && !consents.contains(&destination(&model)))
                 {
-                    Err("Review cloud sharing for this destination. Nothing was sent.".into())
-                } else if model.remote_origin != previous_origin {
-                    Err("The destination changed. Test the connection again.".into())
-                } else if route.is_subscription() {
+                    let _ = tx.send(Event::DestinationChanged(id, locality, model.remote_origin));
+                    return;
+                }
+                let result = if route.is_subscription() {
                     let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
                     for message in history {
                         input.push_str(&format!("\n{}: {}", message.role, message.content));
@@ -3988,6 +4225,10 @@ mod tests {
             onboarding_completed: true,
             onboarding_dismissed: true,
             cloud_consent_destinations: vec!["claude_code · stdio://claude-code".into()],
+            local_endpoints: HashMap::from([(
+                ProviderRoute::LmStudio,
+                "http://127.0.0.1:1234/v1".into(),
+            )]),
             voice_accepted: true,
             brain_chosen: true,
             mic_checked: true,
@@ -4060,21 +4301,236 @@ mod tests {
     }
 
     #[test]
-    fn restart_keeps_a_verified_model_but_waits_for_an_explicit_choice() {
+    fn restart_restores_voice_offer_and_preserves_model_and_consent() {
         let mut session = actor();
         session.s.settings.active_model = verified(ProviderRoute::Ollama);
         session.s.settings.text_only = true;
         session.s.settings.brain_chosen = true;
-        session.command(LiveSessionCommand::CompleteOnboarding);
+        session.s.settings.onboarding_dismissed = true;
         assert!(!session.s.setup_visible());
         session.command(LiveSessionCommand::RestartOnboarding);
         assert!(session.s.setup_visible() && session.s.active_model.is_verified());
-        assert_eq!(session.s.steps(), [false, true, true]);
-        session.command(LiveSessionCommand::CompleteOnboarding);
-        assert!(session.s.setup_visible());
+        assert!(session.s.brain_chosen && !session.s.voice_downloads_approved);
+        assert!(!session.s.voice_setup.is_downloading());
+    }
+
+    #[test]
+    fn first_launch_prefers_ready_local_then_signed_in_clis_then_keys() {
+        use ProviderRoute::*;
+        let settings = UserSettings::default();
+        let mut d = Discovery::default();
+        assert!(d.preferred(&settings).is_none());
+        for r in [OpenAi, GeminiCli, ClaudeCode, ChatGptCodex] {
+            d.routes.push(r);
+            if r.is_subscription() && r != GeminiCli {
+                assert_ne!(d.preferred(&settings).unwrap().route, r);
+            }
+            d.codex_signed_in |= r == ChatGptCodex;
+            d.claude_signed_in |= r == ClaudeCode;
+            assert_eq!(d.preferred(&settings).unwrap().route, r);
+        }
+        d.models.push(DiscoveredModel {
+            route: Ollama,
+            model_id: "local:latest".into(),
+            locality: ModelLocality::Unknown,
+            owned_by: None,
+            remote_origin: None,
+        });
+        assert_eq!(d.preferred(&settings).unwrap().route, ChatGptCodex);
+        d.models[0].locality = ModelLocality::Local;
+        d.models[0].model_id = "Text-Embedding:latest".into();
+        assert_eq!(d.preferred(&settings).unwrap().route, ChatGptCodex);
+        d.models[0].model_id = "local:latest".into();
+        assert_eq!(d.preferred(&settings).unwrap().model_id, "local:latest");
+        let mut session = actor();
         session.select(None, None, None);
-        session.command(LiveSessionCommand::CompleteOnboarding);
-        assert!(!session.s.setup_visible());
+        session.event(Event::Discovered(0, d));
+        assert!(session.s.active_model.route.is_none());
+    }
+
+    #[tokio::test]
+    async fn partial_catalogs_are_visible_before_ranking_and_never_interrupt_an_instant_command() {
+        use ProviderRoute::ChatGptCodex;
+        let mut session = actor();
+        session.s.auto_detecting_provider = true;
+        let models = vec![DiscoveredModel {
+            route: ChatGptCodex,
+            model_id: "new-chat-id".into(),
+            locality: ModelLocality::Cloud,
+            owned_by: None,
+            remote_origin: None,
+        }];
+        session.event(Event::Installed(1, ChatGptCodex, models.clone()));
+        assert!(session.s.configured_routes.is_empty());
+        session.event(Event::Installed(0, ChatGptCodex, models.clone()));
+        assert_eq!(session.s.discovered_models[0].model_id, "new-chat-id");
+        assert!(session.s.active_model.route.is_none());
+        session.s.busy = true;
+        session.event(Event::Discovered(
+            0,
+            Discovery {
+                models,
+                codex_signed_in: true,
+                routes: vec![ChatGptCodex],
+                ..Default::default()
+            },
+        ));
+        assert!(session.s.busy && !session.hooks.is_aborted());
+        assert_eq!(
+            session.s.active_model.model_id.as_deref(),
+            Some("new-chat-id")
+        );
+        assert!(!session.s.allows(&session.s.active_model));
+        assert!(!session.s.auto_detecting_provider);
+        session.event(Event::Installed(0, ChatGptCodex, vec![]));
+        assert_eq!(session.s.discovered_models.len(), 1);
+        session.invalidate_probe();
+    }
+
+    #[tokio::test]
+    async fn changing_an_endpoint_rejects_late_clicks_and_old_deployments() {
+        let mut session = actor();
+        let route = ProviderRoute::AzureOpenAi;
+        let old = "https://one.openai.azure.com/openai/v1";
+        let new = "https://two.openai.azure.com/openai/v1";
+        session.s.settings.azure_base_url = Some(old.into());
+        let pin = PinnedModel {
+            route,
+            model_id: "my-deployment".into(),
+            base_url: Some(old.into()),
+        };
+        session.s.settings.custom_models.push(pin.clone());
+        session.s.settings.active_model = session.s.model_config(&pin);
+        let dest = destination(&session.s.active_model);
+        let discovery = Discovery {
+            routes: vec![route],
+            ..Default::default()
+        };
+        assert_eq!(discovery.preferred(&session.s), Some(pin.clone()));
+        session.command(LiveSessionCommand::SetAzureEndpoint(new.into()));
+        session.cancel_discovery();
+        assert!(!session.s.in_catalog(&pin));
+        assert!(discovery.preferred(&session.s).is_none());
+        session.command(LiveSessionCommand::PickModel {
+            pin,
+            disclosed_destination: Some(dest),
+        });
+        session.command(LiveSessionCommand::SwitchBack);
+        assert!(session.s.active_model.route.is_none());
+        assert!(session.s.cloud_consent_destinations.is_empty());
+        assert!(session.s.candidate.is_none());
+    }
+
+    #[test]
+    fn cloud_badge_consent_cannot_be_reused_for_an_uninspected_ollama_alias() {
+        let mut settings = UserSettings::default();
+        let mut model = verified(ProviderRoute::Ollama);
+        model.locality = ModelLocality::Cloud;
+        settings
+            .cloud_consent_destinations
+            .push(destination(&model));
+        assert!(settings.allows(&model));
+        model.reset_verification();
+        assert_eq!(model.effective_locality(), ModelLocality::Unknown);
+        assert!(!settings.allows(&model));
+        settings
+            .cloud_consent_destinations
+            .push(destination(&model));
+        assert!(settings.allows(&model));
+        model.remote_origin = Some("https://other.example".into());
+        assert!(!settings.allows(&model));
+    }
+
+    #[tokio::test]
+    async fn reclassified_ollama_tag_stops_before_the_prompt_and_clears_local_history() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            assert!(request.starts_with(b"GET /api/tags "));
+            let body = r#"{"models":[{"name":"unit","remote_host":"https://other.example"}]}"#;
+            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+            listener
+        });
+        let mut session = actor();
+        let mut model = verified(ProviderRoute::Ollama);
+        model.model_id = Some("unit".into());
+        model.served_model = model.model_id.clone();
+        model.base_url = Some(base);
+        session.s.settings.active_model = model;
+        session.history.push_back(ChatMessage {
+            role: "user".into(),
+            content: "local history".into(),
+        });
+        session.submit("What is a planet?", "Typed", 0.);
+        session.event_from_worker().await;
+        let listener = server.await.unwrap();
+        assert!(session.history.is_empty() && !session.s.busy);
+        assert!(!session.s.allows(&session.s.active_model));
+        assert_eq!(
+            session.s.active_model.verification,
+            Verification::ConfiguredUntested
+        );
+        assert_eq!(
+            session.s.active_model.remote_origin.as_deref(),
+            Some("https://other.example")
+        );
+        assert_eq!(session.s.turn_log[0].path_summary, "Kept on this PC");
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_cloud_pick_is_immediate_but_unknown_and_automatic_choices_need_consent() {
+        use ProviderRoute::*;
+        let mut session = actor();
+        session.event(Event::Discovered(
+            0,
+            Discovery {
+                routes: vec![ChatGptCodex],
+                codex_signed_in: true,
+                ..Default::default()
+            },
+        ));
+        assert_eq!(session.s.active_model.route, Some(ChatGptCodex));
+        assert!(!session.s.allows(&session.s.active_model));
+        for (route, allowed) in [(ClaudeCode, true), (Ollama, false)] {
+            let pin = PinnedModel {
+                route,
+                model_id: route.default_model().into(),
+                base_url: None,
+            };
+            let disclosed_destination = Some(destination(&session.s.model_config(&pin)));
+            session.command(LiveSessionCommand::PickModel {
+                pin,
+                disclosed_destination,
+            });
+            assert_eq!(session.s.active_model.route, Some(route));
+            assert_eq!(session.s.allows(&session.s.active_model), allowed);
+            assert!(!session.s.active_model.is_verified());
+        }
+        session.invalidate_probe();
+    }
+
+    #[test]
+    fn local_endpoint_validation_rejects_cloud_urls_and_secrets() {
+        assert!(valid_server("http://127.0.0.1:11434/v1"));
+        for url in [
+            "http://example.org",
+            "https://user:pass@localhost",
+            "http://localhost?key=x",
+            "file:///tmp",
+        ] {
+            assert!(!valid_server(url), "{url}");
+        }
     }
 
     #[test]
@@ -4385,7 +4841,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn candidate_is_never_committed_on_failure() {
+    async fn failed_probe_leaves_selection_active_until_switch_back() {
         let mut session = actor();
         let previous = verified(ProviderRoute::Ollama);
         session.s.settings.active_model = previous.clone();
@@ -4395,18 +4851,89 @@ mod tests {
             Some("http://127.0.0.1:0/v1".into()),
         );
         assert_eq!(session.s.selection().verification, Verification::Testing);
-        assert_eq!(session.s.active_model, previous);
+        assert_eq!(session.s.active_model.route, Some(ProviderRoute::LmStudio));
         let event = tokio::time::timeout(Duration::from_secs(10), session.rx.recv())
             .await
             .unwrap()
             .unwrap();
         session.event(event);
         assert!(session.s.candidate.is_none());
-        assert_eq!(session.s.selection(), &previous);
-        assert_eq!(session.s.active_model, previous);
+        assert_eq!(session.s.active_model.route, Some(ProviderRoute::LmStudio));
         assert!(session.s.provider_notice.is_some());
+        session.command(LiveSessionCommand::SwitchBack);
+        assert!(same_model(&session.s.active_model, &previous));
+        assert!(session.s.provider_notice.is_none());
         session.select(None, None, None);
-        assert!(session.s.active_model.route.is_none() && session.s.steps()[0]);
+        assert!(session.s.active_model.route.is_none() && session.s.brain_chosen);
+    }
+
+    #[tokio::test]
+    async fn failed_first_request_offers_switch_back_without_a_successful_probe() {
+        let mut session = actor();
+        session.select(
+            Some(ProviderRoute::LmStudio),
+            Some("unit".into()),
+            Some("http://127.0.0.1:0/v1".into()),
+        );
+        session.submit("Why is the sky blue?", "Typed", 0.);
+        assert!(session.s.thinking_summary.is_some());
+        while session.s.busy {
+            session.event_from_worker().await;
+        }
+        let error = &session.s.turn_log[0].action_summary;
+        assert!(error.starts_with("Model request failed"));
+        assert_eq!(session.s.provider_notice.as_ref(), Some(error));
+        assert_eq!(session.s.turn_log[0].commands_executed, 0);
+        assert!(!session.s.active_model.is_verified());
+        session.command(LiveSessionCommand::SwitchBack);
+        assert!(session.s.active_model.route.is_none());
+        assert!(session.s.provider_notice.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_real_turn_can_race_a_probe_and_verify_the_selected_model() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = String::new();
+            loop {
+                let mut buf = [0; 4096];
+                let read = stream.read(&mut buf).await.unwrap();
+                assert_ne!(read, 0);
+                request.push_str(&String::from_utf8_lossy(&buf[..read]));
+                if request.contains("Which planet is closest to the Sun?") {
+                    break;
+                }
+            }
+            let body = r#"{"model":"unit","choices":[{"message":{"content":"Mercury."},"finish_reason":"stop"}]}"#;
+            stream.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+        });
+        let mut session = actor();
+        session.select(
+            Some(ProviderRoute::LmStudio),
+            Some("unit".into()),
+            Some(base),
+        );
+        assert_eq!(session.s.selection().verification, Verification::Testing);
+        let probe = session.verification;
+        // No yield or successful test between selection and the first real turn.
+        session.submit("Which planet is closest to the Sun?", "Typed", 0.);
+        assert!(session.s.thinking_summary.is_some());
+        while session.s.busy {
+            session.event_from_worker().await;
+        }
+        server.await.unwrap();
+        session.event(Event::Verified(
+            probe,
+            ModelLocality::Local,
+            None,
+            ProbeResult::Offline("stale".into()),
+        ));
+        assert!(session.s.active_model.is_verified());
+        assert!(session.s.turn_log[0].action_summary.ends_with("Mercury."));
+        assert!(session.s.provider_notice.is_none());
     }
 
     #[tokio::test]
@@ -4470,12 +4997,22 @@ mod tests {
             bodies
         });
         let mut session = actor();
-        session
-            .s
-            .settings
-            .cloud_consent_destinations
-            .push(format!("ollama · {base} · unit"));
         session.select(Some(ProviderRoute::Ollama), Some("unit".into()), Some(base));
+        session.event_from_worker().await;
+        // The tag has no size or origin. Discovery alone cannot authorize
+        // either the test prompt or the subsequent conversation.
+        assert_eq!(
+            session.s.active_model.effective_locality(),
+            ModelLocality::Unknown
+        );
+        assert!(!session.s.allows(&session.s.active_model));
+        assert_eq!(
+            session.s.active_model.verification,
+            Verification::ConfiguredUntested
+        );
+        session.command(LiveSessionCommand::AcknowledgeCloudDisclosure(destination(
+            &session.s.active_model,
+        )));
         session.event_from_worker().await;
         assert!(
             session.s.active_model.is_verified(),
@@ -4949,7 +5486,7 @@ mod tests {
         session.select(Some(ProviderRoute::GeminiCli), None, None);
         session.command(LiveSessionCommand::AcknowledgeCloudDisclosure(first));
         session.event_from_worker().await;
-        assert_eq!(session.s.active_model, local);
+        assert_eq!(session.s.active_model.route, Some(ProviderRoute::GeminiCli));
         assert!(session.s.cloud_consent_destinations.is_empty());
         assert!(!session.s.allows(session.s.selection()));
         let mut a = verified(ProviderRoute::AzureOpenAi);
