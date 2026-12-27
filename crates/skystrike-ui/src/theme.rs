@@ -416,10 +416,11 @@ mod tests {
         );
 
         let mut frame_rendered = false;
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
             assert!(active_fonts_ready(ui));
             frame_rendered = true;
         });
+        out.textures_delta.clear();
         assert!(frame_rendered);
     }
 }
