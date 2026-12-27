@@ -89,90 +89,31 @@ components:
     padding: "4px 10px"
 ---
 
-# Design System: SkyStrike
+# SkyStrike v0.3.1 design system
 
-## Overview
+## Voice Companion
 
-**Creative North Star: "The Acoustic Cockpit"**
-
-SkyStrike is an Operate-mode native Windows voice companion. Rather than exposing engineering subsystems as a multi-tab developer dashboard, the default surface removes all chrome except what helps a person start talking, confirm what SkyStrike heard, and control desktop execution safely.
-
-The aesthetic pairs PWDS 2026 Dark-Studio architectural slate surfaces (`#111318` canvas, `#181b22` header/cards, `#20242e` interactive surfaces) with Strike Orange (`#f97316`) exclusively for active primary triggers and target highlights, and Sky-Cyan (`#38bdf8`) for live acoustic, VAD, and voice-setup telemetry.
-
-**Key Characteristics:**
-- Single-screen Voice Companion center stage (`max-width: 760px`) with zero left-rail subsystem clutter.
-- Custom-painted animated Voice Orb (`144×144 px`, `120×120 px` in compact viewports) acting as the unmistakable primary call to action, setup progress ring, and real-time audio visualizer.
-- Quiet progressive disclosure: all engine tuning, BYOK key routing, safety hooks, workflows, MCP tools, and SkyProto diagnostics live inside an uncluttered Settings drawer.
-- Plain, active-voice human copy with zero bracketed ASCII badges (`[STT]`, `[OK]`) and zero raw Rust debug dumps.
-
-## Colors
-
-Restrained Dark-Studio palette with first-class Light and System variants; every foreground/background pairing passes WCAG AA (`>= 4.5:1` text, `>= 3.0:1` interactive/graphics).
-
-### Primary & Telemetry Accents
-- **Strike Orange** (`#f97316` Dark / `#c2410c` Light): Primary action fills (`Send`, active listening orb rings, overlay target reticles) paired with **Strike Obsidian** (`#0b0d11`) or white ink.
-- **Strike Text Accent** (`#fb923c` Dark / `#9a3412` Light): High-contrast inline accent labels and links.
-- **Telemetry Sky** (`#38bdf8` Dark / `#0369a1` Light): Passive readiness halo, speaking-back harmonic pulse, and download progress arc.
-
-### Neutrals & Semantic States
-- **Studio Canvas** (`#111318` Dark / `#ffffff` Light): Root application canvas providing maximum separation behind the Voice Orb.
-- **Studio Panel** (`#181b22` Dark / `#f3f4f6` Light): Top header, bottom composer dock, and Settings navigation strips.
-- **Studio Surface** (`#20242e` Dark / `#ffffff` Light): Elevated cards, conversation bubbles, and input containers.
-- **Optical Viewport** (`#0c0e13`): Deep optical backing for screen-preview and overlay readouts.
-- **Semantic Status** (`#22c55e` Ready / `#fbbf24` Review / `#f87171` Stopped on Dark; `#147a38` / `#9a3412` / `#b91c1c` on Light): Always paired with an explicit geometric dot or verb label, never color alone.
-
-**The Accent Restraint Rule.** Strike Orange marks only the single primary action in view, active listening state, or the live desktop target reticle; inactive tabs and secondary controls stay neutral slate.
-
-## Typography
-
-**UI / Display / Mono Fonts:** Windows native `Segoe UI` (`segoeui.ttf`) for body and controls, `Segoe UI Semibold` (`seguisb.ttf`) and `Segoe UI Bold` (`segoeuib.ttf`) for section titles and hero prompts, and `Cascadia Mono` (`CascadiaMono.ttf`, fallback `consola.ttf`) strictly for DSL lines, bounds, and tabular latency metrics. Fonts are loaded once per context initialization rather than per frame.
-
-### Hierarchy
-- **Display** (`22px`, Bold, `-0.02em`): Primary hero state prompt below the Voice Orb and Settings view headers.
-- **Heading** (`16px`, Semibold, `-0.01em`): Top bar brand title and Settings section headers.
-- **Body** (`14px`, Regular, `1.45` line height): Conversation transcripts, spoken replies, and onboarding explanations (`65–75ch` comfortable measure).
-- **Control** (`13.5px`, Semibold): Buttons, segmented pills, and composer text.
-- **Caption / Telemetry** (`12px`, Regular / Mono): Timings, model sizes, and micro-status hints.
+The native Windows workspace uses PWDS 2026 Dark-Studio with Dark, Light and System themes. Use one compact microphone orb, one persistent Active Stack, one conversation feed and one bottom composer. Keep engineering controls in Settings. Use sentence case, plain-language actions and accessible status text beside color indicators.
 
 ## Layout
 
-- **Primary Voice Companion:**
-  - Top bar (`52px` height): App icon + title + live status pill on the left; `Dry-Run`, `Speak Back`, `Theme`, and `Settings` on the right (`<= 4` right-side controls).
-  - Center stage (`max-width: 760px`, `24px` outer breathing room): Centered animated Voice Orb -> inline progress / setup card -> scrollable Conversation & Action Feed with generous `16px` vertical cadence.
-  - Bottom dock (`12px` inner padding): Full-width rounded command composer (`"Say or type what you want SkyStrike to do…"`) + primary `Run` button + quiet micro-status footer.
-- **Settings Surface:** Triggered solely by `Settings` (or `Ctrl+Shift+P`), featuring `← Back to SkyStrike` and five focused categories (`Voice & Models`, `AI & Keys`, `Safety & Privacy`, `Workflows & Tools`, `Diagnostics`).
+- The top bar carries the brand, current state, execution mode, spoken-reply toggle, theme and Settings. Compact widths keep mute available through Speaking.
+- Center the workspace within 740 logical pixels. Use the 108 px orb above its prompt on the ready screen. First run and compact windows use an 88 or 70 px orb beside the prompt. Sky blue marks voice readiness and progress. Orange marks the primary action and live input.
+- Keep the Active Stack above the scrolling region. The first row shows **AI brain**, provider, exact model, Local or Cloud and test status. Place pinned shortcuts directly underneath in a single horizontally scrollable strip. Listening and Speaking share equal widths on the second row. Each button includes a semantic dot, text and a chevron.
+- Use a 12 px corner radius, 1 px border and 8 px horizontal gap for stack cards. Use 56 and 54 px row heights, tightening to 48 and 46 px for compact windows. Keep model and voice names legible and expose long values on hover.
+- The feed scrolls independently of the stack and composer. Conversational replies carry 12 px attribution. At 640×480 use flat conversation rows and preserve starter commands. Test 960×640 and 1280×800 as well.
+- The bottom dock keeps typed input, Numbers, Run or Stop, target and keyboard hints reachable. New users start with Dry-Run previews. During confirmation, keep the summary and F8 and Escape instructions in view.
 
-## Elevation & Depth
+## Interaction and states
 
-Tonal layering + crisp `1px` structural borders (`#2a303d` Dark / `#d1d5db` Light) establish depth on the main canvas without drop-shadow clutter. Soft ambient elevation is reserved for floating modals (`Command Palette`, `About`, and the Win32 layered desktop pill).
+- Anchor switchers to the corresponding stack control. One click selects a model or voice. Close on Escape or outside click. Brain includes search, grouped local and cloud choices, pins, test, refresh and key management. A failed test displays the reason and an explicit rollback when available.
+- Show **Configured · Not tested** after restoring a model, **Testing…** during inference and **Verified** with measured latency only after success. Distinguish missing or rejected credentials, unavailable models and offline services.
+- Show “Cloud models receive your prompt and visible window context.” before first cloud use. Keep the disclosure visible for cloud selections.
+- Inline setup covers optional AI, local listening and a safe microphone and playback check. Keep the composer usable while files download. Display measured remaining MB and staged progress from checking through ONNX Runtime, Silero VAD, speech weights and loading. Allow dismissal and resumption from Settings.
+- Report the engine and accelerator that loaded. List installed Windows voices and mute. Mic failures offer Windows microphone settings and retry. The native overlay shows real numbered controls and action highlights.
 
-**The No-Nesting Rule.** Never place a bordered card inside another bordered card (`ui.group` inside `studio_card`). Use spacing (`8px` / `12px`) and subtle surface shifts (`#181b22` → `#20242e`) instead.
+## Color and typography
 
-## Shapes
+Dark and light stack panels use `#181b22` and `#f3f4f6` with `#2a303d` and `#d1d5db` borders. Reserve Strike orange (`#f97316` dark, `#c2410c` light) for active controls and telemetry sky (`#38bdf8` dark, `#0369a1` light) for voice and selection. Pair status dots with explicit labels. Target WCAG AA contrast of 4.5∶1 for text and 3∶1 for functional graphics in both palettes.
 
-- **Window & Cards:** `10px`–`14px` corner radius (`CornerRadius::same(10)` / `12`).
-- **Buttons & Inputs:** `8px` corner radius (`CornerRadius::same(8)`) for clean clickable rectangles; `CornerRadius::same(20)` pills for compact status chips, quick-try suggestions, and the Win32 Stop/Confirm overlay bar.
-- **Voice Orb & Overlay Reticles:** Anti-aliased vector geometry painted via `egui::Painter` and `tiny-skia` (`PathBuilder`), featuring smooth corner brackets for target UI elements and concentric crosshair rings for click targets.
-
-## Components
-
-- **Animated Voice Orb:** `144×144 px` (`120×120 px` compact) custom-painted interactive trigger with live VU audio rings (orange when listening, sky-cyan when speaking or downloading, subtle slate/sky halo when ready, crimson when halted).
-- **First-Time Voice Setup Card:** Shown when local voice weights are missing and unapproved; breaks down `Parakeet V3 INT8` (`~660 MB`), `Silero VAD v4` (`~2 MB`), and `ONNX Runtime` (`~20 MB`), requires explicit consent checkbox approval, and collapses seamlessly into the orb progress ring once `Download & Enable Voice` is clicked.
-- **Conversation Turn Row:** Flat-hierarchy bubble (`User` aligned right on `#20242e`; `SkyStrike` aligned left with colored 3px semantic indicator dot, plain-English action result, spoken reply text, and quiet tabular latency caption).
-- **Inline Setup Banner:** Single dismissible card appearing only when an AI key/local LLM is missing for a complex request, supporting direct key paste + DPAPI Vault save and 1-click ChatGPT sign-in.
-- **Command Composer:** Single-line Enter-to-run input with subtle `Right Ctrl` hint and Strike Orange primary send button.
-- **Win32 Layered Overlay (`tiny-skia`):** Rounded dark-slate Stop (`Esc×2`) / Confirm (`F8`) floating pill (`WM_NCHITTEST` `HTCLIENT`), rounded number badges, and high-contrast orange-on-dark-halo target corner brackets (`WDA_EXCLUDEFROMCAPTURE` verified).
-
-## Do's and Don'ts
-
-### Do:
-- **Do** keep the primary window focused on ONE centered Voice Orb, ONE conversation feed, and ONE command input.
-- **Do** request explicit 1-click consent before downloading ONNX Runtime (`1.24.2`), Silero VAD v4, and Parakeet V3 INT8 (`~680 MB`), then provision smoothly in the background with inline progress.
-- **Do** translate every `ActionCommand` into plain English (`"Scrolled down"`, `"Opened Notepad"`) in the conversation feed.
-- **Do** paint vector icons and status indicators cleanly with `egui::Painter` instead of ASCII or emoji workarounds.
-
-### Don't:
-- **Don't** place a multi-tab developer sidebar on the main screen.
-- **Don't** display ALL-CAPS eyebrow kickers, bracketed `[STT]`/`[CMD]`/`[ALLOW]` tags, or raw `{cmd:?}` Rust debug strings in primary views.
-- **Don't** load fonts from disk on every frame (`install_system_fonts` runs once per `egui::Context`).
-- **Don't** surface raw internal bridge error strings when voice setup simply needs to download or wait.
+Load Segoe UI, Semibold and Bold once per context. Use 18–21 px display text, 14 px model and conversation text, 12–13.5 px controls and 12 px captions. Reserve Cascadia Mono or Consolas for technical diagnostics. Use restrained borders, vector microphone and chevron glyphs, rounded buttons and shallow elevation for popovers.

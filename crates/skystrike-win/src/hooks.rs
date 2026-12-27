@@ -87,6 +87,7 @@ pub struct SafetyHookState {
     f8_approval_seq: AtomicU64,
     f8_consumed_seq: AtomicU64,
     esc_down: AtomicBool,
+    esc_press_seq: AtomicU64,
     driving_armed_ms: AtomicU64,
     last_esc_ms: AtomicU64,
     last_physical_mouse_pos: Mutex<Option<(i32, i32)>>,
@@ -278,6 +279,7 @@ impl SafetyHookState {
         if self.esc_down.swap(true, Ordering::SeqCst) {
             return false;
         }
+        self.esc_press_seq.fetch_add(1, Ordering::SeqCst);
         let prev = self.last_esc_ms.swap(now_ms, Ordering::SeqCst);
         if prev != 0 && now_ms.saturating_sub(prev) <= DOUBLE_ESC_WINDOW_MS {
             self.last_esc_ms.store(0, Ordering::SeqCst);
@@ -286,6 +288,11 @@ impl SafetyHookState {
             return true;
         }
         false
+    }
+
+    /// Single physical Escape cancels a confirmation even with another window focused.
+    pub fn esc_press_seq(&self) -> u64 {
+        self.esc_press_seq.load(Ordering::SeqCst)
     }
 
     pub fn record_physical_esc_up(&self) {

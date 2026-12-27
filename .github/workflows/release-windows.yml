@@ -105,25 +105,28 @@ jobs:
           Write-Host "Verified e2e-verify consent gate refuses unapproved downloads cleanly."
           $global:LASTEXITCODE = 0
 
-      - name: Capture multi-view HUD screenshots (Dark, Light, Compact, Settings)
+      - name: Capture six HUD screenshots and validate exact PNG dimensions
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           New-Item -ItemType Directory -Force -Path dist/screenshots | Out-Null
           $cases = @(
-            @{ file = 'dist/screenshots/skystrike-hud-dark.png';     theme = 'dark';  view = 'main';     w = 1280; h = 800 },
-            @{ file = 'dist/screenshots/skystrike-hud-light.png';    theme = 'light'; view = 'main';     w = 1280; h = 800 },
-            @{ file = 'dist/screenshots/skystrike-hud-compact.png';  theme = 'dark';  view = 'main';     w = 960;  h = 640 },
-            @{ file = 'dist/screenshots/skystrike-hud-settings.png'; theme = 'dark';  view = 'settings'; w = 1280; h = 800 }
+            @{ file = 'dist/screenshots/skystrike-hud-dark.png';       theme = 'dark';  view = 'main';     demo = 'ready';      w = 1280; h = 800 },
+            @{ file = 'dist/screenshots/skystrike-hud-light.png';      theme = 'light'; view = 'main';     demo = 'ready';      w = 1280; h = 800 },
+            @{ file = 'dist/screenshots/skystrike-hud-compact.png';    theme = 'dark';  view = 'main';     demo = 'ready';      w = 640;  h = 480 },
+            @{ file = 'dist/screenshots/skystrike-hud-switcher.png';   theme = 'dark';  view = 'main';     demo = 'switcher';   w = 1280; h = 800 },
+            @{ file = 'dist/screenshots/skystrike-hud-onboarding.png'; theme = 'dark';  view = 'main';     demo = 'onboarding'; w = 1280; h = 800 },
+            @{ file = 'dist/screenshots/skystrike-hud-settings.png';   theme = 'dark';  view = 'settings'; demo = 'ready';      w = 1280; h = 800 }
           )
           foreach ($c in $cases) {
             $proc = Start-Process -FilePath .\target\release\skystrike.exe -ArgumentList @(
               '--theme', $c.theme,
               '--view', $c.view,
+              '--demo-state', $c.demo,
               '--width', "$($c.w)",
               '--height', "$($c.h)",
               '--capture', $c.file
-            ) -Wait -PassThru -NoNewWindow
+            ) -Wait -PassThru -WindowStyle Hidden
             if ($proc.ExitCode -ne 0) {
               $errLog = "$($c.file).log"
               if (Test-Path $errLog) {
@@ -137,24 +140,29 @@ jobs:
           checks = [
             ('dist/screenshots/skystrike-hud-dark.png', 1280, 800),
             ('dist/screenshots/skystrike-hud-light.png', 1280, 800),
-            ('dist/screenshots/skystrike-hud-compact.png', 960, 640),
+            ('dist/screenshots/skystrike-hud-compact.png', 640, 480),
+            ('dist/screenshots/skystrike-hud-switcher.png', 1280, 800),
+            ('dist/screenshots/skystrike-hud-onboarding.png', 1280, 800),
             ('dist/screenshots/skystrike-hud-settings.png', 1280, 800),
           ]
+          seen = set()
           for path_str, exp_w, exp_h in checks:
               p = pathlib.Path(path_str)
               assert p.is_file(), f'Missing capture {p}'
               data = p.read_bytes()
               assert data.startswith(b'\x89PNG\r\n\x1a\n'), f'{p}: invalid PNG header'
               w, h = struct.unpack('>II', data[16:24])
-              # Headless Windows CI VMs often run a 1024x768 virtual display that clamps 1280x800 windows.
-              assert 640 <= w <= exp_w and 480 <= h <= exp_h, f'{p}: unexpected dimensions {w}x{h} (target {exp_w}x{exp_h})'
+              assert (w, h) == (exp_w, exp_h), f'{p}: unexpected dimensions {w}x{h} (target {exp_w}x{exp_h})'
               off, idat = 8, bytearray()
               while off < len(data):
                   ln = struct.unpack('>I', data[off:off+4])[0]
                   if data[off+4:off+8] == b'IDAT':
                       idat.extend(data[off+8:off+8+ln])
                   off += ln + 12
-              distinct = len(set(zlib.decompress(idat)))
+              pixels = zlib.decompress(idat)
+              assert pixels not in seen, f'{p}: duplicate state'
+              seen.add(pixels)
+              distinct = len(set(pixels))
               assert distinct >= 24, f'{p}: blank capture ({distinct} values)'
               print(f'Verified {p.name}: {w}x{h} (requested {exp_w}x{exp_h}), {len(data)} bytes, {distinct} distinct values')
           "@

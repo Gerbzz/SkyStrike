@@ -3,7 +3,11 @@
 use std::path::PathBuf;
 
 use skystrike_core::{AgentMode, instant::warmup_instant_grammar};
-use skystrike_ui::{SkyStrikeApp, StudioView, ThemeChoice, hud::HudLaunchConfig, window_icon};
+use skystrike_ui::{
+    SkyStrikeApp, StudioView, ThemeChoice,
+    hud::{DemoState, HudLaunchConfig},
+    window_icon,
+};
 use skystrike_win::{uia_worker::run_uia_worker_loop, wgc::validate_private_target_name};
 
 #[derive(Debug, Clone, PartialEq)]
@@ -18,6 +22,7 @@ enum LaunchCommand {
         initial_mode: Option<AgentMode>,
         initial_theme: Option<ThemeChoice>,
         initial_view: Option<StudioView>,
+        demo_state: Option<DemoState>,
         width: f32,
         height: f32,
         enable_overlay: bool,
@@ -40,13 +45,23 @@ where
     let mut initial_view = None;
     let mut width = 1280.0f32;
     let mut height = 800.0f32;
-    let mut enable_overlay = false;
+    let mut enable_overlay = true;
+    let mut demo_state = None;
     let mut preferred_renderer = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--uia-worker" => uia_worker = true,
             "--overlay" => enable_overlay = true,
+            "--no-overlay" => enable_overlay = false,
+            "--demo-state" => {
+                demo_state = Some(match iter.next().as_deref() {
+                    Some("ready") => DemoState::Ready,
+                    Some("switcher") => DemoState::Switcher,
+                    Some("onboarding") => DemoState::Onboarding,
+                    _ => return Err("--demo-state requires ready|switcher|onboarding".into()),
+                })
+            }
             "--pipe" => {
                 pipe = Some(iter.next().ok_or("--pipe requires a pipe name")?);
             }
@@ -124,6 +139,10 @@ where
         }
     }
 
+    if demo_state.is_some() && (capture_out.is_none() || uia_worker) {
+        return Err("--demo-state requires a GUI --capture".into());
+    }
+    enable_overlay &= capture_out.is_none();
     if uia_worker {
         let pid = std::process::id();
         return Ok(LaunchCommand::UiaWorker {
@@ -138,6 +157,7 @@ where
         initial_mode,
         initial_theme,
         initial_view,
+        demo_state,
         width,
         height,
         enable_overlay,
@@ -200,7 +220,7 @@ fn run_gui_with_renderer(
 ) -> eframe::Result {
     let persist_window = config.capture_out.is_none();
     let native_options = eframe::NativeOptions {
-        viewport: build_viewport(width, height),
+        viewport: build_viewport(width, height).with_clamp_size_to_monitor_size(persist_window),
         renderer,
         persist_window,
         wgpu_options: build_wgpu_options(),
@@ -211,7 +231,12 @@ fn run_gui_with_renderer(
         native_options,
         Box::new(move |cc| {
             skystrike_ui::theme::apply_studio_visuals(&cc.egui_ctx);
-            Ok(Box::new(SkyStrikeApp::new(config)))
+            if config.capture_out.is_some() {
+                cc.egui_ctx.set_pixels_per_point(1.);
+            }
+            let session = SkyStrikeApp::new(config);
+            session.attach_egui_ctx(cc.egui_ctx.clone());
+            Ok(Box::new(session))
         }),
     )
 }
@@ -249,6 +274,7 @@ fn main() -> eframe::Result {
             initial_mode,
             initial_theme,
             initial_view,
+            demo_state,
             width,
             height,
             enable_overlay,
@@ -257,12 +283,16 @@ fn main() -> eframe::Result {
             warmup_instant_grammar();
             let capture_path_for_log = capture_out.clone();
             let is_capture = capture_out.is_some();
+            if !is_capture {
+                let _ = skystrike_voice::models::ensure_ort_initialized();
+            }
             let config = HudLaunchConfig {
                 capture_out,
                 private_target,
                 initial_mode,
                 initial_theme,
                 initial_view,
+                demo_state,
                 enable_native_overlay: enable_overlay,
                 enable_hooks: !is_capture,
                 auto_setup_voice: !is_capture,
@@ -364,10 +394,48 @@ mod tests {
                 initial_view: Some(StudioView::ModelsSpeech),
                 width: 960.0,
                 height: 640.0,
-                enable_overlay: true,
+                enable_overlay: false,
+                demo_state: None,
                 preferred_renderer: None,
             }
         );
+    }
+
+    #[test]
+    fn demo_is_capture_only_and_overlay_defaults_to_live() {
+        assert!(parse_args(["skystrike", "--demo-state", "ready"].map(String::from)).is_err());
+        assert!(matches!(
+            parse_args(["skystrike"].map(String::from)),
+            Ok(LaunchCommand::Gui {
+                enable_overlay: true,
+                demo_state: None,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_args(["skystrike", "--no-overlay"].map(String::from)),
+            Ok(LaunchCommand::Gui {
+                enable_overlay: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            parse_args(
+                [
+                    "skystrike",
+                    "--capture",
+                    "test.png",
+                    "--demo-state",
+                    "switcher"
+                ]
+                .map(String::from)
+            ),
+            Ok(LaunchCommand::Gui {
+                enable_overlay: false,
+                demo_state: Some(DemoState::Switcher),
+                ..
+            })
+        ));
     }
 
     #[test]

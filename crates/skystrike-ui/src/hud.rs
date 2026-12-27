@@ -1,4 +1,4 @@
-//! PWDS 2026 Dark-Studio `eframe`/`egui` Voice Companion HUD for SkyStrike (`v0.3.0`):
+//! PWDS 2026 Dark-Studio `eframe`/`egui` Voice Companion HUD for SkyStrike (`v0.3.1`):
 //! - Calm single-screen Voice Companion with a custom-painted animated Voice Orb, consent-first
 //!   one-click ONNX Runtime + Parakeet V3 provisioning, friendly inline AI onboarding,
 //!   plain-English conversation & action feed, and a clean bottom command composer.
@@ -16,26 +16,21 @@ use egui::{
 };
 use skyproto::frame::{FrameFlags, Lane, SKYPROTO_HEADER_LEN, SkyProtoFrameHeader};
 use skystrike_core::{
-    ActionCommand, AgentMode, CoordinateSpace, UiElement,
+    ActionCommand, AgentMode, CoordinateSpace,
     instant::{InstantContext, match_instant},
-    numbers::{NumberBadge, NumbersIndex},
     parser::LineParser,
     patch::MAX_CHANGED_FRACTION,
-    safety::{PermissionMode, PrefetchRiskState, SafetyDecision, SafetyGate},
-    uia_diff::compute_uia_delta,
+    safety::{PermissionMode, SafetyDecision, SafetyGate},
     workflows::{BoundWorkflowStep, bind_workflow, compile_workflow},
 };
 use skystrike_providers::{
-    codex::{CODEX_TOOL_NAME, DISABLE_FEATURES},
     mcp::{McpApprovalPolicy, McpToolInfo, check_mcp_tool_policy},
-    router::{ProviderRoute, detect_route_from_key_prefix},
+    router::{DiscoveredModel, ModelVerificationState as Verification, PinnedModel, ProviderRoute},
 };
 use skystrike_voice::{
     echo::TranscriptEcho,
     local_bridge::{LocalGpuAdapter, detect_local_gpu_adapters},
-    models::{
-        AcceleratorMode, ModelInstallStatus, SpeechEngineKind, default_models_root, model_spec,
-    },
+    models::{AcceleratorMode, SpeechEngineKind, VoiceModelId, default_models_root},
     packetizer::{AudioPacketizer, AudioWireCodec},
     vad::{AdaptiveEnergyVad, EARLY_STT_TRIGGER_MS, PARTIAL_INTENT_INTERVAL_MS, SHORTCUT_PAUSE_MS},
     wasapi::{AudioEndpointInfo, enumerate_wasapi_endpoints},
@@ -47,8 +42,11 @@ use skystrike_win::{
 };
 
 use crate::{
-    overlay::{OverlayAnnotation, OverlaySession},
-    session::{LiveSessionCommand, LiveSessionHandle, LiveSessionSnapshot, VoiceSetupState},
+    overlay::OverlaySession,
+    session::{
+        LiveSessionCommand, LiveSessionHandle, LiveSessionSnapshot, SessionTurnRecord,
+        TurnLatencyMetrics, VoiceSetupState, attribution, engine_name, provider_name, screen_size,
+    },
     theme::{
         Palette, ThemeChoice, apply_studio_visuals, font_body, font_display, font_mono,
         font_semibold, palette, theme_preference,
@@ -102,24 +100,24 @@ impl StudioView {
     ];
 
     pub const SETTINGS_TABS: &'static [(Self, &'static str)] = &[
-        (Self::ModelsSpeech, "Voice & Models"),
-        (Self::Providers, "AI & Keys"),
-        (Self::Safety, "Safety & Privacy"),
+        (Self::ModelsSpeech, "Voice and models"),
+        (Self::Providers, "AI and keys"),
+        (Self::Safety, "Safety and privacy"),
         (Self::Workflows, "Workflows"),
         (Self::SkyProto, "Diagnostics"),
     ];
 
     pub const fn label(self) -> &'static str {
         match self {
-            Self::Workspace => "Voice Companion",
+            Self::Workspace => "Voice companion",
             Self::SkyProto => "Diagnostics",
-            Self::UiaPrefetch => "UI Inspector",
-            Self::VoiceEcho => "Audio & Echo",
-            Self::ModelsSpeech => "Voice & Models",
-            Self::Providers => "AI & Keys",
-            Self::Safety => "Safety & Privacy",
+            Self::UiaPrefetch => "UI inspector",
+            Self::VoiceEcho => "Audio and echo",
+            Self::ModelsSpeech => "Voice and models",
+            Self::Providers => "AI and keys",
+            Self::Safety => "Safety and privacy",
             Self::Workflows => "Workflows",
-            Self::McpTools => "Tools & MCP",
+            Self::McpTools => "Tools and MCP",
         }
     }
 
@@ -131,6 +129,7 @@ impl StudioView {
 /// Launch options consumed when initializing `SkyStrikeApp`.
 #[derive(Debug, Clone, Default)]
 pub struct HudLaunchConfig {
+    pub demo_state: Option<DemoState>,
     pub capture_out: Option<PathBuf>,
     pub private_target: Option<String>,
     pub initial_mode: Option<AgentMode>,
@@ -139,6 +138,98 @@ pub struct HudLaunchConfig {
     pub enable_native_overlay: bool,
     pub enable_hooks: bool,
     pub auto_setup_voice: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum DemoState {
+    #[default]
+    Ready,
+    Switcher,
+    Onboarding,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Switcher {
+    Brain,
+    Listening,
+    Speaking,
+    Keys,
+}
+
+const DISCLOSURE: &str = "Cloud models receive your prompt and visible window context.";
+
+fn capture_state(s: &mut LiveSessionSnapshot, demo: DemoState) {
+    use skystrike_voice::tts::TtsVoiceInfo;
+    s.available_voices = ["Microsoft David", "Microsoft Zira"]
+        .into_iter()
+        .map(|name| TtsVoiceInfo {
+            id: name.into(),
+            display_name: name.into(),
+            language: "en-US".into(),
+        })
+        .collect();
+    s.selected_voice_id = Some("Microsoft David".into());
+    s.configured_routes = vec![ProviderRoute::Ollama, ProviderRoute::OpenAi];
+    s.discovered_models = ProviderRoute::Ollama
+        .curated_models()
+        .iter()
+        .map(|m| DiscoveredModel {
+            route: ProviderRoute::Ollama,
+            model_id: m.to_string(),
+            owned_by: None,
+            is_local: true,
+        })
+        .collect();
+    if demo == DemoState::Onboarding {
+        s.remaining_bytes = [SpeechEngineKind::ParakeetV3, SpeechEngineKind::Moonshine].map(|e| {
+            e.model_id().download_bytes() + VoiceModelId::SileroVadV4.download_bytes() + 12_411_398
+        });
+        return;
+    }
+    s.settings.onboarding_completed = true;
+    s.settings.speech_engine = Some(SpeechEngineKind::ParakeetV3);
+    s.actual_engine_label = "Parakeet V3 INT8".into();
+    s.actual_accelerator_label = "DirectML GPU".into();
+    s.ort_present = true;
+    s.voice_setup = VoiceSetupState::Ready {
+        engine_name: s.actual_engine_label.clone(),
+        ort_present: true,
+    };
+    s.settings.active_model.route = Some(ProviderRoute::Ollama);
+    s.settings.active_model.model_id = Some(ProviderRoute::Ollama.default_model().into());
+    s.settings.active_model.verification = Verification::Verified {
+        latency_ms: 82,
+        verified_at_epoch_s: 1,
+    };
+    for route in [ProviderRoute::Ollama, ProviderRoute::OpenAi] {
+        let id = if route.is_local() {
+            "llama3.2:3b"
+        } else {
+            route.default_model()
+        };
+        s.settings.active_model.pinned_models.push(PinnedModel {
+            route,
+            model_id: id.into(),
+            base_url: None,
+        });
+    }
+    s.target_window_summary = Some("Notepad".into());
+    s.last_transcribe_ms = Some(64);
+    s.turn_log.push_back(SessionTurnRecord {
+        id: 1,
+        transcript: "Scroll down".into(),
+        action_summary: "Dry-Run: would scroll down".into(),
+        attribution_line: attribution(
+            "Parakeet V3",
+            "Instant local command",
+            0.,
+            "Microsoft David",
+        ),
+        commands_executed: 0,
+        latency: TurnLatencyMetrics::default(),
+        spoken_reply: None,
+        path_summary: "Instant local command".into(),
+    });
 }
 
 #[derive(Debug, Clone)]
@@ -152,7 +243,6 @@ struct PaletteEntry {
 enum PaletteAction {
     SwitchView(StudioView),
     SetTheme(ThemeChoice),
-    ToggleOverlay,
     ToggleListening,
     ToggleNumbers,
     OpenAbout,
@@ -170,20 +260,20 @@ pub struct SkyStrikeApp {
     // Voice Companion composer & command evaluation
     composer_input: String,
     onboarding_key_input: String,
-    voice_consent_checked: bool,
-    voice_setup_dismissed: bool,
+    switcher: Option<Switcher>,
+    search: String,
+    azure_input: String,
+    custom_id: String,
+    key_route: Option<ProviderRoute>,
+    anchors: [Rect; 3],
+    last_turn: u64,
+    overlay_enabled: bool,
+    composer_rect: Rect,
     dsl_script: String,
     instant_preview: String,
     parsed_commands: Vec<ActionCommand>,
     safety_decisions: Vec<(String, SafetyDecision)>,
     show_numbers: bool,
-    badges: Vec<NumberBadge>,
-    sample_elements: Vec<UiElement>,
-    uia_delta_preview: String,
-
-    // Prefetch & Safety Hooks
-    prefetch_risk: PrefetchRiskState,
-    speculative_targets: Vec<usize>,
     safety_hooks: Arc<SafetyHookState>,
     #[cfg(windows)]
     _hook_monitor: Option<skystrike_win::hooks::HookMonitor>,
@@ -206,11 +296,6 @@ pub struct SkyStrikeApp {
     echo_test_heard: String,
     echo_suppressed_result: Option<bool>,
 
-    // Providers
-    key_prefix_probe: String,
-    detected_route: Option<ProviderRoute>,
-    selected_route: ProviderRoute,
-
     // Workflows
     workflow_name: String,
     workflow_source: String,
@@ -229,43 +314,46 @@ pub struct SkyStrikeApp {
     capture_out: Option<PathBuf>,
     capture_frames: u32,
     screenshot_requested: bool,
-    status_line: String,
 }
 
 impl SkyStrikeApp {
     pub fn new(config: HudLaunchConfig) -> Self {
         let safety_hooks = SafetyHookState::new();
-        let sample_elements = default_sample_elements();
-        let numbers = NumbersIndex::build(&sample_elements, 1920, 1080);
-        let badges = numbers.badges;
-        let mut next_elements = sample_elements.clone();
-        next_elements[1].name = "Deploy Now".into();
-        let uia_delta_preview = compute_uia_delta(&sample_elements, &next_elements, 32)
-            .unwrap_or_else(|| "In sync".into());
 
-        let mode = config.initial_mode.unwrap_or(AgentMode::Drive);
-        let permission = PermissionMode::Auto;
-        let theme = config.initial_theme.unwrap_or(ThemeChoice::Dark);
-        let view = config.initial_view.unwrap_or(StudioView::Workspace);
-
-        let mut prefetch_risk = PrefetchRiskState::default();
-        prefetch_risk.advance_generation(1);
-        let speculative_targets = prefetch_risk.speculate_from_request(
-            "send report via deploy button",
-            &sample_elements,
-            mode,
-            permission,
+        let capture = config.capture_out.is_some();
+        let live = !capture && (config.enable_hooks || config.auto_setup_voice);
+        let mut state = LiveSessionSnapshot::new(
+            default_models_root(),
+            config.initial_mode,
+            config.private_target.clone(),
+            live,
         );
-
-        let audio_endpoints = enumerate_wasapi_endpoints().unwrap_or_default();
-        let gpu_adapters = detect_local_gpu_adapters();
+        let demo = config.demo_state.unwrap_or_default();
+        if capture {
+            capture_state(&mut state, demo);
+        }
+        let mode = state.mode;
+        let permission = state.permission;
+        let theme = config.initial_theme.unwrap_or_default();
+        let view = config.initial_view.unwrap_or(StudioView::Workspace);
+        let audio_endpoints = if live {
+            enumerate_wasapi_endpoints().unwrap_or_default()
+        } else {
+            vec![]
+        };
+        let gpu_adapters = if live {
+            detect_local_gpu_adapters()
+        } else {
+            vec![]
+        };
         let uipi_status = check_uipi_integrity(0).unwrap_or(UipiCheckResult {
-            caller_rid: 0x2000,
-            target_rid: 0x2000,
-            allowed: true,
+            caller_rid: 0,
+            target_rid: 0,
+            allowed: false,
         });
-
-        let overlay = OverlaySession::start(1280, 720, config.enable_native_overlay);
+        let (w, h) = screen_size();
+        let overlay_enabled = config.enable_native_overlay && live;
+        let overlay = OverlaySession::start(w.max(1) as u32, h.max(1) as u32, overlay_enabled);
         let sample_mcp_tools = vec![
             McpToolInfo {
                 name: "filesystem.read_file".into(),
@@ -285,23 +373,17 @@ impl SkyStrikeApp {
         ];
 
         let private_app_input = config.private_target.clone().unwrap_or_default();
-        let session = LiveSessionHandle::start_with_options(
-            Arc::clone(&safety_hooks),
-            default_models_root(),
-            mode,
-            permission,
-            config.private_target.clone(),
-            ProviderRoute::OpenRouter,
-            sample_elements.clone(),
-            config.auto_setup_voice,
-        );
 
         #[cfg(windows)]
-        let hook_monitor = if config.enable_hooks {
-            skystrike_win::hooks::HookMonitor::start(Arc::clone(&safety_hooks)).ok()
+        let hook_monitor = if live && config.enable_hooks {
+            skystrike_win::hooks::HookMonitor::start(Arc::clone(&safety_hooks))
+                .map_err(|error| state.hook_error = Some(error))
+                .ok()
         } else {
             None
         };
+        let session =
+            LiveSessionHandle::start(safety_hooks.clone(), state, live, config.auto_setup_voice);
 
         let mut app = Self {
             view,
@@ -311,19 +393,21 @@ impl SkyStrikeApp {
             private_target: config.private_target,
             composer_input: String::new(),
             onboarding_key_input: String::new(),
-            voice_consent_checked: true,
-            voice_setup_dismissed: false,
+            switcher: (capture && demo == DemoState::Switcher).then_some(Switcher::Brain),
+            search: String::new(),
+            azure_input: String::new(),
+            custom_id: String::new(),
+            key_route: None,
+            anchors: [Rect::NOTHING; 3],
+            composer_rect: Rect::NOTHING,
+            last_turn: 0,
+            overlay_enabled,
             dsl_script: "click norm1000 500 480\nwait 150\ntype Hello SkyStrike\npress Enter"
                 .into(),
             instant_preview: String::new(),
             parsed_commands: Vec::new(),
             safety_decisions: Vec::new(),
             show_numbers: false,
-            badges,
-            sample_elements,
-            uia_delta_preview,
-            prefetch_risk,
-            speculative_targets,
             safety_hooks,
             #[cfg(windows)]
             _hook_monitor: hook_monitor,
@@ -339,12 +423,9 @@ impl SkyStrikeApp {
             echo_test_tts: "Click Submit to deploy release".into(),
             echo_test_heard: "click submit to deploy".into(),
             echo_suppressed_result: None,
-            key_prefix_probe: String::new(),
-            detected_route: None,
-            selected_route: ProviderRoute::OpenRouter,
             workflow_name: "deploy-check".into(),
             workflow_source: "[enabled] click 1\ntype {{summary}}\npress Ctrl+Enter".into(),
-            workflow_fields: "summary=Release v0.3.0 ready".into(),
+            workflow_fields: "summary=Release v0.3.1 ready".into(),
             workflow_output: String::new(),
             sample_mcp_tools,
             brand_tex: None,
@@ -355,7 +436,6 @@ impl SkyStrikeApp {
             capture_out: config.capture_out,
             capture_frames: 0,
             screenshot_requested: false,
-            status_line: "Ready — click the microphone or type a command".into(),
         };
         app.evaluate_prompt("scroll down");
         app.evaluate_dsl();
@@ -368,7 +448,6 @@ impl SkyStrikeApp {
             mode: self.mode,
             permission: self.permission,
             private_target: self.private_target.clone(),
-            selected_route: self.selected_route,
             show_numbers: self.show_numbers,
         });
     }
@@ -396,7 +475,7 @@ impl SkyStrikeApp {
             }
             None => {
                 self.instant_preview =
-                    "Natural language request — routed to connected AI brain".to_string();
+                    "Natural language request — requires a verified AI brain".to_string();
             }
         }
     }
@@ -491,31 +570,17 @@ impl SkyStrikeApp {
         if currently_listening {
             self.session.send(LiveSessionCommand::SetListening(false));
         } else {
-            self.safety_hooks.reset();
             self.session.send(LiveSessionCommand::SetListening(true));
         }
     }
 
-    fn toggle_overlay(&mut self) {
-        self.overlay_visible = !self.overlay_visible;
-        if self.overlay_visible {
-            self.overlay.set_annotations(vec![
-                OverlayAnnotation::strike_box("target-box", 860.0, 440.0, 220.0, 64.0),
-                OverlayAnnotation::strike_arrow("pointer-hint", 740.0, 390.0, 890.0, 455.0),
-            ]);
-            if self.show_numbers {
-                self.overlay.set_badges(self.badges.clone());
-            } else {
-                self.overlay.set_badges(Vec::new());
-            }
-            self.status_line = "Screen overlay highlights enabled".into();
-        } else {
-            self.overlay.set_annotations(Vec::new());
-            self.overlay.set_badges(Vec::new());
-            self.status_line = "Screen overlay cleared".into();
-        }
+    pub fn attach_egui_ctx(&self, ctx: egui::Context) {
+        self.session.attach_egui_ctx(ctx);
     }
-
+    fn toggle_overlay(&mut self) {
+        self.show_numbers = !self.show_numbers;
+        self.push_policy_to_session();
+    }
     fn ensure_textures(&mut self, ctx: &egui::Context) {
         if self.brand_tex.is_none() && ICON_RGBA_BYTES.len() == 128 * 128 * 4 {
             let img = ColorImage::from_rgba_unmultiplied([128, 128], ICON_RGBA_BYTES);
@@ -565,13 +630,16 @@ impl SkyStrikeApp {
                 .iter()
                 .flat_map(|c| [c.r(), c.g(), c.b(), c.a()])
                 .collect();
-            let _ = image::save_buffer(
+            if let Err(error) = image::save_buffer(
                 &out_path,
                 &raw,
                 color_img.width() as u32,
                 color_img.height() as u32,
                 image::ColorType::Rgba8,
-            );
+            ) {
+                eprintln!("Failed to write {}: {error}", out_path.display());
+                std::process::exit(1);
+            }
             self.capture_out = None;
             ctx.send_viewport_cmd(ViewportCommand::Close);
             return;
@@ -602,33 +670,47 @@ impl eframe::App for SkyStrikeApp {
         self.handle_shortcuts(&ctx);
 
         let snap = self.session.snapshot();
-        if let Some(anns) = self.session.take_pending_annotations()
-            && !anns.is_empty()
-        {
-            self.overlay.set_annotations(anns);
-            self.overlay_visible = true;
-            if self.show_numbers {
-                self.overlay.set_badges(self.badges.clone());
+
+        self.show_numbers = snap.show_numbers;
+        self.overlay_visible = self.show_numbers || !snap.pending_annotations.is_empty();
+        if self.overlay_enabled {
+            self.overlay.sync_scene(
+                // Keep the overlay's clickable badges clear of the actual input target.
+                if snap.busy {
+                    &[]
+                } else {
+                    &snap.pending_annotations
+                },
+                if snap.show_numbers && !snap.busy {
+                    &snap.numbers.badges
+                } else {
+                    &[]
+                },
+                snap.busy || snap.listening || snap.speaking || self.overlay_visible,
+                snap.pending_confirmation.is_some(),
+            );
+            if snap.busy || snap.listening || snap.speaking || self.overlay_visible {
+                ctx.request_repaint_after(std::time::Duration::from_millis(40));
             }
         }
-        if snap.listening || snap.voice_setup.is_downloading() || snap.active_download.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            if snap.pending_confirmation.is_some() {
+                self.session
+                    .send(LiveSessionCommand::CancelPendingConfirmation);
+            }
+            self.switcher = None;
         }
-
         for action in self.overlay.drain_actions() {
+            use crate::overlay::OverlayAction::*;
             match action {
-                crate::overlay::OverlayAction::StopClicked => {
-                    self.session.send(LiveSessionCommand::StopAll);
-                    self.status_line = "Stopped from screen overlay".into();
-                }
-                crate::overlay::OverlayAction::ConfirmClicked => {
-                    let _ = self.safety_hooks.arm_approval();
-                    self.status_line = "Confirmed pending action".into();
-                }
-                crate::overlay::OverlayAction::BadgeClicked(idx) => {
-                    self.status_line = format!("Selected screen badge #{idx}");
-                }
-                crate::overlay::OverlayAction::None => {}
+                StopClicked => self.session.send(LiveSessionCommand::StopAll),
+                ConfirmClicked => self
+                    .session
+                    .send(LiveSessionCommand::ApprovePendingConfirmation),
+                BadgeClicked(idx) => self
+                    .session
+                    .send(LiveSessionCommand::SubmitTextTurn(format!("click {idx}"))),
+                None => {}
             }
         }
 
@@ -644,7 +726,7 @@ impl eframe::App for SkyStrikeApp {
             .frame(
                 egui::Frame::new()
                     .fill(p.canvas)
-                    .inner_margin(Margin::symmetric(24, 16)),
+                    .inner_margin(Margin::symmetric(16, 8)),
             )
             .show(ui, |ui| {
                 if self.view == StudioView::Workspace {
@@ -654,6 +736,11 @@ impl eframe::App for SkyStrikeApp {
                 }
             });
 
+        if self.view == StudioView::Workspace {
+            self.render_switcher(&ctx, p, &snap);
+        } else {
+            self.switcher = None;
+        }
         if self.palette_open {
             self.render_command_palette(&ctx, p, &snap);
         }
@@ -698,7 +785,9 @@ impl SkyStrikeApp {
                         pill_border,
                     );
 
-                    if let Some(target) = &self.private_target {
+                    if let Some(target) = &self.private_target
+                        && ui.available_width() > 740.
+                    {
                         ui.add_space(6.0);
                         status_pill(
                             ui,
@@ -763,26 +852,36 @@ impl SkyStrikeApp {
                         }
 
                         ui.add_space(4.0);
-                        let speak_label = if snap.tts_muted {
-                            "Voice Off"
-                        } else {
-                            "Speak Back"
-                        };
-                        if quiet_pill_button(ui, p, speak_label, !snap.tts_muted)
-                            .on_hover_text("Toggle two-way spoken replies")
-                            .clicked()
-                        {
-                            self.session
-                                .send(LiveSessionCommand::SetTtsMuted(!snap.tts_muted));
-                        }
+                        if ui.available_width() > 280. {
+                            let speak_label = if snap.tts_muted {
+                                "Muted"
+                            } else {
+                                "Speak back"
+                            };
+                            if quiet_pill_button(ui, p, speak_label, !snap.tts_muted)
+                                .on_hover_text("Toggle two-way spoken replies")
+                                .clicked()
+                            {
+                                self.session
+                                    .send(LiveSessionCommand::SetTtsMuted(!snap.tts_muted));
+                            }
 
-                        ui.add_space(4.0);
+                            ui.add_space(4.0);
+                        }
                         let dry_run = self.mode == AgentMode::DryRun;
-                        if quiet_pill_button(ui, p, "Dry-Run", dry_run)
-                            .on_hover_text(
-                                "Preview actions safely without moving mouse or keyboard",
-                            )
-                            .clicked()
+                        if quiet_pill_button(
+                            ui,
+                            p,
+                            match self.mode {
+                                AgentMode::Drive => "Drive",
+                                AgentMode::Background => "Background",
+                                AgentMode::Guide => "Guide",
+                                AgentMode::DryRun => "Dry-Run",
+                            },
+                            dry_run,
+                        )
+                        .on_hover_text("Preview actions safely without moving mouse or keyboard")
+                        .clicked()
                         {
                             self.mode = if dry_run {
                                 AgentMode::Drive
@@ -802,6 +901,18 @@ impl SkyStrikeApp {
         p: &Palette,
         snap: &LiveSessionSnapshot,
     ) -> (String, Color32, Color32, Color32) {
+        if snap.speaking {
+            return ("Speaking".into(), p.sky_accent, p.surface, p.border);
+        }
+        if snap.mic_error.is_some() {
+            return ("Mic unavailable".into(), p.error_text, p.surface, p.border);
+        }
+        if snap.pending_confirmation.is_some() {
+            return ("Confirm".into(), p.warn_text, p.surface, p.border);
+        }
+        if snap.busy {
+            return ("Working".into(), p.sky_accent, p.surface, p.border);
+        }
         if self.safety_hooks.is_aborted() {
             return ("Stopped".into(), p.error_text, p.surface, p.error_text);
         }
@@ -839,556 +950,1190 @@ impl SkyStrikeApp {
         ("Ready".into(), p.ok_dot, p.surface, p.border)
     }
 
-    fn render_companion_stage(
-        &mut self,
-        ui: &mut egui::Ui,
-        p: &Palette,
-        snap: &LiveSessionSnapshot,
-    ) {
-        let avail_w = ui.available_width();
-        let avail_h = ui.available_height();
-        let compact = avail_h < 680.0;
-        let stage_w = avail_w.min(STAGE_MAX_WIDTH);
-        let side_pad = ((avail_w - stage_w) * 0.5).max(0.0);
-        let orb_size = if compact { 96.0 } else { 124.0 };
-
-        egui::ScrollArea::vertical()
-            .id_salt("skystrike-companion-scroll")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
+    fn render_companion_stage(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
+        let mut rect = ui.available_rect_before_wrap();
+        rect = Rect::from_center_size(
+            rect.center(),
+            Vec2::new(rect.width().min(STAGE_MAX_WIDTH), rect.height()),
+        );
+        let compact = rect.height() < 540.;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.set_width(rect.width());
+            ui.spacing_mut().item_spacing = Vec2::new(8., if compact { 5. } else { 8. });
+            let title = if s.listening {
+                "Listening"
+            } else if s.voice_setup.is_downloading() {
+                "Setting up voice"
+            } else if s.voice_setup.is_ready() {
+                "Click to talk"
+            } else {
+                "Set up voice"
+            };
+            let hint = if s.listening {
+                "Click to pause"
+            } else if s.voice_setup.is_ready() && s.hook_error.is_none() {
+                "Hold Right Ctrl to speak"
+            } else {
+                "You can type anytime"
+            };
+            let small = compact || s.setup_visible();
+            let orb = if small {
                 ui.horizontal(|ui| {
-                    if side_pad > 0.0 {
-                        ui.add_space(side_pad);
-                    }
+                    ui.add_space((ui.available_width() - 235.) * 0.5);
+                    let r = paint_voice_orb(
+                        ui,
+                        p,
+                        s,
+                        self.safety_hooks.is_aborted(),
+                        if compact { 70. } else { 88. },
+                    );
                     ui.vertical(|ui| {
-                        ui.set_width(stage_w);
-
-                        // Hero Voice Orb Stage
-                        ui.add_space(if compact { 2.0 } else { 8.0 });
-                        ui.vertical_centered(|ui| {
-                            let orb_resp = paint_voice_orb(
-                                ui,
-                                p,
-                                snap,
-                                self.safety_hooks.is_aborted(),
-                                orb_size,
-                            );
-                            if orb_resp.clicked() {
-                                if matches!(snap.voice_setup, VoiceSetupState::NeedsDownload { .. })
-                                {
-                                    self.voice_setup_dismissed = false;
-                                }
-                                self.toggle_listening(snap.listening);
-                            }
-
-                            ui.add_space(if compact { 8.0 } else { 12.0 });
-                            let needs_consent =
-                                matches!(snap.voice_setup, VoiceSetupState::NeedsDownload { .. });
-                            let hero_title = if self.safety_hooks.is_aborted() {
-                                "Actions stopped"
-                            } else if snap.listening && snap.voice_setup.is_ready() {
-                                if snap.vad_speech_active {
-                                    "Listening..."
-                                } else {
-                                    "Listening — speak a command"
-                                }
-                            } else if snap.voice_setup.is_downloading() {
-                                "Setting up fast offline voice..."
-                            } else if matches!(snap.voice_setup, VoiceSetupState::Failed { .. }) {
-                                "Voice setup paused"
-                            } else if needs_consent {
-                                if self.voice_setup_dismissed {
-                                    "Text commands ready"
-                                } else {
-                                    "Talk offline with SkyStrike"
-                                }
-                            } else {
-                                "Click to Talk"
-                            };
-
-                            ui.label(
-                                RichText::new(hero_title)
-                                    .font(font_display(if compact { 20.0 } else { 22.0 }))
-                                    .color(p.text),
-                            );
-                            ui.add_space(4.0);
-
-                            if snap.voice_setup.is_downloading() {
-                                if let Some(frac) = snap.voice_setup.progress_fraction() {
-                                    ui.add(
-                                        egui::ProgressBar::new(frac)
-                                            .desired_width(320.0)
-                                            .fill(p.sky_accent)
-                                            .text(snap.voice_setup.summary()),
-                                    );
-                                }
-                                ui.add_space(4.0);
-                                ui.label(
-                                    RichText::new(
-                                        "You can type commands below while voice finishes installing.",
-                                    )
-                                    .font(font_body(13.0))
-                                    .color(p.text_secondary),
-                                );
-                            } else if let VoiceSetupState::Failed { message } = &snap.voice_setup {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Couldn't finish downloading local voice ({message}). Typing commands still works."
-                                    ))
-                                    .font(font_body(13.0))
-                                    .color(p.text_secondary),
-                                );
-                                ui.add_space(6.0);
-                                if primary_button(ui, p, "Retry Voice Setup").clicked() {
-                                    self.session.send(LiveSessionCommand::RetryVoiceSetup);
-                                }
-                            } else if needs_consent && self.voice_setup_dismissed {
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new(format!(
-                                            "Type below anytime  ·  {}",
-                                            snap.provider_label
-                                        ))
-                                        .font(font_body(13.0))
-                                        .color(p.text_secondary),
-                                    );
-                                    if ui
-                                        .add(
-                                            egui::Button::new(
-                                                RichText::new("Enable offline voice (~680 MB)")
-                                                    .font(font_semibold(12.5))
-                                                    .color(p.accent_text),
-                                            )
-                                            .frame(false),
-                                        )
-                                        .clicked()
-                                    {
-                                        self.voice_setup_dismissed = false;
-                                    }
-                                });
-                            } else if needs_consent {
-                                ui.label(
-                                    RichText::new(format!(
-                                        "Approve local voice download below to talk  ·  {}",
-                                        snap.provider_label
-                                    ))
-                                    .font(font_body(13.0))
-                                    .color(p.text_secondary),
-                                );
-                            } else if snap.listening {
-                                ui.horizontal(|ui| {
-                                    let label_w = 340.0;
-                                    ui.allocate_ui_with_layout(
-                                        Vec2::new(label_w, 26.0),
-                                        Layout::centered_and_justified(
-                                            egui::Direction::LeftToRight,
-                                        ),
-                                        |ui| {
-                                            ui.label(
-                                                RichText::new(
-                                                    "Click orb to pause  ·  Press Esc twice anytime to stop",
-                                                )
-                                                .font(font_body(13.0))
-                                                .color(p.text_secondary),
-                                            );
-                                        },
-                                    );
-                                });
-                                ui.add_space(6.0);
-                                let stop_btn = egui::Button::new(
-                                    RichText::new("Stop (Esc×2)")
-                                        .font(font_semibold(12.5))
-                                        .color(Color32::WHITE),
-                                )
-                                .fill(p.danger_fill)
-                                .corner_radius(CornerRadius::same(16))
-                                .min_size(Vec2::new(112.0, 28.0));
-                                if ui.add(stop_btn).clicked() {
-                                    self.session.send(LiveSessionCommand::StopAll);
-                                }
-                            } else {
-                                let sub = format!(
-                                    "Hold Right Ctrl anytime  ·  {}  ·  {}",
-                                    match &snap.voice_setup {
-                                        VoiceSetupState::Ready { engine_name, .. } =>
-                                            format!("{engine_name} ready"),
-                                        _ => "Voice ready".into(),
-                                    },
-                                    snap.provider_label
-                                );
-                                ui.label(
-                                    RichText::new(sub)
-                                        .font(font_body(13.0))
-                                        .color(p.text_secondary),
-                                );
-                            }
-                        });
-
-                        // First-Time Voice Setup consent card (~680 MB downloaded only on approval)
-                        if matches!(snap.voice_setup, VoiceSetupState::NeedsDownload { .. })
-                            && !self.voice_setup_dismissed
-                        {
-                            ui.add_space(if compact { 8.0 } else { 12.0 });
-                            self.render_voice_consent_card(ui, p, compact);
-                        }
-
-                        // Conditional inline onboarding card when a complex request needs an AI brain
-                        if snap.needs_provider_setup {
-                            ui.add_space(if compact { 8.0 } else { 12.0 });
-                            self.render_inline_ai_onboarding(ui, p, snap);
-                        }
-
-                        ui.add_space(if compact { 10.0 } else { 14.0 });
-
-                        // Conversation & Action Feed
-                        if snap.turn_log.is_empty() {
-                            self.render_starter_chips(ui, p, snap);
-                        } else {
-                            for turn in &snap.turn_log {
-                                render_conversation_turn(ui, p, turn);
-                                ui.add_space(12.0);
-                            }
-                        }
-                        ui.add_space(8.0);
-                    });
-                });
-            });
-    }
-
-    fn render_voice_consent_card(&mut self, ui: &mut egui::Ui, p: &Palette, compact: bool) {
-        let pad_y = if compact { 10 } else { 14 };
-        egui::Frame::new()
-            .fill(p.surface)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::symmetric(16, pad_y))
-            .show(ui, |ui| {
-                ui.label(
-                    RichText::new("Set up fast offline voice (~680 MB)")
-                        .font(font_semibold(15.0))
-                        .color(p.text),
-                );
-                ui.add_space(3.0);
-                ui.label(
-                    RichText::new(
-                        "Everything runs locally on your PC — no audio leaves your device. Stored in %LOCALAPPDATA%\\PWDS\\SkyStrike\\.",
-                    )
-                    .font(font_body(12.5))
-                    .color(p.text_secondary),
-                );
-                ui.add_space(if compact { 6.0 } else { 8.0 });
-
-                for (dot_color, name, detail) in [
-                    (
-                        p.accent,
-                        "NVIDIA Parakeet V3 INT8",
-                        "On-device speech recognition (~660 MB · CC-BY-4.0)",
-                    ),
-                    (
-                        p.sky_accent,
-                        "Silero VAD v4",
-                        "Smart speech pause & barge-in detection (~2 MB · MIT)",
-                    ),
-                    (
-                        p.ok_dot,
-                        "Microsoft ONNX Runtime",
-                        "Local neural runtime (~20 MB · MIT)",
-                    ),
-                ] {
-                    ui.horizontal(|ui| {
-                        let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                        ui.painter().circle_filled(dot_rect.center(), 3.5, dot_color);
-                        ui.label(RichText::new(name).font(font_semibold(12.5)).color(p.text));
+                        ui.add_space(if compact { 12. } else { 21. });
+                        ui.label(RichText::new(title).font(font_display(18.)).color(p.text));
                         ui.label(
-                            RichText::new(format!("— {detail}"))
-                                .font(font_body(12.0))
+                            RichText::new(hint)
+                                .font(font_body(12.))
                                 .color(p.text_secondary),
                         );
                     });
-                }
-
-                ui.add_space(if compact { 6.0 } else { 10.0 });
-                ui.checkbox(
-                    &mut self.voice_consent_checked,
-                    RichText::new(
-                        "Allow SkyStrike to download and store local voice models (~680 MB)",
-                    )
-                    .font(font_body(12.5))
-                    .color(p.text),
-                );
-
-                ui.add_space(if compact { 6.0 } else { 8.0 });
-                ui.horizontal(|ui| {
-                    let approve_btn = ui.add_enabled(
-                        self.voice_consent_checked,
-                        primary_button_widget(p, "Download & Enable Voice"),
+                    r
+                })
+                .inner
+            } else {
+                ui.vertical_centered(|ui| {
+                    let r = paint_voice_orb(ui, p, s, self.safety_hooks.is_aborted(), 108.);
+                    ui.label(RichText::new(title).font(font_display(21.)).color(p.text));
+                    ui.label(
+                        RichText::new(hint)
+                            .font(font_body(13.))
+                            .color(p.text_secondary),
                     );
-                    if approve_btn.clicked() {
-                        self.voice_setup_dismissed = false;
-                        self.session
-                            .send(LiveSessionCommand::ApproveAndStartVoiceSetup);
-                    }
-                    ui.add_space(8.0);
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                RichText::new("Use text only for now")
-                                    .font(font_body(12.5))
-                                    .color(p.weak_text),
-                            )
-                            .frame(false),
+                    ui.add_space(4.);
+                    r
+                })
+                .inner
+            };
+            if orb.clicked() {
+                if s.voice_setup.is_ready() {
+                    self.toggle_listening(s.listening);
+                } else {
+                    self.switcher = Some(Switcher::Listening);
+                }
+            }
+            self.stack(ui, p, s, compact);
+            if let Some(confirmation) = &s.pending_confirmation {
+                ui.horizontal(|ui| {
+                    let target = confirmation.target_summary.replace(['\n', '\r'], " ");
+                    let prompt =
+                        format!("Confirm: {target} — Press F8 to run once, or Esc to cancel");
+                    let short = if target.chars().count() > 32 {
+                        format!("{}…", target.chars().take(31).collect::<String>())
+                    } else {
+                        target
+                    };
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(format!(
+                                "Confirm: {short} — Press F8 to run once, or Esc to cancel"
+                            ))
+                            .font(font_semibold(13.))
+                            .color(p.warn_text),
                         )
-                        .clicked()
-                    {
-                        self.voice_setup_dismissed = true;
+                        .wrap(),
+                    )
+                    .on_hover_text(format!("{prompt}\n{}", confirmation.reason));
+                    if ui.button("Cancel").clicked() {
+                        self.session
+                            .send(LiveSessionCommand::CancelPendingConfirmation);
                     }
                 });
-            });
+            }
+
+            let latest = s.turn_log.front().map_or(0, |t| t.id);
+            let changed = latest != self.last_turn;
+            self.last_turn = latest;
+            egui::ScrollArea::vertical()
+                .id_salt("conversation")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if let Some(error) = &s.hook_error {
+                        ui.colored_label(
+                            p.error_text,
+                            "Safety shortcuts unavailable. Use Dry-Run or restart SkyStrike.",
+                        )
+                        .on_hover_text(error);
+                    }
+                    if let Some(error) = &s.mic_error {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(
+                                p.error_text,
+                                "Microphone unavailable. Check your input and access.",
+                            )
+                            .on_hover_text(error);
+                            if ui.button("Microphone settings").clicked() {
+                                #[cfg(windows)]
+                                let _ = std::process::Command::new("explorer.exe")
+                                    .arg("ms-settings:privacy-microphone")
+                                    .spawn();
+                            }
+                            if ui.button("Retry").clicked() {
+                                self.session.send(LiveSessionCommand::RunSafeVoiceCheck);
+                            }
+                        });
+                    }
+                    self.connection_notice(ui, p, s);
+                    if let Some(progress) = s.voice_setup.progress_fraction() {
+                        ui.add(
+                            egui::ProgressBar::new(progress)
+                                .fill(p.sky_soft)
+                                .text(s.voice_setup.summary()),
+                        );
+                    }
+                    if let Some(e) = &s.download_error {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.colored_label(p.warn_text, e);
+                            if ui.button("Retry setup").clicked() {
+                                self.session.send(LiveSessionCommand::RetryVoiceSetup);
+                            }
+                        });
+                    }
+                    if s.setup_visible() {
+                        self.onboarding(ui, p, s);
+                    }
+                    if s.safe_check {
+                        ui.add(
+                            egui::ProgressBar::new(s.vu_level_rms.clamp(0., 1.))
+                                .text("Say “Scroll down” · Microphone test only"),
+                        );
+                    } else if let Some(result) = &s.check_result {
+                        ui.label(RichText::new(result).color(p.text_secondary));
+                    }
+                    if !s.setup_visible() || !s.turn_log.is_empty() {
+                        ui.horizontal(|ui| {
+                            ui.add_space(((ui.available_width() - 376.) * 0.5).max(0.));
+                            for label in ["Scroll down", "New tab", "Open Notepad"] {
+                                if quiet_pill_button(ui, p, label, false).clicked() {
+                                    self.session
+                                        .send(LiveSessionCommand::SubmitTextTurn(label.into()));
+                                }
+                            }
+                            if quiet_pill_button(ui, p, "Numbers", s.show_numbers).clicked() {
+                                self.toggle_overlay();
+                            }
+                        });
+                    }
+                    for (i, turn) in s.turn_log.iter().enumerate() {
+                        if i == 0 && changed {
+                            ui.scroll_to_cursor(Some(Align::TOP));
+                        }
+                        render_conversation_turn(ui, p, turn, compact);
+                        if i == 0
+                            && let Some(thinking) = &s.thinking_summary
+                        {
+                            ui.label(RichText::new(thinking).color(p.sky_accent));
+                            if !s.stream_preview.is_empty() {
+                                ui.label(&s.stream_preview);
+                            }
+                        }
+                    }
+                });
+        });
     }
 
-    fn render_inline_ai_onboarding(
-        &mut self,
-        ui: &mut egui::Ui,
-        p: &Palette,
-        snap: &LiveSessionSnapshot,
-    ) {
-        egui::Frame::new()
-            .fill(p.surface)
-            .stroke(Stroke::new(1.0, p.border))
-            .corner_radius(CornerRadius::same(12))
-            .inner_margin(Margin::same(16))
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Connect an AI brain")
-                            .font(font_semibold(15.0))
-                            .color(p.text),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("Dismiss")
-                                        .font(font_body(12.0))
-                                        .color(p.weak_text),
-                                )
-                                .frame(false),
-                            )
-                            .clicked()
-                        {
-                            self.session.send(LiveSessionCommand::DismissProviderSetup);
+    fn stack(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot, compact: bool) {
+        let brain = &s.active_model;
+        let summary = brain.route.map_or_else(
+            || "Instant commands only".into(),
+            |route| {
+                format!(
+                    "{} · {}",
+                    provider_name(route),
+                    brain.model_id.as_deref().unwrap_or("Choose a model")
+                )
+            },
+        );
+        let (state, color) = verification_label(s, p);
+        let width = ui.available_width();
+        let height = if compact { 48. } else { 56. };
+        let location = if brain.is_local() || brain.route.is_none() {
+            "Local"
+        } else {
+            "Cloud"
+        };
+        let row = stack_card(
+            ui,
+            p,
+            Vec2::new(width, height),
+            "AI brain",
+            &summary,
+            color,
+            Some((location, &state)),
+        );
+        self.anchor(row, Switcher::Brain, 0);
+        if !brain.pinned_models.is_empty() {
+            egui::ScrollArea::horizontal()
+                .id_salt("pinned")
+                .max_height(32.)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Pinned")
+                                .font(font_body(12.))
+                                .color(p.weak_text),
+                        );
+                        for pin in &brain.pinned_models {
+                            let active = brain.route == Some(pin.route)
+                                && brain.model_id.as_ref() == Some(&pin.model_id)
+                                && brain.base_url == pin.base_url;
+                            if quiet_pill_button(ui, p, &pin.model_id, active)
+                                .on_hover_text(provider_name(pin.route))
+                                .clicked()
+                            {
+                                self.pick(pin.clone());
+                            }
                         }
                     });
                 });
-                ui.add_space(4.0);
+        }
+        let ears = if s.actual_accelerator_label.is_empty() {
+            s.actual_engine_label.clone()
+        } else {
+            format!("{} · {}", s.actual_engine_label, s.actual_accelerator_label)
+        };
+        ui.horizontal(|ui| {
+            let size = Vec2::new((width - 8.) * 0.5, height - 2.);
+            let ears_color = if s.mic_error.is_some() {
+                p.error_text
+            } else if s.voice_setup.is_ready() {
+                p.ok_dot
+            } else if s.text_only {
+                p.weak_text
+            } else {
+                p.warn_text
+            };
+            let row = stack_card(ui, p, size, "Listening", &ears, ears_color, None);
+            self.anchor(row, Switcher::Listening, 1);
+            let voice_color = if s.tts_muted {
+                p.weak_text
+            } else if s.selected_voice_id.is_none() {
+                p.warn_text
+            } else {
+                p.ok_dot
+            };
+            let row = stack_card(ui, p, size, "Speaking", s.voice_label(), voice_color, None);
+            self.anchor(row, Switcher::Speaking, 2);
+        });
+    }
+    fn anchor(&mut self, r: egui::Response, switcher: Switcher, index: usize) {
+        self.anchors[index] = r.rect;
+        if r.clicked() {
+            self.search.clear();
+            self.switcher = if self.switcher == Some(switcher) {
+                None
+            } else {
+                Some(switcher)
+            };
+        }
+    }
+    fn pick(&mut self, pin: PinnedModel) {
+        self.session.send(LiveSessionCommand::SelectActiveModel {
+            route: Some(pin.route),
+            model_id: Some(pin.model_id),
+            base_url: pin.base_url,
+        });
+        self.switcher = None;
+    }
+    fn instant_only(&mut self) {
+        self.session.send(LiveSessionCommand::SelectActiveModel {
+            route: None,
+            model_id: None,
+            base_url: None,
+        });
+        self.switcher = None;
+    }
+
+    fn connection_notice(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
+        if s.active_model.route.is_some() && !s.active_model.is_local() {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(
-                        "Sign in with ChatGPT or paste any OpenAI, Gemini, Claude, or OpenRouter API key. Simple desktop commands like scroll, zoom, and open already work locally.",
-                    )
-                    .font(font_body(13.0))
-                    .color(p.text_secondary),
+                    RichText::new(DISCLOSURE)
+                        .font(font_body(12.))
+                        .color(p.text_secondary),
                 );
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    let key_edit = ui.add(
-                        egui::TextEdit::singleline(&mut self.onboarding_key_input)
-                            .password(true)
-                            .desired_width((ui.available_width() - 250.0).max(200.0))
-                            .hint_text("Paste API key (sk-..., AIza..., sk-ant-..., sk-or-...)"),
-                    );
-                    let enter_save =
-                        key_edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                    if primary_button(ui, p, "Save Key").clicked() || enter_save {
-                        let key = std::mem::take(&mut self.onboarding_key_input);
-                        self.session.send(LiveSessionCommand::SaveProviderKey {
-                            key,
-                            preferred_route: None,
-                        });
-                    }
-                    if quiet_pill_button(ui, p, "Sign in with ChatGPT", false).clicked() {
+                if !s.cloud_disclosure_acked && ui.button("I understand").clicked() {
+                    self.session
+                        .send(LiveSessionCommand::AcknowledgeCloudDisclosure);
+                }
+            });
+        }
+        let failed = match &s.active_model.verification {
+            Verification::AuthFailed(msg)
+            | Verification::ModelUnavailable(msg)
+            | Verification::Offline(msg) => Some(msg),
+            _ => None,
+        };
+        if let Some(error) = failed {
+            ui.colored_label(p.error_text, error);
+        }
+        if s.active_model.route.is_some()
+            && (failed.is_some()
+                || s.setup_visible() && !s.brain_chosen && s.active_model.is_verified()
+                || matches!(
+                    s.active_model.verification,
+                    Verification::ConfiguredUntested | Verification::Unconfigured
+                ))
+        {
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Test connection").clicked() {
+                    self.session
+                        .send(LiveSessionCommand::TestActiveModelConnection);
+                }
+                if failed.is_some()
+                    && let Some(last) = &s.previous_verified_model
+                    && ui
+                        .button("Switch back")
+                        .on_hover_text(last.display_summary())
+                        .clicked()
+                {
+                    self.session.send(LiveSessionCommand::SelectActiveModel {
+                        route: last.route,
+                        model_id: last.model_id.clone(),
+                        base_url: last.base_url.clone(),
+                    });
+                }
+                if s.active_model.route == Some(ProviderRoute::ChatGptCodex) {
+                    if ui.button("Sign in with ChatGPT").clicked() {
                         self.session.send(LiveSessionCommand::LaunchCodexSignIn);
                     }
-                });
-                if let Some(notice) = &snap.provider_notice {
-                    ui.add_space(6.0);
+                } else if !s.active_model.is_local() && ui.button("Manage keys").clicked() {
+                    self.key_route = s.active_model.route;
+                    self.switcher = Some(Switcher::Keys);
+                }
+            });
+        }
+        if let Some(notice) = &s.provider_notice {
+            ui.label(
+                RichText::new(notice)
+                    .font(font_body(12.))
+                    .color(p.text_secondary),
+            );
+        }
+    }
+
+    fn onboarding(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
+        let done = s.steps();
+        egui::Frame::new()
+            .fill(p.panel)
+            .stroke(Stroke::new(1., p.border))
+            .corner_radius(12)
+            .inner_margin(Margin::symmetric(16, 12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = Vec2::new(8., 6.);
+                ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new(notice)
-                            .font(font_body(12.5))
-                            .color(p.accent_text),
+                        RichText::new("Get SkyStrike ready")
+                            .font(font_display(18.))
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} of 3 complete",
+                            done.iter().filter(|b| **b).count()
+                        ))
+                        .font(font_body(12.))
+                        .color(p.weak_text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui.link("Finish setup later").clicked() {
+                            self.session
+                                .send(LiveSessionCommand::SetOnboardingDismissed(true));
+                        }
+                    });
+                });
+                ui.separator();
+                step(ui, p, 1, "AI brain · Optional", done[0]);
+                ui.horizontal_wrapped(|ui| {
+                    if quiet_pill_button(
+                        ui,
+                        p,
+                        "Instant commands only",
+                        s.brain_chosen && s.active_model.route.is_none(),
+                    )
+                    .clicked()
+                    {
+                        self.instant_only();
+                    }
+                    if quiet_pill_button(ui, p, "Local AI", false).clicked() {
+                        self.search.clear();
+                        self.switcher = Some(Switcher::Brain);
+                    }
+                    if quiet_pill_button(ui, p, "ChatGPT Codex", false).clicked() {
+                        self.pick(model_pin(
+                            ProviderRoute::ChatGptCodex,
+                            ProviderRoute::ChatGptCodex.default_model(),
+                            s,
+                        ));
+                    }
+                    if quiet_pill_button(ui, p, "Paste API key", false).clicked() {
+                        self.switcher = Some(Switcher::Keys);
+                    }
+                });
+                if s.active_model.route.is_none() || s.active_model.is_local() {
+                    ui.label(
+                        RichText::new(DISCLOSURE)
+                            .font(font_body(12.))
+                            .color(p.weak_text),
                     );
                 }
+                ui.separator();
+                step(
+                    ui,
+                    p,
+                    2,
+                    "Listening · Choose a local speech engine",
+                    done[1],
+                );
+                self.engine_buttons(ui, p, s);
+                ui.separator();
+                step(ui, p, 3, "Microphone and voice check", done[2]);
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            s.voice_setup.is_ready() && !s.safe_check,
+                            egui::Button::new("Test “Scroll down”"),
+                        )
+                        .on_hover_text("Say “Scroll down”. This test never controls the desktop.")
+                        .clicked()
+                    {
+                        self.session.send(LiveSessionCommand::RunSafeVoiceCheck);
+                    }
+                    if ui
+                        .add_enabled(!s.tts_muted, egui::Button::new("Play sample"))
+                        .clicked()
+                    {
+                        self.session
+                            .send(LiveSessionCommand::SpeakTest(self.live_tts_phrase.clone()));
+                    }
+                    if ui
+                        .add_enabled(s.sample_played, egui::Button::new("Sounds good"))
+                        .clicked()
+                    {
+                        self.session.send(LiveSessionCommand::AcceptVoice);
+                    }
+                    if ui.button("Change voice").clicked() {
+                        self.switcher = Some(Switcher::Speaking);
+                    }
+                    if ui
+                        .button(if s.tts_muted { "Unmute" } else { "Mute" })
+                        .clicked()
+                    {
+                        self.session
+                            .send(LiveSessionCommand::SetTtsMuted(!s.tts_muted));
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if quiet_pill_button(ui, p, "Open Notepad", false).clicked() {
+                        self.session
+                            .send(LiveSessionCommand::SubmitTextTurn("Open Notepad".into()));
+                    }
+                    ui.label(
+                        RichText::new(if s.mode == AgentMode::DryRun {
+                            "Dry-Run previews actions. Switch to Drive to run them."
+                        } else {
+                            "Press Esc twice to stop."
+                        })
+                        .font(font_body(12.))
+                        .color(p.text_secondary),
+                    );
+                });
             });
     }
 
-    fn render_starter_chips(&mut self, ui: &mut egui::Ui, p: &Palette, snap: &LiveSessionSnapshot) {
-        ui.vertical_centered(|ui| {
-            ui.label(
-                RichText::new("Try a command")
-                    .font(font_body(13.0))
-                    .color(p.weak_text),
-            );
-            ui.add_space(6.0);
-            ui.horizontal_wrapped(|ui| {
-                let chip_space = 8.0;
-                let suggestions = [
-                    "Scroll down",
-                    "New tab",
-                    "Show screen numbers",
-                    "Open Notepad",
-                ];
-                let est_row_w = 432.0_f32.min(ui.available_width());
-                let pad = ((ui.available_width() - est_row_w) * 0.5).max(0.0);
-                if pad > 0.0 {
-                    ui.add_space(pad);
-                }
-                for phrase in suggestions {
-                    let btn = egui::Button::new(
-                        RichText::new(phrase)
-                            .font(font_body(13.0))
-                            .color(p.text_secondary),
+    fn engine_buttons(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
+        ui.horizontal_wrapped(|ui| {
+            for (kind, left) in [SpeechEngineKind::ParakeetV3, SpeechEngineKind::Moonshine]
+                .into_iter()
+                .zip(s.remaining_bytes)
+            {
+                let label = if left > 0 {
+                    format!(
+                        "Download {} · {:.2} MB",
+                        engine_name(kind),
+                        left as f64 / 1e6
                     )
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(CornerRadius::same(18))
-                    .min_size(Vec2::new(0.0, 32.0));
-                    if ui.add(btn).clicked() {
-                        if phrase == "Show screen numbers" {
-                            self.show_numbers = !self.show_numbers;
-                            self.overlay.set_badges(if self.show_numbers {
-                                self.badges.clone()
-                            } else {
-                                Vec::new()
-                            });
-                            self.push_policy_to_session();
-                            self.toggle_overlay();
-                        } else {
-                            self.session
-                                .send(LiveSessionCommand::SubmitTextTurn(phrase.to_string()));
-                        }
-                    }
-                    ui.add_space(chip_space);
-                }
-            });
-
-            if !snap.provider_ready && !snap.auto_detecting_provider {
-                ui.add_space(14.0);
+                } else {
+                    engine_name(kind).to_string()
+                };
+                let active = !s.text_only && s.actual_engine_label == engine_name(kind);
                 if ui
-                    .add(
-                        egui::Button::new(
-                            RichText::new("Connect an AI key or ChatGPT for multi-step tasks ->")
-                                .font(font_body(12.5))
-                                .color(p.sky_accent),
-                        )
-                        .frame(false),
+                    .add_enabled_ui(!s.voice_setup.is_downloading(), |ui| {
+                        quiet_pill_button(ui, p, &label, active)
+                    })
+                    .inner
+                    .on_hover_text(
+                        "Includes missing ONNX Runtime, Silero VAD and speech model files",
                     )
                     .clicked()
                 {
-                    self.view = StudioView::Providers;
+                    self.session.send(if left > 0 {
+                        LiveSessionCommand::ApproveAndStartVoiceSetup(kind)
+                    } else {
+                        LiveSessionCommand::SetSpeechEngine(kind)
+                    });
+                    self.switcher = None;
                 }
+            }
+            if quiet_pill_button(ui, p, "Text only", s.text_only).clicked() {
+                self.session.send(LiveSessionCommand::TextOnly);
+                self.switcher = None;
             }
         });
     }
 
-    fn render_bottom_composer(
-        &mut self,
-        ui: &mut egui::Ui,
-        p: &Palette,
-        snap: &LiveSessionSnapshot,
-    ) {
-        egui::Panel::bottom("skystrike-composer-bar")
+    fn render_bottom_composer(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
+        egui::Panel::bottom("composer")
             .frame(
                 egui::Frame::new()
                     .fill(p.panel)
-                    .inner_margin(Margin::symmetric(24, 12))
-                    .stroke(Stroke::new(1.0, p.border)),
+                    .stroke(Stroke::new(1., p.border))
+                    .inner_margin(Margin::symmetric(16, 9)),
             )
             .show(ui, |ui| {
-                let avail_w = ui.available_width();
-                let dock_w = avail_w.min(STAGE_MAX_WIDTH);
-                let side_pad = ((avail_w - dock_w) * 0.5).max(0.0);
-
-                ui.horizontal(|ui| {
-                    if side_pad > 0.0 {
-                        ui.add_space(side_pad);
-                    }
-                    ui.vertical(|ui| {
-                        ui.set_width(dock_w);
-                        egui::Frame::new()
-                            .fill(p.surface)
-                            .stroke(Stroke::new(1.0, p.border))
-                            .corner_radius(CornerRadius::same(12))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    let input_w = (dock_w - 190.0).max(220.0);
-                                    let edit = ui.add(
-                                        egui::TextEdit::singleline(&mut self.composer_input)
-                                            .desired_width(input_w)
-                                            .frame(egui::Frame::NONE)
-                                            .font(font_body(14.0))
-                                            .hint_text(
-                                                "Say or type what you want SkyStrike to do...",
-                                            ),
-                                    );
-                                    let submit_enter = edit.lost_focus()
-                                        && ui.input(|i| i.key_pressed(Key::Enter));
-
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if primary_button(ui, p, "Run").clicked() || submit_enter {
-                                            self.submit_composer();
-                                        }
-                                        ui.add_space(4.0);
-                                        if quiet_pill_button(ui, p, "Numbers", self.show_numbers)
-                                            .on_hover_text(
-                                                "Show clickable element numbers on screen",
-                                            )
-                                            .clicked()
-                                        {
-                                            self.show_numbers = !self.show_numbers;
-                                            self.overlay.set_badges(if self.show_numbers {
-                                                self.badges.clone()
-                                            } else {
-                                                Vec::new()
-                                            });
-                                            self.push_policy_to_session();
-                                        }
+                let w = ui.available_width().min(STAGE_MAX_WIDTH);
+                ui.vertical_centered(|ui| {
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(w, 0.),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            ui.set_width(w);
+                            self.composer_rect = egui::Frame::new()
+                                .fill(p.surface)
+                                .stroke(Stroke::new(1., p.border))
+                                .corner_radius(12)
+                                .inner_margin(Margin::symmetric(12, 7))
+                                .show(ui, |ui| {
+                                    ui.horizontal(|ui| {
+                                        let edit = ui.add(
+                                            egui::TextEdit::singleline(&mut self.composer_input)
+                                                .frame(egui::Frame::NONE)
+                                                .font(font_body(14.))
+                                                .hint_text(
+                                                    "Say or type what you want SkyStrike to do…",
+                                                )
+                                                .desired_width(w - 215.),
+                                        );
+                                        let enter = edit.lost_focus()
+                                            && ui.input(|i| i.key_pressed(Key::Enter));
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if s.busy || s.listening || s.speaking {
+                                                    if primary_button(ui, p, "Stop").clicked() {
+                                                        self.session
+                                                            .send(LiveSessionCommand::StopAll);
+                                                    }
+                                                } else if primary_button(ui, p, "Run").clicked() {
+                                                    self.submit_composer();
+                                                }
+                                                if enter {
+                                                    self.submit_composer();
+                                                }
+                                                if quiet_pill_button(
+                                                    ui,
+                                                    p,
+                                                    "Numbers",
+                                                    s.show_numbers,
+                                                )
+                                                .clicked()
+                                                {
+                                                    self.toggle_overlay();
+                                                }
+                                            },
+                                        );
                                     });
+                                })
+                                .response
+                                .rect;
+                            ui.add_space(2.);
+                            ui.horizontal(|ui| {
+                                let target = match (s.mode, &s.target_window_summary) {
+                                    (AgentMode::DryRun, Some(t)) => {
+                                        format!("Dry-Run preview · Target: {t}")
+                                    }
+                                    (AgentMode::DryRun, None) => "Dry-Run preview".into(),
+                                    (_, Some(t)) => format!("Target: {t}"),
+                                    _ => "Choose a target window".into(),
+                                };
+                                let line = if s.status_message == "Ready" {
+                                    target
+                                } else {
+                                    s.status_message.clone()
+                                };
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(w - 180., 18.),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&line)
+                                                    .font(font_body(12.))
+                                                    .color(p.weak_text),
+                                            )
+                                            .truncate(),
+                                        )
+                                        .on_hover_text(&line);
+                                    },
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new("Esc×2 Stop    ·    F1 Palette")
+                                            .font(font_body(12.))
+                                            .color(p.weak_text),
+                                    );
                                 });
                             });
-
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            let left_note = if !snap.status_message.is_empty() {
-                                snap.status_message.as_str()
-                            } else {
-                                self.status_line.as_str()
-                            };
-                            ui.label(
-                                RichText::new(left_note)
-                                    .font(font_body(11.5))
-                                    .color(p.weak_text),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let timing = if snap.latency.e2e_ms > 0.0 {
-                                    format!(
-                                        "Last {:.0} ms  ·  Esc×2 Stop  ·  F1 Palette",
-                                        snap.latency.e2e_ms
-                                    )
-                                } else {
-                                    "Esc×2 Stop  ·  F1 Palette".to_string()
-                                };
-                                ui.label(
-                                    RichText::new(timing)
-                                        .font(font_mono(11.0))
-                                        .color(p.weak_text),
-                                );
-                            });
-                        });
-                    });
+                        },
+                    );
                 });
             });
     }
 
+    fn render_switcher(&mut self, ctx: &egui::Context, p: &Palette, s: &LiveSessionSnapshot) {
+        let Some(kind) = self.switcher else { return };
+        let (index, title, height) = match kind {
+            Switcher::Brain => (0, "Choose your AI brain", 540.),
+            Switcher::Listening => (1, "Listening", 380.),
+            Switcher::Speaking => (2, "Spoken replies", 380.),
+            Switcher::Keys => (0, "Manage keys", 390.),
+        };
+        let anchor = self.anchors[index];
+        let screen = ctx.content_rect().shrink(12.);
+        let width = screen.width().min(550.);
+        let height = screen.height().min(height);
+        let pos = Pos2::new(
+            anchor.left().min(screen.right() - width).max(screen.left()),
+            (anchor.bottom() + 4.)
+                .min(screen.bottom() - height)
+                .max(screen.top()),
+        );
+        let popup = egui::Area::new(Id::new(("stack-switcher", kind as u8)))
+            .fixed_pos(pos)
+            .movable(false)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(p.panel)
+                    .stroke(Stroke::new(1., p.border))
+                    .inner_margin(14)
+                    .corner_radius(12)
+                    .show(ui, |ui| {
+                        ui.set_width(width - 30.);
+                        ui.spacing_mut().item_spacing = Vec2::new(8., 6.);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(title).font(font_display(18.)).color(p.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui.button("Close").clicked() {
+                                    self.switcher = None;
+                                }
+                            });
+                        });
+                        if kind == Switcher::Brain {
+                            self.brain_menu(ui, p, s, height);
+                        } else {
+                            egui::ScrollArea::vertical()
+                                .max_height(height - 85.)
+                                .auto_shrink([false, true])
+                                .show(ui, |ui| match kind {
+                                    Switcher::Listening => self.listening_menu(ui, p, s),
+                                    Switcher::Speaking => self.speaking_menu(ui, p, s),
+                                    Switcher::Keys => self.key_form(ui, p, s),
+                                    _ => {}
+                                });
+                        }
+                    });
+            });
+        if !egui::Popup::is_any_open(ctx)
+            && ctx.input(|i| {
+                i.pointer.any_pressed()
+                    && i.pointer.interact_pos().is_some_and(|pos| {
+                        !popup.response.rect.contains(pos)
+                            && !self.anchors.iter().any(|rect| rect.contains(pos))
+                    })
+            })
+        {
+            self.switcher = None;
+        }
+    }
+
+    fn brain_menu(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot, height: f32) {
+        ui.add(
+            egui::TextEdit::singleline(&mut self.search)
+                .hint_text("Search providers and models…")
+                .desired_width(f32::INFINITY),
+        );
+        let q = self.search.trim().to_lowercase();
+        let visible = |v: &str| v.to_lowercase().contains(&q);
+        use ProviderRoute::*;
+        egui::ScrollArea::vertical()
+            .id_salt("models")
+            .max_height(height - 208.)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if visible("Instant commands only")
+                    && quiet_pill_button(
+                        ui,
+                        p,
+                        "Instant commands only",
+                        s.active_model.route.is_none(),
+                    )
+                    .clicked()
+                {
+                    self.instant_only();
+                }
+                for local in [true, false] {
+                    ui.label(
+                        RichText::new(if local { "Local" } else { "Cloud" })
+                            .font(font_semibold(13.))
+                            .color(p.text_secondary),
+                    );
+                    let routes: &[ProviderRoute] = if local {
+                        &[Ollama, LmStudio, Vllm]
+                    } else {
+                        &[
+                            OpenAi,
+                            Anthropic,
+                            Google,
+                            OpenRouter,
+                            DeepSeek,
+                            ChatGptCodex,
+                            AzureOpenAi,
+                            VercelGateway,
+                            TrustedRouter,
+                        ]
+                    };
+                    for &route in routes {
+                        if route.requires_custom_base_url()
+                            && !crate::session::valid_azure(s.azure_base_url.as_deref())
+                        {
+                            continue;
+                        }
+                        let mut models: Vec<&str> = s
+                            .discovered_models
+                            .iter()
+                            .filter(|m| m.route == route && m.is_local == local)
+                            .map(|m| m.model_id.as_str())
+                            .collect();
+                        if !local && !route.requires_custom_base_url() {
+                            for &id in route.curated_models() {
+                                if !models.contains(&id) {
+                                    models.push(id);
+                                }
+                            }
+                        }
+                        if s.active_model.route == Some(route)
+                            && let Some(id) = s.active_model.model_id.as_deref()
+                            && !models.contains(&id)
+                        {
+                            models.insert(0, id);
+                        }
+                        let name = provider_name(route);
+                        if models.is_empty() && visible(name) {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(name).font(font_semibold(13.)).color(p.text),
+                                );
+                                ui.label(
+                                    RichText::new(if local {
+                                        "Start server and refresh"
+                                    } else {
+                                        "Enter deployment name in Manage keys"
+                                    })
+                                    .font(font_body(12.))
+                                    .color(p.weak_text),
+                                );
+                            });
+                        }
+                        for id in models {
+                            if !visible(&format!("{name} {id}")) {
+                                continue;
+                            }
+                            let pin = model_pin(route, id, s);
+                            let active = s.active_model.route == Some(route)
+                                && s.active_model.model_id.as_deref() == Some(id);
+                            ui.push_id((route, id), |ui| {
+                                ui.horizontal(|ui| {
+                                    let (status, col) = if active {
+                                        verification_label(s, p)
+                                    } else if s.configured_routes.contains(&route) {
+                                        ("Test".into(), p.text_secondary)
+                                    } else if route == ChatGptCodex {
+                                        ("Sign in".into(), p.text_secondary)
+                                    } else {
+                                        ("Add key".into(), p.text_secondary)
+                                    };
+                                    let (rect, r) = ui.allocate_exact_size(
+                                        Vec2::new(ui.available_width() - 43., 28.),
+                                        Sense::click(),
+                                    );
+                                    let fill = if active {
+                                        p.sky_soft
+                                    } else if r.hovered() {
+                                        p.control
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
+                                    let painter = ui.painter();
+                                    painter.rect_filled(rect, 6, fill);
+                                    if active {
+                                        painter.circle_filled(
+                                            rect.left_center() + Vec2::new(10., 0.),
+                                            3.4,
+                                            col,
+                                        );
+                                    }
+                                    let right = painter.text(
+                                        rect.right_center() - Vec2::new(8., 0.),
+                                        egui::Align2::RIGHT_CENTER,
+                                        &status,
+                                        font_body(12.),
+                                        col,
+                                    );
+                                    fit_label(
+                                        ui,
+                                        rect.left_center() + Vec2::new(20., 0.),
+                                        right.left() - rect.left() - 36.,
+                                        &format!("{name} · {id}"),
+                                        p.text,
+                                    );
+                                    if r.on_hover_cursor(egui::CursorIcon::PointingHand)
+                                        .on_hover_text(id)
+                                        .clicked()
+                                    {
+                                        self.pick(pin.clone());
+                                    }
+                                    let pinned = s.active_model.pinned_models.contains(&pin);
+                                    if pin_button(ui, p, pinned).clicked() {
+                                        self.session.send(LiveSessionCommand::TogglePinModel(pin));
+                                    }
+                                })
+                            });
+                        }
+                    }
+                }
+            });
+        ui.separator();
+        ui.label(
+            RichText::new(DISCLOSURE)
+                .font(font_body(12.))
+                .color(p.text_secondary),
+        );
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(
+                    s.active_model.route.is_some(),
+                    egui::Button::new("Test connection"),
+                )
+                .clicked()
+            {
+                self.session
+                    .send(LiveSessionCommand::TestActiveModelConnection);
+            }
+            if ui
+                .add_enabled(
+                    !s.auto_detecting_provider,
+                    egui::Button::new(if s.auto_detecting_provider {
+                        "Refreshing…"
+                    } else {
+                        "Refresh models"
+                    }),
+                )
+                .clicked()
+            {
+                self.session
+                    .send(LiveSessionCommand::RefreshDiscoveredModels);
+            }
+            if ui.button("Manage keys").clicked() {
+                self.key_route = s.active_model.route.filter(|r| r.env_var_name().is_some());
+                self.switcher = Some(Switcher::Keys);
+            }
+        });
+    }
+
+    fn key_form(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
+        ui.label(
+            RichText::new(DISCLOSURE)
+                .color(p.text_secondary)
+                .font(font_body(12.)),
+        );
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("key-provider")
+                .selected_text(self.key_route.map_or("Detect provider", provider_name))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.key_route, None, "Detect provider");
+                    for &r in ProviderRoute::ALL {
+                        if r.env_var_name().is_some()
+                            && (!r.requires_custom_base_url()
+                                || crate::session::valid_azure(s.azure_base_url.as_deref()))
+                        {
+                            ui.selectable_value(&mut self.key_route, Some(r), provider_name(r));
+                        }
+                    }
+                });
+            ui.add(
+                egui::TextEdit::singleline(&mut self.onboarding_key_input)
+                    .password(true)
+                    .hint_text("Paste API key")
+                    .desired_width(190.),
+            );
+            if ui.button("Use key").clicked() {
+                self.session.send(LiveSessionCommand::SaveProviderKey {
+                    key: std::mem::take(&mut self.onboarding_key_input),
+                    preferred_route: self.key_route,
+                });
+            }
+        });
+        ui.label(RichText::new("Choose DeepSeek explicitly for a shared sk- prefix. Keys use Windows Credential Manager.").font(font_body(12.)).color(p.weak_text));
+        if let Some(route) = self.key_route {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.custom_id)
+                        .hint_text("Exact model or deployment ID"),
+                );
+                if ui.button("Use model").clicked() && !self.custom_id.trim().is_empty() {
+                    self.pick(model_pin(route, self.custom_id.trim(), s));
+                }
+                if ui.button("Remove saved key").clicked() {
+                    self.session
+                        .send(LiveSessionCommand::ClearProviderKey { route });
+                }
+            });
+        }
+        if ui.button("Sign in with ChatGPT").clicked() {
+            self.session.send(LiveSessionCommand::LaunchCodexSignIn);
+        }
+        if let Some(msg) = &s.provider_notice {
+            ui.label(msg);
+        }
+        ui.collapsing("Custom deployment endpoint", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.azure_input).hint_text("HTTPS base URL"),
+                );
+                if ui.button("Use endpoint").clicked() {
+                    self.session.send(LiveSessionCommand::SetAzureEndpoint(
+                        self.azure_input.clone(),
+                    ));
+                }
+            });
+        });
+    }
+
+    fn listening_menu(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
+        self.engine_buttons(ui, p, s);
+        if ui
+            .add_enabled(
+                s.whisper_configured,
+                egui::Button::new(if s.whisper_configured {
+                    "Whisper"
+                } else {
+                    "Whisper · Requires local Whisper server"
+                }),
+            )
+            .clicked()
+        {
+            self.session.send(LiveSessionCommand::SetSpeechEngine(
+                SpeechEngineKind::Whisper,
+            ));
+            self.switcher = None;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Microphone");
+            let selected = s.microphone.as_ref().map_or("System default", |id| {
+                self.audio_endpoints
+                    .iter()
+                    .find(|ep| ep.id == *id)
+                    .map_or("Device unavailable", |ep| ep.name.as_str())
+            });
+            egui::ComboBox::from_id_salt("microphone")
+                .selected_text(selected)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(s.microphone.is_none(), "System default")
+                        .clicked()
+                    {
+                        self.session
+                            .send(LiveSessionCommand::SelectMicrophone(None));
+                    }
+                    for ep in self.audio_endpoints.iter().filter(|ep| ep.is_capture) {
+                        if ui
+                            .selectable_label(Some(&ep.id) == s.microphone.as_ref(), &ep.name)
+                            .on_hover_text(&ep.id)
+                            .clicked()
+                        {
+                            self.session
+                                .send(LiveSessionCommand::SelectMicrophone(Some(ep.id.clone())));
+                        }
+                    }
+                });
+            if ui
+                .add_enabled(
+                    s.voice_setup.is_ready(),
+                    egui::Button::new("Test microphone"),
+                )
+                .clicked()
+            {
+                self.session.send(LiveSessionCommand::RunSafeVoiceCheck);
+                self.switcher = None;
+                self.view = StudioView::Workspace;
+            }
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Acceleration");
+            for (a, label) in [
+                (AcceleratorMode::Auto, "Auto (DirectML)"),
+                (AcceleratorMode::CpuOnly, "CPU"),
+            ] {
+                if quiet_pill_button(ui, p, label, s.accelerator.unwrap_or_default() == a).clicked()
+                {
+                    self.session.send(LiveSessionCommand::SetAccelerator(a));
+                }
+            }
+            if let Some(ms) = s.last_transcribe_ms {
+                ui.label(format!("Last transcription · {ms} ms"));
+            }
+        });
+        ui.label(
+            RichText::new(s.voice_setup.summary())
+                .font(font_body(12.))
+                .color(p.text_secondary),
+        );
+    }
+
+    fn speaking_menu(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
+        let mut muted = s.tts_muted;
+        if ui.checkbox(&mut muted, "Muted").changed() {
+            self.session.send(LiveSessionCommand::SetTtsMuted(muted));
+        }
+        if s.available_voices.is_empty() {
+            ui.label("No Windows voices found.");
+        }
+        for v in &s.available_voices {
+            ui.horizontal_wrapped(|ui| {
+                if quiet_pill_button(
+                    ui,
+                    p,
+                    &format!("{} · {}", v.display_name, v.language),
+                    s.selected_voice_id.as_ref() == Some(&v.id),
+                )
+                .clicked()
+                {
+                    self.session
+                        .send(LiveSessionCommand::SetTtsVoice(Some(v.id.clone())));
+                    self.switcher = None;
+                }
+                if ui
+                    .add_enabled(!muted, egui::Button::new("▶ Preview"))
+                    .clicked()
+                {
+                    self.session
+                        .send(LiveSessionCommand::PreviewVoice(v.id.clone()));
+                }
+            });
+        }
+    }
+
+    fn render_models_speech_view(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        s: &LiveSessionSnapshot,
+    ) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Voice and models")
+                    .font(font_display(20.))
+                    .color(p.text),
+            );
+            if quiet_pill_button(ui, p, "Run setup again", false).clicked() {
+                self.session.send(LiveSessionCommand::RestartOnboarding);
+                self.view = StudioView::Workspace;
+            }
+        });
+        ui.add_space(8.);
+        studio_card(ui, p, "Listening", |ui| {
+            ui.set_width(ui.available_width());
+            self.listening_menu(ui, p, s);
+            if let Some(e) = &s.download_error {
+                ui.colored_label(p.warn_text, e);
+            }
+            if !s.catalog.is_empty() {
+                ui.collapsing("Cached voice files", |ui| {
+                    if ui.button("Refresh").clicked() {
+                        self.session.send(LiveSessionCommand::RefreshCatalog);
+                    }
+                    for entry in &s.catalog {
+                        if !matches!(
+                            entry.spec.id,
+                            VoiceModelId::ParakeetV3Int8
+                                | VoiceModelId::MoonshineBase
+                                | VoiceModelId::SileroVadV4
+                        ) {
+                            continue;
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(entry.spec.title);
+                            if entry.status.is_ready() {
+                                if ui.button("Remove cached files").clicked() {
+                                    self.session
+                                        .send(LiveSessionCommand::DeleteModel(entry.spec.id));
+                                }
+                            } else {
+                                ui.label("Not installed");
+                            }
+                        });
+                    }
+                });
+            }
+        });
+        ui.add_space(12.);
+        studio_card(ui, p, "Speaking", |ui| {
+            ui.set_width(ui.available_width());
+            self.speaking_menu(ui, p, s);
+            ui.horizontal_wrapped(|ui| {
+                ui.text_edit_singleline(&mut self.live_tts_phrase);
+                if ui
+                    .add_enabled(!s.tts_muted, egui::Button::new("Play sample"))
+                    .clicked()
+                {
+                    self.session
+                        .send(LiveSessionCommand::SpeakTest(self.live_tts_phrase.clone()));
+                }
+            });
+        });
+    }
+
+    fn render_providers_view(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
+        studio_card(ui, p, "AI brain and keys", |ui| {
+            ui.set_width(ui.available_width());
+            ui.label(format!(
+                "{} · {}",
+                s.active_model.display_summary(),
+                verification_label(s, p).0
+            ));
+            self.key_form(ui, p, s);
+            if ui.button("Choose an AI brain").clicked() {
+                self.view = StudioView::Workspace;
+                self.switcher = Some(Switcher::Brain);
+            }
+            if ui.button("Refresh models").clicked() {
+                self.session
+                    .send(LiveSessionCommand::RefreshDiscoveredModels);
+            }
+            self.connection_notice(ui, p, s);
+        });
+    }
     fn render_settings_shell(
         &mut self,
         ui: &mut egui::Ui,
@@ -1434,7 +2179,9 @@ impl SkyStrikeApp {
                             StudioView::ModelsSpeech | StudioView::VoiceEcho => {
                                 self.render_models_speech_view(ui, p, snap);
                                 ui.add_space(14.0);
-                                self.render_voice_diagnostics_section(ui, p, snap);
+                                ui.collapsing("Audio diagnostics", |ui| {
+                                    self.render_voice_diagnostics_section(ui, p, snap)
+                                });
                             }
                             StudioView::Providers => self.render_providers_view(ui, p, snap),
                             StudioView::Safety => self.render_safety_view(ui, p),
@@ -1446,7 +2193,7 @@ impl SkyStrikeApp {
                             StudioView::SkyProto | StudioView::UiaPrefetch => {
                                 self.render_skyproto_view(ui, p, snap);
                                 ui.add_space(14.0);
-                                self.render_uia_view(ui, p);
+                                self.render_uia_view(ui, p, snap);
                             }
                             StudioView::Workspace => {}
                         }
@@ -1467,223 +2214,14 @@ impl SkyStrikeApp {
         }
     }
 
-    fn render_models_speech_view(
-        &mut self,
-        ui: &mut egui::Ui,
-        p: &Palette,
-        snap: &LiveSessionSnapshot,
-    ) {
-        ui.label(
-            RichText::new("Voice & Speech Models")
-                .font(font_display(20.0))
-                .color(p.text),
-        );
-        ui.label(
-            RichText::new(format!(
-                "Auto-managed cache: {}  ·  ONNX Runtime: {}",
-                snap.models_root.display(),
-                if snap.ort_present {
-                    "Installed"
-                } else {
-                    "Pending download"
-                }
-            ))
-            .font(font_body(13.0))
-            .color(p.text_secondary),
-        );
-        ui.add_space(12.0);
-
-        studio_card(ui, p, "Speech Recognition & Hardware", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Engine")
-                        .font(font_semibold(13.5))
-                        .color(p.text),
-                );
-                for &engine in SpeechEngineKind::ALL {
-                    if quiet_pill_button(ui, p, engine.display_name(), snap.speech_engine == engine)
-                        .clicked()
-                    {
-                        self.session
-                            .send(LiveSessionCommand::SetSpeechEngine(engine));
-                    }
-                }
-            });
-            ui.add_space(4.0);
-            ui.label(
-                RichText::new(snap.speech_engine.language_summary())
-                    .font(font_body(12.5))
-                    .color(p.text_secondary),
-            );
-            ui.add_space(10.0);
-            ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Accelerator")
-                        .font(font_semibold(13.5))
-                        .color(p.text),
-                );
-                for &acc in AcceleratorMode::ALL {
-                    if quiet_pill_button(ui, p, acc.label(), snap.accelerator == acc).clicked() {
-                        self.session.send(LiveSessionCommand::SetAccelerator(acc));
-                    }
-                }
-            });
-            ui.add_space(10.0);
-            ui.horizontal(|ui| {
-                if quiet_pill_button(ui, p, "Verify / Auto-Install Voice Setup", false).clicked() {
-                    self.session.send(LiveSessionCommand::RetryVoiceSetup);
-                }
-                ui.label(
-                    RichText::new(snap.voice_setup.summary())
-                        .font(font_body(12.5))
-                        .color(p.sky_accent),
-                );
-            });
-        });
-
-        ui.add_space(12.0);
-        studio_card(ui, p, "Two-Way Spoken Reply (TTS)", |ui| {
-            ui.horizontal_wrapped(|ui| {
-                let mut muted = snap.tts_muted;
-                if ui.checkbox(&mut muted, "Mute spoken replies").changed() {
-                    self.session.send(LiveSessionCommand::SetTtsMuted(muted));
-                }
-                ui.add_space(8.0);
-                let active_voice_label = snap
-                    .selected_voice_id
-                    .as_ref()
-                    .and_then(|id| snap.available_voices.iter().find(|v| &v.id == id))
-                    .map_or("System Default", |v| v.display_name.as_str());
-                egui::ComboBox::from_id_salt("settings-tts-voice")
-                    .selected_text(active_voice_label)
-                    .width(210.0)
-                    .show_ui(ui, |ui| {
-                        for voice in &snap.available_voices {
-                            let is_sel =
-                                snap.selected_voice_id.as_deref() == Some(voice.id.as_str());
-                            if ui
-                                .selectable_label(
-                                    is_sel,
-                                    format!("{} ({})", voice.display_name, voice.language),
-                                )
-                                .clicked()
-                            {
-                                self.session
-                                    .send(LiveSessionCommand::SetTtsVoice(Some(voice.id.clone())));
-                            }
-                        }
-                    });
-            });
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.live_tts_phrase)
-                        .desired_width(300.0)
-                        .hint_text("Phrase to speak aloud"),
-                );
-                if primary_button(ui, p, "Speak Test").clicked() {
-                    self.session
-                        .send(LiveSessionCommand::SpeakTest(self.live_tts_phrase.clone()));
-                }
-                if quiet_pill_button(ui, p, "Stop Audio", false).clicked() {
-                    self.session.send(LiveSessionCommand::StopAll);
-                }
-            });
-        });
-
-        ui.add_space(12.0);
-        studio_card(ui, p, "Installed & Optional Voice Models", |ui| {
-            if let Some(err) = &snap.download_error {
-                ui.label(RichText::new(format!("Download error: {err}")).color(p.error_text));
-                ui.add_space(6.0);
-            }
-            for (idx, entry) in snap.catalog.iter().enumerate() {
-                let is_downloading = snap
-                    .active_download
-                    .as_ref()
-                    .filter(|(id, _)| *id == entry.spec.id);
-                if idx > 0 {
-                    ui.add_space(8.0);
-                    ui.separator();
-                    ui.add_space(8.0);
-                }
-                ui.horizontal(|ui| {
-                    let (status_txt, status_col) = match &entry.status {
-                        ModelInstallStatus::Ready { total_bytes } => (
-                            format!("Ready ({:.0} MB)", (*total_bytes as f64) / 1_048_576.0),
-                            p.ok_dot,
-                        ),
-                        ModelInstallStatus::Partial { downloaded_bytes } => (
-                            format!(
-                                "Partial ({:.0} MB)",
-                                (*downloaded_bytes as f64) / 1_048_576.0
-                            ),
-                            p.warn_text,
-                        ),
-                        ModelInstallStatus::Missing => ("Not installed".into(), p.weak_text),
-                    };
-                    ui.label(
-                        RichText::new(entry.spec.title)
-                            .font(font_semibold(14.0))
-                            .color(p.text),
-                    );
-                    ui.label(
-                        RichText::new(format!(
-                            "~{} MB  ·  {status_txt}",
-                            entry.spec.approx_size_mb
-                        ))
-                        .font(font_body(12.5))
-                        .color(status_col),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if entry.status.is_ready() {
-                            if quiet_pill_button(ui, p, "Remove", false).clicked() {
-                                self.session
-                                    .send(LiveSessionCommand::DeleteModel(entry.spec.id));
-                            }
-                        } else if is_downloading.is_none()
-                            && primary_button(
-                                ui,
-                                p,
-                                &format!("Download {}", model_spec(entry.spec.id).slug),
-                            )
-                            .clicked()
-                        {
-                            self.session
-                                .send(LiveSessionCommand::DownloadModel(entry.spec.id));
-                        }
-                    });
-                });
-                ui.label(
-                    RichText::new(entry.spec.description)
-                        .font(font_body(12.5))
-                        .color(p.text_secondary),
-                );
-                if let Some((_, prog)) = is_downloading {
-                    ui.add_space(4.0);
-                    ui.add(
-                        egui::ProgressBar::new((prog.percentage / 100.0).clamp(0.0, 1.0)).text(
-                            format!(
-                                "{} — {:.0}% ({:.1} MB/s)",
-                                prog.stage,
-                                prog.percentage,
-                                prog.bytes_per_sec / 1_048_576.0
-                            ),
-                        ),
-                    );
-                }
-            }
-        });
-    }
-
     fn render_voice_diagnostics_section(
         &mut self,
         ui: &mut egui::Ui,
         p: &Palette,
         snap: &LiveSessionSnapshot,
     ) {
-        studio_card(ui, p, "Audio Hardware, Echo Cancel & GPU", |ui| {
-            ui.horizontal(|ui| {
+        studio_card(ui, p, "Audio, echo cancellation and GPU", |ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::ProgressBar::new(snap.vu_level_rms.clamp(0.0, 1.0))
                         .desired_width(220.0)
@@ -1698,12 +2236,12 @@ impl SkyStrikeApp {
                 );
             });
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new("Spoken:").color(p.text_secondary));
                 ui.text_edit_singleline(&mut self.echo_test_tts);
                 ui.label(RichText::new("Mic:").color(p.text_secondary));
                 ui.text_edit_singleline(&mut self.echo_test_heard);
-                if quiet_pill_button(ui, p, "Check Self-Echo", false).clicked() {
+                if quiet_pill_button(ui, p, "Check self-echo", false).clicked() {
                     let mut te = TranscriptEcho::new();
                     te.record_tts(&self.echo_test_tts, 10.0);
                     self.echo_suppressed_result =
@@ -1745,101 +2283,9 @@ impl SkyStrikeApp {
         });
     }
 
-    fn render_providers_view(
-        &mut self,
-        ui: &mut egui::Ui,
-        p: &Palette,
-        snap: &LiveSessionSnapshot,
-    ) {
-        ui.label(
-            RichText::new("AI Brain & Provider Keys")
-                .font(font_display(20.0))
-                .color(p.text),
-        );
-        ui.label(
-            RichText::new(format!(
-                "Status: {}  ·  Auto-detects Windows Credential Manager, env keys, Ollama/LM Studio, and ChatGPT Codex.",
-                snap.provider_label
-            ))
-            .font(font_body(13.0))
-            .color(p.text_secondary),
-        );
-        ui.add_space(12.0);
-
-        studio_card(ui, p, "Add API Key or Sign In", |ui| {
-            ui.horizontal(|ui| {
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.key_prefix_probe)
-                        .password(true)
-                        .desired_width(340.0)
-                        .hint_text("Paste any API key (sk-..., AIza..., sk-ant-..., sk-or-...)"),
-                );
-                if edit.changed() {
-                    self.detected_route = detect_route_from_key_prefix(&self.key_prefix_probe);
-                    if let Some(r) = self.detected_route {
-                        self.selected_route = r;
-                    }
-                }
-                if primary_button(ui, p, "Save to Vault").clicked() {
-                    let key = std::mem::take(&mut self.key_prefix_probe);
-                    self.session.send(LiveSessionCommand::SaveProviderKey {
-                        key,
-                        preferred_route: Some(self.selected_route),
-                    });
-                }
-                if quiet_pill_button(ui, p, "Sign in with ChatGPT", false).clicked() {
-                    self.session.send(LiveSessionCommand::LaunchCodexSignIn);
-                }
-                if quiet_pill_button(ui, p, "Re-detect", false).clicked() {
-                    self.session.send(LiveSessionCommand::ProbeProviders);
-                }
-            });
-            ui.add_space(6.0);
-            let detected = self.detected_route.map_or(
-                "Select a provider below or paste a key to auto-detect",
-                |r| r.display_name(),
-            );
-            ui.label(
-                RichText::new(format!(
-                    "Detected: {detected}  ·  Active route: {}  ·  Codex tool `{CODEX_TOOL_NAME}` ({} disabled risky tools)",
-                    self.selected_route.display_name(),
-                    DISABLE_FEATURES.len()
-                ))
-                .font(font_body(12.5))
-                .color(p.accent_text),
-            );
-            if let Some(notice) = &snap.provider_notice {
-                ui.add_space(4.0);
-                ui.label(RichText::new(notice).color(p.ok_dot));
-            }
-        });
-
-        ui.add_space(12.0);
-        studio_card(ui, p, "Available Providers", |ui| {
-            for &route in ProviderRoute::ALL {
-                let selected = self.selected_route == route;
-                ui.horizontal(|ui| {
-                    if quiet_pill_button(ui, p, route.display_name(), selected).clicked() {
-                        self.selected_route = route;
-                        self.push_policy_to_session();
-                    }
-                    ui.label(
-                        RichText::new(format!(
-                            "{}  ·  {}",
-                            route.default_model(),
-                            route.default_base_url()
-                        ))
-                        .font(font_mono(11.5))
-                        .color(p.weak_text),
-                    );
-                });
-            }
-        });
-    }
-
     fn render_safety_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.label(
-            RichText::new("Safety, Mode & Privacy")
+            RichText::new("Safety and privacy")
                 .font(font_display(20.0))
                 .color(p.text),
         );
@@ -1852,7 +2298,7 @@ impl SkyStrikeApp {
         );
         ui.add_space(12.0);
 
-        studio_card(ui, p, "Execution Mode & Guard Policy", |ui| {
+        studio_card(ui, p, "Execution mode and safety", |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("Mode")
@@ -1860,10 +2306,10 @@ impl SkyStrikeApp {
                         .color(p.text),
                 );
                 for (mode, label) in [
-                    (AgentMode::Drive, "Drive (Active Desktop)"),
-                    (AgentMode::Guide, "Guide (Highlight Only)"),
+                    (AgentMode::Drive, "Drive (active desktop)"),
+                    (AgentMode::Guide, "Guide (no desktop input)"),
                     (AgentMode::Background, "Background (--private APP)"),
-                    (AgentMode::DryRun, "Dry-Run (Preview)"),
+                    (AgentMode::DryRun, "Dry-Run (preview)"),
                 ] {
                     if quiet_pill_button(ui, p, label, self.mode == mode).clicked() {
                         self.mode = mode;
@@ -1881,7 +2327,7 @@ impl SkyStrikeApp {
                 );
                 for (perm, label) in [
                     (PermissionMode::RequestReview, "Ask before sensitive"),
-                    (PermissionMode::Auto, "Auto (Ask critical)"),
+                    (PermissionMode::Auto, "Auto (ask for critical actions)"),
                     (PermissionMode::Turbo, "Turbo"),
                 ] {
                     if quiet_pill_button(ui, p, label, self.permission == perm).clicked() {
@@ -1903,7 +2349,7 @@ impl SkyStrikeApp {
                         .desired_width(180.0)
                         .hint_text("notepad, code, chrome..."),
                 );
-                if primary_button(ui, p, "Bind App").clicked() {
+                if primary_button(ui, p, "Bind app").clicked() {
                     let trimmed = self.private_app_input.trim().to_string();
                     self.private_target = (!trimmed.is_empty()).then_some(trimmed);
                     if self.private_target.is_some() {
@@ -1922,7 +2368,7 @@ impl SkyStrikeApp {
         });
 
         ui.add_space(12.0);
-        studio_card(ui, p, "Windows Hook & UIPI Integrity", |ui| {
+        studio_card(ui, p, "Windows hooks and integrity levels", |ui| {
             ui.label(
                 RichText::new(format!(
                     "Caller RID 0x{:04X}  ·  Target RID 0x{:04X}  ·  UIPI Allowed: {}  ·  Drift Guard <= {:.1}%",
@@ -1944,15 +2390,11 @@ impl SkyStrikeApp {
                     ))
                     .color(p.text_secondary),
                 );
-                if quiet_pill_button(ui, p, "Reset Safety Latch", false).clicked() {
-                    self.safety_hooks.reset();
-                    self.status_line = "Safety latch reset".into();
-                }
             });
         });
 
         ui.add_space(12.0);
-        studio_card(ui, p, "DSL Sandbox Evaluator", |ui| {
+        studio_card(ui, p, "DSL safety preview", |ui| {
             ui.add(
                 egui::TextEdit::multiline(&mut self.dsl_script)
                     .font(egui::TextStyle::Monospace)
@@ -1961,18 +2403,18 @@ impl SkyStrikeApp {
             );
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                if primary_button(ui, p, "Evaluate Safety").clicked() {
+                if primary_button(ui, p, "Evaluate safety").clicked() {
                     self.evaluate_dsl();
                 }
                 if quiet_pill_button(
                     ui,
                     p,
-                    if self.overlay_visible {
-                        "Hide Overlay Preview"
+                    if self.show_numbers {
+                        "Hide numbers"
                     } else {
-                        "Preview Screen Overlay"
+                        "Show numbers"
                     },
-                    self.overlay_visible,
+                    self.show_numbers,
                 )
                 .clicked()
                 {
@@ -1996,16 +2438,16 @@ impl SkyStrikeApp {
 
     fn render_workflows_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
         ui.label(
-            RichText::new("Macro Workflows & Guarded Tools")
+            RichText::new("Workflows and tool permissions")
                 .font(font_display(20.0))
                 .color(p.text),
         );
         ui.add_space(10.0);
-        studio_card(ui, p, "Parameterized {{field}} Workflow Compiler", |ui| {
+        studio_card(ui, p, "Workflow with {{field}} parameters", |ui| {
             ui.horizontal(|ui| {
                 ui.label("Name");
                 ui.text_edit_singleline(&mut self.workflow_name);
-                if primary_button(ui, p, "Compile & Bind").clicked() {
+                if primary_button(ui, p, "Compile and bind").clicked() {
                     self.evaluate_workflow();
                 }
             });
@@ -2034,13 +2476,11 @@ impl SkyStrikeApp {
 
     fn render_mcp_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
         let policy = McpApprovalPolicy::from_permission(self.permission);
-        studio_card(ui, p, "Guarded MCP JSON-RPC 2.0 Tool Registry", |ui| {
+        studio_card(ui, p, "MCP permission examples", |ui| {
             ui.label(
-                RichText::new(format!(
-                    "Active Policy: {policy:?} (derived from Safety guard)"
-                ))
-                .font(font_body(12.5))
-                .color(p.text_secondary),
+                RichText::new(format!("Example tools using the {policy:?} policy"))
+                    .font(font_body(12.5))
+                    .color(p.text_secondary),
             );
             ui.add_space(8.0);
             for tool in &self.sample_mcp_tools {
@@ -2048,7 +2488,7 @@ impl SkyStrikeApp {
                 let (tag, col) = match res {
                     Ok(()) => ("Permitted", p.ok_dot),
                     Err(skystrike_providers::ProviderError::ConfirmationRequired(_)) => {
-                        ("Approval Required", p.warn_text)
+                        ("Approval required", p.warn_text)
                     }
                     Err(_) => ("Blocked", p.error_text),
                 };
@@ -2066,7 +2506,7 @@ impl SkyStrikeApp {
 
     fn render_skyproto_view(&mut self, ui: &mut egui::Ui, p: &Palette, snap: &LiveSessionSnapshot) {
         ui.label(
-            RichText::new("Engine Diagnostics & SkyProto Fabric")
+            RichText::new("Engine diagnostics and SkyProto")
                 .font(font_display(20.0))
                 .color(p.text),
         );
@@ -2079,16 +2519,16 @@ impl SkyStrikeApp {
         );
         ui.add_space(12.0);
 
-        studio_card(ui, p, "Native WebRTC Media Engine", |ui| {
+        studio_card(ui, p, "WebRTC media engine", |ui| {
             ui.horizontal(|ui| {
-                if primary_button(ui, p, "Run WebRTC Loopback Self-Test").clicked() {
+                if primary_button(ui, p, "Test WebRTC loopback").clicked() {
                     self.session.send(LiveSessionCommand::RunWebRtcSelfTest);
                 }
                 if let Some(summary) = &snap.webrtc_selftest_summary {
                     ui.label(RichText::new(summary).font(font_mono(12.0)).color(p.ok_dot));
                 } else {
                     ui.label(
-                        RichText::new("SDP offer/answer + DTLS/SRTP + dcid=0 SCTP ready")
+                        RichText::new("Loopback has not been tested yet.")
                             .font(font_body(12.5))
                             .color(p.text_secondary),
                     );
@@ -2097,88 +2537,65 @@ impl SkyStrikeApp {
         });
         ui.add_space(12.0);
 
-        studio_card(
-            ui,
-            p,
-            "Priority Lanes (Strict Preemption Hierarchy)",
-            |ui| {
-                let lanes = [
-                    (
-                        Lane::Action,
-                        "Lane 3 — Action DSL, Speculative Risk, and P0 Cancel Preemption",
-                        FrameFlags::PREEMPT,
-                    ),
-                    (
-                        Lane::Voice,
-                        "Lane 0 — Full-Duplex 20 ms Opus/PCM16 Audio & VAD Early-STT Frames",
-                        FrameFlags::NONE,
-                    ),
-                    (
-                        Lane::Uia,
-                        "Lane 2 — Postcard Compact Binary UIA Tree & SHM Arena Deltas",
-                        FrameFlags::DELTA,
-                    ),
-                    (
-                        Lane::Visual,
-                        "Lane 1 — DXGI 64x64 Dirty Tiles & Pre-Redacted JPEG Keyframes",
-                        FrameFlags::KEYFRAME,
-                    ),
-                ];
-                for (lane, desc, flags) in lanes {
-                    let hdr = SkyProtoFrameHeader::new(lane, flags, 42, 123_456, 0, 512);
-                    let mut raw = [0u8; SKYPROTO_HEADER_LEN];
-                    hdr.encode_into(&mut raw);
-                    ui.horizontal(|ui| {
-                        status_pill(
-                            ui,
-                            &format!("L{} P{}", lane as u8, lane.priority_rank(flags)),
-                            p.accent,
-                            p.accent_soft,
-                            p.accent_text,
-                            p.accent,
-                        );
-                        ui.label(RichText::new(desc).color(p.text));
-                    });
-                    ui.add_space(2.0);
-                }
-            },
-        );
-    }
-
-    fn render_uia_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        studio_card(ui, p, "Speculative UIA Prefetch & Delta Inspector", |ui| {
-            ui.label(
-                RichText::new(format!(
-                    "Job-Object --uia-worker ({UIA_WATCHDOG_TIMEOUT_MS} ms watchdog)  ·  SetWinEventHook ({WINEVENT_DEBOUNCE_MS} ms debounce)  ·  Arena Gen {}  ·  {} speculative target(s)",
-                    self.prefetch_risk.generation(),
-                    self.speculative_targets.len(),
-                ))
-                .font(font_body(12.5))
-                .color(p.text_secondary),
-            );
-            ui.add_space(8.0);
-            for (idx, el) in self.sample_elements.iter().enumerate() {
+        studio_card(ui, p, "Transport priority", |ui| {
+            let lanes = [
+                (
+                    Lane::Action,
+                    "Lane 3 — Actions, risk checks and cancellation",
+                    FrameFlags::PREEMPT,
+                ),
+                (
+                    Lane::Voice,
+                    "Lane 0 — 20 ms Opus or PCM16 audio and voice detection",
+                    FrameFlags::NONE,
+                ),
+                (
+                    Lane::Uia,
+                    "Lane 2 — UI Automation and shared memory updates",
+                    FrameFlags::DELTA,
+                ),
+                (
+                    Lane::Visual,
+                    "Lane 1 — Changed DXGI tiles and JPEG keyframes",
+                    FrameFlags::KEYFRAME,
+                ),
+            ];
+            for (lane, desc, flags) in lanes {
+                let hdr = SkyProtoFrameHeader::new(lane, flags, 42, 123_456, 0, 512);
+                let mut raw = [0u8; SKYPROTO_HEADER_LEN];
+                hdr.encode_into(&mut raw);
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(format!("#{} {} ({})", idx + 1, el.name, el.control_type))
-                            .color(p.text),
+                    status_pill(
+                        ui,
+                        &format!("L{} P{}", lane as u8, lane.priority_rank(flags)),
+                        p.accent,
+                        p.accent_soft,
+                        p.accent_text,
+                        p.accent,
                     );
-                    ui.label(
-                        RichText::new(format!("{:?}", el.bounds))
-                            .font(font_mono(11.5))
-                            .color(p.weak_text),
-                    );
+                    ui.label(RichText::new(desc).color(p.text));
                 });
+                ui.add_space(2.0);
             }
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(format!("Delta diff: {}", self.uia_delta_preview))
-                    .font(font_mono(11.5))
-                    .color(p.accent_text),
-            );
         });
     }
 
+    fn render_uia_view(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
+        studio_card(ui, p, "Live UI Automation controls", |ui| {
+            ui.label(format!("Worker timeout {UIA_WATCHDOG_TIMEOUT_MS} ms · Refresh debounce {WINEVENT_DEBOUNCE_MS} ms"));
+            if s.latest_ui_elements.is_empty() {
+                ui.label("No live controls available.");
+            }
+            for (i, e) in s
+                .latest_ui_elements
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.is_password)
+            {
+                ui.label(format!("#{} · {} · {}", i + 1, e.name, e.control_type));
+            }
+        });
+    }
     fn render_command_palette(
         &mut self,
         ctx: &egui::Context,
@@ -2188,60 +2605,55 @@ impl SkyStrikeApp {
         let entries = [
             PaletteEntry {
                 label: if snap.listening {
-                    "Pause Voice Listening"
+                    "Pause listening"
                 } else {
-                    "Start Voice Listening"
+                    "Start listening"
                 },
                 category: "Voice",
                 action: PaletteAction::ToggleListening,
             },
             PaletteEntry {
-                label: "Voice Companion (Home)",
+                label: "Voice companion",
                 category: "View",
                 action: PaletteAction::SwitchView(StudioView::Workspace),
             },
             PaletteEntry {
-                label: "Settings: Voice & Models",
+                label: "Voice and models",
                 category: "Settings",
                 action: PaletteAction::SwitchView(StudioView::ModelsSpeech),
             },
             PaletteEntry {
-                label: "Settings: AI Brain & Keys",
+                label: "AI and keys",
                 category: "Settings",
                 action: PaletteAction::SwitchView(StudioView::Providers),
             },
             PaletteEntry {
-                label: "Settings: Safety & Privacy",
+                label: "Safety and privacy",
                 category: "Settings",
                 action: PaletteAction::SwitchView(StudioView::Safety),
             },
             PaletteEntry {
-                label: "Settings: Macro Workflows & MCP",
+                label: "Workflows and MCP",
                 category: "Settings",
                 action: PaletteAction::SwitchView(StudioView::Workflows),
             },
             PaletteEntry {
-                label: "Settings: Engine Diagnostics",
+                label: "Engine diagnostics",
                 category: "Settings",
                 action: PaletteAction::SwitchView(StudioView::SkyProto),
             },
             PaletteEntry {
-                label: "Toggle Screen Overlay Preview",
-                category: "Screen",
-                action: PaletteAction::ToggleOverlay,
-            },
-            PaletteEntry {
-                label: "Toggle Element Numbers",
+                label: "Toggle numbers",
                 category: "Screen",
                 action: PaletteAction::ToggleNumbers,
             },
             PaletteEntry {
-                label: "Theme: PWDS Dark Studio",
+                label: "Dark theme",
                 category: "Appearance",
                 action: PaletteAction::SetTheme(ThemeChoice::Dark),
             },
             PaletteEntry {
-                label: "Theme: Studio Light",
+                label: "Light theme",
                 category: "Appearance",
                 action: PaletteAction::SetTheme(ThemeChoice::Light),
             },
@@ -2267,7 +2679,7 @@ impl SkyStrikeApp {
         egui::Modal::new(Id::new("skystrike-command-palette")).show(ctx, |ui| {
             ui.set_min_width(440.0);
             ui.label(
-                RichText::new("Quick Actions")
+                RichText::new("Quick actions")
                     .font(font_semibold(17.0))
                     .color(p.text),
             );
@@ -2304,12 +2716,8 @@ impl SkyStrikeApp {
             match action {
                 PaletteAction::SwitchView(v) => self.view = v,
                 PaletteAction::SetTheme(t) => self.theme = t,
-                PaletteAction::ToggleOverlay => self.toggle_overlay(),
                 PaletteAction::ToggleListening => self.toggle_listening(snap.listening),
-                PaletteAction::ToggleNumbers => {
-                    self.show_numbers = !self.show_numbers;
-                    self.push_policy_to_session();
-                }
+                PaletteAction::ToggleNumbers => self.toggle_overlay(),
                 PaletteAction::OpenAbout => self.about_open = true,
                 PaletteAction::CloseApp => ctx.send_viewport_cmd(ViewportCommand::Close),
             }
@@ -2341,7 +2749,7 @@ impl SkyStrikeApp {
             ui.add_space(8.0);
             ui.label(
                 RichText::new(
-                    "Native Windows voice companion and ultra-low-latency desktop automation powered by local Parakeet V3 speech, 4-lane SkyProto transport, and hardware-enforced safety.",
+                    "Speak or type to control Windows. Preview actions in Dry-Run and press Esc twice to stop.",
                 )
                 .color(p.text_secondary),
             );
@@ -2374,7 +2782,11 @@ fn paint_voice_orb(
     let response = response.on_hover_cursor(egui::CursorIcon::PointingHand);
     let painter = ui.painter_at(rect.expand(20.0));
     let center = rect.center();
-    let time = ui.input(|i| i.time) as f32;
+    let time = if snap.listening {
+        ui.input(|i| i.time) as f32
+    } else {
+        0.
+    };
 
     let (ring_color, halo_color, glyph_color) = if aborted {
         (
@@ -2545,11 +2957,197 @@ fn paint_mic_glyph(painter: &egui::Painter, center: Pos2, color: Color32) {
     );
 }
 
+fn step(ui: &mut egui::Ui, p: &Palette, n: usize, label: &str, done: bool) {
+    ui.horizontal(|ui| {
+        let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.), Sense::hover());
+        ui.painter()
+            .circle_filled(rect.center(), 10., if done { p.ok_dot } else { p.control });
+        ui.painter().text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            if done { "✓".into() } else { n.to_string() },
+            font_semibold(12.),
+            if done { p.canvas } else { p.text },
+        );
+        ui.label(RichText::new(label).font(font_semibold(14.)).color(p.text));
+    });
+}
+
+fn model_pin(route: ProviderRoute, id: &str, s: &LiveSessionSnapshot) -> PinnedModel {
+    let base_url = if route.requires_custom_base_url() {
+        s.azure_base_url.clone()
+    } else if s.active_model.route == Some(route) {
+        s.active_model.base_url.clone()
+    } else {
+        None
+    };
+    PinnedModel {
+        route,
+        model_id: id.into(),
+        base_url,
+    }
+}
+
+fn verification_label(s: &LiveSessionSnapshot, p: &Palette) -> (String, Color32) {
+    if s.active_model.route.is_none() {
+        return ("On this PC".into(), p.weak_text);
+    }
+    match &s.active_model.verification {
+        Verification::Verified { latency_ms, .. } if s.active_model.is_verified() => {
+            (format!("Verified · {latency_ms} ms"), p.ok_dot)
+        }
+        Verification::ConfiguredUntested => ("Configured · Not tested".into(), p.warn_text),
+        Verification::Testing => ("Testing…".into(), p.sky_accent),
+        Verification::AuthFailed(message) if message == "Enter an API key" => {
+            ("Add a key".into(), p.warn_text)
+        }
+        Verification::AuthFailed(_)
+            if s.active_model.route == Some(ProviderRoute::ChatGptCodex) =>
+        {
+            ("Sign in".into(), p.warn_text)
+        }
+        Verification::AuthFailed(_) => ("Key rejected".into(), p.error_text),
+        Verification::ModelUnavailable(_) => ("Model unavailable".into(), p.error_text),
+        Verification::Offline(_) => ("Offline".into(), p.error_text),
+        _ => ("Needs setup".into(), p.warn_text),
+    }
+}
+
+fn fit_label(ui: &egui::Ui, pos: Pos2, width: f32, text: &str, col: Color32) {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.into(), font_semibold(14.), col);
+    job.wrap.max_width = width.max(12.);
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
+    ui.painter()
+        .galley(pos - Vec2::new(0., galley.size().y * 0.5), galley, col);
+}
+
+fn stack_card(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    size: Vec2,
+    title: &str,
+    value: &str,
+    col: Color32,
+    brain: Option<(&str, &str)>,
+) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(size, Sense::click());
+    let painter = ui.painter();
+    let border = if r.hovered() || r.has_focus() {
+        p.sky_accent
+    } else {
+        p.border
+    };
+    painter.rect(
+        rect,
+        12,
+        p.panel,
+        Stroke::new(1., border),
+        StrokeKind::Inside,
+    );
+    let c = rect.right_center() - Vec2::new(21., 0.);
+    painter.add(egui::Shape::line(
+        vec![
+            c + Vec2::new(-4., -2.),
+            c + Vec2::new(0., 2.),
+            c + Vec2::new(4., -2.),
+        ],
+        Stroke::new(1.6, p.text_secondary),
+    ));
+    let left = rect.left_center() + Vec2::new(15., 0.);
+    painter.text(
+        left - Vec2::new(0., 10.),
+        egui::Align2::LEFT_CENTER,
+        title,
+        font_body(12.),
+        p.text_secondary,
+    );
+    let mut end = c.x - 16.;
+    if let Some((location, state)) = brain {
+        let status = painter.text(
+            Pos2::new(end, c.y),
+            egui::Align2::RIGHT_CENTER,
+            state,
+            font_body(12.5),
+            p.text_secondary,
+        );
+        let pill = Rect::from_center_size(Pos2::new(status.left() - 40., c.y), Vec2::new(54., 23.));
+        painter.rect_filled(pill, 12, p.control);
+        painter.text(
+            pill.center(),
+            egui::Align2::CENTER_CENTER,
+            location,
+            font_semibold(12.),
+            p.text_secondary,
+        );
+        end = pill.left() - 8.;
+    }
+    let origin = left + Vec2::new(4., 9.);
+    painter.circle_filled(origin, 3.6, col);
+    fit_label(
+        ui,
+        origin + Vec2::new(12., 0.),
+        end - origin.x - 12.,
+        value,
+        p.text,
+    );
+    r.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{title} · {value}"))
+    });
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(value)
+}
+fn pin_button(ui: &mut egui::Ui, p: &Palette, pinned: bool) -> egui::Response {
+    let (rect, r) = ui.allocate_exact_size(Vec2::splat(26.), Sense::click());
+    let col = if pinned || r.hovered() {
+        p.sky_accent
+    } else {
+        p.weak_text
+    };
+    let points = (0..10)
+        .map(|i| {
+            let angle = (i as f32 * 0.2 - 0.5) * std::f32::consts::PI;
+            rect.center() + Vec2::angled(angle) * if i % 2 == 0 { 8.5 } else { 4. }
+        })
+        .collect();
+    ui.painter().add(egui::Shape::closed_line(
+        points,
+        Stroke::new(if pinned { 2.6 } else { 1.3 }, col),
+    ));
+    r.on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(if pinned { "Unpin model" } else { "Pin model" })
+}
+
 fn render_conversation_turn(
     ui: &mut egui::Ui,
     p: &Palette,
-    turn: &crate::session::SessionTurnRecord,
+    turn: &SessionTurnRecord,
+    compact: bool,
 ) {
+    if compact {
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("You")
+                    .font(font_semibold(12.))
+                    .color(p.text_secondary),
+            );
+            ui.label(&turn.transcript);
+        });
+        if !turn.action_summary.is_empty() {
+            ui.label(
+                RichText::new(&turn.action_summary)
+                    .font(font_semibold(14.))
+                    .color(p.text),
+            );
+            ui.label(
+                RichText::new(&turn.attribution_line)
+                    .font(font_body(12.))
+                    .color(p.weak_text),
+            );
+        }
+        return;
+    }
     // User utterance bubble (right-aligned)
     ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
         egui::Frame::new()
@@ -2567,6 +3165,9 @@ fn render_conversation_turn(
             });
     });
 
+    if turn.action_summary.is_empty() {
+        return;
+    }
     ui.add_space(6.0);
 
     // SkyStrike response & action row (left-aligned, flat non-nested)
@@ -2602,8 +3203,12 @@ fn render_conversation_turn(
                     }
 
                     ui.add_space(4.0);
-                    let meta = format!("{:.0} ms  ·  {}", turn.latency.e2e_ms, turn.path_summary);
-                    ui.label(RichText::new(meta).font(font_mono(11.5)).color(p.weak_text));
+
+                    ui.label(
+                        RichText::new(&turn.attribution_line)
+                            .font(font_body(12.))
+                            .color(p.weak_text),
+                    );
                 });
             });
     });
@@ -2687,41 +3292,6 @@ fn status_pill(
         });
 }
 
-fn default_sample_elements() -> Vec<UiElement> {
-    vec![
-        UiElement {
-            name: "File".into(),
-            control_type: "MenuItem".into(),
-            bounds: [24, 34, 72, 56],
-            is_enabled: true,
-            is_password: false,
-            is_selected: None,
-            is_checked: None,
-            is_expanded: Some(false),
-        },
-        UiElement {
-            name: "Send Report".into(),
-            control_type: "Button".into(),
-            bounds: [860, 440, 980, 474],
-            is_enabled: true,
-            is_password: false,
-            is_selected: None,
-            is_checked: None,
-            is_expanded: None,
-        },
-        UiElement {
-            name: "Search Commands".into(),
-            control_type: "Edit".into(),
-            bounds: [320, 72, 580, 100],
-            is_enabled: true,
-            is_password: false,
-            is_selected: None,
-            is_checked: None,
-            is_expanded: None,
-        },
-    ]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2770,6 +3340,60 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(app.instant_preview.contains("Scrolled down"));
+    }
+
+    #[test]
+    fn stack_and_composer_fit_both_themes_at_all_supported_sizes() {
+        for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
+            for size in [
+                Vec2::new(1280., 800.),
+                Vec2::new(960., 640.),
+                Vec2::new(640., 480.),
+            ] {
+                for demo in [DemoState::Ready, DemoState::Onboarding, DemoState::Switcher] {
+                    let ctx = egui::Context::default();
+                    apply_studio_visuals(&ctx);
+                    let mut frame = eframe::Frame::_new_kittest();
+                    let mut app = SkyStrikeApp::new(HudLaunchConfig {
+                        capture_out: Some(PathBuf::from("layout-test.png")),
+                        demo_state: Some(demo),
+                        initial_theme: Some(theme),
+                        ..Default::default()
+                    });
+                    // Exercise the capture fixtures without requesting a viewport screenshot.
+                    app.capture_out = None;
+                    let screen = Rect::from_min_size(Pos2::ZERO, size);
+                    for _ in 0..3 {
+                        let mut output = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(screen),
+                                ..Default::default()
+                            },
+                            |ui| {
+                                eframe::App::ui(&mut app, ui, &mut frame);
+                            },
+                        );
+                        output.textures_delta.clear();
+                        assert!(!output.shapes.is_empty());
+                    }
+                    let [brain, ears, voice] = app.anchors;
+                    for rect in [brain, ears, voice, app.composer_rect] {
+                        assert!(
+                            rect.is_positive() && rect.is_finite() && screen.contains_rect(rect),
+                            "{demo:?} {theme:?} {screen:?} {rect:?}"
+                        );
+                    }
+                    assert!(brain.bottom() < ears.top() && ears.right() < voice.left());
+                    assert_eq!(ears.width(), voice.width());
+                    assert!(app.composer_rect.top() - voice.bottom() > 90.);
+                    assert_eq!(
+                        app.switcher == Some(Switcher::Brain),
+                        demo == DemoState::Switcher
+                    );
+                    assert!(app.session.snapshot().latest_ui_elements.is_empty());
+                }
+            }
+        }
     }
 
     #[test]

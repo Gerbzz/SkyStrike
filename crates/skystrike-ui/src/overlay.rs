@@ -743,7 +743,7 @@ impl Default for OverlaySceneState {
             height: 1080,
             annotations: Vec::new(),
             badges: Vec::new(),
-            show_pill: true,
+            show_pill: false,
             show_confirm: false,
             status_label: String::from("READY"),
             capture_excluded: false,
@@ -813,6 +813,30 @@ impl OverlaySession {
                 shutdown,
             }
         }
+    }
+
+    /// Update all visible layers together, without rasterizing an unchanged desktop.
+    pub fn sync_scene(
+        &self,
+        annotations: &[OverlayAnnotation],
+        badges: &[NumberBadge],
+        show_pill: bool,
+        show_confirm: bool,
+    ) {
+        let mut state = self.state.lock();
+        if state.annotations == annotations
+            && state.badges == badges
+            && state.show_pill == show_pill
+            && state.show_confirm == show_confirm
+        {
+            return;
+        }
+        state.annotations = annotations.to_vec();
+        state.badges = badges.to_vec();
+        state.show_confirm = show_confirm;
+        state.show_pill = show_pill;
+        drop(state);
+        self.notify_redraw();
     }
 
     pub fn set_annotations(&self, annotations: Vec<OverlayAnnotation>) {

@@ -275,6 +275,14 @@ pub struct WasapiCaptureStream {
 impl WasapiCaptureStream {
     /// Starts capturing the default microphone into an unbounded channel of `16 kHz` mono PCM16 chunks.
     pub fn start(tx: mpsc::UnboundedSender<Vec<i16>>) -> Result<Self, VoiceError> {
+        Self::start_on_endpoint(tx, None)
+    }
+
+    /// Open the selected capture endpoint, or follow the Windows default when unset.
+    pub fn start_on_endpoint(
+        tx: mpsc::UnboundedSender<Vec<i16>>,
+        endpoint: Option<String>,
+    ) -> Result<Self, VoiceError> {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_worker = Arc::clone(&stop);
 
@@ -300,9 +308,11 @@ impl WasapiCaptureStream {
                             let enumerator: IMMDeviceEnumerator =
                                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                                     .map_err(|e| VoiceError::AudioDevice(format!("MMDeviceEnumerator: {e}")))?;
-                            let dev = enumerator
-                                .GetDefaultAudioEndpoint(eCapture, eConsole)
-                                .map_err(|e| VoiceError::AudioDevice(format!("No default microphone: {e}")))?;
+                            let dev = match endpoint.as_deref() {
+                                Some(id) => enumerator.GetDevice(&windows::core::HSTRING::from(id)),
+                                None => enumerator.GetDefaultAudioEndpoint(eCapture, eConsole),
+                            }
+                            .map_err(|e| VoiceError::AudioDevice(format!("Microphone unavailable: {e}")))?;
                             let client: IAudioClient = dev
                                 .Activate(CLSCTX_ALL, None)
                                 .map_err(|e| VoiceError::AudioDevice(format!("Capture Activate: {e}")))?;
@@ -417,7 +427,7 @@ impl WasapiCaptureStream {
 
         #[cfg(not(windows))]
         {
-            let _ = tx;
+            let _ = (tx, endpoint);
             let _ = stop_worker;
             Ok(Self {
                 stop,
