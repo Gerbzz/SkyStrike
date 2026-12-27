@@ -485,6 +485,15 @@ pub fn parse_action_line_in_space(
             let combo = normalize_combo(rest)?;
             Ok(ActionCommand::Press { combo })
         }
+        "set_volume" => {
+            let percent = rest
+                .trim()
+                .parse::<u8>()
+                .ok()
+                .filter(|p| *p <= 100)
+                .ok_or_else(|| DslError::InvalidArgs(verb, "expected 0–100".into()))?;
+            Ok(ActionCommand::SetVolume { percent })
+        }
         "wait" => {
             let ms = rest
                 .trim()

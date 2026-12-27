@@ -20,8 +20,12 @@ use skystrike_core::{
     safety::{PermissionMode, SafetyDecision, SafetyGate},
 };
 use skystrike_providers::{
-    codex::verify_codex_connection,
-    router::{ActiveModelConfig, ModelVerificationState, ProviderRoute, is_placeholder_base_url},
+    ModelVerificationState,
+    cli_agents::{
+        find_claude_binary, find_gemini_binary, verify_claude_identity, verify_gemini_identity,
+    },
+    codex::verify_codex_identity,
+    router::{ActiveModelConfig, ProviderRoute, is_placeholder_base_url},
     streaming::StreamingProviderClient,
     vault::read_secret,
 };
@@ -36,7 +40,10 @@ use skystrike_voice::{
     wasapi::{enumerate_wasapi_endpoints, probe_default_wasapi_mix_format, resample_mono_i16},
 };
 use skystrike_win::{
-    capture::DxgiScreenCapture, input::check_uipi_integrity, uia_worker::UiaPrefetchSupervisor,
+    capture::DxgiScreenCapture,
+    hooks::current_cursor_pos,
+    input::check_uipi_for_hwnd,
+    uia_worker::{UiaPrefetchSupervisor, capture_foreground_window},
 };
 
 #[derive(Debug, Parser)]
@@ -99,8 +106,11 @@ enum Command {
     DryRun {
         #[arg(long)]
         script: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "script")]
         line: Option<String>,
+        /// Preview an instant natural-language command instead of a DSL script.
+        #[arg(long, conflicts_with_all=["line","script"])]
+        natural: Option<String>,
         #[arg(long, value_enum, default_value_t = ModeArg::Drive)]
         mode: ModeArg,
         #[arg(long, value_enum, default_value_t = PermArg::Auto)]
@@ -195,6 +205,18 @@ fn evaluate_dry_run(
     let mut parser = LineParser::new(CoordinateSpace::Pixels, 1920, 1080);
     let mut cmds = parser.feed_chunk(text);
     cmds.extend(parser.finish());
+    evaluate_commands(
+        cmds.into_iter().map(|res| res.map_err(|e| e.to_string())),
+        mode,
+        permission,
+    )
+}
+
+fn evaluate_commands(
+    cmds: impl IntoIterator<Item = Result<skystrike_core::ActionCommand, String>>,
+    mode: AgentMode,
+    permission: PermissionMode,
+) -> (Vec<serde_json::Value>, bool) {
     let gate = SafetyGate;
     let mut has_block = false;
     let mut items = Vec::new();
@@ -224,6 +246,10 @@ fn evaluate_dry_run(
                 }));
             }
         }
+    }
+    if items.is_empty() {
+        items.push(json!({"error":"No command supplied","decision":"parse_error"}));
+        has_block = true;
     }
     (items, has_block)
 }
@@ -341,7 +367,15 @@ async fn live_probe(
                     .find(|p| p.is_file())
             })
             .ok_or("Codex CLI was not found on PATH")?;
-        verify_codex_connection(&path, id).await
+        verify_codex_identity(&path, id).await
+    } else if route == ProviderRoute::ClaudeCode {
+        verify_claude_identity(
+            &find_claude_binary().ok_or("Claude Code not installed")?,
+            id,
+        )
+        .await
+    } else if route == ProviderRoute::GeminiCli {
+        verify_gemini_identity(&find_gemini_binary().ok_or("Gemini CLI not installed")?, id).await
     } else {
         if route.requires_custom_base_url() && base.is_none_or(is_placeholder_base_url) {
             return Err("Configure the Azure deployment endpoint in SkyStrike first.".into());
@@ -355,11 +389,16 @@ async fn live_probe(
                     .and_then(|name| std::env::var(name).ok())
             });
         StreamingProviderClient::new()
-            .verify_model_connection(route, base, key.as_deref(), id)
+            .verify_model_identity(route, base, key.as_deref(), id)
             .await
     };
     match state {
-        ModelVerificationState::Verified { latency_ms, .. } => Ok(json!({
+        ModelVerificationState::Verified {
+            latency_ms,
+            served_model,
+            ..
+        } => Ok(json!({
+            "served_model":served_model,
             "route": route.id(), "model": id, "verified": true, "latency_ms": latency_ms
         })),
         other => Err(format!(
@@ -453,6 +492,17 @@ fn run_e2e_verify(
     // Run zero-LLM instant.match + SafetyGate on the real Parakeet transcript.
     let matched_cmd = match_instant(&transcript_clean, &InstantContext::default())
         .ok_or_else(|| format!("instant.match did not match '{transcript_clean}'"))?;
+    if !matches!(
+        matched_cmd,
+        skystrike_core::ActionCommand::Scroll {
+            x: None,
+            y: None,
+            dx: 0,
+            dy: -360
+        }
+    ) {
+        return Err(format!("Expected one downward scroll, got {matched_cmd:?}"));
+    }
     let safety_decision =
         SafetyGate.evaluate_with_permission(AgentMode::Drive, PermissionMode::Auto, &matched_cmd);
     if !matches!(safety_decision, SafetyDecision::Allow) {
@@ -471,7 +521,8 @@ fn run_e2e_verify(
     let uia_sup_ok =
         UiaPrefetchSupervisor::new(format!("Local\\SkyStrikeE2eUia-{}", std::process::id()))
             .is_ok();
-    let uipi = check_uipi_integrity(0).map_err(|e| format!("UIPI check failed: {e}"))?;
+    let target = capture_foreground_window(std::process::id()).map(|t| t.hwnd);
+    let uipi = check_uipi_for_hwnd(target);
 
     // Verify two-way spoken TTS voice-back synthesis.
     let (reply_hz, reply_pcm) = synthesize_text_to_pcm16("Dry-Run: would scroll down.", None)
@@ -482,7 +533,7 @@ fn run_e2e_verify(
 
     let mut checks = vec![];
     if verify_codex {
-        checks.push(rt.block_on(live_probe(ProviderRoute::ChatGptCodex, None))?);
+        checks.push(rt.block_on(live_probe(ProviderRoute::ChatGptCodex, model.as_deref()))?);
     }
     if let Some(name) = verify_provider {
         let route = if name == "active" {
@@ -499,13 +550,17 @@ fn run_e2e_verify(
         checks.push(rt.block_on(live_probe(route, model.as_deref()))?);
     }
     Ok(json!({
-        "status": if frame_ready && uia_sup_ok { "ok" } else { "partial" },
+        "status": if frame_ready && uia_sup_ok { "synthesized_ok" } else { "partial" },
+        "synthesized_ok": true,
+        "live_verified": false,
         "Live Environment Checks": {
             "onnxruntime_path": ort_path,
             "gpu_count": gpus.len(),
             "dxgi_frame_captured": frame_ready,
             "uia_shared_memory_open": uia_sup_ok,
-            "uipi_allowed": uipi.allowed,
+            "uipi_target_hwnd":target,
+            "uipi_allowed":uipi.as_ref().map(|result|result.allowed),
+            "uipi_status": if uipi.is_some() {"Target tested"}else{"No target tested"},
             "provider_inference": checks,
             "microphone_capture": "not tested",
             "desktop_execution": "not tested",
@@ -536,7 +591,8 @@ fn main() {
             let endpoints = enumerate_wasapi_endpoints().unwrap_or_default();
             let mix = probe_default_wasapi_mix_format().ok();
             let gpus = detect_local_gpu_adapters();
-            let uipi = check_uipi_integrity(0).ok();
+            let uipi =
+                check_uipi_for_hwnd(capture_foreground_window(std::process::id()).map(|t| t.hwnd));
             let routes: Vec<&str> = ProviderRoute::ALL.iter().map(|r| r.id()).collect();
             let models_root = default_models_root();
             let speech_models: Vec<serde_json::Value> = inspect_catalog(&models_root)
@@ -579,6 +635,7 @@ fn main() {
         Command::DryRun {
             script,
             line,
+            natural,
             mode,
             permission,
         } => {
@@ -593,9 +650,19 @@ fn main() {
             } else if let Some(l) = line {
                 l
             } else {
-                "scroll down\nclick 500 400\nwait 100".to_string()
+                "scroll 0 -360\nclick 500 400\nwait 100".to_string()
             };
-            let (results, has_block) = evaluate_dry_run(&text, mode.into(), permission.into());
+            let (results, has_block) = if let Some(phrase) = natural {
+                let ctx = InstantContext {
+                    cursor_pos: current_cursor_pos(),
+                    ..Default::default()
+                };
+                let cmd = match_instant(&phrase, &ctx)
+                    .ok_or_else(|| "No instant command matched".to_string());
+                evaluate_commands([cmd], mode.into(), permission.into())
+            } else {
+                evaluate_dry_run(&text, mode.into(), permission.into())
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({ "results": results, "blocked": has_block }))
@@ -605,7 +672,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Command::VerifyUipi { hwnd } => match check_uipi_integrity(hwnd) {
+        Command::VerifyUipi { hwnd } => match check_uipi_for_hwnd(if hwnd == 0 {
+            capture_foreground_window(std::process::id()).map(|t| t.hwnd)
+        } else {
+            Some(hwnd)
+        })
+        .ok_or("No target tested")
+        {
             Ok(u) => {
                 println!(
                     "{}",
@@ -688,6 +761,43 @@ mod tests {
             PermissionMode::Auto,
         );
         assert!(js_blocked);
+    }
+
+    #[test]
+    fn natural_and_script_modes_are_explicit() {
+        let parsed =
+            Cli::try_parse_from(["skystrike-cli", "dry-run", "--natural", "scroll down"]).unwrap();
+        assert!(
+            matches!(parsed.command,Command::DryRun{natural:Some(text),..} if text=="scroll down")
+        );
+        assert!(
+            Cli::try_parse_from([
+                "skystrike-cli",
+                "dry-run",
+                "--line",
+                "wait 30",
+                "--natural",
+                "scroll down"
+            ])
+            .is_err()
+        );
+        assert!(evaluate_dry_run("", AgentMode::Drive, PermissionMode::Auto).1);
+        assert!(evaluate_dry_run("scroll sideways", AgentMode::Drive, PermissionMode::Auto).1);
+        let (commands, blocked) =
+            evaluate_dry_run("scroll 0 -360", AgentMode::Drive, PermissionMode::Auto);
+        assert!(!blocked);
+        assert_eq!(commands.len(), 1);
+        assert!(
+            commands[0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("dy: -360")
+        );
+        // The shared DSL also supports the explicit up/down aliases.
+        assert_eq!(
+            evaluate_dry_run("scroll down", AgentMode::Drive, PermissionMode::Auto).0,
+            commands
+        );
     }
 
     #[test]

@@ -102,14 +102,21 @@ jobs:
             throw "bench-ipc failed with exit code $LASTEXITCODE"
           }
 
-          $dryRunOut = & .\target\release\skystrike-cli.exe dry-run --line "scroll 0 -360"
-          if ($LASTEXITCODE -ne 0) {
-            throw "dry-run failed with exit code $LASTEXITCODE: $dryRunOut"
-          }
-          $dryRunText = ($dryRunOut | Out-String)
-          $dryRunJson = $dryRunText | ConvertFrom-Json
-          if ($dryRunJson.blocked -ne $false -or $dryRunJson.results.Count -lt 1 -or $dryRunJson.results[0].decision -ne 'allow' -or $dryRunJson.results[0].detail -ne 'Allow') {
-            throw "dry-run did not return Allow for valid DSL command: $dryRunText"
+          foreach ($preview in @(
+            @{ flag = '--line'; text = 'scroll 0 -360' },
+            @{ flag = '--natural'; text = 'scroll down' }
+          )) {
+            $dryRunOut = & .\target\release\skystrike-cli.exe dry-run $preview.flag $preview.text
+            if ($LASTEXITCODE -ne 0) {
+              throw "dry-run failed with exit code ${LASTEXITCODE}: $dryRunOut"
+            }
+            $dryRunJson = ($dryRunOut | Out-String) | ConvertFrom-Json
+            $action = $dryRunJson.results[0]
+            if ($dryRunJson.blocked -ne $false -or $dryRunJson.results.Count -ne 1 -or
+                $action.decision -ne 'allow' -or $action.detail -ne 'Allow' -or
+                $action.command -ne 'Scroll { x: None, y: None, dx: 0, dy: -360 }') {
+              throw "Unexpected dry-run result for $($preview.flag): $dryRunOut"
+            }
           }
 
           .\target\release\skystrike-cli.exe inspect

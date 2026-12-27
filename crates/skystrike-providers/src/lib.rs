@@ -1,7 +1,8 @@
-//! `skystrike-providers`: 9-route BYOK key-prefix auto-router, DPAPI Credential Manager vault,
-//! hardened ChatGPT `codex app-server` runner, OpenAI Realtime / Gemini Live / keep-alive SSE
+//! `skystrike-providers`: API key routing, Windows Credential Manager vault,
+//! text-only Codex, Claude Code and Gemini CLI runners, OpenAI Realtime / Gemini Live / keep-alive SSE
 //! streaming client, and guarded MCP JSON-RPC 2.0 stdio client.
 
+pub mod cli_agents;
 pub mod codex;
 pub mod mcp;
 pub mod router;
@@ -11,7 +12,7 @@ pub mod vault;
 // Identity-aware result types. Existing module paths remain valid for clients
 // that construct the original results with struct literals.
 pub use router::{
-    ActiveModelConfig, ModelLocality,
+    ActiveModelConfig, ModelLocality, ReasoningEffort,
     identified::{DiscoveredModel, ModelVerificationState, StreamCompletionResult},
 };
 

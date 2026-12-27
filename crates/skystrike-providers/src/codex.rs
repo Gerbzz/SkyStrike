@@ -2,9 +2,10 @@ use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
+use crate::cli_agents::{probe_ok, read_capped};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 use crate::ProviderError;
 use crate::router::{ModelVerificationState, ProviderRoute, identified};
@@ -246,7 +247,7 @@ pub fn verify_state_dir_security(path: &Path) -> Result<(), ProviderError> {
 
 // The Windows npm shim is a shell script. Resolve its native executable instead
 // of passing untrusted prompt/model text to a command interpreter.
-fn native_executable(path: &Path) -> Result<PathBuf, ProviderError> {
+pub(crate) fn native_executable(path: &Path) -> Result<PathBuf, ProviderError> {
     if !path.is_absolute() {
         return Err(ProviderError::PolicyRejected(
             "Choose an absolute Codex path".into(),
@@ -502,10 +503,29 @@ pub async fn run_hardened_codex_turn_identified(
     model: &str,
     prompt: &str,
 ) -> Result<identified::StreamCompletionResult, ProviderError> {
+    run_hardened_codex_turn_with_effort(binary_path, model, prompt, None).await
+}
+
+pub async fn run_hardened_codex_turn_with_effort(
+    binary_path: &Path,
+    model: &str,
+    prompt: &str,
+    effort: Option<crate::ReasoningEffort>,
+) -> Result<identified::StreamCompletionResult, ProviderError> {
     let start = Instant::now();
     let binary = native_executable(binary_path)?;
     let mut cmd = tokio::process::Command::new(binary);
-    cmd.args(exec_args(model)?)
+    let mut args = exec_args(model)?;
+    if let Some(effort) = effort {
+        args.splice(
+            1..1,
+            [
+                "-c".into(),
+                format!("model_reasoning_effort=\"{}\"", effort.as_str()),
+            ],
+        );
+    }
+    cmd.args(args)
         .env_clear()
         .current_dir(std::env::temp_dir())
         .stdin(Stdio::piped())
@@ -542,27 +562,21 @@ pub async fn run_hardened_codex_turn_identified(
             stdin.write_all(prompt.as_bytes()).await?;
             stdin.shutdown().await
         };
-        let mut out = child
+        let out = child
             .stdout
             .take()
-            .ok_or_else(|| ProviderError::Transport("Codex stdout unavailable".into()))?
-            .take(2 * 1024 * 1024);
-        let mut err = child
+            .ok_or_else(|| ProviderError::Transport("Codex stdout unavailable".into()))?;
+        let err = child
             .stderr
             .take()
-            .ok_or_else(|| ProviderError::Transport("Codex stderr unavailable".into()))?
-            .take(128 * 1024);
-        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
-        let (_, _, _, status) = tokio::try_join!(
+            .ok_or_else(|| ProviderError::Transport("Codex stderr unavailable".into()))?;
+        let (_, stdout, mut stderr, status) = tokio::try_join!(
             write,
-            out.read_to_end(&mut stdout),
-            err.read_to_end(&mut stderr),
+            read_capped(out, 2 * 1024 * 1024),
+            read_capped(err, 128 * 1024),
             child.wait()
         )
         .map_err(|_| ProviderError::Transport("Codex process I/O failed".into()))?;
-        if out.limit() == 0 || err.limit() == 0 {
-            return Err(ProviderError::Transport("Codex response too large".into()));
-        }
         if !status.success() {
             stderr.extend_from_slice(&stdout);
             return Err(codex_failure(&String::from_utf8_lossy(&stderr)));
@@ -578,12 +592,6 @@ pub async fn run_hardened_codex_turn_identified(
     tokio::time::timeout(Duration::from_secs(60), run)
         .await
         .map_err(|_| ProviderError::Transport("Codex turn timed out".into()))?
-}
-
-fn is_probe_ok(text: &str) -> bool {
-    text.trim()
-        .trim_end_matches(|c: char| c.is_ascii_punctuation() || c.is_whitespace())
-        .eq_ignore_ascii_case("OK")
 }
 
 /// Presence of a binary or auth file alone can never mark a model verified.
@@ -603,7 +611,7 @@ pub async fn verify_codex_identity(
     )
     .await
     {
-        Ok(Ok(result)) if is_probe_ok(&result.text) => {
+        Ok(Ok(result)) if probe_ok(&result.text) => {
             identified::ModelVerificationState::verified(start, result.served_model)
         }
         Ok(Ok(_)) => Offline("Unexpected Codex verification response".into()),
@@ -760,12 +768,12 @@ mod tests {
     }
 
     #[test]
-    fn punctuation_and_whitespace_are_allowed_only_after_ok() {
-        for reply in ["OK.", " ok! ", "OK\r\n", "ok"] {
-            assert!(is_probe_ok(reply));
+    fn accepts_ok_prefix_but_not_other_words() {
+        for reply in ["OK.", " ok! ", "OK\r\n", "ok", "OK, ready."] {
+            assert!(probe_ok(reply));
         }
-        for reply in ["", "OK do this", "okay", "Not OK", "!OK"] {
-            assert!(!is_probe_ok(reply));
+        for reply in ["", "okay", "Not OK", "!OK"] {
+            assert!(!probe_ok(reply));
         }
     }
 }

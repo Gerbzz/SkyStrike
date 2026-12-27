@@ -348,6 +348,17 @@ fn missing_setup_bytes(
     engine: SpeechEngineKind,
     runtime_installed: bool,
 ) -> u64 {
+    setup_download_bytes(engine, runtime_installed, |id| {
+        inspect_model_status(models_root, id).is_ready()
+    })
+}
+
+/// Reuse an integrity-checked catalog when estimating several engine options.
+pub fn setup_download_bytes(
+    engine: SpeechEngineKind,
+    runtime_installed: bool,
+    installed: impl Fn(VoiceModelId) -> bool,
+) -> u64 {
     let runtime = if runtime_installed {
         0
     } else {
@@ -356,7 +367,7 @@ fn missing_setup_bytes(
     runtime
         + [VoiceModelId::SileroVadV4, engine.model_id()]
             .into_iter()
-            .filter(|&id| !inspect_model_status(models_root, id).is_ready())
+            .filter(|&id| !installed(id))
             .map(VoiceModelId::download_bytes)
             .sum::<u64>()
 }

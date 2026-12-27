@@ -18,6 +18,27 @@ pub enum ProviderRoute {
     Vllm,
     AzureOpenAi,
     ChatGptCodex,
+    ClaudeCode,
+    GeminiCli,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReasoningEffort {
+    Low,
+    #[default]
+    Medium,
+    High,
+}
+
+impl ReasoningEffort {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+        }
+    }
 }
 
 impl ProviderRoute {
@@ -34,6 +55,8 @@ impl ProviderRoute {
         Self::Vllm,
         Self::AzureOpenAi,
         Self::ChatGptCodex,
+        Self::ClaudeCode,
+        Self::GeminiCli,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -50,6 +73,8 @@ impl ProviderRoute {
             Self::Vllm => "vllm",
             Self::AzureOpenAi => "azure",
             Self::ChatGptCodex => "chatgpt",
+            Self::ClaudeCode => "claude_code",
+            Self::GeminiCli => "gemini_cli",
         }
     }
 
@@ -67,6 +92,8 @@ impl ProviderRoute {
             Self::Vllm => "vLLM (Local)",
             Self::AzureOpenAi => "Azure OpenAI",
             Self::ChatGptCodex => "ChatGPT Subscription (Codex)",
+            Self::ClaudeCode => "Claude Subscription (Claude Code)",
+            Self::GeminiCli => "Gemini Subscription (Gemini CLI)",
         }
     }
 
@@ -84,6 +111,8 @@ impl ProviderRoute {
             Self::Vllm => "http://127.0.0.1:8000/v1",
             Self::AzureOpenAi => "https://example.openai.azure.com/openai/v1",
             Self::ChatGptCodex => "stdio://codex-app-server",
+            Self::ClaudeCode => "stdio://claude-code",
+            Self::GeminiCli => "stdio://gemini-cli",
         }
     }
 
@@ -113,6 +142,19 @@ impl ProviderRoute {
             Self::LmStudio => &["qwen/qwen3-vl-2b", "google/gemma-3-4b"],
             Self::Vllm => &["Qwen/Qwen3-VL-2B-Instruct", "Qwen/Qwen3-8B"],
             Self::ChatGptCodex => &["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.2-astra"],
+            Self::ClaudeCode => &[
+                "claude-sonnet-4-6",
+                "claude-opus-4-6",
+                "claude-haiku-4-5-20251001",
+                "sonnet",
+                "opus",
+                "haiku",
+            ],
+            Self::GeminiCli => &[
+                "gemini-2.5-flash",
+                "gemini-2.5-pro",
+                "gemini-2.5-flash-lite",
+            ],
         }
     }
 
@@ -130,7 +172,39 @@ impl ProviderRoute {
             Self::Anthropic => Some("ANTHROPIC_API_KEY"),
             Self::DeepSeek => Some("DEEPSEEK_API_KEY"),
             Self::AzureOpenAi => Some("AZURE_OPENAI_API_KEY"),
-            Self::Ollama | Self::LmStudio | Self::Vllm | Self::ChatGptCodex => None,
+            Self::Ollama
+            | Self::LmStudio
+            | Self::Vllm
+            | Self::ChatGptCodex
+            | Self::ClaudeCode
+            | Self::GeminiCli => None,
+        }
+    }
+
+    pub const fn is_subscription(self) -> bool {
+        matches!(
+            self,
+            Self::ChatGptCodex | Self::ClaudeCode | Self::GeminiCli
+        )
+    }
+
+    pub fn supports_effort(self, model: &str) -> bool {
+        match self {
+            Self::ChatGptCodex | Self::ClaudeCode => true,
+            Self::OpenAi
+            | Self::AzureOpenAi
+            | Self::OpenRouter
+            | Self::VercelGateway
+            | Self::TrustedRouter
+            | Self::LmStudio
+            | Self::Vllm => ["gpt-5", "gpt-6", "o1", "o3", "o4"].iter().any(|prefix| {
+                model
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(model)
+                    .starts_with(prefix)
+            }),
+            _ => false,
         }
     }
 
@@ -157,9 +231,9 @@ pub(crate) fn http_base(
     route: ProviderRoute,
     custom: Option<&str>,
 ) -> Result<&str, crate::ProviderError> {
-    if route == ProviderRoute::ChatGptCodex {
+    if route.is_subscription() {
         return Err(crate::ProviderError::Config(
-            "Use the native Codex runner for ChatGPT".into(),
+            "Use the native subscription runner".into(),
         ));
     }
     let base = custom
@@ -247,7 +321,7 @@ pub(crate) fn cloud_tag(id: &str) -> bool {
 /// Rich results for callers that retain model identity. The parent module's
 /// original types remain constructible by older UI and CLI struct literals.
 pub mod identified {
-    use super::{ModelLocality, ProviderRoute};
+    pub use super::{ActiveModelConfig, ModelLocality, ProviderRoute, ReasoningEffort};
     use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -257,6 +331,9 @@ pub mod identified {
         pub owned_by: Option<String>,
         #[serde(default)]
         pub locality: ModelLocality,
+        /// Normalized origin reported by a loopback inference bridge, if any.
+        #[serde(default)]
+        pub remote_origin: Option<String>,
     }
 
     impl From<DiscoveredModel> for super::DiscoveredModel {
@@ -340,10 +417,13 @@ pub struct ActiveModelConfig {
     pub route: Option<ProviderRoute>,
     pub model_id: Option<String>,
     pub base_url: Option<String>,
+    pub reasoning_effort: ReasoningEffort,
     pub pinned_models: Vec<PinnedModel>,
     pub verification: ModelVerificationState,
     #[serde(default)]
     pub locality: ModelLocality,
+    #[serde(skip)]
+    pub remote_origin: Option<String>,
     #[serde(default)]
     pub served_model: Option<String>,
 }
@@ -353,6 +433,7 @@ impl ActiveModelConfig {
     /// another endpoint. An old successful probe cannot verify a new session.
     pub fn reset_verification(&mut self) {
         self.served_model = None;
+        self.remote_origin = None;
         self.locality = ModelLocality::Unknown;
         self.verification = if self.configured() {
             ModelVerificationState::ConfiguredUntested
@@ -443,8 +524,7 @@ impl ActiveModelConfig {
     pub fn is_verified(&self) -> bool {
         matches!(self.verification, ModelVerificationState::Verified { .. })
             && self.configured()
-            && (self.served_model.is_none()
-                || self.serving_identity_matches(self.served_model.as_deref()))
+            && self.serving_identity_matches(self.served_model.as_deref())
     }
 
     fn serving_identity_matches(&self, served: Option<&str>) -> bool {
@@ -452,8 +532,8 @@ impl ActiveModelConfig {
             (Some(route), Some(requested), Some(id)) => {
                 crate::streaming::probe_model_matches(route, requested, id)
             }
-            // Some native Codex versions omit identity from their JSONL events.
-            (Some(ProviderRoute::ChatGptCodex), Some(_), None) => true,
+            // Native CLIs can omit identity. Never manufacture a serving ID.
+            (Some(route), Some(_), None) if route.is_subscription() => true,
             _ => false,
         }
     }
@@ -463,7 +543,7 @@ impl ActiveModelConfig {
             .as_deref()
             .is_some_and(|id| !id.trim().is_empty())
             && self.route.is_some_and(|route| {
-                if route == ProviderRoute::ChatGptCodex {
+                if route.is_subscription() {
                     self.base_url
                         .as_deref()
                         .is_none_or(|base| base == route.default_base_url())
@@ -600,6 +680,11 @@ mod tests {
         config.base_url = Some("https://EXAMPLE.openai.azure.com/openai/v1/".into());
         assert!(!config.is_verified());
         config.base_url = Some("https://my-resource.openai.azure.com/openai/v1".into());
+        assert!(
+            !config.is_verified(),
+            "HTTP verification needs the actual serving ID"
+        );
+        config.served_model = config.model_id.clone();
         assert!(config.is_verified());
         assert!(config.display_summary().contains("my-deployment"));
         config.pinned_models.push(PinnedModel {

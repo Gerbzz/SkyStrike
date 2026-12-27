@@ -707,21 +707,31 @@ mod win_hooks {
         }
     }
 
-    impl Drop for HookMonitor {
-        fn drop(&mut self) {
-            if let Some(worker) = self.worker.take() {
+    impl HookMonitor {
+        pub fn signal_shutdown(&self) {
+            if self.worker.is_some() {
                 unsafe {
                     let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
                 }
-                let deadline = Instant::now() + Duration::from_millis(200);
-                while !self.finished.load(Ordering::Acquire) {
-                    if Instant::now() >= deadline {
+            }
+        }
+        pub fn wait_until(&mut self, deadline: Instant) {
+            if let Some(worker) = self.worker.take() {
+                while !self.finished.load(Ordering::Acquire) || !worker.is_finished() {
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    if remaining.is_zero() {
                         return;
                     }
-                    thread::sleep(Duration::from_millis(5));
+                    thread::sleep(remaining.min(Duration::from_millis(2)));
                 }
                 let _ = worker.join();
             }
+        }
+    }
+    impl Drop for HookMonitor {
+        fn drop(&mut self) {
+            self.signal_shutdown();
+            self.wait_until(Instant::now() + Duration::from_millis(250));
         }
     }
 }

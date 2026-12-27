@@ -10,7 +10,7 @@ use std::sync::{
 };
 
 use parking_lot::Mutex;
-use skystrike_core::numbers::NumberBadge;
+use skystrike_core::numbers::{BadgeTarget, NumberBadge};
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 /// Visual shape rendered onto the layered ink overlay.
@@ -100,12 +100,13 @@ impl OverlayAnnotation {
 }
 
 /// User interaction emitted by clickable overlay controls (`WM_LBUTTONDOWN` inside `HTCLIENT`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayAction {
     None,
     StopClicked,
     ConfirmClicked,
     BadgeClicked(usize),
+    TargetClicked(BadgeTarget),
 }
 
 /// Axis-aligned rectangle in overlay-local coordinates for hit-testing clickable regions.
@@ -948,6 +949,7 @@ pub struct OverlaySceneState {
     pub height: u32,
     pub annotations: Vec<OverlayAnnotation>,
     pub badges: Vec<NumberBadge>,
+    pub badge_targets: Vec<BadgeTarget>,
     pub show_pill: bool,
     pub show_confirm: bool,
     pub confirmation_context: Option<String>,
@@ -964,6 +966,7 @@ impl Default for OverlaySceneState {
             height: 1080,
             annotations: Vec::new(),
             badges: Vec::new(),
+            badge_targets: Vec::new(),
             show_pill: false,
             show_confirm: false,
             confirmation_context: None,
@@ -1051,6 +1054,7 @@ impl OverlaySession {
         &self,
         annotations: &[OverlayAnnotation],
         badges: &[NumberBadge],
+        targets: &[BadgeTarget],
         show_pill: bool,
         show_confirm: bool,
         confirmation_context: Option<&str>,
@@ -1058,6 +1062,7 @@ impl OverlaySession {
         let mut state = self.state.lock();
         if state.annotations == annotations
             && state.badges == badges
+            && state.badge_targets == targets
             && state.show_pill == show_pill
             && state.show_confirm == show_confirm
             && state.confirmation_context.as_deref() == confirmation_context
@@ -1066,6 +1071,7 @@ impl OverlaySession {
         }
         state.annotations = annotations.to_vec();
         state.badges = badges.to_vec();
+        state.badge_targets = targets.to_vec();
         state.show_confirm = show_confirm;
         state.confirmation_context = confirmation_context.map(str::to_owned);
         state.show_pill = show_pill;
@@ -1095,7 +1101,10 @@ impl OverlaySession {
     }
 
     pub fn set_badges(&self, badges: Vec<NumberBadge>) {
-        self.state.lock().badges = badges;
+        let mut state = self.state.lock();
+        state.badges = badges;
+        state.badge_targets.clear();
+        drop(state);
         self.notify_redraw();
     }
 
@@ -1147,35 +1156,47 @@ impl OverlaySession {
     }
 }
 
-impl Drop for OverlaySession {
-    fn drop(&mut self) {
+impl OverlaySession {
+    pub fn signal_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         #[cfg(windows)]
+        if self.thread.is_some()
+            && let Some(raw_hwnd) = *self.redraw_hwnd.lock()
         {
-            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-            use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
-
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-            while !self.worker_done.load(Ordering::Acquire) && std::time::Instant::now() < deadline
-            {
-                if let Some(raw_hwnd) = *self.redraw_hwnd.lock() {
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(raw_hwnd as *mut core::ffi::c_void)),
-                            WM_CLOSE,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            if self.worker_done.load(Ordering::Acquire)
-                && let Some(handle) = self.thread.take()
-            {
-                let _ = handle.join();
+            use windows::Win32::{
+                Foundation::{HWND, LPARAM, WPARAM},
+                UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
+            };
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw_hwnd as *mut core::ffi::c_void)),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
             }
         }
+    }
+    pub fn wait_until(&mut self, deadline: std::time::Instant) {
+        #[cfg(not(windows))]
+        let _ = deadline;
+        #[cfg(windows)]
+        if let Some(handle) = self.thread.take() {
+            while !self.worker_done.load(Ordering::Acquire) || !handle.is_finished() {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return;
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(2)));
+            }
+            let _ = handle.join();
+        }
+    }
+}
+impl Drop for OverlaySession {
+    fn drop(&mut self) {
+        self.signal_shutdown();
+        self.wait_until(std::time::Instant::now() + std::time::Duration::from_millis(250));
     }
 }
 
@@ -1336,7 +1357,7 @@ mod win_layered {
                     let local_y = signed_hi_word(lparam.0 as usize);
                     let action = {
                         let st = ctx.state.lock();
-                        hit_test_scene(
+                        let hit = hit_test_scene(
                             st.width,
                             st.height,
                             st.origin_x,
@@ -1347,7 +1368,16 @@ mod win_layered {
                             &st.badges,
                             local_x,
                             local_y,
-                        )
+                        );
+                        match hit {
+                            OverlayAction::BadgeClicked(index) => st
+                                .badge_targets
+                                .iter()
+                                .find(|b| b.badge.index == index)
+                                .cloned()
+                                .map_or(OverlayAction::None, OverlayAction::TargetClicked),
+                            other => other,
+                        }
                     };
                     if action != OverlayAction::None {
                         ctx.actions.lock().push(action);
@@ -1431,8 +1461,11 @@ mod win_layered {
             Err(_) => return,
         };
 
+        // Hit-test only the last successfully presented image. The producer
+        // can publish another scene while a redraw is still in the queue.
+        let displayed = Arc::new(Mutex::new(OverlaySceneState::default()));
         let host = Box::new(HostContext {
-            state: Arc::clone(&state),
+            state: Arc::clone(&displayed),
             actions,
         });
         let host_ptr = Box::into_raw(host);
@@ -1465,7 +1498,7 @@ mod win_layered {
             }
         };
         let mut prev_rgba: Option<Vec<u8>> = None;
-        present_scene(hwnd, &state, &mut dib, &mut prev_rgba, vx, vy);
+        present_scene(hwnd, &state, &displayed, &mut dib, &mut prev_rgba, vx, vy);
 
         let mut msg: MSG = unsafe { zeroed() };
         while !shutdown.load(Ordering::Relaxed) {
@@ -1505,7 +1538,7 @@ mod win_layered {
                         );
                     }
                 }
-                present_scene(hwnd, &state, &mut dib, &mut prev_rgba, vx, vy);
+                present_scene(hwnd, &state, &displayed, &mut dib, &mut prev_rgba, vx, vy);
                 continue;
             }
             unsafe {
@@ -1524,6 +1557,7 @@ mod win_layered {
     fn present_scene(
         hwnd: HWND,
         state: &Arc<Mutex<OverlaySceneState>>,
+        displayed: &Mutex<OverlaySceneState>,
         dib: &mut DibSurface,
         prev_rgba: &mut Option<Vec<u8>>,
         offset_x: i32,
@@ -1548,7 +1582,10 @@ mod win_layered {
         let rgba = pixmap.data();
         let band = compute_dirty_band(prev_rgba.as_deref(), rgba, dib.width, dib.height);
         let (top_row, bottom_row, dirty_rect) = match band {
-            DirtyBand::Identical => return,
+            DirtyBand::Identical => {
+                *displayed.lock() = st;
+                return;
+            }
             DirtyBand::Full => (0, dib.height, None),
             DirtyBand::Rows { top, bottom } => (
                 top,
@@ -1564,7 +1601,6 @@ mod win_layered {
 
         let dib_width = dib.width;
         rgba_to_bgra_band(rgba, dib.as_bytes_mut(), dib_width, top_row, bottom_row);
-        *prev_rgba = Some(rgba.to_vec());
 
         let pt_dst = POINT {
             x: offset_x,
@@ -1597,10 +1633,12 @@ mod win_layered {
                     prcDirty: &dirty,
                 };
                 if UpdateLayeredWindowIndirect(hwnd, &info).as_bool() {
+                    *prev_rgba = Some(rgba.to_vec());
+                    *displayed.lock() = st;
                     return;
                 }
             }
-            let _ = UpdateLayeredWindow(
+            if UpdateLayeredWindow(
                 hwnd,
                 None,
                 Some(&pt_dst),
@@ -1610,7 +1648,14 @@ mod win_layered {
                 windows::Win32::Foundation::COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            );
+            )
+            .is_ok()
+            {
+                *prev_rgba = Some(rgba.to_vec());
+                *displayed.lock() = st;
+            } else {
+                *prev_rgba = None;
+            }
         }
     }
 }

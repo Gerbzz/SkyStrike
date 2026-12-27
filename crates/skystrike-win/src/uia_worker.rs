@@ -733,6 +733,7 @@ pub struct UiaPrefetchSupervisor {
     arena: Arc<UiaShmArena>,
     dirty_events: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
+    private: Arc<Mutex<Option<BoundPrivateWindow>>>,
     // Coalesce requests as one pair. Never attach a new id to an older target.
     pending_request: Arc<Mutex<(u64, Option<isize>)>>,
     wake_lock: Arc<(Mutex<u64>, Condvar)>,
@@ -756,6 +757,7 @@ impl UiaPrefetchSupervisor {
             arena: Arc::new(arena),
             dirty_events: Arc::new(AtomicU64::new(0)),
             running: Arc::new(AtomicBool::new(true)),
+            private: Arc::default(),
             pending_request: Arc::default(),
             wake_lock: Arc::new((Mutex::new(0), Condvar::new())),
             last_target: Arc::new(Mutex::new(None)),
@@ -866,6 +868,14 @@ impl UiaPrefetchSupervisor {
         id
     }
 
+    /// Keep automatic refreshes on the same validated private window as
+    /// explicit requests, even while another application owns the foreground.
+    pub fn set_private_window(&self, binding: Option<BoundPrivateWindow>) {
+        let target = binding.as_ref().map(|b| b.hwnd);
+        *self.private.lock().unwrap_or_else(|e| e.into_inner()) = binding;
+        self.request_fresh_snapshot_for_nonblocking(target);
+    }
+
     fn notify_background_worker(&self) {
         let (lock, cv) = &*self.wake_lock;
         if let Ok(mut seq) = lock.lock() {
@@ -877,6 +887,22 @@ impl UiaPrefetchSupervisor {
     /// Starts the production background UIA refresh pump (WinEvent coalescing + non-SkyStrike
     /// foreground tracking + supervised `--uia-worker` snapshots). Idempotent if already running.
     pub fn start_background_refresh(&mut self, exclude_pid: u32) -> Result<(), String> {
+        self.start_background_refresh_with_worker(
+            exclude_pid,
+            std::env::current_exe().map_err(|e| e.to_string())?,
+        )
+    }
+
+    /// Hosts without a --uia-worker entry point (such as the operator test
+    /// harness) can use the built SkyStrike application for supervised capture.
+    pub fn start_background_refresh_with_worker(
+        &mut self,
+        exclude_pid: u32,
+        worker_exe: std::path::PathBuf,
+    ) -> Result<(), String> {
+        if !worker_exe.is_absolute() {
+            return Err("An absolute path to the UIA worker is required".into());
+        }
         if self.bg_refresh.is_some() {
             return Ok(());
         }
@@ -898,6 +924,7 @@ impl UiaPrefetchSupervisor {
         let bg_arena = Arc::clone(&self.arena);
         let running = Arc::clone(&self.running);
         let dirty_events = Arc::clone(&self.dirty_events);
+        let private = Arc::clone(&self.private);
         let pending_request = Arc::clone(&self.pending_request);
         let wake_lock = Arc::clone(&self.wake_lock);
         let last_target = Arc::clone(&self.last_target);
@@ -934,7 +961,12 @@ impl UiaPrefetchSupervisor {
                         }
                     }
 
-                    let polled = tracker.poll();
+                    let binding = private.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let polled = if binding.is_none() {
+                        tracker.poll()
+                    } else {
+                        None
+                    };
                     if let Some(ref fg) = polled
                         && let Ok(mut g) = last_target.lock()
                     {
@@ -952,7 +984,9 @@ impl UiaPrefetchSupervisor {
                     if should_snap {
                         seen_req = cur_req;
                         let request_id = if explicit_req { cur_req } else { 0 };
-                        let target_hwnd = if explicit_req && requested_hwnd.is_some() {
+                        let target_hwnd = if let Some(bound) = &binding {
+                            is_bound_window_still_valid(bound).then_some(bound.hwnd)
+                        } else if explicit_req && requested_hwnd.is_some() {
                             requested_hwnd
                         } else {
                             polled
@@ -965,14 +999,18 @@ impl UiaPrefetchSupervisor {
                             last_snap_hwnd = hwnd;
                             #[cfg(windows)]
                             {
-                                let snap_res =
-                                    supervised_capture(&mut bg_worker, Some(hwnd), request_id)
-                                        .and_then(|s| {
-                                            if !running.load(Ordering::Acquire) {
-                                                return Err("UIA refresh stopped".into());
-                                            }
-                                            publish_capture(&bg_arena, &s)
-                                        });
+                                let snap_res = supervised_capture(
+                                    &mut bg_worker,
+                                    Some(hwnd),
+                                    request_id,
+                                    Some(&worker_exe),
+                                )
+                                .and_then(|s| {
+                                    if !running.load(Ordering::Acquire) {
+                                        return Err("UIA refresh stopped".into());
+                                    }
+                                    publish_capture(&bg_arena, &s)
+                                });
                                 if let Ok(mut err_g) = last_refresh_error.lock() {
                                     *err_g = snap_res.err();
                                 }
@@ -1013,28 +1051,40 @@ impl UiaPrefetchSupervisor {
         Ok(())
     }
 
-    /// Stops background refresh threads and any child worker within [`MAX_TEARDOWN_WAIT_MS`] (`<= 250 ms`).
-    pub fn stop_background_refresh(&mut self) {
-        self.running.store(false, Ordering::Release);
-        self.notify_background_worker();
-
-        let deadline = Instant::now() + Duration::from_millis(MAX_TEARDOWN_WAIT_MS);
-
-        if let Some(mut bg) = self.bg_refresh.take() {
+    /// A cloneable stop signal for the UI thread, independent of the session queue.
+    pub fn shutdown_signal(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let running = self.running.clone();
+        let wake = self.wake_lock.clone();
+        #[cfg(windows)]
+        let tid = self.bg_refresh.as_ref().map(|bg| bg.winevent_tid.clone());
+        Arc::new(move || {
+            running.store(false, Ordering::Release);
+            wake.1.notify_all();
             #[cfg(windows)]
+            if let Some(tid) = tid
+                .as_ref()
+                .map(|id| id.load(Ordering::Acquire))
+                .filter(|id| *id != 0)
             {
-                let tid = bg.winevent_tid.load(Ordering::Acquire);
-                if tid != 0 {
-                    unsafe {
-                        use windows::Win32::Foundation::{LPARAM, WPARAM};
-                        use windows::Win32::UI::WindowsAndMessaging::{
-                            PostThreadMessageW, WM_QUIT,
-                        };
-                        let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
-                    }
+                use windows::Win32::{
+                    Foundation::{LPARAM, WPARAM},
+                    UI::WindowsAndMessaging::{PostThreadMessageW, WM_QUIT},
+                };
+                unsafe {
+                    let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
                 }
             }
+        })
+    }
 
+    /// Stops background refresh threads and any child worker within [`MAX_TEARDOWN_WAIT_MS`] (`<= 250 ms`).
+    pub fn stop_background_refresh(&mut self) {
+        self.stop_before(Instant::now() + Duration::from_millis(MAX_TEARDOWN_WAIT_MS));
+    }
+
+    pub fn stop_before(&mut self, deadline: Instant) {
+        self.shutdown_signal()();
+        if let Some(mut bg) = self.bg_refresh.take() {
             if let Some(handle) = bg.handle.take() {
                 join_bounded(handle, &bg.finished, deadline);
             }
@@ -1079,7 +1129,7 @@ impl UiaPrefetchSupervisor {
         &mut self,
         target: Option<isize>,
     ) -> Result<skyproto::shm::UiaSnapshot, String> {
-        let mut snap = supervised_capture(&mut self.worker, target, next_request_id())?;
+        let mut snap = supervised_capture(&mut self.worker, target, next_request_id(), None)?;
         snap.generation = publish_capture(&self.arena, &snap)?;
         Ok(snap)
     }
@@ -1171,7 +1221,7 @@ impl UiaPrefetchSupervisor {
 }
 
 fn join_bounded(handle: std::thread::JoinHandle<()>, finished: &AtomicBool, deadline: Instant) {
-    while !finished.load(Ordering::Acquire) {
+    while !finished.load(Ordering::Acquire) || !handle.is_finished() {
         if Instant::now() >= deadline {
             // Detach cleanly rather than stalling Win32 shutdown beyond MAX_TEARDOWN_WAIT_MS.
             return;
@@ -1256,6 +1306,7 @@ fn supervised_capture(
     worker_slot: &mut Option<WinSupervisedWorker>,
     target: Option<isize>,
     request_id: u64,
+    worker_exe: Option<&std::path::Path>,
 ) -> Result<skyproto::shm::UiaSnapshot, String> {
     use skyproto::pipe::{ControlRequest, ControlResponse};
     let identity = match target {
@@ -1269,7 +1320,10 @@ fn supervised_capture(
         *worker_slot = None;
     }
     if worker_slot.is_none() {
-        *worker_slot = Some(spawn_uia_worker()?);
+        *worker_slot = Some(match worker_exe {
+            Some(exe) => spawn_uia_worker_from(exe)?,
+            None => spawn_uia_worker()?,
+        });
     }
     let worker = worker_slot.as_mut().ok_or("UIA worker missing")?;
     let started = epoch_ms();
@@ -1767,7 +1821,8 @@ mod tests {
             for _ in 0..3 {
                 let request_id = next_request_id();
                 let started = epoch_ms();
-                let snap = supervised_capture(&mut worker, Some(hwnd), request_id).unwrap();
+                let snap =
+                    supervised_capture(&mut worker, Some(hwnd), request_id, Some(&gui)).unwrap();
                 assert_eq!((snap.hwnd, snap.request_id), (hwnd as i64, request_id));
                 assert!(snap.capture_epoch_ms >= started);
                 assert!(snap.generation > previous);

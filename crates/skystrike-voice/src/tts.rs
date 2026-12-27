@@ -243,10 +243,18 @@ impl VoiceSpeaker {
 
     /// Await synthesis and actual WASAPI drain, for example for a setup sample.
     /// Muted, cancelled and headless replies never return success.
-    pub async fn speak_and_wait(&self, text: impl Into<String>) -> Result<(), VoiceError> {
-        self.start_reply(text)?
-            .await
-            .map_err(|_| VoiceError::AudioDevice("Speech worker stopped".into()))?
+    pub fn speak_and_wait(
+        &self,
+        text: impl Into<String>,
+    ) -> impl Future<Output = Result<(), VoiceError>> + Send + 'static {
+        // Capture the generation before the waiter can be scheduled. A Stop
+        // between scheduling and first poll must invalidate this reply too.
+        let reply = self.start_reply(text);
+        async move {
+            reply?
+                .await
+                .map_err(|_| VoiceError::AudioDevice("Speech worker stopped".into()))?
+        }
     }
 
     fn start_reply(

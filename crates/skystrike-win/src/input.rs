@@ -373,6 +373,7 @@ pub struct WinInputInjector {
     safety: Arc<SafetyHookState>,
     generation: u64,
     private_window: Option<BoundPrivateWindow>,
+    named_window: Option<BoundPrivateWindow>,
     focused_element: Option<UiElement>,
 }
 
@@ -387,6 +388,7 @@ impl WinInputInjector {
             safety,
             generation,
             private_window: None,
+            named_window: None,
             focused_element: None,
         }
     }
@@ -394,6 +396,22 @@ impl WinInputInjector {
     pub fn with_private_window(mut self, window: BoundPrivateWindow) -> Self {
         self.private_window = Some(window);
         self
+    }
+
+    /// The title is a selector. Keep the selected window identity across F8.
+    pub fn with_named_window(mut self, window: BoundPrivateWindow) -> Self {
+        self.named_window = Some(window);
+        self
+    }
+
+    #[cfg(windows)]
+    fn check_named_window(&self, hwnd: isize) -> Result<(), String> {
+        if let Some(approved) = &self.named_window
+            && crate::uia_worker::window_identity(hwnd).as_ref() != Some(approved)
+        {
+            return Err("The window selected by title changed".into());
+        }
+        self.ensure_safe()
     }
 
     /// Carry the same control that was evaluated (and, if necessary, approved)
@@ -509,7 +527,7 @@ impl WinInputInjector {
                 }
                 ActionCommand::OpenUrl { url } => return open_safe_url(url).map_err(WinError::Os),
                 ActionCommand::FocusWindow { title } => {
-                    return focus_window_by_title(title).map_err(WinError::Os);
+                    return focus_window_by_title(self, title).map_err(WinError::Os);
                 }
                 ActionCommand::CloseWindow { title } => {
                     return self
@@ -878,7 +896,7 @@ impl WinInputInjector {
                 {
                     return Err("Close target changed".into());
                 }
-                self.ensure_safe()?;
+                self.check_named_window(raw)?;
                 unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) }
                     .map_err(|e| format!("PostMessageW(WM_CLOSE) failed: {e}"))?;
                 raw
@@ -1774,17 +1792,34 @@ fn unique_visible_window(
     }
 }
 
-fn focus_window_by_title(title: &str) -> Result<(), String> {
+pub fn resolve_named_window(title: &str) -> Result<BoundPrivateWindow, String> {
+    #[cfg(windows)]
+    {
+        let hwnd = find_visible_hwnd_by_title(title)?;
+        crate::uia_worker::window_identity(hwnd.0 as isize)
+            .filter(|w| w.pid != std::process::id())
+            .ok_or_else(|| "Cannot verify the requested application window".into())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        Err("Window selection requires Windows".into())
+    }
+}
+
+fn focus_window_by_title(injector: &WinInputInjector, title: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         use windows::Win32::UI::WindowsAndMessaging::{
             IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
         };
         let hwnd = find_visible_hwnd_by_title(title)?;
+        injector.check_named_window(hwnd.0 as isize)?;
         unsafe {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
+            injector.check_named_window(hwnd.0 as isize)?;
             if !SetForegroundWindow(hwnd).as_bool() {
                 return Err(format!("SetForegroundWindow denied for '{title}'"));
             }
@@ -1793,7 +1828,7 @@ fn focus_window_by_title(title: &str) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = title;
+        let _ = (injector, title);
         Err("FocusWindow requires Windows".into())
     }
 }
@@ -2319,6 +2354,51 @@ mod tests {
         assert!(WinInputInjector::new(safety).ensure_safe().is_ok());
         assert!(check_uipi_for_hwnd(None).is_none());
         assert!(check_uipi_for_hwnd(Some(0)).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn named_window_approval_rejects_replacement_and_stale_process_identity() {
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_POPUP};
+        use windows::core::w;
+        // These two windows share an owner and title. Neither is ever shown or focused.
+        let create = || unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("SkyStrike confirmation fixture"),
+                WS_POPUP,
+                0,
+                0,
+                100,
+                100,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let a = create();
+        let b = create();
+        let hwnd = a.0 as isize;
+        let mut approved = crate::uia_worker::window_identity(hwnd).unwrap();
+        let hooks = SafetyHookState::new();
+        let injector = WinInputInjector::new(hooks.clone()).with_named_window(approved.clone());
+        assert!(injector.check_named_window(hwnd).is_ok());
+        assert!(injector.check_named_window(b.0 as isize).is_err());
+        approved.creation_time_100ns += 1;
+        assert!(
+            WinInputInjector::new(hooks)
+                .with_named_window(approved)
+                .check_named_window(hwnd)
+                .is_err()
+        );
+        unsafe {
+            DestroyWindow(a).unwrap();
+            DestroyWindow(b).unwrap();
+        }
+        assert!(injector.check_named_window(hwnd).is_err());
     }
 
     #[cfg(windows)]

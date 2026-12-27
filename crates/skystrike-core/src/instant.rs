@@ -156,6 +156,12 @@ pub fn is_stop_command(text: &str) -> bool {
     pats.stop.is_match(&strip_polite(text, pats))
 }
 
+/// A missing cursor must not turn an instant click into a planner request.
+pub fn is_cursor_click(text: &str) -> bool {
+    let pats = patterns();
+    pats.click.is_match(&strip_polite(text, pats))
+}
+
 /// Precompiled `<10 µs` zero-LLM fast-path grammar (`instant.match`).
 ///
 /// Covers multilingual `scroll`, `tab`, `zoom`, `press`, `type`, `open`, `click`,

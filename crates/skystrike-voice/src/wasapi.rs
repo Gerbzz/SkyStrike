@@ -247,6 +247,48 @@ pub fn enumerate_wasapi_endpoints() -> Result<Vec<AudioEndpointInfo>, VoiceError
     }
 }
 
+/// Change the default render endpoint without sending keys to a foreground app.
+pub fn set_output_volume(percent: u8, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    if percent > 100 {
+        return Err("Volume must be between 0 and 100".into());
+    }
+    if cancelled() {
+        return Err("Volume change cancelled".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Media::Audio::{
+                Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole,
+                eRender,
+            },
+            System::Com::{CLSCTX_ALL, CoCreateInstance},
+        };
+        let _scope = audio_com_scope();
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .map_err(|e| e.to_string())?;
+            let device = enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .map_err(|e| e.to_string())?;
+            let volume: IAudioEndpointVolume = device
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| e.to_string())?;
+            if cancelled() {
+                return Err("Volume change cancelled".into());
+            }
+            volume
+                .SetMasterVolumeLevelScalar(f32::from(percent) / 100., std::ptr::null())
+                .map_err(|e| e.to_string())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Volume control requires Windows".into())
+    }
+}
+
 /// Validates and opens a WASAPI capture client configuration for the default microphone.
 pub fn probe_default_wasapi_mix_format() -> Result<(u32, u16), VoiceError> {
     #[cfg(windows)]
@@ -869,6 +911,18 @@ impl Drop for WasapiRenderStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_rejects_invalid_or_cancelled_requests_before_opening_an_endpoint() {
+        assert_eq!(
+            set_output_volume(101, || false).unwrap_err(),
+            "Volume must be between 0 and 100"
+        );
+        assert_eq!(
+            set_output_volume(50, || true).unwrap_err(),
+            "Volume change cancelled"
+        );
+    }
 
     #[cfg(windows)]
     #[test]

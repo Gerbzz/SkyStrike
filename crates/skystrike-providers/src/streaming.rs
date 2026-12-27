@@ -96,6 +96,7 @@ pub fn gemini_live_audio_chunk(pcm16_le: &[u8]) -> Value {
 /// Shared keep-alive clients. Never redirect a prompt, screenshot or API key.
 #[derive(Clone)]
 pub struct StreamingProviderClient {
+    effort: Option<crate::ReasoningEffort>,
     // Local connections bypass system proxies.
     direct_remote: Arc<OnceLock<Result<reqwest::Client, String>>>,
     direct_local: Arc<OnceLock<Result<reqwest::Client, String>>>,
@@ -110,9 +111,15 @@ impl Default for StreamingProviderClient {
 impl StreamingProviderClient {
     pub fn new() -> Self {
         Self {
+            effort: None,
             direct_remote: Arc::default(),
             direct_local: Arc::default(),
         }
+    }
+
+    pub fn with_reasoning_effort(mut self, effort: crate::ReasoningEffort) -> Self {
+        self.effort = Some(effort);
+        self
     }
 
     pub async fn prewarm_route(&self, route: ProviderRoute) -> bool {
@@ -278,7 +285,8 @@ impl StreamingProviderClient {
         F: FnMut(&str),
     {
         let start = Instant::now();
-        let body = chat_body(route, model, system_prompt, history, user_prompt, true)?;
+        let mut body = chat_body(route, model, system_prompt, history, user_prompt, true)?;
+        self.apply_effort(&mut body, route, model);
         let resp = self
             .request(route, base_url, api_key, Some(&body))?
             .send()
@@ -286,6 +294,18 @@ impl StreamingProviderClient {
             .map_err(transport_error)?;
         let status = resp.status();
         if !status.is_success() {
+            // Providers also return invalid-key and unavailable-model details
+            // inside 400 responses. Never pass a raw error body to the HUD.
+            if status == StatusCode::BAD_REQUEST {
+                let bytes = read_bytes(resp).await?;
+                match failed_probe(status, &String::from_utf8_lossy(&bytes)) {
+                    identified::ModelVerificationState::AuthFailed(e)
+                    | identified::ModelVerificationState::ModelUnavailable(e) => {
+                        return Err(ProviderError::Config(e));
+                    }
+                    _ => {}
+                }
+            }
             return Err(http_error(status));
         }
         let anthropic = route == ProviderRoute::Anthropic;
@@ -378,6 +398,7 @@ impl StreamingProviderClient {
         api_key: Option<&str>,
     ) -> Result<ModelLocality, ProviderError> {
         active.locality = ModelLocality::Unknown;
+        active.remote_origin = None;
         let route = active
             .route
             .ok_or_else(|| ProviderError::Config("Choose a provider".into()))?;
@@ -387,20 +408,32 @@ impl StreamingProviderClient {
             .map(str::trim)
             .filter(|id| !id.is_empty())
             .ok_or_else(|| ProviderError::Config("Choose a model".into()))?;
-        if route == ProviderRoute::Ollama && active.effective_locality() != ModelLocality::Cloud {
+        if route == ProviderRoute::Ollama
+            && skyproto::transport::is_loopback_url(http_base(route, active.base_url.as_deref())?)
+        {
             let models = self
                 .discover_models_with_locality(route, active.base_url.as_deref(), api_key)
                 .await?;
-            active.locality = models
+            if let Some(found) = models
                 .into_iter()
-                .filter(|m| probe_model_matches(route, id, &m.model_id))
-                .map(|m| m.locality)
-                .max()
-                .unwrap_or_default();
+                .find(|m| probe_model_matches(route, id, &m.model_id))
+            {
+                active.locality = found.locality;
+                active.remote_origin = found.remote_origin;
+            }
+            active.locality = active.effective_locality();
         } else {
             active.locality = active.effective_locality();
         }
         Ok(active.locality)
+    }
+
+    fn apply_effort(&self, body: &mut Value, route: ProviderRoute, model: &str) {
+        if let Some(effort) = self.effort
+            && route.supports_effort(model)
+        {
+            body["reasoning_effort"] = json!(effort.as_str());
+        }
     }
 
     /// Tests only the selected model with a constant prompt. No transcript,
@@ -434,6 +467,7 @@ impl StreamingProviderClient {
         let start = Instant::now();
         let probe = async {
             let mut body = chat_body(route, model, "", &[], "Reply with OK.", false)?;
+            self.apply_effort(&mut body, route, model);
             let mut retried = false;
             loop {
                 let resp = self
@@ -454,7 +488,7 @@ impl StreamingProviderClient {
                     && raw.contains("max_completion_tokens")
                     && let Some(fields) = body.as_object_mut()
                 {
-                    let limit = fields.remove("max_tokens").unwrap_or(json!(64));
+                    let limit = fields.remove("max_tokens").unwrap_or(json!(512));
                     fields.insert("max_completion_tokens".into(), limit);
                     retried = true;
                     continue;
@@ -620,6 +654,16 @@ fn tag_locality(route: ProviderRoute, id: &str, entry: &Value) -> ModelLocality 
     }
 }
 
+// Only expose origins to consent UI and storage. A tag URL can include
+// credentials, paths or query parameters that must never reach either.
+fn remote_origin(entry: &Value) -> Option<String> {
+    [entry, &entry["details"]].into_iter().find_map(|metadata| {
+        let url = reqwest::Url::parse(metadata["remote_host"].as_str()?.trim()).ok()?;
+        (matches!(url.scheme(), "https" | "http") && url.has_host())
+            .then(|| url.origin().ascii_serialization())
+    })
+}
+
 fn parse_models(
     route: ProviderRoute,
     value: &Value,
@@ -651,6 +695,7 @@ fn parse_models(
                     route,
                     model_id: model_id.into(),
                     locality: tag_locality(route, model_id, entry),
+                    remote_origin: remote_origin(entry),
                     owned_by: entry["owned_by"].as_str().map(String::from),
                 }
             })
@@ -660,15 +705,26 @@ fn parse_models(
     // Conflicting discovery rows must both inherit the least-local evidence.
     if route == ProviderRoute::Ollama {
         let mut aliases = std::collections::HashMap::<String, ModelLocality>::new();
+        let mut origins = std::collections::HashMap::new();
         for model in &models {
             let id = ollama_alias(&model.model_id).to_owned();
+            if let Some(origin) = &model.remote_origin {
+                origins
+                    .entry(id.clone())
+                    .or_insert_with(std::collections::BTreeSet::new)
+                    .insert(origin.clone());
+            }
             aliases
                 .entry(id)
                 .and_modify(|v| *v = (*v).max(model.locality))
                 .or_insert(model.locality);
         }
         for model in &mut models {
-            model.locality = aliases[ollama_alias(&model.model_id)];
+            let alias = ollama_alias(&model.model_id);
+            model.locality = aliases[alias];
+            model.remote_origin = origins
+                .get(alias)
+                .map(|hosts| hosts.iter().cloned().collect::<Vec<_>>().join(", "));
         }
     }
     models.sort_by(|a, b| {
@@ -727,7 +783,8 @@ fn chat_body(
             .iter()
             .any(|prefix| name.starts_with(prefix))
             || name.contains("reason");
-        body["max_tokens"] = json!(if reasoning { 64 } else { 32 });
+        // Reasoning tokens also consume the completion budget, even for "OK".
+        body["max_tokens"] = json!(if reasoning { 512 } else { 32 });
         if route == ProviderRoute::DeepSeek {
             body["thinking"] = json!({"type":"disabled"});
         }
@@ -787,7 +844,12 @@ pub(crate) fn probe_model_matches(route: ProviderRoute, requested: &str, returne
     if requested == returned {
         return true;
     }
-    let (requested, returned) = if route == Google {
+    if route == ClaudeCode && matches!(requested, "sonnet" | "opus" | "haiku") {
+        return returned
+            .strip_prefix(&format!("claude-{requested}-"))
+            .is_some_and(|v| v.as_bytes().first().is_some_and(u8::is_ascii_digit));
+    }
+    let (requested, returned) = if matches!(route, Google | GeminiCli) {
         (
             requested.strip_prefix("models/").unwrap_or(requested),
             returned.strip_prefix("models/").unwrap_or(returned),
@@ -798,9 +860,9 @@ pub(crate) fn probe_model_matches(route: ProviderRoute, requested: &str, returne
     let known = |prefix: &str| {
         match route {
             OpenAi | AzureOpenAi | ChatGptCodex => return prefix == "openai",
-            Anthropic => return prefix == "anthropic",
+            Anthropic | ClaudeCode => return prefix == "anthropic",
             DeepSeek => return prefix == "deepseek",
-            Google => return prefix == "google",
+            Google | GeminiCli => return prefix == "google",
             _ => {}
         }
         matches!(
@@ -1331,7 +1393,7 @@ mod tests {
         use ProviderRoute::*;
         let client = StreamingProviderClient::new();
         for &route in ProviderRoute::ALL {
-            if route == ChatGptCodex {
+            if route.is_subscription() {
                 continue;
             }
             let body = if route == Ollama {
@@ -1473,6 +1535,7 @@ mod tests {
             (request_body(&first), request_body(&second))
         });
         let state = StreamingProviderClient::new()
+            .with_reasoning_effort(crate::ReasoningEffort::High)
             .verify_model_connection(
                 ProviderRoute::OpenAi,
                 Some(&base),
@@ -1487,9 +1550,10 @@ mod tests {
         let (mut first, second) = requests.await.unwrap();
         assert_eq!(
             first.as_object_mut().unwrap().remove("max_tokens"),
-            Some(json!(64))
+            Some(json!(512))
         );
-        first["max_completion_tokens"] = json!(64);
+        assert_eq!(first["reasoning_effort"], "high");
+        first["max_completion_tokens"] = json!(512);
         assert_eq!(first, second);
     }
 
@@ -1965,6 +2029,10 @@ mod tests {
                 expected
             );
             assert_eq!(active.effective_locality(), expected);
+            assert_eq!(
+                active.remote_origin.is_some(),
+                entries.to_string().contains("remote_host")
+            );
             assert!(req.await.unwrap().starts_with("GET /api/tags "));
         }
         active.locality = Local;
@@ -1972,7 +2040,25 @@ mod tests {
         active.base_url = Some(base);
         assert!(client.refresh_locality(&mut active, None).await.is_err());
         assert!(!active.is_local());
+        assert!(active.remote_origin.is_none());
         req.await.unwrap();
+    }
+
+    #[test]
+    fn aliases_share_disclosed_origin_without_url_secrets() {
+        let tags = json!({"models":[
+            {"name":"chosen","size":42},
+            {"name":"chosen:latest","details":{"remote_host":"https://user:secret@host.example:8443/path?token=hidden"}}
+        ]});
+        let models = parse_models(ProviderRoute::Ollama, &tags).unwrap();
+        assert_eq!(models.len(), 2);
+        for model in models {
+            assert_eq!(model.locality, ModelLocality::Cloud);
+            assert_eq!(
+                model.remote_origin.as_deref(),
+                Some("https://host.example:8443")
+            );
+        }
     }
 
     #[tokio::test]
