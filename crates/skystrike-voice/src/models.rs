@@ -6,7 +6,7 @@ use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-use flate2::read::GzDecoder;
+use flate2::read::{DeflateDecoder, GzDecoder};
 use futures_util::StreamExt;
 use lzma_rust2::Lzma2Reader;
 use serde::{Deserialize, Serialize};
@@ -268,11 +268,10 @@ pub struct RuntimeDownloadProgress {
 pub const ORT_RUNTIME_VERSION: &str = "1.24.2";
 
 #[cfg(target_os = "windows")]
-pub const ORT_RUNTIME_URL: &str =
-    "https://cdn.pyke.io/0/pyke:ort-rs/ms@1.24.2/x86_64-pc-windows-msvc.tar.lzma2";
+pub const ORT_RUNTIME_URL: &str = "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.2/microsoft.ml.onnxruntime.directml.1.24.2.nupkg";
 #[cfg(target_os = "windows")]
 pub const ORT_RUNTIME_SHA256: &str =
-    "b685bfc8d336e0ba95c066a7a982c03aa6dedd528a492eb99ca4ccb7f3af9e7a";
+    "c9b8adb96dfb5578097bea42a7d9b7ff8f300fb3c3a6f3052fe5b702628ab681";
 
 #[cfg(target_os = "linux")]
 pub const ORT_RUNTIME_URL: &str =
@@ -554,7 +553,7 @@ where
     let (total_bytes, final_rate) = stream_verified_file(
         ORT_RUNTIME_URL,
         &part_path,
-        29_445_945,
+        12_411_398,
         Some(ORT_RUNTIME_SHA256),
         "onnxruntime",
         &|downloaded_bytes, total_bytes, percentage, bytes_per_sec, stage| {
@@ -577,7 +576,11 @@ where
         stage: "Installing".into(),
     });
 
-    extract_tar_lzma2_dlls(&part_path, &runtime_dir)?;
+    if cfg!(windows) {
+        extract_zip_win_x64_dlls(&part_path, &runtime_dir)?;
+    } else {
+        extract_tar_lzma2_dlls(&part_path, &runtime_dir)?;
+    }
     let _ = fs::remove_file(&part_path);
 
     let dylib = resolve_onnxruntime_dylib(models_root).ok_or_else(|| {
@@ -665,6 +668,148 @@ pub fn extract_tar_lzma2_dlls(
     if extracted.is_empty() {
         return Err(VoiceError::Bridge(
             "No ONNX Runtime shared libraries found in archive".into(),
+        ));
+    }
+    Ok(extracted)
+}
+
+/// Extracts Windows x64 `.dll` libraries (`runtimes/win-x64/native/*.dll`) from a standard
+/// ZIP / NuGet `.nupkg` archive flat into `dest_dir`, rejecting path traversal entries.
+pub fn extract_zip_win_x64_dlls(
+    archive_path: &Path,
+    dest_dir: &Path,
+) -> Result<Vec<PathBuf>, VoiceError> {
+    fs::create_dir_all(dest_dir)
+        .map_err(|e| VoiceError::Bridge(format!("Create ORT dir failed: {e}")))?;
+
+    let bytes = fs::read(archive_path)
+        .map_err(|e| VoiceError::Bridge(format!("Read ORT zip failed: {e}")))?;
+    if bytes.len() < 22 {
+        return Err(VoiceError::Bridge("ORT zip archive truncated".into()));
+    }
+
+    // Locate End of Central Directory (PK\x05\x06) scanning backwards up to 64 KiB + 22 bytes.
+    let search_start = bytes.len().saturating_sub(65_557);
+    let mut eocd_pos = None;
+    for pos in (search_start..=bytes.len() - 22).rev() {
+        if bytes[pos..pos + 4] == [0x50, 0x4B, 0x05, 0x06] {
+            let comment_len = u16::from_le_bytes([bytes[pos + 20], bytes[pos + 21]]) as usize;
+            if pos + 22 + comment_len == bytes.len() {
+                eocd_pos = Some(pos);
+                break;
+            }
+        }
+    }
+    let eocd = eocd_pos.ok_or_else(|| VoiceError::Bridge("Invalid ORT zip EOCD header".into()))?;
+    let total_entries = u16::from_le_bytes([bytes[eocd + 10], bytes[eocd + 11]]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        bytes[eocd + 16],
+        bytes[eocd + 17],
+        bytes[eocd + 18],
+        bytes[eocd + 19],
+    ]) as usize;
+
+    let mut cursor = cd_offset;
+    let mut extracted = Vec::new();
+    for _ in 0..total_entries {
+        if cursor + 46 > bytes.len() || bytes[cursor..cursor + 4] != [0x50, 0x4B, 0x01, 0x02] {
+            return Err(VoiceError::Bridge(
+                "Corrupt ORT zip central directory entry".into(),
+            ));
+        }
+        let method = u16::from_le_bytes([bytes[cursor + 10], bytes[cursor + 11]]);
+        let comp_size = u32::from_le_bytes([
+            bytes[cursor + 20],
+            bytes[cursor + 21],
+            bytes[cursor + 22],
+            bytes[cursor + 23],
+        ]) as usize;
+        let name_len = u16::from_le_bytes([bytes[cursor + 28], bytes[cursor + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([bytes[cursor + 30], bytes[cursor + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([bytes[cursor + 32], bytes[cursor + 33]]) as usize;
+        let local_off = u32::from_le_bytes([
+            bytes[cursor + 42],
+            bytes[cursor + 43],
+            bytes[cursor + 44],
+            bytes[cursor + 45],
+        ]) as usize;
+
+        let name_end = cursor + 46 + name_len;
+        if name_end > bytes.len() {
+            return Err(VoiceError::Bridge("Truncated ORT zip entry name".into()));
+        }
+        let entry_name = std::str::from_utf8(&bytes[cursor + 46..name_end])
+            .map_err(|e| VoiceError::Bridge(format!("Invalid UTF-8 ORT zip entry name: {e}")))?;
+        cursor = name_end + extra_len + comment_len;
+
+        let normalized = entry_name.replace('\\', "/");
+        let rel = Path::new(&normalized);
+        for c in rel.components() {
+            if matches!(
+                c,
+                Component::ParentDir | Component::RootDir | Component::Prefix(_)
+            ) {
+                return Err(VoiceError::Bridge(format!(
+                    "Unsafe path traversal entry in ORT zip: {entry_name}"
+                )));
+            }
+        }
+
+        let lower = normalized.to_ascii_lowercase();
+        let is_win_x64_dll =
+            lower.starts_with("runtimes/win-x64/native/") && lower.ends_with(".dll");
+        if !is_win_x64_dll {
+            continue;
+        }
+        let Some(file_name) = rel.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+
+        if local_off + 30 > bytes.len()
+            || bytes[local_off..local_off + 4] != [0x50, 0x4B, 0x03, 0x04]
+        {
+            return Err(VoiceError::Bridge(
+                "Corrupt ORT zip local file header".into(),
+            ));
+        }
+        let l_name_len =
+            u16::from_le_bytes([bytes[local_off + 26], bytes[local_off + 27]]) as usize;
+        let l_extra_len =
+            u16::from_le_bytes([bytes[local_off + 28], bytes[local_off + 29]]) as usize;
+        let data_start = local_off + 30 + l_name_len + l_extra_len;
+        let data_end = data_start.saturating_add(comp_size);
+        if data_end > bytes.len() {
+            return Err(VoiceError::Bridge(
+                "Truncated ORT zip compressed payload".into(),
+            ));
+        }
+        let raw_payload = &bytes[data_start..data_end];
+        let payload = match method {
+            0 => raw_payload.to_vec(),
+            8 => {
+                let mut decoder = DeflateDecoder::new(raw_payload);
+                let mut out = Vec::new();
+                decoder.read_to_end(&mut out).map_err(|e| {
+                    VoiceError::Bridge(format!("Deflate decode failed for {file_name}: {e}"))
+                })?;
+                out
+            }
+            other => {
+                return Err(VoiceError::Bridge(format!(
+                    "Unsupported ORT zip compression method {other} for {file_name}"
+                )));
+            }
+        };
+
+        let out_path = dest_dir.join(file_name);
+        fs::write(&out_path, &payload)
+            .map_err(|e| VoiceError::Bridge(format!("Write ORT DLL failed: {e}")))?;
+        extracted.push(out_path);
+    }
+
+    if extracted.is_empty() {
+        return Err(VoiceError::Bridge(
+            "No win-x64 ONNX Runtime DLLs found in NuGet zip archive".into(),
         ));
     }
     Ok(extracted)
@@ -951,6 +1096,76 @@ mod tests {
         let extracted = extract_tar_lzma2_dlls(&archive_path, &runtime_dir).unwrap();
         assert_eq!(extracted.len(), 1);
         assert!(resolve_onnxruntime_dylib(&models_root).is_some());
+
+        let _ = fs::remove_dir_all(&temp_root);
+    }
+
+    #[test]
+    fn extracts_win_x64_onnxruntime_dll_from_nupkg_zip() {
+        let temp_root = std::env::temp_dir().join(format!(
+            "skystrike_ort_zip_{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&temp_root).unwrap();
+
+        // Build a minimal stored-entry ZIP containing runtimes/win-x64/native/onnxruntime.dll.
+        let name = b"runtimes/win-x64/native/onnxruntime.dll";
+        let data = b"MZ-stub-directml-ort";
+        let mut zip = Vec::new();
+        // Local file header
+        zip.extend_from_slice(&[0x50, 0x4B, 0x03, 0x04]);
+        zip.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&0u16.to_le_bytes()); // method: stored
+        zip.extend_from_slice(&0u16.to_le_bytes()); // time
+        zip.extend_from_slice(&0u16.to_le_bytes()); // date
+        zip.extend_from_slice(&0u32.to_le_bytes()); // crc32 (unused here)
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(data);
+        let cd_offset = zip.len() as u32;
+        // Central directory header
+        zip.extend_from_slice(&[0x50, 0x4B, 0x01, 0x02]);
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        zip.extend_from_slice(name);
+        let cd_size = zip.len() as u32 - cd_offset;
+        // EOCD
+        zip.extend_from_slice(&[0x50, 0x4B, 0x05, 0x06]);
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let zip_path = temp_root.join("ort.nupkg");
+        fs::write(&zip_path, &zip).unwrap();
+        let runtime_dir = temp_root.join("runtime");
+        let extracted = extract_zip_win_x64_dlls(&zip_path, &runtime_dir).unwrap();
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(fs::read(runtime_dir.join("onnxruntime.dll")).unwrap(), data);
 
         let _ = fs::remove_dir_all(&temp_root);
     }

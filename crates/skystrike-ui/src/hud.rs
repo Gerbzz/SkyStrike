@@ -847,10 +847,10 @@ impl SkyStrikeApp {
     ) {
         let avail_w = ui.available_width();
         let avail_h = ui.available_height();
-        let compact = avail_h < 520.0;
+        let compact = avail_h < 680.0;
         let stage_w = avail_w.min(STAGE_MAX_WIDTH);
         let side_pad = ((avail_w - stage_w) * 0.5).max(0.0);
-        let orb_size = if compact { 120.0 } else { 144.0 };
+        let orb_size = if compact { 96.0 } else { 124.0 };
 
         egui::ScrollArea::vertical()
             .id_salt("skystrike-companion-scroll")
@@ -1028,17 +1028,17 @@ impl SkyStrikeApp {
                         if matches!(snap.voice_setup, VoiceSetupState::NeedsDownload { .. })
                             && !self.voice_setup_dismissed
                         {
-                            ui.add_space(if compact { 10.0 } else { 14.0 });
+                            ui.add_space(if compact { 8.0 } else { 12.0 });
                             self.render_voice_consent_card(ui, p, compact);
                         }
 
                         // Conditional inline onboarding card when a complex request needs an AI brain
                         if snap.needs_provider_setup {
-                            ui.add_space(if compact { 10.0 } else { 14.0 });
+                            ui.add_space(if compact { 8.0 } else { 12.0 });
                             self.render_inline_ai_onboarding(ui, p, snap);
                         }
 
-                        ui.add_space(if compact { 12.0 } else { 16.0 });
+                        ui.add_space(if compact { 10.0 } else { 14.0 });
 
                         // Conversation & Action Feed
                         if snap.turn_log.is_empty() {
@@ -1227,7 +1227,7 @@ impl SkyStrikeApp {
                     .font(font_body(13.0))
                     .color(p.weak_text),
             );
-            ui.add_space(10.0);
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
                 let chip_space = 8.0;
                 let suggestions = [
@@ -1236,7 +1236,7 @@ impl SkyStrikeApp {
                     "Show screen numbers",
                     "Open Notepad",
                 ];
-                let est_row_w = 460.0_f32.min(ui.available_width());
+                let est_row_w = 432.0_f32.min(ui.available_width());
                 let pad = ((ui.available_width() - est_row_w) * 0.5).max(0.0);
                 if pad > 0.0 {
                     ui.add_space(pad);
@@ -1399,51 +1399,37 @@ impl SkyStrikeApp {
         let content_w = avail_w.min(920.0);
         let pad = ((avail_w - content_w) * 0.5).max(0.0);
 
-        ui.horizontal(|ui| {
-            if pad > 0.0 {
-                ui.add_space(pad);
-            }
-            ui.vertical(|ui| {
-                ui.set_width(content_w);
-
-                // Clean top Settings navigation bar (no left sidebar!)
-                ui.horizontal_wrapped(|ui| {
-                    let back_btn = egui::Button::new(
-                        RichText::new("<- Back")
-                            .font(font_semibold(13.0))
-                            .color(p.text),
-                    )
-                    .fill(p.surface)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(Vec2::new(76.0, 30.0));
-                    if ui.add(back_btn).clicked() {
-                        self.view = StudioView::Workspace;
+        egui::ScrollArea::vertical()
+            .id_salt("skystrike-settings-scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if pad > 0.0 {
+                        ui.add_space(pad);
                     }
-                    ui.add_space(10.0);
-
-                    for &(tab_view, tab_label) in StudioView::SETTINGS_TABS {
-                        let active = self.settings_group_for(self.view) == tab_view;
-                        if quiet_pill_button(ui, p, tab_label, active).clicked() {
-                            self.view = tab_view;
-                        }
-                    }
-
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if quiet_pill_button(ui, p, "About", false).clicked() {
-                            self.about_open = true;
-                        }
-                        if quiet_pill_button(ui, p, "Palette (F1)", false).clicked() {
-                            self.palette_open = true;
-                        }
-                    });
-                });
-
-                ui.add_space(12.0);
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                    ui.vertical(|ui| {
                         ui.set_width(content_w);
+
+                        // Clean top Settings navigation bar (top-right header already provides Back)
+                        ui.horizontal_wrapped(|ui| {
+                            for &(tab_view, tab_label) in StudioView::SETTINGS_TABS {
+                                let active = self.settings_group_for(self.view) == tab_view;
+                                if quiet_pill_button(ui, p, tab_label, active).clicked() {
+                                    self.view = tab_view;
+                                }
+                            }
+
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if quiet_pill_button(ui, p, "About", false).clicked() {
+                                    self.about_open = true;
+                                }
+                                if quiet_pill_button(ui, p, "Palette (F1)", false).clicked() {
+                                    self.palette_open = true;
+                                }
+                            });
+                        });
+
+                        ui.add_space(14.0);
                         match self.view {
                             StudioView::ModelsSpeech | StudioView::VoiceEcho => {
                                 self.render_models_speech_view(ui, p, snap);
@@ -1464,9 +1450,10 @@ impl SkyStrikeApp {
                             }
                             StudioView::Workspace => {}
                         }
+                        ui.add_space(16.0);
                     });
+                });
             });
-        });
     }
 
     fn settings_group_for(&self, v: StudioView) -> StudioView {
