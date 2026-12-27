@@ -280,6 +280,34 @@ impl DxgiScreenCapture {
         }
     }
 
+    /// Returns the most recently captured raw `BGRA8888` frame buffer `(width, height, bgra)`
+    /// for zero-decode `patchMatches` drift inspection.
+    pub fn latest_bgra(&self) -> Option<(u32, u32, &[u8])> {
+        #[cfg(windows)]
+        {
+            let state = self.state.as_ref()?;
+            let expected = (state.width as usize)
+                .saturating_mul(state.height as usize)
+                .saturating_mul(4);
+            if expected == 0 || state.bgra_buf.len() < expected {
+                return None;
+            }
+            Some((state.width, state.height, &state.bgra_buf[..expected]))
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    }
+
+    /// Captures a fresh frame and returns a cloned `BGRA8888` buffer `(width, height, bgra)`
+    /// (falling back to cached pixels when the desktop was completely static).
+    pub fn capture_bgra_frame(&mut self) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+        self.force_next_frame = true;
+        let _ = self.capture_once()?;
+        Ok(self.latest_bgra().map(|(w, h, buf)| (w, h, buf.to_vec())))
+    }
+
     #[cfg(windows)]
     fn ensure_initialized(&mut self) -> Result<(), String> {
         if self.state.is_some() {

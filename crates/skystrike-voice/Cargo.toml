@@ -1,6 +1,6 @@
 [package]
 name = "skystrike-voice"
-description = "WASAPI mic/playback, adaptive VAD + 260ms/120ms/1s triggers, 20ms Opus/PCM16 packetizer, SIMD-ready PlaybackMatch + TranscriptEcho, and RTX 4060 GPU local speech bridge"
+description = "Handy-powered multi-engine local STT (Parakeet V3 INT8, Moonshine, Whisper), Silero/Earshot VAD, WASAPI capture, echo suppression, and model cache"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,20 +8,34 @@ rust-version.workspace = true
 
 [dependencies]
 base64.workspace = true
+earshot.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+ort.workspace = true
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 skyproto.workspace = true
+tar.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+transcribe-rs.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Core",
+    "Media_SpeechSynthesis",
+    "Storage_Streams",
     "Win32_Foundation",
     "Win32_Graphics_Dxgi",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
+    "Win32_Media_Speech",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
 ] }

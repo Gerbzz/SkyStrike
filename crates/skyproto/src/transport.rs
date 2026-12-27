@@ -338,7 +338,7 @@ impl HttpKeepAlivePool {
             Duration::from_secs(HTTP_REMOTE_READ_TIMEOUT_SECS)
         };
         let mut builder = reqwest::Client::builder()
-            .user_agent("SkyStrike/0.1 SkyProto/1")
+            .user_agent("SkyStrike/0.2 SkyProto/1")
             .connect_timeout(Duration::from_secs(10))
             .read_timeout(read_timeout)
             .pool_idle_timeout(Duration::from_secs(HTTP_KEEPALIVE_SECS))

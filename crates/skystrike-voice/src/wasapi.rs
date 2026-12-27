@@ -1,6 +1,13 @@
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
 use serde::{Deserialize, Serialize};
+use tokio::sync::mpsc;
 
 use crate::VoiceError;
+use crate::echo::PlaybackMatch;
 
 /// Enumerated Windows audio endpoint metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -34,7 +41,7 @@ pub fn resample_mono_i16(samples: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i
     out
 }
 
-/// Converts interleaved multi-channel PCM16 or IEEE-float32 samples down to mono PCM16.
+/// Converts interleaved multi-channel IEEE-float32 samples down to mono PCM16.
 pub fn downmix_f32_to_mono_i16(interleaved: &[f32], channels: u16) -> Vec<i16> {
     let ch = (channels as usize).max(1);
     if interleaved.is_empty() {
@@ -47,6 +54,24 @@ pub fn downmix_f32_to_mono_i16(interleaved: &[f32], channels: u16) -> Vec<i16> {
         let sum: f32 = frame.iter().copied().sum();
         let mono = (sum * inv).clamp(-1.0, 1.0);
         out.push((mono * 32767.0).round() as i16);
+    }
+    out
+}
+
+/// Converts interleaved multi-channel PCM16 samples down to mono PCM16.
+pub fn downmix_i16_to_mono_i16(interleaved: &[i16], channels: u16) -> Vec<i16> {
+    let ch = (channels as usize).max(1);
+    if interleaved.is_empty() {
+        return Vec::new();
+    }
+    if ch == 1 {
+        return interleaved.to_vec();
+    }
+    let frames = interleaved.len() / ch;
+    let mut out = Vec::with_capacity(frames);
+    for frame in interleaved.chunks_exact(ch) {
+        let sum: i32 = frame.iter().map(|&s| i32::from(s)).sum();
+        out.push((sum / (ch as i32)).clamp(i16::MIN as i32, i16::MAX as i32) as i16);
     }
     out
 }
@@ -158,7 +183,7 @@ pub fn probe_default_wasapi_mix_format() -> Result<(u32, u16), VoiceError> {
             let fmt_ptr = client
                 .GetMixFormat()
                 .map_err(|e| VoiceError::AudioDevice(format!("GetMixFormat: {e}")))?;
-            let fmt = &*fmt_ptr;
+            let fmt = std::ptr::read_unaligned(fmt_ptr);
             let rate = fmt.nSamplesPerSec;
             let channels = fmt.nChannels;
             CoTaskMemFree(Some(fmt_ptr.cast()));
@@ -168,6 +193,490 @@ pub fn probe_default_wasapi_mix_format() -> Result<(u32, u16), VoiceError> {
     #[cfg(not(windows))]
     {
         Ok((48_000, 1))
+    }
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy)]
+enum WasapiSampleFormat {
+    Float32,
+    Pcm16,
+}
+
+#[cfg(windows)]
+unsafe fn inspect_mix_format(
+    fmt_ptr: *const windows::Win32::Media::Audio::WAVEFORMATEX,
+) -> Result<(u32, u16, WasapiSampleFormat), VoiceError> {
+    use windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE;
+    use windows::core::GUID;
+
+    // `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`: {00000003-0000-0010-8000-00AA00389B71}
+    const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
+        GUID::from_u128(0x00000003_0000_0010_8000_00AA00389B71);
+    const WAVE_FORMAT_PCM: u16 = 1;
+    const WAVE_FORMAT_IEEE_FLOAT: u16 = 3;
+    const WAVE_FORMAT_EXTENSIBLE: u16 = 0xFFFE;
+
+    let fmt = unsafe { std::ptr::read_unaligned(fmt_ptr) };
+    let rate = fmt.nSamplesPerSec.max(8_000);
+    let channels = fmt.nChannels.max(1);
+    let bits = fmt.wBitsPerSample;
+
+    let sample_fmt = match (fmt.wFormatTag, bits) {
+        (WAVE_FORMAT_IEEE_FLOAT, 32) => WasapiSampleFormat::Float32,
+        (WAVE_FORMAT_PCM, 16) => WasapiSampleFormat::Pcm16,
+        (WAVE_FORMAT_EXTENSIBLE, _) if fmt.cbSize >= 22 => {
+            let ext = unsafe { std::ptr::read_unaligned(fmt_ptr as *const WAVEFORMATEXTENSIBLE) };
+            let subformat = ext.SubFormat;
+            if subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 {
+                WasapiSampleFormat::Float32
+            } else if bits == 16 {
+                WasapiSampleFormat::Pcm16
+            } else {
+                WasapiSampleFormat::Float32
+            }
+        }
+        (_, 32) => WasapiSampleFormat::Float32,
+        (_, 16) => WasapiSampleFormat::Pcm16,
+        (tag, b) => {
+            return Err(VoiceError::AudioDevice(format!(
+                "Unsupported WASAPI mix format tag=0x{tag:04X} bits={b}"
+            )));
+        }
+    };
+    Ok((rate, channels, sample_fmt))
+}
+
+/// Live Windows WASAPI shared-mode microphone capture handle streaming `16 kHz` mono PCM16 chunks.
+pub struct WasapiCaptureStream {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    pub mix_sample_rate: u32,
+    pub mix_channels: u16,
+}
+
+impl WasapiCaptureStream {
+    /// Starts capturing the default microphone into an unbounded channel of `16 kHz` mono PCM16 chunks.
+    pub fn start(tx: mpsc::UnboundedSender<Vec<i16>>) -> Result<Self, VoiceError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop);
+
+        #[cfg(windows)]
+        {
+            let (ready_tx, ready_rx) =
+                std::sync::mpsc::sync_channel::<Result<(u32, u16), VoiceError>>(1);
+            let handle = std::thread::Builder::new()
+                .name("skystrike-wasapi-capture".into())
+                .spawn(move || {
+                    use windows::Win32::Media::Audio::{
+                        AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, IAudioCaptureClient,
+                        IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole,
+                    };
+                    use windows::Win32::System::Com::{
+                        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                        CoTaskMemFree,
+                    };
+
+                    unsafe {
+                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                        let init = (|| -> Result<(IAudioClient, IAudioCaptureClient, u32, u16, WasapiSampleFormat), VoiceError> {
+                            let enumerator: IMMDeviceEnumerator =
+                                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                                    .map_err(|e| VoiceError::AudioDevice(format!("MMDeviceEnumerator: {e}")))?;
+                            let dev = enumerator
+                                .GetDefaultAudioEndpoint(eCapture, eConsole)
+                                .map_err(|e| VoiceError::AudioDevice(format!("No default microphone: {e}")))?;
+                            let client: IAudioClient = dev
+                                .Activate(CLSCTX_ALL, None)
+                                .map_err(|e| VoiceError::AudioDevice(format!("Capture Activate: {e}")))?;
+                            let fmt_ptr = client
+                                .GetMixFormat()
+                                .map_err(|e| VoiceError::AudioDevice(format!("Capture GetMixFormat: {e}")))?;
+                            let parsed = inspect_mix_format(fmt_ptr);
+                            let res = match parsed {
+                                Ok((rate, ch, sample_fmt)) => {
+                                    // 100 ms shared buffer in 100-ns reference time units.
+                                    client
+                                        .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, fmt_ptr, None)
+                                        .map_err(|e| VoiceError::AudioDevice(format!("Capture Initialize: {e}")))?;
+                                    let capture: IAudioCaptureClient = client
+                                        .GetService()
+                                        .map_err(|e| VoiceError::AudioDevice(format!("GetService<IAudioCaptureClient>: {e}")))?;
+                                    client
+                                        .Start()
+                                        .map_err(|e| VoiceError::AudioDevice(format!("Capture Start: {e}")))?;
+                                    Ok((client, capture, rate, ch, sample_fmt))
+                                }
+                                Err(e) => Err(e),
+                            };
+                            CoTaskMemFree(Some(fmt_ptr.cast()));
+                            res
+                        })();
+
+                        let (client, capture, mix_rate, mix_ch, sample_fmt) = match init {
+                            Ok(tup) => {
+                                let _ = ready_tx.send(Ok((tup.2, tup.3)));
+                                tup
+                            }
+                            Err(err) => {
+                                let _ = ready_tx.send(Err(err));
+                                return;
+                            }
+                        };
+
+                        while !stop_worker.load(Ordering::Relaxed) {
+                            let mut processed_any = false;
+                            while let Ok(pkt_frames) = capture.GetNextPacketSize() {
+                                if pkt_frames == 0 || stop_worker.load(Ordering::Relaxed) {
+                                    break;
+                                }
+                                processed_any = true;
+                                let mut data_ptr: *mut u8 = std::ptr::null_mut();
+                                let mut num_frames = 0u32;
+                                let mut flags = 0u32;
+                                if capture
+                                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                                    .is_err()
+                                {
+                                    break;
+                                }
+                                if num_frames > 0 {
+                                    let is_silent =
+                                        (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
+                                            || data_ptr.is_null();
+                                    let mono_mix = if is_silent {
+                                        vec![0i16; num_frames as usize]
+                                    } else {
+                                        let total_samples = (num_frames as usize) * (mix_ch as usize);
+                                        match sample_fmt {
+                                            WasapiSampleFormat::Float32 => {
+                                                let floats = std::slice::from_raw_parts(
+                                                    data_ptr as *const f32,
+                                                    total_samples,
+                                                );
+                                                downmix_f32_to_mono_i16(floats, mix_ch)
+                                            }
+                                            WasapiSampleFormat::Pcm16 => {
+                                                let pcm = std::slice::from_raw_parts(
+                                                    data_ptr as *const i16,
+                                                    total_samples,
+                                                );
+                                                downmix_i16_to_mono_i16(pcm, mix_ch)
+                                            }
+                                        }
+                                    };
+                                    let mono_16k = resample_mono_i16(&mono_mix, mix_rate, 16_000);
+                                    if !mono_16k.is_empty() && tx.send(mono_16k).is_err() {
+                                        let _ = capture.ReleaseBuffer(num_frames);
+                                        let _ = client.Stop();
+                                        return;
+                                    }
+                                }
+                                let _ = capture.ReleaseBuffer(num_frames);
+                            }
+                            if !processed_any {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                        }
+                        let _ = client.Stop();
+                    }
+                })
+                .map_err(|e| VoiceError::AudioDevice(format!("Spawn capture thread failed: {e}")))?;
+
+            let (mix_sample_rate, mix_channels) = ready_rx.recv().map_err(|_| {
+                VoiceError::AudioDevice("Capture thread exited prematurely".into())
+            })??;
+
+            Ok(Self {
+                stop,
+                handle: Some(handle),
+                mix_sample_rate,
+                mix_channels,
+            })
+        }
+
+        #[cfg(not(windows))]
+        {
+            let _ = tx;
+            let _ = stop_worker;
+            Ok(Self {
+                stop,
+                handle: None,
+                mix_sample_rate: 48_000,
+                mix_channels: 1,
+            })
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WasapiCaptureStream {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+/// Shared playback queue & barge-in flush state for [`WasapiRenderStream`].
+#[derive(Debug, Default)]
+struct RenderQueueState {
+    /// Resampled mono PCM16 samples ready at the Windows render mix sample rate.
+    samples: VecDeque<i16>,
+    generation: u64,
+}
+
+/// Live Windows WASAPI shared-mode speaker playback stream supporting low-latency duplex voice,
+/// TTS output, instant `"stop"` barge-in flush, and automatic [`PlaybackMatch`] acoustic sync.
+pub struct WasapiRenderStream {
+    stop: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    queue: Arc<Mutex<RenderQueueState>>,
+    playback_match: Arc<Mutex<PlaybackMatch>>,
+    mix_sample_rate: u32,
+    queued_generation: Arc<AtomicU64>,
+    epoch: Instant,
+}
+
+impl WasapiRenderStream {
+    /// Opens the default WASAPI speaker endpoint (or virtual render queue in headless mode).
+    pub fn open_with_playback_match(
+        playback_match: Arc<Mutex<PlaybackMatch>>,
+    ) -> Result<Self, VoiceError> {
+        let stop = Arc::new(AtomicBool::new(false));
+        let queue = Arc::new(Mutex::new(RenderQueueState::default()));
+        let queued_generation = Arc::new(AtomicU64::new(0));
+        let epoch = Instant::now();
+
+        #[cfg(windows)]
+        {
+            let stop_worker = Arc::clone(&stop);
+            let queue_worker = Arc::clone(&queue);
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<u32, VoiceError>>(1);
+
+            let handle = std::thread::Builder::new()
+                .name("skystrike-wasapi-render".into())
+                .spawn(move || {
+                    use windows::Win32::Media::Audio::{
+                        AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient,
+                        IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
+                    };
+                    use windows::Win32::System::Com::{
+                        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+                        CoTaskMemFree,
+                    };
+
+                    unsafe {
+                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                        let init = (|| -> Result<(IAudioClient, IAudioRenderClient, u32, u32, u16, WasapiSampleFormat), VoiceError> {
+                            let enumerator: IMMDeviceEnumerator =
+                                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                                    .map_err(|e| VoiceError::AudioDevice(format!("MMDeviceEnumerator: {e}")))?;
+                            let dev = enumerator
+                                .GetDefaultAudioEndpoint(eRender, eConsole)
+                                .map_err(|e| VoiceError::AudioDevice(format!("No default speaker: {e}")))?;
+                            let client: IAudioClient = dev
+                                .Activate(CLSCTX_ALL, None)
+                                .map_err(|e| VoiceError::AudioDevice(format!("Render Activate: {e}")))?;
+                            let fmt_ptr = client
+                                .GetMixFormat()
+                                .map_err(|e| VoiceError::AudioDevice(format!("Render GetMixFormat: {e}")))?;
+                            let parsed = inspect_mix_format(fmt_ptr);
+                            let res = match parsed {
+                                Ok((rate, ch, sample_fmt)) => {
+                                    client
+                                        .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, fmt_ptr, None)
+                                        .map_err(|e| VoiceError::AudioDevice(format!("Render Initialize: {e}")))?;
+                                    let buf_frames = client
+                                        .GetBufferSize()
+                                        .map_err(|e| VoiceError::AudioDevice(format!("Render GetBufferSize: {e}")))?;
+                                    let render: IAudioRenderClient = client
+                                        .GetService()
+                                        .map_err(|e| VoiceError::AudioDevice(format!("GetService<IAudioRenderClient>: {e}")))?;
+                                    client
+                                        .Start()
+                                        .map_err(|e| VoiceError::AudioDevice(format!("Render Start: {e}")))?;
+                                    Ok((client, render, buf_frames, rate, ch, sample_fmt))
+                                }
+                                Err(e) => Err(e),
+                            };
+                            CoTaskMemFree(Some(fmt_ptr.cast()));
+                            res
+                        })();
+
+                        let (client, render, buf_frames, _mix_rate, mix_ch, sample_fmt) = match init {
+                            Ok(tup) => {
+                                let _ = ready_tx.send(Ok(tup.3));
+                                tup
+                            }
+                            Err(err) => {
+                                let _ = ready_tx.send(Err(err));
+                                return;
+                            }
+                        };
+
+                        while !stop_worker.load(Ordering::Relaxed) {
+                            let padding = client.GetCurrentPadding().unwrap_or(0);
+                            let avail = buf_frames.saturating_sub(padding) as usize;
+                            if avail > 0 {
+                                let to_write: Vec<i16> = {
+                                    let mut q = match queue_worker.lock() {
+                                        Ok(g) => g,
+                                        Err(poisoned) => poisoned.into_inner(),
+                                    };
+                                    let count = q.samples.len().min(avail);
+                                    q.samples.drain(..count).collect()
+                                };
+                                if !to_write.is_empty() {
+                                    let nframes = to_write.len() as u32;
+                                    if let Ok(dst_ptr) = render.GetBuffer(nframes) {
+                                        let ch = mix_ch as usize;
+                                        match sample_fmt {
+                                            WasapiSampleFormat::Float32 => {
+                                                let out = std::slice::from_raw_parts_mut(
+                                                    dst_ptr as *mut f32,
+                                                    to_write.len() * ch,
+                                                );
+                                                for (frame, &s) in
+                                                    out.chunks_exact_mut(ch).zip(to_write.iter())
+                                                {
+                                                    frame.fill((s as f32) / 32768.0);
+                                                }
+                                            }
+                                            WasapiSampleFormat::Pcm16 => {
+                                                let out = std::slice::from_raw_parts_mut(
+                                                    dst_ptr as *mut i16,
+                                                    to_write.len() * ch,
+                                                );
+                                                for (frame, &s) in
+                                                    out.chunks_exact_mut(ch).zip(to_write.iter())
+                                                {
+                                                    frame.fill(s);
+                                                }
+                                            }
+                                        }
+                                        let _ = render.ReleaseBuffer(nframes, 0);
+                                        continue;
+                                    }
+                                }
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                        let _ = client.Stop();
+                    }
+                })
+                .map_err(|e| VoiceError::AudioDevice(format!("Spawn render thread failed: {e}")))?;
+
+            let mix_sample_rate = ready_rx.recv().map_err(|_| {
+                VoiceError::AudioDevice("Render thread exited prematurely".into())
+            })??;
+
+            Ok(Self {
+                stop,
+                handle: Some(handle),
+                queue,
+                playback_match,
+                mix_sample_rate,
+                queued_generation,
+                epoch,
+            })
+        }
+
+        #[cfg(not(windows))]
+        {
+            Ok(Self {
+                stop,
+                handle: None,
+                queue,
+                playback_match,
+                mix_sample_rate: 48_000,
+                queued_generation,
+                epoch,
+            })
+        }
+    }
+
+    /// Creates a silent queue-only render stream for tests or headless machines lacking an audio endpoint.
+    pub fn open_headless(playback_match: Arc<Mutex<PlaybackMatch>>) -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            handle: None,
+            queue: Arc::new(Mutex::new(RenderQueueState::default())),
+            playback_match,
+            mix_sample_rate: 48_000,
+            queued_generation: Arc::new(AtomicU64::new(0)),
+            epoch: Instant::now(),
+        }
+    }
+
+    /// Creates a render stream opening real WASAPI playback when available, gracefully degrading
+    /// to headless reference tracking if no Windows speaker endpoint is attached.
+    pub fn open_best_effort(playback_match: Arc<Mutex<PlaybackMatch>>) -> Self {
+        Self::open_with_playback_match(Arc::clone(&playback_match))
+            .unwrap_or_else(|_| Self::open_headless(playback_match))
+    }
+
+    pub fn mix_sample_rate(&self) -> u32 {
+        self.mix_sample_rate
+    }
+
+    pub fn queued_samples(&self) -> usize {
+        self.queue
+            .lock()
+            .map(|q| q.samples.len())
+            .unwrap_or_default()
+    }
+
+    /// Enqueues mono PCM16 audio for speaker playback and updates [`PlaybackMatch`] (`24 kHz`)
+    /// so acoustic echo cancellation strips our own spoken voice without blocking `"stop"` barge-in.
+    pub fn enqueue_pcm16(&self, sample_rate_hz: u32, samples: &[i16]) {
+        if samples.is_empty() {
+            return;
+        }
+        let pcm_24k = resample_mono_i16(samples, sample_rate_hz, 24_000);
+        if let Ok(mut pm) = self.playback_match.lock() {
+            let now_s = self.epoch.elapsed().as_secs_f64();
+            pm.append_playback(&pcm_24k, now_s);
+        }
+
+        let resampled_mix = resample_mono_i16(samples, sample_rate_hz, self.mix_sample_rate);
+        if let Ok(mut q) = self.queue.lock() {
+            q.samples.extend(resampled_mix);
+        }
+    }
+
+    /// Immediately flushes all pending speaker playback (used on `"stop"` barge-in and `Esc×2`).
+    pub fn flush_immediate(&self) {
+        if let Ok(mut q) = self.queue.lock() {
+            q.samples.clear();
+            q.generation = q.generation.wrapping_add(1);
+            self.queued_generation
+                .store(q.generation, Ordering::Release);
+        }
+        if let Ok(mut pm) = self.playback_match.lock() {
+            pm.clear();
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.queued_generation.load(Ordering::Acquire)
+    }
+
+    pub fn stop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for WasapiRenderStream {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 
@@ -187,5 +696,17 @@ mod tests {
         assert_eq!(mono.len(), 2);
         assert_eq!(mono[0], 0);
         assert!(mono[1] > 8000);
+    }
+
+    #[test]
+    fn render_stream_headless_updates_playback_match_and_flushes() {
+        let pm = Arc::new(Mutex::new(PlaybackMatch::new()));
+        let render = WasapiRenderStream::open_headless(Arc::clone(&pm));
+        render.enqueue_pcm16(24_000, &vec![4000i16; 480]);
+        assert!(render.queued_samples() > 0);
+
+        render.flush_immediate();
+        assert_eq!(render.queued_samples(), 0);
+        assert_eq!(render.generation(), 1);
     }
 }

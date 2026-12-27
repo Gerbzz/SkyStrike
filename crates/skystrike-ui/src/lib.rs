@@ -3,8 +3,13 @@
 
 pub mod hud;
 pub mod overlay;
+pub mod session;
 pub mod theme;
 
 pub use hud::{SkyStrikeApp, StudioView, window_icon};
 pub use overlay::{OverlayAction, OverlayAnnotation, OverlaySession, OverlayShape};
+pub use session::{
+    LiveSessionCommand, LiveSessionHandle, LiveSessionSnapshot, SessionTurnRecord,
+    TurnLatencyMetrics,
+};
 pub use theme::{Palette, ThemeChoice, palette};

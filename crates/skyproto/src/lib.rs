@@ -14,6 +14,7 @@ pub mod shm;
 pub mod tiles;
 pub mod transport;
 pub mod uia_codec;
+pub mod webrtc;
 
 use thiserror::Error;
 

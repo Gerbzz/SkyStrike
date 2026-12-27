@@ -1,10 +1,15 @@
-//! `skystrike-voice`: WASAPI capture/playback, adaptive VAD (`260 ms` shortcut + `120 ms`
-//! early-STT + `1.0 s` partial-intent triggers), 20 ms Opus/PCM16 packetizer, fast Rust
-//! `PlaybackMatch` & `TranscriptEcho` barge-in suppression, and local RTX 4060 GPU / HTTP bridge.
+//! `skystrike-voice`: Handy-powered multi-engine local STT (Parakeet V3 INT8, Moonshine Base,
+//! Whisper fallback), Silero/Earshot neural VAD + adaptive timing (`260 ms` shortcut + `120 ms`
+//! early-STT + `1.0 s` partial-intent triggers), native Windows two-way TTS, 20 ms Opus/PCM16
+//! packetizer, fast Rust `PlaybackMatch` & `TranscriptEcho` barge-in suppression, and WASAPI I/O.
 
 pub mod echo;
+pub mod engine;
 pub mod local_bridge;
+pub mod models;
+pub mod neural_vad;
 pub mod packetizer;
+pub mod tts;
 pub mod vad;
 pub mod wasapi;
 

@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use skystrike_core::{ActionCommand, MediaAction, MouseButton, SnapDirection};
+use skystrike_core::{ActionCommand, MediaAction, MouseButton, SnapDirection, UiElement, safety};
 
 use crate::hooks::{SKYSTRIKE_EXTRA_INFO, SafetyHookState};
 
@@ -298,9 +298,178 @@ impl WinInputInjector {
                 self.send_vk_combo(&[0x5B, dir_vk])
             }
             ActionCommand::ToggleMute => self.send_vk_combo(&[0xAD]),
+            ActionCommand::Move { x, y } => self.move_pointer(*x, *y),
+            ActionCommand::Drag { x1, y1, x2, y2 } => self.drag_pointer(*x1, *y1, *x2, *y2).await,
+            ActionCommand::OpenUrl { url } => open_safe_url(url),
+            ActionCommand::LaunchApp { target } => launch_safe_app(target),
+            ActionCommand::FocusWindow { title } => focus_window_by_title(title),
+            ActionCommand::CloseWindow { title } => close_window_by_title(title),
+            ActionCommand::Say { .. }
+            | ActionCommand::Done { .. }
+            | ActionCommand::AskUser { .. }
+            | ActionCommand::Look { .. }
+            | ActionCommand::Zoom { .. }
+            | ActionCommand::ExpectWindow { .. }
+            | ActionCommand::ExpectText { .. }
+            | ActionCommand::ExpectGone { .. }
+            | ActionCommand::ExpectChange { .. } => Ok(()),
             _ => Err(format!(
-                "Unsupported command for foreground injector: {cmd:?}"
+                "Command requires UI element catalog or coordinator handling: {cmd:?}"
             )),
+        }
+    }
+
+    /// Executes an [`ActionCommand`] with access to the active [`UiElement`] tree and optional
+    /// `--private APP` target HWND for cursorless background UIA / `PostMessageW` delivery.
+    pub async fn execute_with_ui(
+        &self,
+        cmd: &ActionCommand,
+        ui_elements: &[UiElement],
+        target_hwnd: Option<isize>,
+        background_mode: bool,
+    ) -> Result<(), String> {
+        self.ensure_safe()?;
+        if background_mode && let Some(hwnd) = target_hwnd.filter(|&h| h != 0) {
+            match cmd {
+                ActionCommand::InvokeElement { name } => {
+                    if invoke_uia_background(hwnd, name).is_ok() {
+                        return Ok(());
+                    }
+                    let el = resolve_element_by_name(ui_elements, name)?;
+                    let (cx, cy) = el.center();
+                    return post_background_click(hwnd, cx, cy);
+                }
+                ActionCommand::ClickElement { id } => {
+                    let el = resolve_element_by_id(ui_elements, *id)?;
+                    if invoke_uia_background(hwnd, &el.name).is_ok() {
+                        return Ok(());
+                    }
+                    let (cx, cy) = el.center();
+                    return post_background_click(hwnd, cx, cy);
+                }
+                ActionCommand::Click { x, y, .. } => {
+                    return post_background_click(hwnd, *x, *y);
+                }
+                ActionCommand::Type { text } => {
+                    return post_background_text(hwnd, text);
+                }
+                ActionCommand::TypeElement { id, text } => {
+                    let el = resolve_element_by_id(ui_elements, *id)?;
+                    if set_uia_value_background(hwnd, &el.name, text).is_ok() {
+                        return Ok(());
+                    }
+                    let (cx, cy) = el.center();
+                    post_background_click(hwnd, cx, cy)?;
+                    return post_background_text(hwnd, text);
+                }
+                _ => {}
+            }
+        }
+
+        match cmd {
+            ActionCommand::ClickElement { id } => {
+                let el = resolve_element_by_id(ui_elements, *id)?;
+                let (cx, cy) = el.center();
+                self.borrow_and_click(cx, cy, MouseButton::Left, 1).await
+            }
+            ActionCommand::TypeElement { id, text } => {
+                let el = resolve_element_by_id(ui_elements, *id)?;
+                let (cx, cy) = el.center();
+                self.borrow_and_click(cx, cy, MouseButton::Left, 1).await?;
+                self.type_adaptive(text).await
+            }
+            ActionCommand::InvokeElement { name } => {
+                if let Some(hwnd) = target_hwnd.filter(|&h| h != 0)
+                    && invoke_uia_background(hwnd, name).is_ok()
+                {
+                    return Ok(());
+                }
+                let el = resolve_element_by_name(ui_elements, name)?;
+                let (cx, cy) = el.center();
+                self.borrow_and_click(cx, cy, MouseButton::Left, 1).await
+            }
+            other => self.execute(other).await,
+        }
+    }
+
+    fn move_pointer(&self, x: i32, y: i32) -> Result<(), String> {
+        self.ensure_safe()?;
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+            unsafe { SetCursorPos(x, y) }
+                .map_err(|e| format!("SetCursorPos({x}, {y}) failed: {e}"))?;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (x, y);
+            Err("WinInputInjector requires Windows".into())
+        }
+    }
+
+    async fn drag_pointer(&self, x1: i32, y1: i32, x2: i32, y2: i32) -> Result<(), String> {
+        self.ensure_safe()?;
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN,
+                MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_VIRTUALDESK, MOUSEINPUT,
+                SendInput,
+            };
+            use windows::Win32::UI::WindowsAndMessaging::{
+                GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+                SM_YVIRTUALSCREEN,
+            };
+
+            let (vx, vy, vw, vh) = unsafe {
+                (
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1),
+                )
+            };
+            let send_abs = |px: i32, py: i32, flags| -> Result<(), String> {
+                let (nx, ny) = normalize_virtual_coord(px, py, vx, vy, vw, vh);
+                let input = INPUT {
+                    r#type: INPUT_MOUSE,
+                    Anonymous: INPUT_0 {
+                        mi: MOUSEINPUT {
+                            dx: nx,
+                            dy: ny,
+                            mouseData: 0,
+                            dwFlags: flags | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+                            time: 0,
+                            dwExtraInfo: SKYSTRIKE_EXTRA_INFO,
+                        },
+                    },
+                };
+                if unsafe { SendInput(&[input], std::mem::size_of::<INPUT>() as i32) } == 0 {
+                    return Err("SendInput drag step failed (UIPI)".into());
+                }
+                Ok(())
+            };
+
+            send_abs(x1, y1, MOUSEEVENTF_MOVE)?;
+            self.safety.record_drag_origin(1, x1, y1);
+            send_abs(x1, y1, MOUSEEVENTF_LEFTDOWN)?;
+            let steps = 8i32;
+            for step in 1..=steps {
+                self.ensure_safe()?;
+                let ix = x1 + ((x2 - x1) * step) / steps;
+                let iy = y1 + ((y2 - y1) * step) / steps;
+                send_abs(ix, iy, MOUSEEVENTF_MOVE)?;
+                tokio::time::sleep(Duration::from_millis(8)).await;
+            }
+            send_abs(x2, y2, MOUSEEVENTF_LEFTUP)?;
+            self.safety.clear_drag_origin();
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (x1, y1, x2, y2);
+            Err("WinInputInjector requires Windows".into())
         }
     }
 
@@ -612,6 +781,331 @@ impl WinInputInjector {
     }
 }
 
+/// Resolves a `1`-based UI element ID against an active [`UiElement`] slice.
+pub fn resolve_element_by_id<'a>(
+    ui_elements: &'a [UiElement],
+    id: usize,
+) -> Result<&'a UiElement, String> {
+    if id == 0 {
+        return Err("UI element id must be >= 1".to_string());
+    }
+    ui_elements
+        .get(id - 1)
+        .ok_or_else(|| format!("UI element #{id} out of range (have {})", ui_elements.len()))
+}
+
+/// Resolves a UI element by exact or case-insensitive substring match.
+pub fn resolve_element_by_name<'a>(
+    ui_elements: &'a [UiElement],
+    name: &str,
+) -> Result<&'a UiElement, String> {
+    let needle = name.trim();
+    if needle.is_empty() {
+        return Err("InvokeElement target name is empty".to_string());
+    }
+    let lower = needle.to_ascii_lowercase();
+    ui_elements
+        .iter()
+        .find(|el| el.is_enabled && !el.is_password && el.name.eq_ignore_ascii_case(needle))
+        .or_else(|| {
+            ui_elements.iter().find(|el| {
+                el.is_enabled && !el.is_password && el.name.to_ascii_lowercase().contains(&lower)
+            })
+        })
+        .ok_or_else(|| format!("UI element matching '{needle}' not found"))
+}
+
+/// Validates and rejects dangerous shell metacharacters in `LaunchApp` targets.
+pub fn validate_launch_target(target: &str) -> Result<String, String> {
+    let trimmed = target.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return Err("LaunchApp target is empty".to_string());
+    }
+    const FORBIDDEN: &[char] = &['&', '|', ';', '<', '>', '`', '$', '\r', '\n'];
+    if trimmed.chars().any(|c| FORBIDDEN.contains(&c)) {
+        return Err(format!(
+            "LaunchApp rejected target containing shell metacharacters: {trimmed}"
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn open_safe_url(url: &str) -> Result<(), String> {
+    safety::validate_open_url(url)?;
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::{HSTRING, w};
+
+        let hurl = HSTRING::from(url);
+        let hinst = unsafe { ShellExecuteW(None, w!("open"), &hurl, None, None, SW_SHOWNORMAL) };
+        if (hinst.0 as isize) <= 32 {
+            return Err(format!("ShellExecuteW open URL failed ({:?})", hinst.0));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err("OpenUrl requires Windows".into())
+    }
+}
+
+fn launch_safe_app(target: &str) -> Result<(), String> {
+    let clean = validate_launch_target(target)?;
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::Shell::ShellExecuteW;
+        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use windows::core::{HSTRING, w};
+
+        let htarget = HSTRING::from(&clean);
+        let hinst = unsafe { ShellExecuteW(None, w!("open"), &htarget, None, None, SW_SHOWNORMAL) };
+        if (hinst.0 as isize) <= 32 {
+            return Err(format!(
+                "ShellExecuteW launch '{clean}' failed ({:?})",
+                hinst.0
+            ));
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        Err(format!("LaunchApp('{clean}') requires Windows"))
+    }
+}
+
+#[cfg(windows)]
+fn find_visible_hwnd_by_title(title_needle: &str) -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, GetWindowTextW, IsWindowVisible};
+    use windows::core::BOOL;
+
+    struct Search {
+        needle_lower: String,
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let st = unsafe { &mut *(lparam.0 as *mut Search) };
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            if len > 0 {
+                let text = String::from_utf16_lossy(&buf[..len as usize]).to_ascii_lowercase();
+                if text.contains(&st.needle_lower) {
+                    st.found = Some(hwnd);
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let clean = title_needle.trim();
+    if clean.is_empty() {
+        return None;
+    }
+    let mut state = Search {
+        needle_lower: clean.to_ascii_lowercase(),
+        found: None,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut state as *mut Search as isize));
+    }
+    state.found
+}
+
+fn focus_window_by_title(title: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        };
+        let hwnd = find_visible_hwnd_by_title(title)
+            .ok_or_else(|| format!("Window matching '{title}' not found"))?;
+        unsafe {
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+            if !SetForegroundWindow(hwnd).as_bool() {
+                return Err(format!("SetForegroundWindow denied for '{title}'"));
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        Err("FocusWindow requires Windows".into())
+    }
+}
+
+fn close_window_by_title(title: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
+        let hwnd = find_visible_hwnd_by_title(title)
+            .ok_or_else(|| format!("Window matching '{title}' not found"))?;
+        unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }
+            .map_err(|e| format!("PostMessageW(WM_CLOSE) failed: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        Err("CloseWindow requires Windows".into())
+    }
+}
+
+fn invoke_uia_background(hwnd_raw: isize, name: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        };
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, IUIAutomation, IUIAutomationInvokePattern, TreeScope_Descendants,
+            UIA_InvokePatternId, UIA_NamePropertyId,
+        };
+        use windows::core::BSTR;
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("CUIAutomation: {e}"))?;
+            let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+            let root = uia
+                .ElementFromHandle(hwnd)
+                .map_err(|e| format!("ElementFromHandle: {e}"))?;
+            let val = VARIANT::from(BSTR::from(name));
+            let cond = uia
+                .CreatePropertyCondition(UIA_NamePropertyId, &val)
+                .map_err(|e| format!("CreatePropertyCondition: {e}"))?;
+            let el = root
+                .FindFirst(TreeScope_Descendants, &cond)
+                .map_err(|e| format!("UIA element '{name}' not found: {e}"))?;
+            let pat: IUIAutomationInvokePattern = el
+                .GetCurrentPatternAs(UIA_InvokePatternId)
+                .map_err(|e| format!("UIA InvokePattern unsupported on '{name}': {e}"))?;
+            pat.Invoke()
+                .map_err(|e| format!("UIA Invoke failed on '{name}': {e}"))?;
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_raw, name);
+        Err("Background UIA requires Windows".into())
+    }
+}
+
+fn set_uia_value_background(hwnd_raw: isize, name: &str, text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        };
+        use windows::Win32::System::Variant::VARIANT;
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, IUIAutomation, IUIAutomationValuePattern, TreeScope_Descendants,
+            UIA_NamePropertyId, UIA_PATTERN_ID,
+        };
+        use windows::core::BSTR;
+
+        const UIA_VALUE_PATTERN_ID: UIA_PATTERN_ID = UIA_PATTERN_ID(10002i32);
+
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let uia: IUIAutomation = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER)
+                .map_err(|e| format!("CUIAutomation: {e}"))?;
+            let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+            let root = uia
+                .ElementFromHandle(hwnd)
+                .map_err(|e| format!("ElementFromHandle: {e}"))?;
+            let val = VARIANT::from(BSTR::from(name));
+            let cond = uia
+                .CreatePropertyCondition(UIA_NamePropertyId, &val)
+                .map_err(|e| format!("CreatePropertyCondition: {e}"))?;
+            let el = root
+                .FindFirst(TreeScope_Descendants, &cond)
+                .map_err(|e| format!("UIA element '{name}' not found: {e}"))?;
+            let pat: IUIAutomationValuePattern = el
+                .GetCurrentPatternAs(UIA_VALUE_PATTERN_ID)
+                .map_err(|e| format!("UIA ValuePattern unsupported on '{name}': {e}"))?;
+            pat.SetValue(&BSTR::from(text))
+                .map_err(|e| format!("UIA SetValue failed on '{name}': {e}"))?;
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_raw, name, text);
+        Err("Background UIA requires Windows".into())
+    }
+}
+
+fn post_background_click(hwnd_raw: isize, screen_x: i32, screen_y: i32) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+        use windows::Win32::Graphics::Gdi::ScreenToClient;
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP};
+
+        unsafe {
+            let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+            let mut pt = POINT {
+                x: screen_x,
+                y: screen_y,
+            };
+            let _ = ScreenToClient(hwnd, &mut pt);
+            let packed = ((pt.y as u16 as usize) << 16) | (pt.x as u16 as usize);
+            PostMessageW(
+                Some(hwnd),
+                WM_LBUTTONDOWN,
+                WPARAM(1),
+                LPARAM(packed as isize),
+            )
+            .map_err(|e| format!("PostMessageW(WM_LBUTTONDOWN) failed: {e}"))?;
+            PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), LPARAM(packed as isize))
+                .map_err(|e| format!("PostMessageW(WM_LBUTTONUP) failed: {e}"))?;
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_raw, screen_x, screen_y);
+        Err("Background PostMessageW requires Windows".into())
+    }
+}
+
+fn post_background_text(hwnd_raw: isize, text: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CHAR};
+
+        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
+        for unit in text.encode_utf16() {
+            unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM(unit as usize), LPARAM(0)) }
+                .map_err(|e| format!("PostMessageW(WM_CHAR) failed: {e}"))?;
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd_raw, text);
+        Err("Background WM_CHAR requires Windows".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,5 +1125,39 @@ mod tests {
             parse_key_combo("ctrl+shift+t").unwrap(),
             vec![0x11, 0x10, 0x54]
         );
+
+        let elems = vec![
+            UiElement {
+                name: "Submit Order".into(),
+                control_type: "Button".into(),
+                bounds: [10, 20, 110, 60],
+                is_enabled: true,
+                is_password: false,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            },
+            UiElement {
+                name: "Cancel".into(),
+                control_type: "Button".into(),
+                bounds: [120, 20, 200, 60],
+                is_enabled: true,
+                is_password: false,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            },
+        ];
+        assert_eq!(
+            resolve_element_by_id(&elems, 1).unwrap().name,
+            "Submit Order"
+        );
+        assert_eq!(
+            resolve_element_by_name(&elems, "submit").unwrap().center(),
+            (60, 40)
+        );
+        assert!(resolve_element_by_id(&elems, 0).is_err());
+        assert!(validate_launch_target("notepad.exe").is_ok());
+        assert!(validate_launch_target("notepad & calc").is_err());
     }
 }

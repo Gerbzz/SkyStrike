@@ -126,11 +126,13 @@ fn main() -> eframe::Result {
                 ..Default::default()
             };
 
+            let enable_hooks = capture_out.is_none();
             let config = HudLaunchConfig {
                 capture_out,
                 private_target,
                 initial_mode,
                 enable_native_overlay: enable_overlay,
+                enable_hooks,
             };
 
             eframe::run_native(

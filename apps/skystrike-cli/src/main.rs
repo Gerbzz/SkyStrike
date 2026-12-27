@@ -11,6 +11,7 @@ use skyproto::{
         UiaCompactNode, UiaRole, build_uia_delta_packet, decode_uia_delta, encode_uia_delta,
         node_flags,
     },
+    webrtc::run_webrtc_loopback_selftest,
 };
 use skystrike_core::{
     AgentMode, CoordinateSpace,
@@ -21,6 +22,8 @@ use skystrike_core::{
 use skystrike_providers::router::ProviderRoute;
 use skystrike_voice::{
     local_bridge::detect_local_gpu_adapters,
+    models::{SpeechEngineKind, default_models_root, inspect_catalog},
+    tts::enumerate_tts_voices,
     wasapi::{enumerate_wasapi_endpoints, probe_default_wasapi_mix_format},
 };
 use skystrike_win::input::check_uipi_integrity;
@@ -264,12 +267,22 @@ fn run_proto_selftest() -> Result<serde_json::Value, String> {
         return Err("tile packet decode mismatch".into());
     }
 
+    let webrtc = run_webrtc_loopback_selftest()?;
+
     Ok(json!({
         "status": "ok",
         "skyproto_header_bytes": SKYPROTO_HEADER_LEN,
         "shm_ring_checked": true,
         "uia_shm_arena_gen": generation,
         "tile_packet_bytes": encoded.len(),
+        "webrtc_opus_hz": webrtc.opus_clock_hz,
+        "webrtc_h264_hz": webrtc.h264_clock_hz,
+        "webrtc_dcid": webrtc.dcid,
+        "webrtc_uia_delta_bytes": webrtc.uia_delta_wire_bytes,
+        "webrtc_cancel_bytes": webrtc.cancel_wire_bytes,
+        "webrtc_opus_frames_rx": webrtc.opus_frames_received,
+        "webrtc_h264_frames_rx": webrtc.h264_frames_received,
+        "webrtc_zero_base64": webrtc.zero_base64_verified,
     }))
 }
 
@@ -282,9 +295,28 @@ fn main() {
             let gpus = detect_local_gpu_adapters();
             let uipi = check_uipi_integrity(0).ok();
             let routes: Vec<&str> = ProviderRoute::ALL.iter().map(|r| r.id()).collect();
+            let models_root = default_models_root();
+            let speech_models: Vec<serde_json::Value> = inspect_catalog(&models_root)
+                .into_iter()
+                .map(|m| {
+                    json!({
+                        "slug": m.spec.slug,
+                        "title": m.spec.title,
+                        "license": m.spec.license,
+                        "approx_size_mb": m.spec.approx_size_mb,
+                        "path": m.path,
+                        "status": m.status,
+                    })
+                })
+                .collect();
+            let tts_voices = enumerate_tts_voices();
             let report = json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "skyproto_header_bytes": SKYPROTO_HEADER_LEN,
+                "default_speech_engine": SpeechEngineKind::ParakeetV3.id(),
+                "models_dir": models_root,
+                "speech_models": speech_models,
+                "tts_voices": tts_voices,
                 "provider_routes": routes,
                 "wasapi_endpoints": endpoints,
                 "default_mix_format": mix,

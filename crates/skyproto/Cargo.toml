@@ -1,6 +1,6 @@
 [package]
 name = "skyproto"
-description = "SkyProto 4-lane binary QUIC/WebSocket/HTTP3 transport, dirty-tile & Postcard UIA delta codecs, and Windows SHM + Named-Pipe IPC"
+description = "SkyProto 4-lane binary QUIC/WebRTC/WebSocket/HTTP3 transport, dirty-tile & Postcard UIA delta codecs, and Windows SHM + Named-Pipe IPC"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -20,6 +20,7 @@ tokio-tungstenite.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+str0m = { version = "0.26.0", default-features = false, features = ["wincrypto"] }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -29,6 +30,9 @@ windows = { workspace = true, features = [
     "Win32_System_Pipes",
     "Win32_System_Threading",
 ] }
+
+[target.'cfg(not(windows))'.dependencies]
+str0m = { version = "0.26.0", default-features = false, features = ["rust-crypto"] }
 
 [dev-dependencies]
 rcgen.workspace = true
