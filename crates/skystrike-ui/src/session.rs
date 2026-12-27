@@ -1138,9 +1138,9 @@ mod tests {
             );
         }
 
-        // Direct DSL click_el + say turn produces overlay box + spoken TTS echo suppression.
+        // Direct DSL click_el (#1) + say turn produces overlay box + spoken TTS echo suppression.
         process_text_utterance(
-            "click 1\nsay Target clicked!",
+            "click #1\nsay Target clicked!",
             12.0,
             "Parakeet V3",
             &speaker,
