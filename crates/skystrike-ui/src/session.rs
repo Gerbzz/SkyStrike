@@ -679,8 +679,7 @@ async fn handle_audio_chunk(
                         continue;
                     }
                     instant_ctx.now_secs = now_s;
-                    let mut test_ctx = instant_ctx.clone();
-                    if match_instant(&out.text, &mut test_ctx).is_some() {
+                    if match_instant(&out.text, instant_ctx).is_some() {
                         *was_shortcut_handled = true;
                         process_text_utterance(
                             &out.text,
@@ -863,25 +862,18 @@ pub async fn process_text_utterance(
                     SYSTEM_AUTOMATION_PROMPT,
                     &prompt,
                     |delta| {
-                        for res in parser.feed_chunk(delta) {
-                            if let Ok(c) = res {
-                                if first_cmd_ms.is_none() {
-                                    first_cmd_ms =
-                                        Some(wire_start.elapsed().as_secs_f64() * 1000.0);
-                                }
-                                commands.push(c);
+                        for c in parser.feed_chunk(delta).into_iter().flatten() {
+                            if first_cmd_ms.is_none() {
+                                first_cmd_ms = Some(wire_start.elapsed().as_secs_f64() * 1000.0);
                             }
+                            commands.push(c);
                         }
                     },
                 )
                 .await
             {
                 Ok(_) => {
-                    for res in parser.finish() {
-                        if let Ok(c) = res {
-                            commands.push(c);
-                        }
-                    }
+                    commands.extend(parser.finish().into_iter().flatten());
                     wire_ms =
                         first_cmd_ms.unwrap_or_else(|| wire_start.elapsed().as_secs_f64() * 1000.0);
                     path_summary = format!(

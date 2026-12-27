@@ -267,7 +267,7 @@ fn run_proto_selftest() -> Result<serde_json::Value, String> {
         return Err("tile packet decode mismatch".into());
     }
 
-    let webrtc = run_webrtc_loopback_selftest()?;
+    let webrtc = run_webrtc_loopback_selftest().map_err(|e| e.to_string())?;
 
     Ok(json!({
         "status": "ok",
