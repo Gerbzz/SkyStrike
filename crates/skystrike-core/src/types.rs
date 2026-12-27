@@ -7,11 +7,11 @@ pub enum AgentMode {
     /// Click-through HUD annotations only; never injects OS input.
     Guide,
     /// Foreground active cursor/keyboard automation with hardware safety hooks.
-    #[default]
     Drive,
     /// Scoped `--private APP` background UIA/`PostMessageW` automation without stealing pointer.
     Background,
     /// Full planning & safety preview with zero OS side-effects.
+    #[default]
     DryRun,
 }
 
@@ -91,8 +91,8 @@ pub struct UiElement {
 impl UiElement {
     pub fn center(&self) -> (i32, i32) {
         (
-            (self.bounds[0] + self.bounds[2]) / 2,
-            (self.bounds[1] + self.bounds[3]) / 2,
+            ((i64::from(self.bounds[0]) + i64::from(self.bounds[2])) / 2) as i32,
+            ((i64::from(self.bounds[1]) + i64::from(self.bounds[3])) / 2) as i32,
         )
     }
 }

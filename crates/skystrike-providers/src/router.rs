@@ -73,35 +73,51 @@ impl ProviderRoute {
     pub const fn default_base_url(self) -> &'static str {
         match self {
             Self::OpenRouter => "https://openrouter.ai/api/v1",
-            Self::Google => "https://generativelanguage.googleapis.com",
+            Self::Google => "https://generativelanguage.googleapis.com/v1beta/openai",
             Self::VercelGateway => "https://ai-gateway.vercel.sh/v1",
             Self::TrustedRouter => "https://api.trustedrouter.ai/v1",
             Self::OpenAi => "https://api.openai.com/v1",
             Self::Anthropic => "https://api.anthropic.com/v1",
-            Self::DeepSeek => "https://api.deepseek.com/v1",
+            Self::DeepSeek => "https://api.deepseek.com",
             Self::Ollama => "http://127.0.0.1:11434/v1",
             Self::LmStudio => "http://127.0.0.1:1234/v1",
             Self::Vllm => "http://127.0.0.1:8000/v1",
-            Self::AzureOpenAi => "https://example.openai.azure.com/openai",
+            Self::AzureOpenAi => "https://example.openai.azure.com/openai/v1",
             Self::ChatGptCodex => "stdio://codex-app-server",
         }
     }
 
     pub const fn default_model(self) -> &'static str {
+        self.curated_models()[0]
+    }
+
+    /// Suggestions only. Discovery is authoritative for installed models and
+    /// Azure model ids must match the user's actual deployment names.
+    pub const fn curated_models(self) -> &'static [&'static str] {
         match self {
-            Self::OpenRouter => "anthropic/claude-haiku-5.5",
-            Self::Google => "gemini-3.1-flash-lite",
-            Self::VercelGateway => "openai/gpt-5.4-mini",
-            Self::TrustedRouter => "anthropic/claude-haiku-5.5",
-            Self::OpenAi => "gpt-5.4-mini",
-            Self::Anthropic => "claude-haiku-5.5",
-            Self::DeepSeek => "deepseek-chat",
-            Self::Ollama => "qwen3-vl:2b-instruct",
-            Self::LmStudio => "qwen3-vl-2b",
-            Self::Vllm => "qwen3-vl-2b",
-            Self::AzureOpenAi => "gpt-4o",
-            Self::ChatGptCodex => "default",
+            Self::OpenRouter | Self::TrustedRouter => &[
+                "anthropic/claude-haiku-4.5",
+                "anthropic/claude-sonnet-4.6",
+                "openai/gpt-5.4-mini",
+            ],
+            Self::Google => &["gemini-3.1-flash-lite", "gemini-3.6-flash"],
+            Self::VercelGateway => &["openai/gpt-5.4-mini", "anthropic/claude-haiku-4.5"],
+            Self::OpenAi | Self::AzureOpenAi => &["gpt-5.4-mini", "gpt-5.4", "gpt-5.4-nano"],
+            Self::Anthropic => &[
+                "claude-haiku-4-5-20251001",
+                "claude-sonnet-4-6",
+                "claude-haiku-5-5",
+            ],
+            Self::DeepSeek => &["deepseek-flash", "deepseek-v4-pro"],
+            Self::Ollama => &["qwen3-vl:2b-instruct", "llama3.2:3b", "gemma3:4b"],
+            Self::LmStudio => &["qwen/qwen3-vl-2b", "google/gemma-3-4b"],
+            Self::Vllm => &["Qwen/Qwen3-VL-2B-Instruct", "Qwen/Qwen3-8B"],
+            Self::ChatGptCodex => &["gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.2-astra"],
         }
+    }
+
+    pub const fn requires_custom_base_url(self) -> bool {
+        matches!(self, Self::AzureOpenAi)
     }
 
     pub const fn env_var_name(self) -> Option<&'static str> {
@@ -121,6 +137,175 @@ impl ProviderRoute {
     pub const fn is_local(self) -> bool {
         matches!(self, Self::Ollama | Self::LmStudio | Self::Vllm)
     }
+}
+
+pub fn is_placeholder_base_url(url: &str) -> bool {
+    let url = url.trim();
+    if url.is_empty() {
+        return true;
+    }
+    let parsed = reqwest::Url::parse(url).ok();
+    let host = parsed
+        .as_ref()
+        .and_then(reqwest::Url::host_str)
+        .unwrap_or_else(|| url.split(['/', ':', '?', '#']).next().unwrap_or_default());
+    host.trim_end_matches('.')
+        .eq_ignore_ascii_case("example.openai.azure.com")
+}
+
+pub(crate) fn http_base(
+    route: ProviderRoute,
+    custom: Option<&str>,
+) -> Result<&str, crate::ProviderError> {
+    if route == ProviderRoute::ChatGptCodex {
+        return Err(crate::ProviderError::Config(
+            "Use the native Codex runner for ChatGPT".into(),
+        ));
+    }
+    let base = custom
+        .unwrap_or(route.default_base_url())
+        .trim()
+        .trim_end_matches('/');
+    if is_placeholder_base_url(base) || (route.requires_custom_base_url() && custom.is_none()) {
+        return Err(crate::ProviderError::Config(format!(
+            "Set a real {} endpoint before connecting (placeholder URL)",
+            route.display_name()
+        )));
+    }
+    let url = reqwest::Url::parse(base)
+        .map_err(|_| crate::ProviderError::Config("Invalid provider URL".into()))?;
+    let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
+    if !url.has_host()
+        || base.contains(['\\', ' '])
+        || base.chars().any(char::is_control)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !(url.scheme() == "https" || (url.scheme() == "http" && local))
+    {
+        return Err(crate::ProviderError::Config(
+            "Use an HTTPS or loopback provider URL without credentials, query or fragment".into(),
+        ));
+    }
+    Ok(base)
+}
+
+pub fn resolve_route_for_key(
+    explicit: Option<ProviderRoute>,
+    raw_key: &str,
+) -> Option<ProviderRoute> {
+    explicit.or_else(|| detect_route_from_key_prefix(raw_key))
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ModelVerificationState {
+    #[default]
+    Unconfigured,
+    ConfiguredUntested,
+    Testing,
+    Verified {
+        latency_ms: u32,
+        verified_at_epoch_s: u64,
+    },
+    AuthFailed(String),
+    ModelUnavailable(String),
+    Offline(String),
+}
+
+impl ModelVerificationState {
+    pub(crate) fn verified(start: std::time::Instant) -> Self {
+        Self::Verified {
+            latency_ms: start.elapsed().as_millis().min(u32::MAX as u128) as u32,
+            verified_at_epoch_s: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PinnedModel {
+    pub route: ProviderRoute,
+    pub model_id: String,
+    pub base_url: Option<String>,
+}
+
+/// No credentials are persisted here. Reset verification on selection/key
+/// changes and re-test a restored selection before reporting it as connected.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ActiveModelConfig {
+    pub route: Option<ProviderRoute>,
+    pub model_id: Option<String>,
+    pub base_url: Option<String>,
+    pub pinned_models: Vec<PinnedModel>,
+    pub verification: ModelVerificationState,
+}
+
+impl ActiveModelConfig {
+    /// Use when loading saved preferences, rotating credentials, or selecting
+    /// another endpoint. An old successful probe cannot verify a new session.
+    pub fn reset_verification(&mut self) {
+        self.verification = if self.configured() {
+            ModelVerificationState::ConfiguredUntested
+        } else {
+            ModelVerificationState::Unconfigured
+        };
+    }
+
+    pub fn display_summary(&self) -> String {
+        let Some(route) = self.route else {
+            return "Instant commands only".into();
+        };
+        let model = self
+            .model_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .unwrap_or("Choose a model");
+        let name = route.display_name();
+        if route.is_local() && !self.is_local() {
+            return format!("{} (Remote) · {model}", name.trim_end_matches(" (Local)"));
+        }
+        format!("{name} · {model}")
+    }
+
+    pub fn is_local(&self) -> bool {
+        self.route.is_some_and(|route| {
+            route.is_local()
+                && http_base(route, self.base_url.as_deref())
+                    .is_ok_and(skyproto::transport::is_loopback_url)
+        })
+    }
+
+    pub fn is_verified(&self) -> bool {
+        matches!(self.verification, ModelVerificationState::Verified { .. }) && self.configured()
+    }
+
+    fn configured(&self) -> bool {
+        self.model_id
+            .as_deref()
+            .is_some_and(|id| !id.trim().is_empty())
+            && self.route.is_some_and(|route| {
+                if route == ProviderRoute::ChatGptCodex {
+                    self.base_url
+                        .as_deref()
+                        .is_none_or(|base| base == route.default_base_url())
+                } else {
+                    http_base(route, self.base_url.as_deref()).is_ok()
+                }
+            })
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DiscoveredModel {
+    pub route: ProviderRoute,
+    pub model_id: String,
+    pub owned_by: Option<String>,
+    pub is_local: bool,
 }
 
 /// Auto-routes an API key string by prefix (`sk-or-`, `AIza`, `vck_`, `sk-tr-v1-`, `sk-ant-`, `sk-`).
@@ -195,6 +380,77 @@ pub fn redact_provider_text(input: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn catalogs_have_valid_defaults_and_explicit_route_wins() {
+        use ProviderRoute::*;
+        for &route in ProviderRoute::ALL {
+            assert!(!route.default_model().is_empty());
+            assert!(route.curated_models().contains(&route.default_model()));
+            assert_eq!(route.requires_custom_base_url(), route == AzureOpenAi);
+            assert_eq!(resolve_route_for_key(Some(route), "sk-shared"), Some(route));
+        }
+        assert_eq!(
+            resolve_route_for_key(Some(DeepSeek), "sk-project"),
+            Some(DeepSeek)
+        );
+        assert_eq!(resolve_route_for_key(None, "sk-project"), Some(OpenAi));
+        assert_eq!(resolve_route_for_key(None, ""), None);
+        assert_eq!(
+            Google.default_base_url(),
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
+        assert_eq!(Anthropic.default_model(), "claude-haiku-4-5-20251001");
+        assert_eq!(TrustedRouter.default_model(), "anthropic/claude-haiku-4.5");
+        assert_eq!(OpenRouter.default_model(), "anthropic/claude-haiku-4.5");
+        assert_eq!(DeepSeek.default_base_url(), "https://api.deepseek.com");
+        assert!(is_placeholder_base_url(
+            "https://%65xample.openai.azure.com/openai/v1"
+        ));
+        assert!(is_placeholder_base_url("example.openai.azure.com"));
+        assert!(!is_placeholder_base_url(
+            "https://myexample.openai.azure.com/openai/v1"
+        ));
+    }
+
+    #[test]
+    fn active_state_round_trips_but_a_placeholder_is_never_ready() {
+        use ProviderRoute::*;
+        let mut config: ActiveModelConfig = serde_json::from_str("{}").unwrap();
+        assert!(!config.is_verified());
+        assert_eq!(config.display_summary(), "Instant commands only");
+        config.model_id = Some("my-deployment".into());
+        config.route = Some(AzureOpenAi);
+        config.verification = ModelVerificationState::verified(std::time::Instant::now());
+        assert!(!config.is_verified());
+        config.base_url = Some("https://EXAMPLE.openai.azure.com/openai/v1/".into());
+        assert!(!config.is_verified());
+        config.base_url = Some("https://my-resource.openai.azure.com/openai/v1".into());
+        assert!(config.is_verified());
+        assert!(config.display_summary().contains("my-deployment"));
+        config.pinned_models.push(PinnedModel {
+            route: Ollama,
+            model_id: "gemma3:4b".into(),
+            base_url: None,
+        });
+        let stored = serde_json::to_string(&config).unwrap();
+        assert_eq!(
+            serde_json::from_str::<ActiveModelConfig>(&stored).unwrap(),
+            config
+        );
+        config.reset_verification();
+        assert_eq!(
+            config.verification,
+            ModelVerificationState::ConfiguredUntested
+        );
+        assert!(!config.is_verified());
+        config.route = Some(Ollama);
+        assert!(!config.is_local());
+        assert!(!config.display_summary().contains("(Local)"));
+        config.base_url = None;
+        assert!(config.is_local());
+        assert!(!config.is_verified());
+    }
 
     #[test]
     fn auto_routes_all_byok_prefixes_and_scrubs_env() {

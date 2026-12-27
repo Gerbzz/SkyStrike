@@ -1,10 +1,12 @@
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use skyproto::shm::UiaShmArena;
 use skyproto::uia_codec::{UiaCompactNode, UiaRole, node_flags};
 use skystrike_core::UiElement;
+
+use crate::WinError;
 
 /// Hard watchdog timeout (`1,100 ms`) for the Job-Object-supervised `--uia-worker`.
 pub const UIA_WATCHDOG_TIMEOUT_MS: u64 = 1100;
@@ -14,6 +16,430 @@ pub const WINEVENT_DEBOUNCE_MS: u64 = 40;
 pub const MAX_UIA_ELEMENTS: usize = 512;
 /// Maximum tree traversal depth.
 pub const MAX_UIA_DEPTH: usize = 24;
+/// Hard upper bound (`250 ms`) for `UiaPrefetchSupervisor` teardown on `Drop` so Win32 never hits
+/// `Not Responding` on app exit.
+pub const MAX_TEARDOWN_WAIT_MS: u64 = 250;
+
+/// Global lock-free counter bumped by the `WINEVENT_OUTOFCONTEXT` hook callback.
+#[cfg(windows)]
+static GLOBAL_WINEVENT_SEQ: AtomicU64 = AtomicU64::new(0);
+#[cfg(windows)]
+static WORKER_PIPE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Known Windows shell chrome / overlay window classes ignored by foreground app tracking.
+const IGNORED_SHELL_CLASSES: &[&str] = &[
+    "shell_traywnd",
+    "shell_secondarytraywnd",
+    "progman",
+    "workerw",
+    "notifyiconoverflowwindow",
+    "tasklistthumbnailwnd",
+    "foregroundstaging",
+    "dv2controlhost",
+    "toplevelwindowforoverflowxamlisland",
+    "xaml_windowedpopupclass",
+    "multitaskingviewframe",
+    "lockscreencontrollerproxywindow",
+];
+
+/// Metadata for the last real non-SkyStrike foreground user application window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForegroundTarget {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub title: String,
+    pub process_name: String,
+}
+
+/// Pure window filter used by [`capture_foreground_window`] to exclude SkyStrike's own PID,
+/// invisible/cloaked windows, zero-size windows, and Windows shell chrome.
+#[allow(clippy::too_many_arguments)]
+pub fn is_valid_foreground_candidate(
+    hwnd: isize,
+    pid: u32,
+    exclude_pid: u32,
+    visible: bool,
+    cloaked: bool,
+    rect: [i32; 4],
+    class_name: &str,
+    title: &str,
+    process_name: &str,
+) -> bool {
+    if hwnd == 0 || pid == 0 {
+        return false;
+    }
+    if exclude_pid != 0 && pid == exclude_pid {
+        return false;
+    }
+    if !visible || cloaked {
+        return false;
+    }
+    if rect[2] <= rect[0] || rect[3] <= rect[1] {
+        return false;
+    }
+    let class_lower = class_name.trim().to_ascii_lowercase();
+    if IGNORED_SHELL_CLASSES.contains(&class_lower.as_str()) {
+        return false;
+    }
+    if class_lower == "windows.ui.core.corewindow" && title.trim().is_empty() {
+        return false;
+    }
+    if title.trim().is_empty() && process_name.trim().is_empty() {
+        return false;
+    }
+    true
+}
+
+/// Returns `true` if `hwnd` is non-zero and (on Windows) currently refers to a live window (`IsWindow`).
+pub fn is_window_handle_valid(hwnd: isize) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
+        unsafe { IsWindow(Some(HWND(hwnd as *mut std::ffi::c_void))).as_bool() }
+    }
+    #[cfg(not(windows))]
+    {
+        true
+    }
+}
+
+/// Reads the current Win32 window title for `hwnd`, if the window is valid.
+pub fn window_title_for_hwnd(hwnd: isize) -> Option<String> {
+    if hwnd == 0 {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetWindowTextLengthW, GetWindowTextW, IsWindow,
+        };
+        let h = HWND(hwnd as *mut std::ffi::c_void);
+        unsafe {
+            if !IsWindow(Some(h)).as_bool() {
+                return None;
+            }
+            let len = GetWindowTextLengthW(h);
+            if len <= 0 {
+                return Some(String::new());
+            }
+            let mut buf = vec![0u16; (len as usize) + 1];
+            let copied = GetWindowTextW(h, &mut buf);
+            Some(String::from_utf16_lossy(&buf[..copied.max(0) as usize]))
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        None
+    }
+}
+
+/// Reads the current foreground window title via `GetForegroundWindow` + `GetWindowTextW`.
+pub fn foreground_window_title() -> Option<String> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() {
+            return None;
+        }
+        window_title_for_hwnd(fg.0 as isize)
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Queries the current foreground Win32 window (`GetForegroundWindow`, `GetWindowThreadProcessId`,
+/// `GetWindowTextW`, `QueryFullProcessImageNameW`), ignoring `exclude_pid` (typically SkyStrike's
+/// own PID), hidden/cloaked windows, zero-size windows, and Windows shell chrome.
+pub fn capture_foreground_window(exclude_pid: u32) -> Option<ForegroundTarget> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{CloseHandle, RECT};
+        use windows::Win32::Graphics::Dwm::{
+            DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
+        };
+        use windows::Win32::System::Threading::{
+            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
+            QueryFullProcessImageNameW,
+        };
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
+            GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+        };
+        use windows::core::PWSTR;
+
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.is_invalid() {
+                return None;
+            }
+            let hwnd_raw = hwnd.0 as isize;
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || (exclude_pid != 0 && pid == exclude_pid) {
+                return None;
+            }
+
+            let visible = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
+            let mut cloaked_val: u32 = 0;
+            let _ = DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked_val as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+            let cloaked = cloaked_val != 0;
+
+            let mut r = RECT::default();
+            if DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_EXTENDED_FRAME_BOUNDS,
+                (&mut r as *mut RECT).cast(),
+                std::mem::size_of::<RECT>() as u32,
+            )
+            .is_err()
+                && GetWindowRect(hwnd, &mut r).is_err()
+            {
+                return None;
+            }
+            let rect = [r.left, r.top, r.right, r.bottom];
+
+            let mut cls_buf = [0u16; 128];
+            let cls_len = GetClassNameW(hwnd, &mut cls_buf);
+            let class_name = if cls_len > 0 {
+                String::from_utf16_lossy(&cls_buf[..cls_len as usize])
+            } else {
+                String::new()
+            };
+
+            let tlen = GetWindowTextLengthW(hwnd);
+            let title = if tlen > 0 {
+                let mut tbuf = vec![0u16; (tlen as usize) + 1];
+                let copied = GetWindowTextW(hwnd, &mut tbuf);
+                String::from_utf16_lossy(&tbuf[..copied.max(0) as usize])
+            } else {
+                String::new()
+            };
+
+            let mut process_name = String::new();
+            if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut pbuf = [0u16; 512];
+                let mut plen = pbuf.len() as u32;
+                if QueryFullProcessImageNameW(
+                    proc_h,
+                    PROCESS_NAME_WIN32,
+                    PWSTR(pbuf.as_mut_ptr()),
+                    &mut plen,
+                )
+                .is_ok()
+                {
+                    let full = String::from_utf16_lossy(&pbuf[..plen as usize]);
+                    process_name = full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
+                }
+                let _ = CloseHandle(proc_h);
+            }
+
+            if !is_valid_foreground_candidate(
+                hwnd_raw,
+                pid,
+                exclude_pid,
+                visible,
+                cloaked,
+                rect,
+                &class_name,
+                &title,
+                &process_name,
+            ) {
+                return None;
+            }
+
+            Some(ForegroundTarget {
+                hwnd: hwnd_raw,
+                pid,
+                title,
+                process_name,
+            })
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = exclude_pid;
+        None
+    }
+}
+
+/// Safely restores (if iconic) and refocuses a previously tracked user window (`hwnd`) before
+/// injecting input so starter chips and voice turns never target SkyStrike itself.
+/// Fails closed with [`WinError::Os`] if `hwnd` is null, invalid (`!IsWindow`), or vanished.
+pub fn refocus_target_window(hwnd: isize) -> Result<(), WinError> {
+    if hwnd == 0 {
+        return Err(WinError::Os(
+            "cannot refocus target window: handle is null".into(),
+        ));
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            BringWindowToTop, GetForegroundWindow, IsIconic, IsWindow, SW_RESTORE,
+            SetForegroundWindow, ShowWindow,
+        };
+
+        let h = HWND(hwnd as *mut std::ffi::c_void);
+        unsafe {
+            if !IsWindow(Some(h)).as_bool() {
+                return Err(WinError::Os(format!(
+                    "target window {hwnd:#x} no longer exists"
+                )));
+            }
+            if IsIconic(h).as_bool() {
+                let _ = ShowWindow(h, SW_RESTORE);
+            }
+            let mut ok = SetForegroundWindow(h).as_bool();
+            if !ok && GetForegroundWindow() != h {
+                let _ = BringWindowToTop(h);
+                ok = SetForegroundWindow(h).as_bool();
+            }
+
+            // Brief bounded wait (<= 100 ms) for Windows focus activation to settle.
+            let deadline = Instant::now() + Duration::from_millis(100);
+            while GetForegroundWindow() != h {
+                if !IsWindow(Some(h)).as_bool() {
+                    return Err(WinError::Os(format!(
+                        "target window {hwnd:#x} closed while refocusing"
+                    )));
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+
+            if !IsWindow(Some(h)).as_bool() {
+                return Err(WinError::Os(format!(
+                    "target window {hwnd:#x} closed while refocusing"
+                )));
+            }
+            if !ok && GetForegroundWindow() != h {
+                return Err(WinError::Os(format!(
+                    "SetForegroundWindow denied for target window {hwnd:#x}"
+                )));
+            }
+            Ok(())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err(WinError::Os(
+            "refocus_target_window requires Windows".into(),
+        ))
+    }
+}
+
+/// Tracks the last valid non-SkyStrike foreground user application window across focus shifts.
+#[derive(Debug)]
+pub struct ForegroundWindowTracker {
+    exclude_pid: u32,
+    last_target: Mutex<Option<ForegroundTarget>>,
+}
+
+impl ForegroundWindowTracker {
+    pub fn new(exclude_pid: u32) -> Self {
+        Self {
+            exclude_pid,
+            last_target: Mutex::new(None),
+        }
+    }
+
+    pub fn for_current_process() -> Self {
+        Self::new(std::process::id())
+    }
+
+    pub fn exclude_pid(&self) -> u32 {
+        self.exclude_pid
+    }
+
+    /// Updates tracked state from an observed candidate (ignoring null/excluded-PID candidates)
+    /// and returns the resulting active [`ForegroundTarget`].
+    pub fn observe(&self, candidate: Option<ForegroundTarget>) -> Option<ForegroundTarget> {
+        let mut guard = self.last_target.lock().ok()?;
+        if let Some(target) = candidate
+            && target.hwnd != 0
+            && target.pid != 0
+            && (self.exclude_pid == 0 || target.pid != self.exclude_pid)
+        {
+            *guard = Some(target);
+        }
+        guard.clone()
+    }
+
+    /// Polls Win32 `GetForegroundWindow` and retains the last real non-SkyStrike user window,
+    /// pruning any cached window whose HWND has since closed (`!IsWindow`).
+    pub fn poll(&self) -> Option<ForegroundTarget> {
+        if let Some(fresh) = capture_foreground_window(self.exclude_pid) {
+            return self.observe(Some(fresh));
+        }
+        let mut guard = self.last_target.lock().ok()?;
+        if let Some(ref existing) = *guard
+            && !is_window_handle_valid(existing.hwnd)
+        {
+            *guard = None;
+        }
+        guard.clone()
+    }
+
+    /// Returns the last observed [`ForegroundTarget`] without polling Win32.
+    pub fn last_target(&self) -> Option<ForegroundTarget> {
+        self.last_target.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Returns the last observed [`ForegroundTarget`] only if its HWND is still alive (`IsWindow`).
+    pub fn last_live_target(&self) -> Option<ForegroundTarget> {
+        let mut guard = self.last_target.lock().ok()?;
+        if let Some(ref existing) = *guard
+            && !is_window_handle_valid(existing.hwnd)
+        {
+            *guard = None;
+        }
+        guard.clone()
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.last_target.lock() {
+            *guard = None;
+        }
+    }
+}
+
+/// Maps Windows UIA `CONTROLTYPEID` integers to clean role strings recognized by [`UiaRole`].
+pub fn uia_control_type_name(control_type_id: i32) -> &'static str {
+    match control_type_id {
+        50000 => "Button",
+        50002 => "CheckBox",
+        50003 => "ComboBox",
+        50004 => "Edit",
+        50005 => "Hyperlink",
+        50007 => "ListItem",
+        50008 => "List",
+        50011 => "MenuItem",
+        50013 => "RadioButton",
+        50019 => "TabItem",
+        50020 => "Text",
+        50024 => "TreeItem",
+        50030 => "Document",
+        50031 => "SplitButton",
+        50032 => "Window",
+        _ => "Other",
+    }
+}
 
 /// Sanitizes an individual UI element, redacting password names fail-closed.
 pub fn sanitize_ui_element(mut el: UiElement) -> UiElement {
@@ -120,15 +546,36 @@ impl WinEventDebouncer {
     }
 }
 
-/// Shared state for speculative WinEvent-driven UIA graph prefetching.
+struct BackgroundRefreshHandle {
+    finished: Arc<AtomicBool>,
+    handle: Option<std::thread::JoinHandle<()>>,
+    #[cfg(windows)]
+    winevent_tid: Arc<AtomicU32>,
+    #[cfg(windows)]
+    winevent_finished: Arc<AtomicBool>,
+    #[cfg(windows)]
+    winevent_handle: Option<std::thread::JoinHandle<()>>,
+}
+
+/// Shared state for speculative WinEvent-driven UIA graph prefetching and non-blocking live
+/// background UIA snapshots.
 pub struct UiaPrefetchSupervisor {
     shm_name: String,
     arena: UiaShmArena,
     dirty_events: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
+    refresh_request_seq: Arc<AtomicU64>,
+    requested_hwnd: Arc<AtomicIsize>,
+    wake_lock: Arc<(Mutex<u64>, Condvar)>,
+    last_target: Arc<Mutex<Option<ForegroundTarget>>>,
+    last_refresh_error: Arc<Mutex<Option<String>>>,
+    bg_refresh: Option<BackgroundRefreshHandle>,
     #[cfg(windows)]
     worker: Option<WinSupervisedWorker>,
 }
+
+/// Ergonomic alias for [`UiaPrefetchSupervisor`].
+pub type UiaSupervisor = UiaPrefetchSupervisor;
 
 impl UiaPrefetchSupervisor {
     /// Initializes a double-buffered SHM arena (`Local\SkyStrikeUia-<pid>`) for zero-copy UIA reads.
@@ -140,6 +587,12 @@ impl UiaPrefetchSupervisor {
             arena,
             dirty_events: Arc::new(AtomicU64::new(0)),
             running: Arc::new(AtomicBool::new(true)),
+            refresh_request_seq: Arc::new(AtomicU64::new(0)),
+            requested_hwnd: Arc::new(AtomicIsize::new(0)),
+            wake_lock: Arc::new((Mutex::new(0), Condvar::new())),
+            last_target: Arc::new(Mutex::new(None)),
+            last_refresh_error: Arc::new(Mutex::new(None)),
+            bg_refresh: None,
             #[cfg(windows)]
             worker: None,
         })
@@ -155,6 +608,24 @@ impl UiaPrefetchSupervisor {
         Ok((generation, hwnd, from_compact_nodes(&compact)))
     }
 
+    /// Non-blocking production accessor for the freshest live UIA snapshot (`(generation, hwnd, elements)`).
+    /// Returns `(0, 0, Vec::new())` when no real snapshot has been published yet — never fabricates
+    /// placeholder or sample elements.
+    pub fn latest_live_elements(&self) -> (u64, i64, Vec<UiElement>) {
+        self.read_prefetched_snapshot()
+            .unwrap_or_else(|_| (0, 0, Vec::new()))
+    }
+
+    /// Returns the most recent non-SkyStrike foreground window observed by the background tracker.
+    pub fn last_foreground_target(&self) -> Option<ForegroundTarget> {
+        self.last_target.lock().ok().and_then(|g| g.clone())
+    }
+
+    /// Returns the most recent background refresh error, if any.
+    pub fn last_refresh_error(&self) -> Option<String> {
+        self.last_refresh_error.lock().ok().and_then(|g| g.clone())
+    }
+
     /// Publishes elements directly into the inactive SHM slot and flips active pointer.
     pub fn publish_snapshot(&self, hwnd: i64, elements: &[UiElement]) -> Result<u64, String> {
         let compact = to_compact_nodes(elements);
@@ -164,22 +635,227 @@ impl UiaPrefetchSupervisor {
     }
 
     pub fn bump_dirty_event(&self) -> u64 {
-        self.dirty_events.fetch_add(1, Ordering::AcqRel) + 1
+        let next = self.dirty_events.fetch_add(1, Ordering::AcqRel) + 1;
+        self.notify_background_worker();
+        next
     }
 
     pub fn dirty_event_count(&self) -> u64 {
         self.dirty_events.load(Ordering::Acquire)
     }
 
+    /// Schedules an immediate non-blocking UIA refresh for the currently tracked non-SkyStrike
+    /// foreground window without blocking the calling GUI or session thread.
+    pub fn request_fresh_snapshot_nonblocking(&self) {
+        self.request_fresh_snapshot_for_nonblocking(None);
+    }
+
+    /// Schedules an immediate non-blocking UIA refresh for `target_hwnd` (or tracked foreground
+    /// window when `None`) without blocking the calling thread.
+    pub fn request_fresh_snapshot_for_nonblocking(&self, target_hwnd: Option<isize>) {
+        self.requested_hwnd
+            .store(target_hwnd.unwrap_or(0), Ordering::Release);
+        self.refresh_request_seq.fetch_add(1, Ordering::AcqRel);
+        self.notify_background_worker();
+    }
+
+    fn notify_background_worker(&self) {
+        let (lock, cv) = &*self.wake_lock;
+        if let Ok(mut seq) = lock.lock() {
+            *seq = seq.wrapping_add(1);
+            cv.notify_all();
+        }
+    }
+
+    /// Starts the production background UIA refresh pump (WinEvent coalescing + non-SkyStrike
+    /// foreground tracking + supervised `--uia-worker` snapshots). Idempotent if already running.
+    pub fn start_background_refresh(&mut self, exclude_pid: u32) -> Result<(), String> {
+        if self.bg_refresh.is_some() {
+            return Ok(());
+        }
+        self.running.store(true, Ordering::Release);
+
+        #[cfg(windows)]
+        let (winevent_tid, winevent_finished, winevent_handle) = {
+            let tid = Arc::new(AtomicU32::new(0));
+            let done = Arc::new(AtomicBool::new(false));
+            let handle = self.spawn_managed_winevent_pump(Arc::clone(&tid), Arc::clone(&done))?;
+            (tid, done, Some(handle))
+        };
+
+        let shm_name = self.shm_name.clone();
+        let running = Arc::clone(&self.running);
+        let dirty_events = Arc::clone(&self.dirty_events);
+        let refresh_request_seq = Arc::clone(&self.refresh_request_seq);
+        let requested_hwnd = Arc::clone(&self.requested_hwnd);
+        let wake_lock = Arc::clone(&self.wake_lock);
+        let last_target = Arc::clone(&self.last_target);
+        let last_refresh_error = Arc::clone(&self.last_refresh_error);
+        let finished = Arc::new(AtomicBool::new(false));
+        let finished_bg = Arc::clone(&finished);
+
+        let handle = std::thread::Builder::new()
+            .name("skystrike-uia-refresh".into())
+            .spawn(move || {
+                let tracker = ForegroundWindowTracker::new(exclude_pid);
+                let mut debouncer = WinEventDebouncer::new(WINEVENT_DEBOUNCE_MS);
+                let mut seen_dirty = dirty_events.load(Ordering::Acquire);
+                #[cfg(windows)]
+                let mut seen_global = GLOBAL_WINEVENT_SEQ.load(Ordering::Relaxed);
+                let mut seen_req = 0u64;
+                let mut last_snap_hwnd: isize = 0;
+                #[cfg(windows)]
+                let mut bg_worker: Option<WinSupervisedWorker> = None;
+                let bg_arena = UiaShmArena::create_or_open(&shm_name).ok();
+
+                while running.load(Ordering::Acquire) {
+                    let now = Instant::now();
+                    let cur_dirty = dirty_events.load(Ordering::Acquire);
+                    if cur_dirty != seen_dirty {
+                        seen_dirty = cur_dirty;
+                        debouncer.mark_dirty(now);
+                    }
+                    #[cfg(windows)]
+                    {
+                        let cur_global = GLOBAL_WINEVENT_SEQ.load(Ordering::Relaxed);
+                        if cur_global != seen_global {
+                            seen_global = cur_global;
+                            debouncer.mark_dirty(now);
+                        }
+                    }
+
+                    let polled = tracker.poll();
+                    if let Some(ref fg) = polled
+                        && let Ok(mut g) = last_target.lock()
+                    {
+                        *g = Some(fg.clone());
+                    }
+
+                    let cur_req = refresh_request_seq.load(Ordering::Acquire);
+                    let explicit_req = cur_req != seen_req;
+                    let fg_changed = polled
+                        .as_ref()
+                        .is_some_and(|fg| fg.hwnd != 0 && fg.hwnd != last_snap_hwnd);
+                    let should_snap = explicit_req || fg_changed || debouncer.should_flush(now);
+
+                    if should_snap {
+                        seen_req = cur_req;
+                        let req_h = requested_hwnd.swap(0, Ordering::AcqRel);
+                        let target_hwnd = if req_h != 0 {
+                            Some(req_h)
+                        } else {
+                            polled
+                                .as_ref()
+                                .map(|fg| fg.hwnd)
+                                .or_else(|| tracker.last_live_target().map(|fg| fg.hwnd))
+                        };
+
+                        if let Some(hwnd) = target_hwnd.filter(|&h| is_window_handle_valid(h)) {
+                            last_snap_hwnd = hwnd;
+                            #[cfg(windows)]
+                            {
+                                let snap_res = capture_snapshot_into_shm_win(
+                                    &shm_name,
+                                    bg_arena.as_ref(),
+                                    &mut bg_worker,
+                                    hwnd,
+                                );
+                                if let Ok(mut err_g) = last_refresh_error.lock() {
+                                    *err_g = snap_res.err();
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let _ = (&bg_arena, &last_refresh_error, hwnd);
+                            }
+                        }
+                    }
+
+                    if !running.load(Ordering::Acquire) {
+                        break;
+                    }
+
+                    let (lock, cv) = &*wake_lock;
+                    if let Ok(guard) = lock.lock() {
+                        let _ = cv.wait_timeout(guard, Duration::from_millis(35));
+                    }
+                }
+
+                #[cfg(windows)]
+                drop(bg_worker);
+                finished_bg.store(true, Ordering::Release);
+            })
+            .map_err(|e| format!("failed to spawn UIA background refresh thread: {e}"))?;
+
+        self.bg_refresh = Some(BackgroundRefreshHandle {
+            finished,
+            handle: Some(handle),
+            #[cfg(windows)]
+            winevent_tid,
+            #[cfg(windows)]
+            winevent_finished,
+            #[cfg(windows)]
+            winevent_handle,
+        });
+        Ok(())
+    }
+
+    /// Stops background refresh threads and any child worker within [`MAX_TEARDOWN_WAIT_MS`] (`<= 250 ms`).
+    pub fn stop_background_refresh(&mut self) {
+        self.running.store(false, Ordering::Release);
+        self.notify_background_worker();
+
+        let deadline = Instant::now() + Duration::from_millis(MAX_TEARDOWN_WAIT_MS);
+
+        if let Some(mut bg) = self.bg_refresh.take() {
+            #[cfg(windows)]
+            {
+                let tid = bg.winevent_tid.load(Ordering::Acquire);
+                if tid != 0 {
+                    unsafe {
+                        use windows::Win32::Foundation::{LPARAM, WPARAM};
+                        use windows::Win32::UI::WindowsAndMessaging::{
+                            PostThreadMessageW, WM_QUIT,
+                        };
+                        let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+                    }
+                }
+            }
+
+            if let Some(handle) = bg.handle.take() {
+                join_bounded(handle, &bg.finished, deadline);
+            }
+            #[cfg(windows)]
+            if let Some(handle) = bg.winevent_handle.take() {
+                join_bounded(handle, &bg.winevent_finished, deadline);
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            self.worker = None;
+        }
+    }
+
     /// Requests a live UIA snapshot from the Job-Object-supervised `--uia-worker` child over
     /// `OVERLAPPED` Named Pipe (`1,100 ms` watchdog; auto-restarts child on hang).
     pub fn request_supervised_snapshot(&mut self) -> Result<(u64, i64, Vec<UiElement>), String> {
+        self.request_supervised_snapshot_for(None)
+    }
+
+    /// Requests a live UIA snapshot for a specific `target_hwnd` (or foreground window when `None`)
+    /// from the Job-Object-supervised `--uia-worker` child.
+    pub fn request_supervised_snapshot_for(
+        &mut self,
+        target_hwnd: Option<isize>,
+    ) -> Result<(u64, i64, Vec<UiElement>), String> {
         #[cfg(windows)]
         {
-            self.request_supervised_win()
+            self.request_supervised_win(target_hwnd)
         }
         #[cfg(not(windows))]
         {
+            let _ = target_hwnd;
             self.read_prefetched_snapshot()
         }
     }
@@ -188,17 +864,27 @@ impl UiaPrefetchSupervisor {
     /// focus, menu-popup, and selection changes with `40 ms` coalescing.
     #[cfg(windows)]
     pub fn start_winevent_hook_pump(&self) -> Result<std::thread::JoinHandle<()>, String> {
-        use std::sync::OnceLock;
+        let tid = Arc::new(AtomicU32::new(0));
+        let finished = Arc::new(AtomicBool::new(false));
+        self.spawn_managed_winevent_pump(tid, finished)
+    }
+
+    #[cfg(windows)]
+    fn spawn_managed_winevent_pump(
+        &self,
+        thread_id_out: Arc<AtomicU32>,
+        finished_out: Arc<AtomicBool>,
+    ) -> Result<std::thread::JoinHandle<()>, String> {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
         use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
         use windows::Win32::UI::WindowsAndMessaging::{
             DispatchMessageW, EVENT_OBJECT_FOCUS, EVENT_OBJECT_SELECTION, EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_MENUPOPUPSTART, GetMessageW, MSG, TranslateMessage, WINEVENT_OUTOFCONTEXT,
-            WINEVENT_SKIPOWNPROCESS,
+            EVENT_SYSTEM_MENUPOPUPSTART, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW,
+            TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
         };
 
-        static HOOK_COUNTER: OnceLock<Arc<AtomicU64>> = OnceLock::new();
-        let _ = HOOK_COUNTER.set(Arc::clone(&self.dirty_events));
         let running = Arc::clone(&self.running);
+        let dirty_events = Arc::clone(&self.dirty_events);
 
         unsafe extern "system" fn win_event_cb(
             _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
@@ -209,14 +895,16 @@ impl UiaPrefetchSupervisor {
             _thread: u32,
             _time: u32,
         ) {
-            if let Some(counter) = HOOK_COUNTER.get() {
-                counter.fetch_add(1, Ordering::Relaxed);
-            }
+            GLOBAL_WINEVENT_SEQ.fetch_add(1, Ordering::Relaxed);
         }
 
         std::thread::Builder::new()
             .name("skystrike-winevent".into())
             .spawn(move || unsafe {
+                let mut msg = MSG::default();
+                let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+                thread_id_out.store(GetCurrentThreadId(), Ordering::Release);
+
                 let h1 = SetWinEventHook(
                     EVENT_SYSTEM_FOREGROUND,
                     EVENT_SYSTEM_MENUPOPUPSTART,
@@ -235,11 +923,16 @@ impl UiaPrefetchSupervisor {
                     0,
                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
                 );
-                let mut msg = MSG::default();
+                let mut last_seen = GLOBAL_WINEVENT_SEQ.load(Ordering::Relaxed);
                 while running.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).as_bool()
                 {
                     let _ = TranslateMessage(&msg);
                     DispatchMessageW(&msg);
+                    let cur = GLOBAL_WINEVENT_SEQ.load(Ordering::Relaxed);
+                    if cur != last_seen {
+                        dirty_events.fetch_add(cur.wrapping_sub(last_seen), Ordering::Relaxed);
+                        last_seen = cur;
+                    }
                 }
                 if !h1.is_invalid() {
                     let _ = UnhookWinEvent(h1);
@@ -247,14 +940,26 @@ impl UiaPrefetchSupervisor {
                 if !h2.is_invalid() {
                     let _ = UnhookWinEvent(h2);
                 }
+                finished_out.store(true, Ordering::Release);
             })
             .map_err(|e| format!("failed to spawn WinEvent thread: {e}"))
     }
 }
 
+fn join_bounded(handle: std::thread::JoinHandle<()>, finished: &AtomicBool, deadline: Instant) {
+    while !finished.load(Ordering::Acquire) {
+        if Instant::now() >= deadline {
+            // Detach cleanly rather than stalling Win32 shutdown beyond MAX_TEARDOWN_WAIT_MS.
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    let _ = handle.join();
+}
+
 impl Drop for UiaPrefetchSupervisor {
     fn drop(&mut self) {
-        self.running.store(false, Ordering::Release);
+        self.stop_background_refresh();
     }
 }
 
@@ -269,13 +974,76 @@ struct WinSupervisedWorker {
 impl Drop for WinSupervisedWorker {
     fn drop(&mut self) {
         let _ = self.child.kill();
-        let _ = self.child.wait();
         if self.job_handle != 0 {
             unsafe {
                 let _ = windows::Win32::Foundation::CloseHandle(
                     windows::Win32::Foundation::HANDLE(self.job_handle as *mut std::ffi::c_void),
                 );
             }
+            self.job_handle = 0;
+        }
+        // Bounded child reap (<= 60 ms) so teardown can never stall app exit.
+        let deadline = Instant::now() + Duration::from_millis(60);
+        while Instant::now() < deadline {
+            match self.child.try_wait() {
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn capture_snapshot_into_shm_win(
+    shm_name: &str,
+    fallback_arena: Option<&UiaShmArena>,
+    worker_slot: &mut Option<WinSupervisedWorker>,
+    target_hwnd: isize,
+) -> Result<(), String> {
+    use skyproto::pipe::{ControlRequest, ControlResponse};
+
+    if worker_slot.is_none() {
+        match spawn_uia_worker(shm_name) {
+            Ok(w) => *worker_slot = Some(w),
+            Err(spawn_err) => {
+                // Fallback for non-GUI hosts (e.g., CLI/test binaries without `--uia-worker`)
+                // inside this dedicated background thread so the UI thread is never blocked.
+                if let Some(arena) = fallback_arena {
+                    let elements = capture_uia_elements_for_hwnd(target_hwnd)
+                        .map_err(|e| format!("{spawn_err}; direct UIA fallback failed: {e}"))?;
+                    let compact = to_compact_nodes(&elements);
+                    arena
+                        .publish_nodes(target_hwnd as i64, &compact)
+                        .map_err(|e| e.to_string())?;
+                    return Ok(());
+                }
+                return Err(spawn_err);
+            }
+        }
+    }
+
+    let exchange_res = {
+        let worker = worker_slot
+            .as_mut()
+            .ok_or_else(|| "UIA worker missing".to_string())?;
+        worker
+            .pipe
+            .exchange(
+                &ControlRequest::Snapshot {
+                    hwnd: Some(target_hwnd as i64),
+                },
+                UIA_WATCHDOG_TIMEOUT_MS as u32,
+            )
+            .map_err(|e| e.to_string())
+    };
+
+    match exchange_res {
+        Ok(ControlResponse::SnapshotReady { .. }) => Ok(()),
+        Ok(ControlResponse::Error(err)) => Err(err),
+        Ok(other) => Err(format!("Unexpected UIA worker response: {other:?}")),
+        Err(err) => {
+            *worker_slot = None;
+            Err(format!("UIA watchdog triggered ({err}); worker recycled"))
         }
     }
 }
@@ -290,7 +1058,10 @@ impl UiaPrefetchSupervisor {
         self.worker.as_mut().ok_or_else(|| "worker missing".into())
     }
 
-    fn request_supervised_win(&mut self) -> Result<(u64, i64, Vec<UiElement>), String> {
+    fn request_supervised_win(
+        &mut self,
+        target_hwnd: Option<isize>,
+    ) -> Result<(u64, i64, Vec<UiElement>), String> {
         use skyproto::pipe::{ControlRequest, ControlResponse};
 
         let exchange_res = {
@@ -298,7 +1069,9 @@ impl UiaPrefetchSupervisor {
             worker
                 .pipe
                 .exchange(
-                    &ControlRequest::Snapshot { hwnd: None },
+                    &ControlRequest::Snapshot {
+                        hwnd: target_hwnd.map(|h| h as i64),
+                    },
                     UIA_WATCHDOG_TIMEOUT_MS as u32,
                 )
                 .map_err(|e| e.to_string())
@@ -353,9 +1126,13 @@ fn spawn_uia_worker(shm_name: &str) -> Result<WinSupervisedWorker, String> {
 
     let exe = std::env::current_exe().map_err(|e| format!("current_exe failed: {e}"))?;
     let job_handle = create_kill_on_close_job().unwrap_or(0);
-    let temp_pipe = skyproto::pipe::control_pipe_name(std::process::id());
+    let seq = WORKER_PIPE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let temp_pipe = format!(
+        "{}-{seq}",
+        skyproto::pipe::control_pipe_name(std::process::id())
+    );
 
-    let child = Command::new(exe)
+    let mut child = Command::new(exe)
         .args(["--uia-worker", "--pipe", &temp_pipe, "--shm", shm_name])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -376,8 +1153,18 @@ fn spawn_uia_worker(shm_name: &str) -> Result<WinSupervisedWorker, String> {
     let worker_pipe = skyproto::pipe::control_pipe_name(child.id());
     let mut last_err = String::new();
     for _ in 0..40 {
-        match skyproto::pipe::OverlappedPipeClient::connect(&worker_pipe)
-            .or_else(|_| skyproto::pipe::OverlappedPipeClient::connect(&temp_pipe))
+        if let Ok(Some(status)) = child.try_wait() {
+            if job_handle != 0 {
+                unsafe {
+                    let _ = windows::Win32::Foundation::CloseHandle(HANDLE(
+                        job_handle as *mut std::ffi::c_void,
+                    ));
+                }
+            }
+            return Err(format!("--uia-worker exited early with status {status}"));
+        }
+        match skyproto::pipe::OverlappedPipeClient::connect(&temp_pipe)
+            .or_else(|_| skyproto::pipe::OverlappedPipeClient::connect(&worker_pipe))
         {
             Ok(pipe) => {
                 return Ok(WinSupervisedWorker {
@@ -393,9 +1180,137 @@ fn spawn_uia_worker(shm_name: &str) -> Result<WinSupervisedWorker, String> {
         }
     }
 
+    let _ = child.kill();
+    if job_handle != 0 {
+        unsafe {
+            let _ = windows::Win32::Foundation::CloseHandle(HANDLE(
+                job_handle as *mut std::ffi::c_void,
+            ));
+        }
+    }
     Err(format!(
         "Timed out connecting to --uia-worker named pipe: {last_err}"
     ))
+}
+
+/// Captures live UIA elements directly from `hwnd` (STA COM, never caching `Value.Value`,
+/// redacting password elements fail-closed). Intended for background worker threads and
+/// live `ExpectText`/`ExpectGone` checks.
+pub fn capture_uia_elements_for_hwnd(hwnd: isize) -> Result<Vec<UiElement>, WinError> {
+    if !is_window_handle_valid(hwnd) {
+        return Err(WinError::Os(format!(
+            "cannot inspect UIA elements: window {hwnd:#x} is invalid"
+        )));
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::HWND;
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize,
+        };
+        use windows::Win32::UI::Accessibility::{
+            CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, TreeScope_Subtree,
+            UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId,
+            UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
+        };
+
+        let com_init = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.is_ok();
+        let res = (|| -> Result<Vec<UiElement>, WinError> {
+            let automation: IUIAutomation =
+                unsafe { CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER) }
+                    .map_err(|e| WinError::Os(format!("CoCreateInstance(CUIAutomation): {e}")))?;
+            let cache_req: IUIAutomationCacheRequest =
+                unsafe { automation.CreateCacheRequest() }
+                    .map_err(|e| WinError::Os(format!("CreateCacheRequest: {e}")))?;
+            unsafe {
+                // Deliberately excludes UIA_ValueValuePropertyId from bulk cache.
+                let _ = cache_req.AddProperty(UIA_NamePropertyId);
+                let _ = cache_req.AddProperty(UIA_ControlTypePropertyId);
+                let _ = cache_req.AddProperty(UIA_BoundingRectanglePropertyId);
+                let _ = cache_req.AddProperty(UIA_IsEnabledPropertyId);
+                let _ = cache_req.AddProperty(UIA_IsOffscreenPropertyId);
+                let _ = cache_req.AddProperty(UIA_IsPasswordPropertyId);
+                let _ = cache_req.SetTreeScope(TreeScope_Subtree);
+            }
+            let h = HWND(hwnd as *mut std::ffi::c_void);
+            let root = unsafe { automation.ElementFromHandleBuildCache(h, &cache_req) }
+                .map_err(|e| WinError::Os(format!("ElementFromHandleBuildCache: {e}")))?;
+            let mut elements = Vec::new();
+            unsafe { walk_cached_uia_element(&root, 0, &mut elements) };
+            Ok(elements)
+        })();
+        if com_init {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+        res
+    }
+    #[cfg(not(windows))]
+    {
+        Err(WinError::Os(
+            "capture_uia_elements_for_hwnd requires Windows".into(),
+        ))
+    }
+}
+
+#[cfg(windows)]
+unsafe fn walk_cached_uia_element(
+    el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+    depth: usize,
+    out: &mut Vec<UiElement>,
+) {
+    if depth > MAX_UIA_DEPTH || out.len() >= MAX_UIA_ELEMENTS {
+        return;
+    }
+    let is_password = unsafe { el.CachedIsPassword() }
+        .map(|b| b.as_bool())
+        .unwrap_or(true);
+    let is_offscreen = unsafe { el.CachedIsOffscreen() }
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+    let is_enabled = unsafe { el.CachedIsEnabled() }
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+    let bounds = unsafe { el.CachedBoundingRectangle() }
+        .map(|r| [r.left, r.top, r.right, r.bottom])
+        .unwrap_or([0, 0, 0, 0]);
+    let ct = unsafe { el.CachedControlType() }
+        .map(|id| uia_control_type_name(id.0).to_string())
+        .unwrap_or_else(|_| "Other".into());
+    let name = if is_password {
+        "[REDACTED]".into()
+    } else {
+        unsafe { el.CachedName() }
+            .map(|b| b.to_string())
+            .unwrap_or_default()
+    };
+    if is_password
+        || (!is_offscreen
+            && bounds[2] > bounds[0]
+            && bounds[3] > bounds[1]
+            && !name.trim().is_empty())
+    {
+        out.push(UiElement {
+            name,
+            control_type: ct,
+            bounds,
+            is_enabled,
+            is_password,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        });
+    }
+    if let Ok(children) = unsafe { el.GetCachedChildren() } {
+        let len = unsafe { children.Length() }.unwrap_or(0);
+        for i in 0..len {
+            if let Ok(child) = unsafe { children.GetElement(i) } {
+                unsafe { walk_cached_uia_element(&child, depth + 1, out) };
+            }
+        }
+    }
 }
 
 /// Entry point executed inside `skystrike.exe --uia-worker --pipe <NAME> --shm <NAME>`.
@@ -413,10 +1328,9 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
             CoUninitialize,
         };
         use windows::Win32::UI::Accessibility::{
-            CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-            TreeScope_Subtree, UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId,
-            UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
-            UIA_NamePropertyId,
+            CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, TreeScope_Subtree,
+            UIA_BoundingRectanglePropertyId, UIA_ControlTypePropertyId, UIA_IsEnabledPropertyId,
+            UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
         };
         use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 
@@ -487,7 +1401,7 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
                             match unsafe { automation.ElementFromHandleBuildCache(h, &cache_req) } {
                                 Ok(root) => {
                                     let mut elements = Vec::new();
-                                    unsafe { walk_cached(&root, 0, &mut elements) };
+                                    unsafe { walk_cached_uia_element(&root, 0, &mut elements) };
                                     let compact = to_compact_nodes(&elements);
                                     let count = compact.len() as u32;
                                     match arena.publish_nodes(target_hwnd, &compact) {
@@ -513,60 +1427,7 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
         unsafe {
             CoUninitialize();
         }
-        return result;
-
-        unsafe fn walk_cached(el: &IUIAutomationElement, depth: usize, out: &mut Vec<UiElement>) {
-            if depth > MAX_UIA_DEPTH || out.len() >= MAX_UIA_ELEMENTS {
-                return;
-            }
-            let is_password = unsafe { el.CachedIsPassword() }
-                .map(|b| b.as_bool())
-                .unwrap_or(true);
-            let is_offscreen = unsafe { el.CachedIsOffscreen() }
-                .map(|b| b.as_bool())
-                .unwrap_or(false);
-            let is_enabled = unsafe { el.CachedIsEnabled() }
-                .map(|b| b.as_bool())
-                .unwrap_or(false);
-            let bounds = unsafe { el.CachedBoundingRectangle() }
-                .map(|r| [r.left, r.top, r.right, r.bottom])
-                .unwrap_or([0, 0, 0, 0]);
-            let ct = unsafe { el.CachedControlType() }
-                .map(|id| format!("ControlType({})", id.0))
-                .unwrap_or_else(|_| "Other".into());
-            let name = if is_password {
-                "[REDACTED]".into()
-            } else {
-                unsafe { el.CachedName() }
-                    .map(|b| b.to_string())
-                    .unwrap_or_default()
-            };
-            if is_password
-                || (!is_offscreen
-                    && bounds[2] > bounds[0]
-                    && bounds[3] > bounds[1]
-                    && !name.trim().is_empty())
-            {
-                out.push(UiElement {
-                    name,
-                    control_type: ct,
-                    bounds,
-                    is_enabled,
-                    is_password,
-                    is_selected: None,
-                    is_checked: None,
-                    is_expanded: None,
-                });
-            }
-            if let Ok(children) = unsafe { el.GetCachedChildren() } {
-                let len = unsafe { children.Length() }.unwrap_or(0);
-                for i in 0..len {
-                    if let Ok(child) = unsafe { children.GetElement(i) } {
-                        unsafe { walk_cached(&child, depth + 1, out) };
-                    }
-                }
-            }
-        }
+        result
     }
     #[cfg(not(windows))]
     {
@@ -588,6 +1449,154 @@ mod tests {
         d.mark_dirty(t0 + Duration::from_millis(25));
         assert!(d.should_flush(t0 + Duration::from_millis(45)));
         assert!(!d.should_flush(t0 + Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn foreground_candidate_filtering_excludes_own_pid_hidden_zero_size_and_shell() {
+        let own_pid = 4242;
+        // Real Notepad window -> accepted.
+        assert!(is_valid_foreground_candidate(
+            0x1234,
+            9001,
+            own_pid,
+            true,
+            false,
+            [100, 100, 900, 700],
+            "Notepad",
+            "notes.txt - Notepad",
+            "notepad.exe"
+        ));
+        // Real File Explorer window -> accepted.
+        assert!(is_valid_foreground_candidate(
+            0x1235,
+            3000,
+            own_pid,
+            true,
+            false,
+            [0, 0, 1200, 800],
+            "CabinetWClass",
+            "Downloads",
+            "explorer.exe"
+        ));
+        // Own PID -> rejected.
+        assert!(!is_valid_foreground_candidate(
+            0x1236,
+            own_pid,
+            own_pid,
+            true,
+            false,
+            [0, 0, 1280, 800],
+            "eframe",
+            "SkyStrike",
+            "skystrike.exe"
+        ));
+        // Hidden or cloaked -> rejected.
+        assert!(!is_valid_foreground_candidate(
+            0x1237,
+            9001,
+            own_pid,
+            false,
+            false,
+            [0, 0, 800, 600],
+            "Notepad",
+            "notes.txt",
+            "notepad.exe"
+        ));
+        assert!(!is_valid_foreground_candidate(
+            0x1238,
+            9001,
+            own_pid,
+            true,
+            true,
+            [0, 0, 800, 600],
+            "Notepad",
+            "notes.txt",
+            "notepad.exe"
+        ));
+        // Zero-size -> rejected.
+        assert!(!is_valid_foreground_candidate(
+            0x1239,
+            9001,
+            own_pid,
+            true,
+            false,
+            [100, 100, 100, 500],
+            "Notepad",
+            "notes.txt",
+            "notepad.exe"
+        ));
+        // Shell chrome -> rejected.
+        assert!(!is_valid_foreground_candidate(
+            0x123A,
+            2000,
+            own_pid,
+            true,
+            false,
+            [0, 1040, 1920, 1080],
+            "Shell_TrayWnd",
+            "",
+            "explorer.exe"
+        ));
+        assert!(!is_valid_foreground_candidate(
+            0x123B,
+            2000,
+            own_pid,
+            true,
+            false,
+            [0, 0, 1920, 1080],
+            "Progman",
+            "Program Manager",
+            "explorer.exe"
+        ));
+    }
+
+    #[test]
+    fn foreground_tracker_retains_last_user_window_across_self_focus() {
+        let tracker = ForegroundWindowTracker::new(4242);
+        assert!(tracker.last_target().is_none());
+
+        let notepad = ForegroundTarget {
+            hwnd: 0x2222,
+            pid: 9001,
+            title: "notes.txt - Notepad".into(),
+            process_name: "notepad.exe".into(),
+        };
+        assert_eq!(
+            tracker.observe(Some(notepad.clone())),
+            Some(notepad.clone())
+        );
+
+        // Focusing SkyStrike itself (excluded PID) must not overwrite last_target.
+        let self_win = ForegroundTarget {
+            hwnd: 0x9999,
+            pid: 4242,
+            title: "SkyStrike".into(),
+            process_name: "skystrike.exe".into(),
+        };
+        assert_eq!(tracker.observe(Some(self_win)), Some(notepad.clone()));
+        assert_eq!(tracker.observe(None), Some(notepad));
+    }
+
+    #[test]
+    fn refocus_target_window_fails_closed_on_null_or_invalid_handle() {
+        assert!(refocus_target_window(0).is_err());
+        assert!(refocus_target_window(-1).is_err());
+    }
+
+    #[test]
+    fn uia_control_type_mapping_matches_uia_role() {
+        assert_eq!(
+            UiaRole::from_role_str(uia_control_type_name(50000)),
+            UiaRole::Button
+        );
+        assert_eq!(
+            UiaRole::from_role_str(uia_control_type_name(50004)),
+            UiaRole::Edit
+        );
+        assert_eq!(
+            UiaRole::from_role_str(uia_control_type_name(50005)),
+            UiaRole::Link
+        );
     }
 
     #[test]
@@ -625,5 +1634,10 @@ mod tests {
         assert_eq!(out[0].name, "Export");
         assert_eq!(out[1].name, "[REDACTED]");
         assert!(out[1].is_password);
+
+        let (live_gen, live_hwnd, live_out) = sup.latest_live_elements();
+        assert_eq!(live_gen, 1);
+        assert_eq!(live_hwnd, 0xBEEF);
+        assert_eq!(live_out.len(), 2);
     }
 }

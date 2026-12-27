@@ -70,6 +70,22 @@ pub fn normalize_combo(raw: &str) -> Result<String, DslError> {
     Ok(parts.join("+"))
 }
 
+// Shared by both fast paths. A rejected instant launch must not be resurrected
+// by the direct DSL pass that runs before the planner.
+pub(crate) fn single_launch_target(target: &str) -> bool {
+    !target.trim().is_empty()
+        && !target.contains([',', ';', '\n', '\r', '&', '|', '"', '?', '!'])
+        && !target.contains("://")
+        && target.split_whitespace().enumerate().all(|(i, word)| {
+            let token = word.trim_matches(|c: char| !c.is_alphanumeric());
+            i < 4
+                && !word.ends_with('.')
+                && !["and", "then", "to", "so", "into", "with", "for", "from"]
+                    .iter()
+                    .any(|connector| token.eq_ignore_ascii_case(connector))
+        })
+}
+
 /// Streaming 1-command-per-line DSL parser that skips `<think>...</think>` blocks and markdown
 /// code fences, supports `pixels` & `norm1000` coordinate spaces, and emits parsed actions
 /// immediately on `\n` while the LLM is still streaming tokens.
@@ -398,10 +414,19 @@ pub fn parse_action_line_in_space(
             if target.is_empty() {
                 return Err(DslError::InvalidArgs(verb, "missing target".into()));
             }
-            if target.starts_with("https://") || target.starts_with("http://") {
+            let scheme = target.split_once("://").map(|(scheme, _)| scheme);
+            if scheme
+                .is_some_and(|s| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
+                && !target.contains(char::is_whitespace)
+            {
                 Ok(ActionCommand::OpenUrl { url: target })
-            } else {
+            } else if single_launch_target(&target) {
                 Ok(ActionCommand::LaunchApp { target })
+            } else {
+                Err(DslError::InvalidArgs(
+                    verb,
+                    "expected one app or URL".into(),
+                ))
             }
         }
         "open_url" => {
@@ -655,6 +680,50 @@ fn unquote(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn requests_with_multiple_steps_reach_the_planner() {
+        for request in [
+            "Open settings and enable dark mode",
+            "Open notepad and type hello",
+            "Open mail THEN reply",
+            "Open settings to update",
+            "launch mail so I can reply",
+            "open one two three four five",
+            "open https://example.org and click",
+            "open mail, reply",
+            "open mail; send",
+            "open settings  AnD\tclose",
+            "open settings then: close",
+            "open mail&&send",
+            "open settings. Enable dark",
+            "open https://example.org click",
+            "open \"   \"",
+            "open \"mail and send\"",
+        ] {
+            assert!(
+                crate::instant::match_instant(request, &Default::default()).is_none(),
+                "{request}"
+            );
+            assert!(parse_action_line(request).is_err(), "{request}");
+            let mut direct = LineParser::new(CoordinateSpace::Pixels, 1920, 1080);
+            assert!(
+                direct
+                    .feed_chunk(&format!("{request}\n"))
+                    .into_iter()
+                    .all(|r| r.is_err()),
+                "{request}"
+            );
+        }
+        assert!(matches!(
+            parse_action_line("open Visual Studio Code"),
+            Ok(ActionCommand::LaunchApp { .. })
+        ));
+        assert!(matches!(
+            parse_action_line("open https://example.org/?x=1&y=2"),
+            Ok(ActionCommand::OpenUrl { .. })
+        ));
+    }
 
     #[test]
     fn streaming_parser_skips_think_and_fences_and_maps_norm1000() {

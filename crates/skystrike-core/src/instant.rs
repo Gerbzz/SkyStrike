@@ -72,7 +72,7 @@ fn patterns() -> &'static InstantPatterns {
             type_cmd: rx(r#"(?i)^type\s+"?(.+?)"?$"#),
             open_cmd: rx(r"(?i)^(?:open|launch|switch\s+to|abrir|ouvrir|[oö]ffnen)\s+(?:the\s+|my\s+)?([a-z0-9 ._'&/-]{1,60})$"),
             stop: rx(
-                r"(?i)^(?:stop|cancel|abort|never\s*mind|halt|parar|detener|arr[eê]ter|stopp|停止|やめて)$",
+                r"(?i)^(?:stop|cancel|abort|never\s*mind|halt|wait|freeze|shut\s+up|quiet|parar|detener|arr[eê]ter|stopp|停止|やめて)$",
             ),
             undo: rx(r"(?i)^(?:undo(?:\s+(?:that|it|this))?|deshac(?:er|e)|annuler|r[uü]ckg[aä]ngig|元に戻す)$"),
             redo: rx(r"(?i)^(?:redo(?:\s+(?:that|it|this))?|rehacer|r[eé]tablir|wiederherstellen)$"),
@@ -103,19 +103,55 @@ fn is_browser(app: Option<&str>) -> bool {
     )
 }
 
+pub(crate) fn trim_command(input: &str) -> &str {
+    input.trim_matches(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | '!'
+                    | '?'
+                    | ','
+                    | ';'
+                    | '"'
+                    | '\''
+                    | '“'
+                    | '”'
+                    | '‘'
+                    | '’'
+                    | '«'
+                    | '»'
+                    | '…'
+                    | '。'
+                    | '！'
+                    | '？'
+            )
+    })
+}
+
 fn strip_polite(input: &str, pats: &InstantPatterns) -> String {
-    let mut s = input
-        .trim()
-        .trim_end_matches(['.', '!', '。', '！'])
-        .trim()
-        .to_string();
-    if let Some(m) = pats.polite_prefix.find(&s) {
-        s = s[m.end()..].trim().to_string();
+    let mut s = input.trim();
+    if let Some(m) = pats.polite_prefix.find(s) {
+        s = s[m.end()..].trim();
     }
-    if let Some(m) = pats.polite_suffix.find(&s) {
-        s = s[..m.start()].trim().to_string();
+    // Punctuation in a dictation payload is data.
+    if pats.type_cmd.is_match(s) {
+        return s.to_owned();
     }
-    s
+    s = trim_command(s);
+    if let Some(m) = pats.polite_prefix.find(s) {
+        s = trim_command(&s[m.end()..]);
+    }
+    if let Some(m) = pats.polite_suffix.find(s) {
+        s = trim_command(&s[..m.start()]);
+    }
+    s.to_owned()
+}
+
+/// Use the exact same complete-utterance match for barge-in and instant Stop.
+/// This check does not depend on a previous command, focus, or the active model.
+pub fn is_stop_command(text: &str) -> bool {
+    let pats = patterns();
+    pats.stop.is_match(&strip_polite(text, pats))
 }
 
 /// Precompiled `<10 µs` zero-LLM fast-path grammar (`instant.match`).
@@ -124,7 +160,7 @@ fn strip_polite(input: &str, pats: &InstantPatterns) -> String {
 /// `undo`/`redo`, `stop`, and `again` without invoking any LLM or screenshot.
 pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> {
     let raw = text.trim();
-    if raw.is_empty() || raw.ends_with('?') {
+    if raw.is_empty() {
         return None;
     }
 
@@ -419,11 +455,8 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
             .trim_end_matches(" folder")
             .trim();
         let lower = target.to_ascii_lowercase();
-        let disallowed = [
-            "and", "then", "into", "with", "for", "from", "tab", "window", "it", "this", "that",
-        ];
-        if !target.is_empty()
-            && target.split_whitespace().count() <= 4
+        let disallowed = ["tab", "window", "it", "this", "that"];
+        if crate::parser::single_launch_target(target)
             && !target
                 .split_whitespace()
                 .any(|w| disallowed.contains(&w.to_ascii_lowercase().as_str()))
@@ -451,6 +484,57 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn punctuation_never_turns_a_sentence_into_a_stop() {
+        let ctx = InstantContext::default();
+        for s in [
+            "Stop.",
+            "stop!",
+            "cancel?",
+            " ‘Stop;’ ",
+            "\"STOP.\"",
+            "“Please stop, please!”",
+            "«Stop…»",
+            "Hey SkyStrike, quiet.",
+            "wait!",
+        ] {
+            assert!(is_stop_command(s), "{s}");
+            assert_eq!(
+                match_instant(s, &ctx),
+                Some(ActionCommand::Done {
+                    summary: "Stopped.".into()
+                }),
+                "{s}"
+            );
+        }
+        for s in [
+            "Stop sending emails to Bob",
+            "Stop. Keep typing",
+            "cancel my meeting?",
+            "please stop by",
+        ] {
+            assert!(!is_stop_command(s), "{s}");
+            assert_eq!(match_instant(s, &ctx), None, "{s}");
+        }
+        for s in ["wait 1000", "please type 'Stop.'"] {
+            assert!(!is_stop_command(s), "{s}");
+            assert!(
+                !matches!(match_instant(s, &ctx), Some(ActionCommand::Done { .. })),
+                "{s}"
+            );
+        }
+        assert!(matches!(
+            match_instant("Scroll down.", &ctx),
+            Some(ActionCommand::Scroll { dy: -360, .. })
+        ));
+        assert_eq!(
+            match_instant("type \"Stop!\"", &ctx),
+            Some(ActionCommand::Type {
+                text: "Stop!".into()
+            })
+        );
+    }
 
     #[test]
     fn matches_multilingual_shortcuts_and_repeat_window() {

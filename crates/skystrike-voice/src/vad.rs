@@ -130,6 +130,16 @@ impl AdaptiveEnergyVad {
 
     /// Feeds one 20 ms mono PCM16 chunk and returns all triggered VAD signals.
     pub fn feed(&mut self, samples: &[i16]) -> Vec<VadSignal> {
+        self.feed_classified(samples, None)
+    }
+
+    /// Reuse the audio pre-roll, pause triggers and hangover for neural
+    /// frames without second-guessing Silero using input amplitude.
+    pub(crate) fn feed_classified(
+        &mut self,
+        samples: &[i16],
+        neural: Option<bool>,
+    ) -> Vec<VadSignal> {
         if samples.is_empty() {
             return Vec::new();
         }
@@ -137,7 +147,7 @@ impl AdaptiveEnergyVad {
             (((samples.len() as u64) * 1000) / (self.sample_rate_hz as u64)).max(1) as u32;
         let (_rms, db) = chunk_rms_dbfs(samples);
         let threshold_db = self.min_db.max(self.noise_db + self.margin_db);
-        let voiced = db > threshold_db;
+        let voiced = neural.unwrap_or(db > threshold_db);
 
         if !voiced && !self.active {
             self.noise_db = 0.95 * self.noise_db + 0.05 * db;
@@ -183,7 +193,7 @@ impl AdaptiveEnergyVad {
             self.shortcut_fired = false;
 
             // Track steady lower-level noise after loud speech.
-            if db <= self.peak_db - 10.0 {
+            if neural.is_none() && db <= self.peak_db - 10.0 {
                 if self.steady_ms > 0 {
                     let lo = self.steady_lo.min(db);
                     let hi = self.steady_hi.max(db);

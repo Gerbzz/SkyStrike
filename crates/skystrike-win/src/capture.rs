@@ -2,6 +2,263 @@ use std::sync::{Arc, RwLock};
 
 use bytes::Bytes;
 use skystrike_core::CapturedFrame;
+use skystrike_core::patch::{PATCH_HEIGHT, PATCH_WIDTH, patch_matches};
+
+use crate::WinError;
+
+/// Maximum single drift-patch edge length (px) accepted by [`capture_target_patch`].
+pub const MAX_PATCH_EDGE_PX: u32 = 4096;
+
+/// Screen-space rectangle in physical virtual desktop pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CaptureRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl CaptureRect {
+    /// Creates a `width × height` rectangle centered around physical screen point `(cx, cy)`.
+    pub fn centered_around(cx: i32, cy: i32, width: u32, height: u32) -> Self {
+        Self {
+            x: cx.saturating_sub((width / 2) as i32),
+            y: cy.saturating_sub((height / 2) as i32),
+            width,
+            height,
+        }
+    }
+}
+
+/// Lightweight captured `BGRA8888` patch plus content hash for pre-click `patchMatches` visual
+/// drift protection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PatchDigest {
+    pub rect: CaptureRect,
+    pub width: u32,
+    pub height: u32,
+    pub bgra: Vec<u8>,
+    pub hash: u64,
+}
+
+impl PatchDigest {
+    /// Constructs a [`PatchDigest`] after validating `BGRA8888` byte length.
+    pub fn from_bgra(rect: CaptureRect, bgra: Vec<u8>) -> Result<Self, WinError> {
+        if rect.width == 0 || rect.height == 0 {
+            return Err(WinError::Os("patch dimensions must be non-zero".into()));
+        }
+        let expected = (rect.width as usize)
+            .saturating_mul(rect.height as usize)
+            .saturating_mul(4);
+        if bgra.len() != expected {
+            return Err(WinError::Os(format!(
+                "patch BGRA byte length mismatch: expected {expected}, got {}",
+                bgra.len()
+            )));
+        }
+        let hash = compute_patch_hash(&bgra);
+        Ok(Self {
+            rect,
+            width: rect.width,
+            height: rect.height,
+            bgra,
+            hash,
+        })
+    }
+
+    /// Returns `true` when `other` matches this baseline within `skystrike_core::patch::patch_matches`
+    /// tolerance (`<= 0.3%` L1 RGB pixel drift).
+    pub fn matches_patch(&self, other: &Self) -> bool {
+        if self.width == 0
+            || self.height == 0
+            || self.width != other.width
+            || self.height != other.height
+        {
+            return false;
+        }
+        if self.hash == other.hash && self.bgra == other.bgra {
+            return true;
+        }
+        patch_matches(
+            &self.bgra,
+            &other.bgra,
+            self.width,
+            self.height,
+            (self.width / 2) as i32,
+            (self.height / 2) as i32,
+        )
+    }
+}
+
+/// Deterministic 64-bit FNV-1a digest over raw `BGRA8888` patch bytes.
+pub fn compute_patch_hash(bgra: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bgra {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Extracts a sub-rectangle [`PatchDigest`] from an in-memory `BGRA8888` desktop frame when `rect`
+/// lies completely inside `[frame_origin, frame_origin + (frame_w, frame_h))`.
+pub fn extract_bgra_patch(
+    frame_bgra: &[u8],
+    frame_w: u32,
+    frame_h: u32,
+    frame_origin: [i32; 2],
+    rect: CaptureRect,
+) -> Option<PatchDigest> {
+    if rect.width == 0 || rect.height == 0 || frame_w == 0 || frame_h == 0 {
+        return None;
+    }
+    let expected_frame = (frame_w as usize)
+        .saturating_mul(frame_h as usize)
+        .saturating_mul(4);
+    if frame_bgra.len() < expected_frame {
+        return None;
+    }
+    let rel_x = rect.x.checked_sub(frame_origin[0])?;
+    let rel_y = rect.y.checked_sub(frame_origin[1])?;
+    if rel_x < 0 || rel_y < 0 {
+        return None;
+    }
+    let rx = rel_x as u32;
+    let ry = rel_y as u32;
+    if rx.checked_add(rect.width)? > frame_w || ry.checked_add(rect.height)? > frame_h {
+        return None;
+    }
+
+    let src_stride = (frame_w as usize) * 4;
+    let dst_stride = (rect.width as usize) * 4;
+    let mut out = vec![0u8; dst_stride * (rect.height as usize)];
+    for row in 0..(rect.height as usize) {
+        let src_start = (ry as usize + row) * src_stride + (rx as usize) * 4;
+        let dst_start = row * dst_stride;
+        out[dst_start..dst_start + dst_stride]
+            .copy_from_slice(&frame_bgra[src_start..src_start + dst_stride]);
+    }
+    PatchDigest::from_bgra(rect, out).ok()
+}
+
+/// Captures a lightweight screen-space `BGRA8888` [`PatchDigest`] via Win32 GDI `BitBlt` into a
+/// top-down 32-bit DIB section, redacting any overlapping visible password-manager windows.
+/// Works reliably even on completely static desktops where DXGI returns `IdleSkipped`.
+pub fn capture_target_patch(rect: CaptureRect) -> Result<PatchDigest, WinError> {
+    if rect.width == 0 || rect.height == 0 {
+        return Err(WinError::Os(
+            "capture_target_patch requires non-zero width and height".into(),
+        ));
+    }
+    if rect.width > MAX_PATCH_EDGE_PX || rect.height > MAX_PATCH_EDGE_PX {
+        return Err(WinError::Os(format!(
+            "capture_target_patch dimensions {}x{} exceed max {}px",
+            rect.width, rect.height, MAX_PATCH_EDGE_PX
+        )));
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
+            DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, HGDIOBJ, ReleaseDC, SRCCOPY,
+            SelectObject,
+        };
+
+        let w = rect.width as i32;
+        let h = rect.height as i32;
+        let byte_len = (rect.width as usize)
+            .saturating_mul(rect.height as usize)
+            .saturating_mul(4);
+
+        unsafe {
+            let screen_dc = GetDC(None);
+            if screen_dc.is_invalid() {
+                return Err(WinError::Os("GetDC(None) failed".into()));
+            }
+            let mem_dc = CreateCompatibleDC(Some(screen_dc));
+            if mem_dc.is_invalid() {
+                let _ = ReleaseDC(None, screen_dc);
+                return Err(WinError::Os("CreateCompatibleDC failed".into()));
+            }
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down DIB
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let dib = match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+            {
+                Ok(bmp) => bmp,
+                Err(e) => {
+                    let _ = DeleteDC(mem_dc);
+                    let _ = ReleaseDC(None, screen_dc);
+                    return Err(WinError::Os(format!("CreateDIBSection failed: {e}")));
+                }
+            };
+            if dib.is_invalid() || bits.is_null() {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return Err(WinError::Os(
+                    "CreateDIBSection returned invalid bitmap".into(),
+                ));
+            }
+
+            let old_obj = SelectObject(mem_dc, HGDIOBJ(dib.0));
+            let blit_res = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), rect.x, rect.y, SRCCOPY);
+            let bgra = if blit_res.is_ok() {
+                let src = std::slice::from_raw_parts(bits as *const u8, byte_len);
+                let mut buf = src.to_vec();
+                for px in buf.as_chunks_mut::<4>().0 {
+                    px[3] = 0xFF;
+                }
+                Ok(buf)
+            } else {
+                Err(WinError::Os(format!(
+                    "BitBlt patch ({}, {}, {}x{}) failed",
+                    rect.x, rect.y, rect.width, rect.height
+                )))
+            };
+
+            let _ = SelectObject(mem_dc, old_obj);
+            let _ = DeleteObject(HGDIOBJ(dib.0));
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+
+            let mut bgra = bgra?;
+            let local_pm: Vec<[i32; 4]> = visible_password_manager_rects_win()
+                .into_iter()
+                .map(|r| [r[0] - rect.x, r[1] - rect.y, r[2] - rect.x, r[3] - rect.y])
+                .collect();
+            redact_password_rects(&mut bgra, rect.width, rect.height, &local_pm);
+            PatchDigest::from_bgra(rect, bgra)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err(WinError::Os("capture_target_patch requires Windows".into()))
+    }
+}
+
+/// Captures a `size × size` `BGRA8888` patch centered around `(x, y)` for visual drift checks.
+pub fn capture_frame_patch_around(x: i32, y: i32, size: u32) -> Result<Vec<u8>, WinError> {
+    let rect = CaptureRect::centered_around(x, y, size, size);
+    capture_target_patch(rect).map(|d| d.bgra)
+}
+
+/// Captures the canonical `240×108` (`PATCH_WIDTH × PATCH_HEIGHT`) drift-guard baseline patch
+/// centered around click target `(x, y)`.
+pub fn capture_click_drift_patch(x: i32, y: i32) -> Result<PatchDigest, WinError> {
+    let rect = CaptureRect::centered_around(x, y, PATCH_WIDTH, PATCH_HEIGHT);
+    capture_target_patch(rect)
+}
 
 /// Password-box inflation margin (+4 px) applied before JPEG encoding.
 pub const PASSWORD_REDACT_PADDING_PX: i64 = 4;
@@ -306,6 +563,38 @@ impl DxgiScreenCapture {
         self.force_next_frame = true;
         let _ = self.capture_once()?;
         Ok(self.latest_bgra().map(|(w, h, buf)| (w, h, buf.to_vec())))
+    }
+
+    /// Captures a lightweight `240×108` visual drift baseline patch centered around `(x, y)`,
+    /// reusing the cached DXGI frame when available and falling back cleanly to GDI `BitBlt`
+    /// so static desktops never skip drift protection.
+    pub fn capture_baseline_patch(&mut self, x: i32, y: i32) -> Result<PatchDigest, WinError> {
+        let rect = CaptureRect::centered_around(x, y, PATCH_WIDTH, PATCH_HEIGHT);
+        #[cfg(windows)]
+        {
+            if self.latest_bgra().is_none() {
+                let _ = self.capture_bgra_frame();
+            }
+            if let Some(state) = self.state.as_ref()
+                && let Some(digest) = extract_bgra_patch(
+                    &state.bgra_buf,
+                    state.width,
+                    state.height,
+                    state.origin,
+                    rect,
+                )
+            {
+                return Ok(digest);
+            }
+        }
+        capture_target_patch(rect)
+    }
+
+    /// Re-captures the screen region matching `baseline.rect` and verifies that the pixels under
+    /// the click target have not drifted beyond `skystrike_core::patch::patch_matches` tolerance.
+    pub fn verify_click_patch(&mut self, baseline: &PatchDigest) -> Result<bool, WinError> {
+        let current = capture_target_patch(baseline.rect)?;
+        Ok(baseline.matches_patch(&current))
     }
 
     #[cfg(windows)]
@@ -867,5 +1156,67 @@ mod tests {
         assert!(should_emit_frame(&[], 1, false));
         assert!(should_emit_frame(&[[10, 10, 50, 50]], 0, false));
         assert!(should_emit_frame(&[], 0, true));
+    }
+
+    #[test]
+    fn patch_digest_extraction_and_drift_detection() {
+        let frame_w = 320u32;
+        let frame_h = 200u32;
+        let frame = vec![42u8; (frame_w * frame_h * 4) as usize];
+        let rect = CaptureRect::centered_around(160, 100, PATCH_WIDTH, PATCH_HEIGHT);
+        assert_eq!(
+            rect,
+            CaptureRect {
+                x: 40,
+                y: 46,
+                width: 240,
+                height: 108
+            }
+        );
+
+        let baseline = extract_bgra_patch(&frame, frame_w, frame_h, [0, 0], rect).unwrap();
+        let identical = extract_bgra_patch(&frame, frame_w, frame_h, [0, 0], rect).unwrap();
+        assert_eq!(baseline.hash, identical.hash);
+        assert!(baseline.matches_patch(&identical));
+
+        // Large visual shift inside patch -> drift detected.
+        let mut drifted_frame = frame.clone();
+        for y in 70..110 {
+            for x in 120..180 {
+                let idx = (y * frame_w as usize + x) * 4;
+                drifted_frame[idx] = 240;
+                drifted_frame[idx + 1] = 240;
+                drifted_frame[idx + 2] = 240;
+            }
+        }
+        let drifted = extract_bgra_patch(&drifted_frame, frame_w, frame_h, [0, 0], rect).unwrap();
+        assert_ne!(baseline.hash, drifted.hash);
+        assert!(!baseline.matches_patch(&drifted));
+
+        // Zero-sized or out-of-bounds patch rejected fail-closed.
+        assert!(
+            capture_target_patch(CaptureRect {
+                x: 0,
+                y: 0,
+                width: 0,
+                height: 10
+            })
+            .is_err()
+        );
+        assert!(
+            extract_bgra_patch(
+                &frame,
+                frame_w,
+                frame_h,
+                [0, 0],
+                CaptureRect {
+                    x: 300,
+                    y: 190,
+                    width: 64,
+                    height: 64,
+                }
+            )
+            .is_none()
+        );
     }
 }

@@ -1,10 +1,15 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use regex_automata::meta::Regex;
 use serde::{Deserialize, Serialize};
 
+use crate::numbers::resolve_numbered_target;
 use crate::types::{ActionCommand, AgentMode, UiElement};
+
+/// The existing desktop command type is also the action held for review.
+pub type Action = ActionCommand;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -14,7 +19,7 @@ pub enum PermissionMode {
     /// Allow standard actions automatically; ask on critical (Tier 3) operations.
     #[default]
     Auto,
-    /// Run all non-blocked commands without prompts (kill switch & password redaction remain active).
+    /// Skip discretionary prompts. Irreversible controls and PowerShell always require review.
     Turbo,
 }
 
@@ -51,18 +56,138 @@ fn deny_patterns() -> &'static DenyPatterns {
             high_shell: rx(r"(?i)\b(?:cmd\.exe|winget|msiexec|/bin/sh|/bin/bash)\b"),
             piped_fetch: rx(r"(?i)\b(?:curl|wget)\b[^\r\n]*\|\s*(?:sh|bash|/bin/sh|/bin/bash|pwsh|powershell)"),
             irreversible_phrase: rx(
-                r"(?i)\b(?:place\s+order|confirm\s+payment|submit\s+payment|complete\s+purchase|permanently\s+delete|send|pay|buy|checkout|purchase|delete|transfer)\b",
+                r"(?i)\b(?:place\s+order|send|pay|buy|checkout|purchase|delete|transfer|submit|confirm|remove)\b",
             ),
         }
     })
 }
 
-/// Deterministic Windows safety gate enforcing shell/PowerShell/encoded-command deny rules,
-/// payment/credential guards, HTTPS URL validation, and mode restrictions.
+/// The only command released by a physical F8 edge. Never persist an approval.
+#[derive(Debug, PartialEq, Eq)]
+pub struct PendingConfirmation {
+    pub id: u64,
+    pub action: Action,
+    pub target_summary: String,
+    pub reason: String,
+    pub created_epoch_ms: u64,
+}
+
+/// Keep one gate per session so F8 edges cannot be reused across turns.
 #[derive(Debug, Default)]
-pub struct SafetyGate;
+pub struct SafetyGate {
+    pending: Option<(PendingConfirmation, Option<UiElement>)>,
+    next_id: u64,
+    last_f8: u64,
+    stopped: bool,
+}
+
+// Preserve the former unit struct expression for stateless callers (CLI, HUD).
+#[allow(non_upper_case_globals)]
+pub const SafetyGate: SafetyGate = SafetyGate {
+    pending: None,
+    next_id: 0,
+    last_f8: 0,
+    stopped: false,
+};
 
 impl SafetyGate {
+    /// Pass the physical sequence sampled when arming the hook. Earlier F8
+    /// presses, including ones during a cancelled prompt, cannot authorize this action.
+    pub fn arm_pending_confirmation(
+        &mut self,
+        action: Action,
+        target_summary: String,
+        reason: String,
+        current_f8_seq: u64,
+    ) -> Option<&PendingConfirmation> {
+        self.arm(action, target_summary, reason, current_f8_seq, None)
+    }
+
+    /// Bind a UIA action to the control shown to the user. Re-read the same
+    /// window before calling approve_pending_with_f8_and_elements.
+    pub fn arm_pending_with_elements(
+        &mut self,
+        action: Action,
+        elements: &[UiElement],
+        reason: String,
+        current_f8_seq: u64,
+    ) -> Option<&PendingConfirmation> {
+        let element = action_element(&action, elements).ok()??;
+        self.arm(
+            action,
+            element.name.clone(),
+            reason,
+            current_f8_seq,
+            Some(element.clone()),
+        )
+    }
+
+    fn arm(
+        &mut self,
+        action: Action,
+        target_summary: String,
+        reason: String,
+        current_f8_seq: u64,
+        target: Option<UiElement>,
+    ) -> Option<&PendingConfirmation> {
+        if self.stopped || self.pending.is_some() {
+            return None;
+        }
+        self.last_f8 = self.last_f8.max(current_f8_seq);
+        self.next_id = self.next_id.checked_add(1)?;
+        let pending = PendingConfirmation {
+            id: self.next_id,
+            action,
+            target_summary,
+            reason,
+            created_epoch_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+        };
+        self.pending = Some((pending, target));
+        self.pending.as_ref().map(|(p, _)| p)
+    }
+
+    /// Execute only the returned action, after rechecking the window and target.
+    pub fn approve_pending_with_f8(&mut self, f8_press_seq: u64) -> Option<PendingConfirmation> {
+        self.approve_pending_with_f8_and_elements(f8_press_seq, &[])
+    }
+
+    /// A changed or missing control invalidates both the prompt and the edge.
+    pub fn approve_pending_with_f8_and_elements(
+        &mut self,
+        f8_press_seq: u64,
+        elements: &[UiElement],
+    ) -> Option<PendingConfirmation> {
+        if f8_press_seq <= self.last_f8 {
+            return None;
+        }
+        self.last_f8 = f8_press_seq;
+        let (pending, target) = self.pending.take()?;
+        if let Some(original) = target
+            && action_element(&pending.action, elements).ok()?? != &original
+        {
+            return None;
+        }
+        Some(pending)
+    }
+
+    pub fn cancel_pending_confirmation(&mut self) {
+        self.pending = None;
+    }
+
+    pub fn emergency_stop(&mut self) {
+        self.stopped = true;
+        self.cancel_pending_confirmation();
+    }
+
+    /// Call only on a new explicit user turn, never while iterating an old plan.
+    pub fn clear_emergency_stop_for_next_turn(&mut self) {
+        self.cancel_pending_confirmation();
+        self.stopped = false;
+    }
+
     pub fn evaluate(&self, mode: AgentMode, cmd: &ActionCommand) -> SafetyDecision {
         self.evaluate_with_permission(mode, PermissionMode::RequestReview, cmd)
     }
@@ -73,6 +198,50 @@ impl SafetyGate {
         permission: PermissionMode,
         cmd: &ActionCommand,
     ) -> SafetyDecision {
+        // The legacy HUD previews DSL without supplying a snapshot. It can
+        // display a proposed target, but can never authorize input.
+        if mode == AgentMode::DryRun
+            && !self.stopped
+            && self.pending.is_none()
+            && let ActionCommand::ClickElement { id } | ActionCommand::TypeElement { id, .. } = cmd
+        {
+            return SafetyDecision::RequireConfirm {
+                tier: RiskTier::Tier3Critical,
+                reason: format!("Dry-run preview: unverified target #{id}"),
+            };
+        }
+        // A legacy caller can preview a dangerous name, but an ordinary
+        // substring without a snapshot must never be allowed to click.
+        if !self.stopped
+            && self.pending.is_none()
+            && mode != AgentMode::Guide
+            && let ActionCommand::InvokeElement { name } = cmd
+            && is_irreversible_control(name)
+        {
+            return irreversible_decision(name);
+        }
+        self.evaluate_with_elements(mode, permission, cmd, &[])
+    }
+
+    /// Resolve one-based UIA ids against the exact snapshot used for injection.
+    /// Without that snapshot a numbered click cannot be safely classified.
+    pub fn evaluate_with_elements(
+        &self,
+        mode: AgentMode,
+        permission: PermissionMode,
+        cmd: &ActionCommand,
+        elements: &[UiElement],
+    ) -> SafetyDecision {
+        if self.stopped {
+            return SafetyDecision::Block {
+                reason: "Emergency stop".into(),
+            };
+        }
+        if self.pending.is_some() {
+            return SafetyDecision::Block {
+                reason: "Waiting for F8 confirmation".into(),
+            };
+        }
         if matches!(
             cmd,
             ActionCommand::AskUser { .. }
@@ -101,6 +270,14 @@ impl SafetyGate {
             return SafetyDecision::Block { reason };
         }
 
+        match action_element(cmd, elements) {
+            Err(reason) => return SafetyDecision::Block { reason },
+            Ok(Some(el)) if is_irreversible_control(&el.name) => {
+                return irreversible_decision(&el.name);
+            }
+            _ => {}
+        }
+
         let (tier, reason) = classify_risk(cmd);
 
         if matches!(cmd, ActionCommand::RunPowershellSafe { .. }) {
@@ -127,6 +304,53 @@ impl SafetyGate {
             },
         }
     }
+}
+
+fn irreversible_decision(name: &str) -> SafetyDecision {
+    SafetyDecision::RequireConfirm {
+        tier: RiskTier::Tier3Critical,
+        reason: format!("Irreversible action control: {name}"),
+    }
+}
+
+/// Match the injector's exact-name precedence. Reject ambiguous fragments
+/// instead of silently choosing the first of multiple live controls.
+fn action_element<'a>(
+    cmd: &Action,
+    elements: &'a [UiElement],
+) -> Result<Option<&'a UiElement>, String> {
+    let id = match cmd {
+        Action::ClickElement { id } | Action::TypeElement { id, .. } => *id,
+        Action::InvokeElement { name } => {
+            let needle = name.trim().to_ascii_lowercase();
+            if needle.is_empty() {
+                return Err("Empty UI target".into());
+            }
+            let candidates = elements
+                .iter()
+                .enumerate()
+                .filter(|(_, el)| el.is_enabled && !el.is_password);
+            let exact = candidates
+                .clone()
+                .any(|(_, el)| el.name.eq_ignore_ascii_case(&needle));
+            let mut matches = candidates.filter(|(_, el)| {
+                if exact {
+                    el.name.eq_ignore_ascii_case(&needle)
+                } else {
+                    el.name.to_ascii_lowercase().contains(&needle)
+                }
+            });
+            let (index, _) = matches.next().ok_or("Named target unavailable")?;
+            if matches.next().is_some() {
+                return Err("Ambiguous UI target. Choose a numbered control.".into());
+            }
+            index + 1
+        }
+        _ => return Ok(None),
+    };
+    resolve_numbered_target(id, elements)
+        .map(Some)
+        .ok_or_else(|| format!("Missing or unsafe UI target #{id}"))
 }
 
 /// Validates an `OpenUrl` target before handing off to Windows shell navigation.
@@ -165,11 +389,24 @@ pub fn validate_open_url(url: &str) -> Result<(), String> {
 
 /// Returns `true` if a control label denotes an irreversible send/payment/deletion action.
 pub fn is_irreversible_control(name: &str) -> bool {
-    let lower = name.trim().to_ascii_lowercase();
-    if lower.is_empty() || lower.contains("cancel") || lower.contains("later") {
-        return false;
+    let pattern = &deny_patterns().irreversible_phrase;
+    if pattern.is_match(name) {
+        return true;
     }
-    deny_patterns().irreversible_phrase.is_match(&lower)
+    // UIA may expose Windows mnemonic markers or an automation-style name.
+    let mut label = String::with_capacity(name.len());
+    let mut previous_lower = false;
+    for c in name
+        .chars()
+        .filter(|c| !matches!(c, '&' | '\u{200b}' | '\u{00ad}'))
+    {
+        if previous_lower && c.is_ascii_uppercase() {
+            label.push(' ');
+        }
+        label.push(if c == '_' { ' ' } else { c });
+        previous_lower = c.is_ascii_lowercase();
+    }
+    pattern.is_match(&label)
 }
 
 fn classify_text_risk(text: &str) -> Option<(RiskTier, String)> {
@@ -294,12 +531,6 @@ fn classify_risk(cmd: &ActionCommand) -> (RiskTier, String) {
             )
         }
         ActionCommand::InvokeElement { name } => {
-            if is_irreversible_control(name) {
-                return (
-                    RiskTier::Tier3Critical,
-                    format!("Irreversible action control: {name}"),
-                );
-            }
             (RiskTier::Tier1Low, format!("Invoke element: {name}"))
         }
         ActionCommand::Click { .. }
@@ -372,21 +603,12 @@ impl PrefetchRiskState {
             if !word_hit {
                 continue;
             }
-            let decision = if el.is_password {
-                SafetyDecision::Block {
-                    reason: "Password field interaction blocked from speculative prefetch".into(),
-                }
-            } else if is_irreversible_control(&el.name) {
-                gate.evaluate_with_permission(
-                    mode,
-                    permission,
-                    &ActionCommand::InvokeElement {
-                        name: el.name.clone(),
-                    },
-                )
-            } else {
-                gate.evaluate_with_permission(mode, permission, &ActionCommand::ClickElement { id })
-            };
+            let decision = gate.evaluate_with_elements(
+                mode,
+                permission,
+                &ActionCommand::ClickElement { id },
+                elements,
+            );
             self.entries
                 .insert(id, (self.generation, PrefetchStatus::Ready(decision)));
             scheduled.push(id);
@@ -422,6 +644,229 @@ impl PrefetchRiskState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn button(name: &str, y: i32) -> UiElement {
+        UiElement {
+            name: name.into(),
+            control_type: "Button".into(),
+            bounds: [50, y, 100, y + 30],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        }
+    }
+
+    #[test]
+    fn resolve_sorted_badges_before_classifying_even_in_turbo() {
+        for name in [
+            "Send",
+            "Delete account",
+            "Pay later",
+            "Submit",
+            "Confirm",
+            "Purchase",
+            "Transfer funds",
+            "Remove",
+            "S&end",
+            "DeleteAccount",
+            "button_submit",
+        ] {
+            let elements = [button("Help", 160), button(name, 50)];
+            let numbers = crate::numbers::NumbersIndex::build(&elements, 800, 600);
+            let click = numbers.resolve_click(1, &elements).unwrap();
+            assert_eq!(click, ActionCommand::ClickElement { id: 2 });
+            for permission in [
+                PermissionMode::Auto,
+                PermissionMode::RequestReview,
+                PermissionMode::Turbo,
+            ] {
+                let eval = |cmd: &ActionCommand| {
+                    SafetyGate.evaluate_with_elements(AgentMode::Drive, permission, cmd, &elements)
+                };
+                let decision = eval(&click);
+                assert_eq!(
+                    decision,
+                    eval(&ActionCommand::InvokeElement { name: name.into() })
+                );
+                assert!(matches!(
+                    decision,
+                    SafetyDecision::RequireConfirm {
+                        tier: RiskTier::Tier3Critical,
+                        ..
+                    }
+                ));
+                assert_eq!(
+                    eval(&ActionCommand::ClickElement { id: 1 }),
+                    SafetyDecision::Allow
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn fail_closed_without_a_safe_live_target() {
+        let mut elements = [button("Field", 0), button("Submit", 50), button("", 100)];
+        elements[0].is_password = true;
+        elements[1].is_enabled = false;
+        for id in [0, 1, 2, 3, 4, usize::MAX] {
+            let click = ActionCommand::ClickElement { id };
+            assert!(matches!(
+                SafetyGate.evaluate_with_elements(
+                    AgentMode::Drive,
+                    PermissionMode::Auto,
+                    &click,
+                    &elements
+                ),
+                SafetyDecision::Block { .. }
+            ));
+            assert!(matches!(
+                SafetyGate.evaluate(AgentMode::Drive, &click),
+                SafetyDecision::Block { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn previews_cannot_allow_input_and_name_fragments_use_actual_label() {
+        let gate = SafetyGate::default();
+        let cmd = ActionCommand::ClickElement { id: 1 };
+        assert!(matches!(
+            gate.evaluate(AgentMode::DryRun, &cmd),
+            SafetyDecision::RequireConfirm { .. }
+        ));
+        assert!(matches!(
+            gate.evaluate(AgentMode::Drive, &cmd),
+            SafetyDecision::Block { .. }
+        ));
+        let by_name = ActionCommand::InvokeElement {
+            name: "report".into(),
+        };
+        assert!(matches!(
+            gate.evaluate_with_elements(
+                AgentMode::Drive,
+                PermissionMode::Auto,
+                &by_name,
+                &[button("Send Report", 0)]
+            ),
+            SafetyDecision::RequireConfirm { .. }
+        ));
+    }
+
+    #[test]
+    fn live_approval_cannot_follow_a_different_target() {
+        let mut gate = SafetyGate::default();
+        let cmd = Action::ClickElement { id: 1 };
+        let live = [button("Send", 50)];
+        for (seq, changed) in [vec![], vec![button("Delete", 50)], vec![button("Send", 51)]]
+            .into_iter()
+            .enumerate()
+        {
+            let seq = seq as u64;
+            let prompt = gate
+                .arm_pending_with_elements(cmd.clone(), &live, "Review".into(), seq)
+                .unwrap();
+            assert_eq!(prompt.target_summary, "Send");
+            assert!(
+                gate.approve_pending_with_f8_and_elements(seq + 1, &changed)
+                    .is_none()
+            );
+            assert!(
+                gate.approve_pending_with_f8_and_elements(seq + 1, &live)
+                    .is_none()
+            );
+        }
+        gate.arm_pending_with_elements(cmd.clone(), &live, "Review".into(), 3)
+            .unwrap();
+        assert!(gate.approve_pending_with_f8(4).is_none());
+        gate.arm_pending_with_elements(cmd.clone(), &live, "Review".into(), 4)
+            .unwrap();
+        assert_eq!(
+            gate.approve_pending_with_f8_and_elements(5, &live)
+                .unwrap()
+                .action,
+            cmd
+        );
+        assert!(
+            gate.approve_pending_with_f8_and_elements(6, &live)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn named_actions_use_only_unique_safe_controls_and_dry_run_is_default() {
+        assert_eq!(AgentMode::default(), AgentMode::DryRun);
+        let cmd = Action::InvokeElement {
+            name: "report".into(),
+        };
+        let evaluate = |els: &[UiElement]| {
+            SafetyGate.evaluate_with_elements(AgentMode::Drive, PermissionMode::Auto, &cmd, els)
+        };
+        assert!(matches!(evaluate(&[]), SafetyDecision::Block { .. }));
+        let mut els = [button("Save report", 10), button("Send report", 50)];
+        assert!(matches!(evaluate(&els), SafetyDecision::Block { .. }));
+        els[0].name = "Report".into();
+        assert_eq!(evaluate(&els), SafetyDecision::Allow);
+        els[0].bounds = [0; 4];
+        assert!(matches!(evaluate(&els), SafetyDecision::Block { .. }));
+        for safe in ["Sender", "Display", "Payroll", "Removeable"] {
+            assert!(!is_irreversible_control(safe));
+        }
+    }
+
+    #[test]
+    fn each_approval_consumes_exactly_one_prompt_and_one_new_edge() {
+        let mut gate = SafetyGate::default();
+        let arm = |g: &mut SafetyGate, id, seq| {
+            g.arm_pending_confirmation(
+                ActionCommand::ClickElement { id },
+                format!("#{id}"),
+                "Send".into(),
+                seq,
+            )
+            .map(|p| p.id)
+        };
+        assert_eq!(arm(&mut gate, 1, 8), Some(1));
+        assert_eq!(arm(&mut gate, 2, 8), None);
+        assert_eq!(gate.approve_pending_with_f8(8), None);
+        let first = gate.approve_pending_with_f8(9).unwrap();
+        assert_eq!(first.action, ActionCommand::ClickElement { id: 1 });
+        assert!(first.created_epoch_ms > 0);
+        assert_eq!(gate.approve_pending_with_f8(9), None);
+        assert_eq!(arm(&mut gate, 2, 0), Some(2));
+        assert_eq!(gate.approve_pending_with_f8(9), None);
+        assert_eq!(
+            gate.approve_pending_with_f8(10).unwrap().action,
+            ActionCommand::ClickElement { id: 2 }
+        );
+        arm(&mut gate, 3, 10);
+        gate.cancel_pending_confirmation();
+        assert_eq!(gate.approve_pending_with_f8(11), None);
+    }
+
+    #[test]
+    fn double_escape_discards_pending_and_stops_until_new_user_turn() {
+        let mut gate = SafetyGate::default();
+        let cmd = ActionCommand::Press {
+            combo: "ctrl+t".into(),
+        };
+        gate.arm_pending_confirmation(cmd.clone(), "Tab".into(), "Review".into(), 0)
+            .unwrap();
+        gate.emergency_stop();
+        assert_eq!(gate.approve_pending_with_f8(1), None);
+        assert!(matches!(
+            gate.evaluate(AgentMode::Drive, &cmd),
+            SafetyDecision::Block { .. }
+        ));
+        assert!(
+            gate.arm_pending_confirmation(cmd.clone(), "Tab".into(), "Review".into(), 1)
+                .is_none()
+        );
+        gate.clear_emergency_stop_for_next_turn();
+        assert_eq!(gate.evaluate(AgentMode::Drive, &cmd), SafetyDecision::Allow);
+        assert_eq!(gate.approve_pending_with_f8(2), None);
+    }
 
     #[test]
     fn denies_destructive_and_encoded_powershell() {

@@ -1,9 +1,124 @@
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use skystrike_core::{ActionCommand, MediaAction, MouseButton, SnapDirection, UiElement, safety};
 
+use crate::WinError;
 use crate::hooks::{SKYSTRIKE_EXTRA_INFO, SafetyHookState};
+use crate::uia_worker::{
+    capture_uia_elements_for_hwnd, foreground_window_title, is_window_handle_valid,
+    window_title_for_hwnd,
+};
+
+/// Maximum wait duration (ms) enforced on `Expect*` verification polls inside `WinInputInjector`.
+pub const MAX_EXPECT_TIMEOUT_MS: u64 = 5_000;
+/// Polling cadence (ms) for `Expect*` verification loops.
+const EXPECT_POLL_INTERVAL_MS: u64 = 50;
+
+/// Validates that a private/background target HWND is present, non-zero, and alive (`IsWindow`).
+/// Fails closed with [`WinError::PrivacyBlocked`] so private-mode input NEVER falls through to
+/// arbitrary foreground desktop windows.
+pub fn validate_private_target_hwnd(target_hwnd: Option<isize>) -> Result<isize, WinError> {
+    validate_private_target_hwnd_with(target_hwnd, is_window_handle_valid)
+}
+
+/// Pure testable helper backing [`validate_private_target_hwnd`].
+pub fn validate_private_target_hwnd_with(
+    target_hwnd: Option<isize>,
+    is_valid_fn: impl FnOnce(isize) -> bool,
+) -> Result<isize, WinError> {
+    let Some(hwnd) = target_hwnd.filter(|&h| h != 0) else {
+        return Err(WinError::PrivacyBlocked(
+            "private/background target window handle is missing".into(),
+        ));
+    };
+    if !is_valid_fn(hwnd) {
+        return Err(WinError::PrivacyBlocked(format!(
+            "private/background target window {hwnd:#x} is invalid or closed"
+        )));
+    }
+    Ok(hwnd)
+}
+
+/// Verifies `ExpectWindow` against an observed window title (case-insensitive substring match).
+pub fn check_window_title_matches(
+    actual_title: &str,
+    expected_title: &str,
+) -> Result<(), WinError> {
+    let needle = expected_title.trim();
+    if needle.is_empty() {
+        return Err(WinError::Os(
+            "ExpectWindow requires a non-empty window title".into(),
+        ));
+    }
+    if actual_title
+        .to_ascii_lowercase()
+        .contains(&needle.to_ascii_lowercase())
+    {
+        Ok(())
+    } else {
+        Err(WinError::Os(format!(
+            "ExpectWindow('{needle}') failed: observed title is '{actual_title}'"
+        )))
+    }
+}
+
+/// Verifies `ExpectText` against a live [`UiElement`] snapshot (ignoring redacted password fields).
+pub fn check_ui_text_present(
+    ui_elements: &[UiElement],
+    expected_text: &str,
+) -> Result<(), WinError> {
+    let needle = expected_text.trim();
+    if needle.is_empty() {
+        return Err(WinError::Os(
+            "ExpectText requires non-empty text to check".into(),
+        ));
+    }
+    if ui_elements.is_empty() {
+        return Err(WinError::Os(format!(
+            "ExpectText('{needle}') failed: no live UIA elements available to verify"
+        )));
+    }
+    let lower = needle.to_ascii_lowercase();
+    if ui_elements
+        .iter()
+        .any(|el| !el.is_password && el.name.to_ascii_lowercase().contains(&lower))
+    {
+        Ok(())
+    } else {
+        Err(WinError::Os(format!(
+            "ExpectText('{needle}') failed: text not found in {} live UIA elements",
+            ui_elements.len()
+        )))
+    }
+}
+
+/// Verifies `ExpectGone` against a live [`UiElement`] snapshot. Fails closed when the snapshot is
+/// empty so SkyStrike never claims text disappeared without seeing the window.
+pub fn check_ui_text_gone(ui_elements: &[UiElement], forbidden_text: &str) -> Result<(), WinError> {
+    let needle = forbidden_text.trim();
+    if needle.is_empty() {
+        return Err(WinError::Os(
+            "ExpectGone requires non-empty text to check".into(),
+        ));
+    }
+    if ui_elements.is_empty() {
+        return Err(WinError::Os(format!(
+            "ExpectGone('{needle}') failed: no live UIA elements available to verify absence"
+        )));
+    }
+    let lower = needle.to_ascii_lowercase();
+    if ui_elements
+        .iter()
+        .any(|el| !el.is_password && el.name.to_ascii_lowercase().contains(&lower))
+    {
+        Err(WinError::Os(format!(
+            "ExpectGone('{needle}') failed: text is still visible in live UIA snapshot"
+        )))
+    } else {
+        Ok(())
+    }
+}
 
 /// Batch size (32 UTF-16 units per `SendInput` call) delivering ~16,000 chars/s.
 pub const TYPE_BATCH_UNITS: usize = 32;
@@ -306,16 +421,189 @@ impl WinInputInjector {
             ActionCommand::CloseWindow { title } => close_window_by_title(title),
             ActionCommand::Say { .. }
             | ActionCommand::Done { .. }
-            | ActionCommand::AskUser { .. }
-            | ActionCommand::Look { .. }
-            | ActionCommand::Zoom { .. }
-            | ActionCommand::ExpectWindow { .. }
-            | ActionCommand::ExpectText { .. }
-            | ActionCommand::ExpectGone { .. }
-            | ActionCommand::ExpectChange { .. } => Ok(()),
+            | ActionCommand::AskUser { .. } => Ok(()),
+            ActionCommand::Look { reason } => Err(WinError::Os(format!(
+                "Look('{reason}') requires session vision/UIA capture orchestration and cannot be faked by WinInputInjector"
+            ))
+            .to_string()),
+            ActionCommand::Zoom { x, y, w, h } => Err(WinError::Os(format!(
+                "Zoom({x}, {y}, {w}x{h}) requires session ROI vision capture orchestration and cannot be faked by WinInputInjector"
+            ))
+            .to_string()),
+            ActionCommand::ExpectWindow { title, timeout_ms } => self
+                .verify_expect_window(title, *timeout_ms, None)
+                .await
+                .map_err(|e| e.to_string()),
+            ActionCommand::ExpectText { text, timeout_ms } => self
+                .verify_expect_text(text, *timeout_ms, &[], None)
+                .await
+                .map_err(|e| e.to_string()),
+            ActionCommand::ExpectGone { text, timeout_ms } => self
+                .verify_expect_gone(text, *timeout_ms, &[], None)
+                .await
+                .map_err(|e| e.to_string()),
+            ActionCommand::ExpectChange { timeout_ms } => self
+                .verify_expect_change(*timeout_ms, None)
+                .await
+                .map_err(|e| e.to_string()),
             _ => Err(format!(
                 "Command requires UI element catalog or coordinator handling: {cmd:?}"
             )),
+        }
+    }
+
+    /// Typed [`WinError`] entry point executing an [`ActionCommand`] with private-window
+    /// fail-closed validation and honest `Look`/`Zoom`/`Expect*` verification.
+    pub async fn execute_checked(
+        &self,
+        cmd: &ActionCommand,
+        ui_elements: &[UiElement],
+        target_hwnd: Option<isize>,
+        background_mode: bool,
+    ) -> Result<(), WinError> {
+        if self.safety.is_aborted() {
+            return Err(WinError::Aborted(self.safety.abort_message().into()));
+        }
+        if self.safety.is_user_takeover() {
+            return Err(WinError::Aborted(
+                "paused due to physical user takeover".into(),
+            ));
+        }
+
+        match cmd {
+            ActionCommand::Say { .. }
+            | ActionCommand::Done { .. }
+            | ActionCommand::AskUser { .. } => return Ok(()),
+            ActionCommand::Wait { ms } => {
+                tokio::time::sleep(Duration::from_millis(*ms)).await;
+                return Ok(());
+            }
+            ActionCommand::Look { reason } => {
+                return Err(WinError::Os(format!(
+                    "Look('{reason}') requires session vision/UIA capture orchestration and cannot be faked by WinInputInjector"
+                )));
+            }
+            ActionCommand::Zoom { x, y, w, h } => {
+                return Err(WinError::Os(format!(
+                    "Zoom({x}, {y}, {w}x{h}) requires session ROI vision capture orchestration and cannot be faked by WinInputInjector"
+                )));
+            }
+            ActionCommand::ExpectWindow { title, timeout_ms } => {
+                let checked_hwnd = if background_mode {
+                    Some(validate_private_target_hwnd(target_hwnd)?)
+                } else {
+                    target_hwnd.filter(|&h| is_window_handle_valid(h))
+                };
+                return self
+                    .verify_expect_window(title, *timeout_ms, checked_hwnd)
+                    .await;
+            }
+            ActionCommand::ExpectText { text, timeout_ms } => {
+                let checked_hwnd = if background_mode {
+                    Some(validate_private_target_hwnd(target_hwnd)?)
+                } else {
+                    target_hwnd.filter(|&h| is_window_handle_valid(h))
+                };
+                return self
+                    .verify_expect_text(text, *timeout_ms, ui_elements, checked_hwnd)
+                    .await;
+            }
+            ActionCommand::ExpectGone { text, timeout_ms } => {
+                let checked_hwnd = if background_mode {
+                    Some(validate_private_target_hwnd(target_hwnd)?)
+                } else {
+                    target_hwnd.filter(|&h| is_window_handle_valid(h))
+                };
+                return self
+                    .verify_expect_gone(text, *timeout_ms, ui_elements, checked_hwnd)
+                    .await;
+            }
+            ActionCommand::ExpectChange { timeout_ms } => {
+                let checked_hwnd = if background_mode {
+                    Some(validate_private_target_hwnd(target_hwnd)?)
+                } else {
+                    target_hwnd.filter(|&h| is_window_handle_valid(h))
+                };
+                return self.verify_expect_change(*timeout_ms, checked_hwnd).await;
+            }
+            _ => {}
+        }
+
+        if background_mode {
+            // FAIL CLOSED: private/background mode MUST have a live target HWND and MUST NEVER
+            // fall through to foreground desktop SendInput.
+            let hwnd = validate_private_target_hwnd(target_hwnd)?;
+            return match cmd {
+                ActionCommand::InvokeElement { name } => {
+                    if invoke_uia_background(hwnd, name).is_ok() {
+                        return Ok(());
+                    }
+                    let el = resolve_element_by_name(ui_elements, name).map_err(WinError::Os)?;
+                    let (cx, cy) = el.center();
+                    post_background_click(hwnd, cx, cy).map_err(WinError::Os)
+                }
+                ActionCommand::ClickElement { id } => {
+                    let el = resolve_element_by_id(ui_elements, *id).map_err(WinError::Os)?;
+                    if invoke_uia_background(hwnd, &el.name).is_ok() {
+                        return Ok(());
+                    }
+                    let (cx, cy) = el.center();
+                    post_background_click(hwnd, cx, cy).map_err(WinError::Os)
+                }
+                ActionCommand::Click { x, y, .. } => {
+                    post_background_click(hwnd, *x, *y).map_err(WinError::Os)
+                }
+                ActionCommand::DoubleClick { x, y } => {
+                    post_background_click(hwnd, *x, *y).map_err(WinError::Os)?;
+                    post_background_click(hwnd, *x, *y).map_err(WinError::Os)
+                }
+                ActionCommand::Type { text } => {
+                    post_background_text(hwnd, text).map_err(WinError::Os)
+                }
+                ActionCommand::TypeElement { id, text } => {
+                    let el = resolve_element_by_id(ui_elements, *id).map_err(WinError::Os)?;
+                    if set_uia_value_background(hwnd, &el.name, text).is_ok() {
+                        return Ok(());
+                    }
+                    let (cx, cy) = el.center();
+                    post_background_click(hwnd, cx, cy).map_err(WinError::Os)?;
+                    post_background_text(hwnd, text).map_err(WinError::Os)
+                }
+                unsupported => Err(WinError::PrivacyBlocked(format!(
+                    "command {unsupported:?} is not supported in private/background mode without foreground fallback"
+                ))),
+            };
+        }
+
+        match cmd {
+            ActionCommand::ClickElement { id } => {
+                let el = resolve_element_by_id(ui_elements, *id).map_err(WinError::Os)?;
+                let (cx, cy) = el.center();
+                self.borrow_and_click(cx, cy, MouseButton::Left, 1)
+                    .await
+                    .map_err(WinError::Os)
+            }
+            ActionCommand::TypeElement { id, text } => {
+                let el = resolve_element_by_id(ui_elements, *id).map_err(WinError::Os)?;
+                let (cx, cy) = el.center();
+                self.borrow_and_click(cx, cy, MouseButton::Left, 1)
+                    .await
+                    .map_err(WinError::Os)?;
+                self.type_adaptive(text).await.map_err(WinError::Os)
+            }
+            ActionCommand::InvokeElement { name } => {
+                if let Some(hwnd) = target_hwnd.filter(|&h| is_window_handle_valid(h))
+                    && invoke_uia_background(hwnd, name).is_ok()
+                {
+                    return Ok(());
+                }
+                let el = resolve_element_by_name(ui_elements, name).map_err(WinError::Os)?;
+                let (cx, cy) = el.center();
+                self.borrow_and_click(cx, cy, MouseButton::Left, 1)
+                    .await
+                    .map_err(WinError::Os)
+            }
+            other => self.execute(other).await.map_err(WinError::Os),
         }
     }
 
@@ -328,67 +616,138 @@ impl WinInputInjector {
         target_hwnd: Option<isize>,
         background_mode: bool,
     ) -> Result<(), String> {
-        self.ensure_safe()?;
-        if background_mode && let Some(hwnd) = target_hwnd.filter(|&h| h != 0) {
-            match cmd {
-                ActionCommand::InvokeElement { name } => {
-                    if invoke_uia_background(hwnd, name).is_ok() {
-                        return Ok(());
-                    }
-                    let el = resolve_element_by_name(ui_elements, name)?;
-                    let (cx, cy) = el.center();
-                    return post_background_click(hwnd, cx, cy);
-                }
-                ActionCommand::ClickElement { id } => {
-                    let el = resolve_element_by_id(ui_elements, *id)?;
-                    if invoke_uia_background(hwnd, &el.name).is_ok() {
-                        return Ok(());
-                    }
-                    let (cx, cy) = el.center();
-                    return post_background_click(hwnd, cx, cy);
-                }
-                ActionCommand::Click { x, y, .. } => {
-                    return post_background_click(hwnd, *x, *y);
-                }
-                ActionCommand::Type { text } => {
-                    return post_background_text(hwnd, text);
-                }
-                ActionCommand::TypeElement { id, text } => {
-                    let el = resolve_element_by_id(ui_elements, *id)?;
-                    if set_uia_value_background(hwnd, &el.name, text).is_ok() {
-                        return Ok(());
-                    }
-                    let (cx, cy) = el.center();
-                    post_background_click(hwnd, cx, cy)?;
-                    return post_background_text(hwnd, text);
-                }
-                _ => {}
-            }
-        }
+        self.execute_checked(cmd, ui_elements, target_hwnd, background_mode)
+            .await
+            .map_err(|e| e.to_string())
+    }
 
-        match cmd {
-            ActionCommand::ClickElement { id } => {
-                let el = resolve_element_by_id(ui_elements, *id)?;
-                let (cx, cy) = el.center();
-                self.borrow_and_click(cx, cy, MouseButton::Left, 1).await
+    async fn verify_expect_window(
+        &self,
+        expected_title: &str,
+        timeout_ms: u64,
+        target_hwnd: Option<isize>,
+    ) -> Result<(), WinError> {
+        let needle = expected_title.trim();
+        if needle.is_empty() {
+            return Err(WinError::Os(
+                "ExpectWindow requires a non-empty window title".into(),
+            ));
+        }
+        let deadline =
+            Instant::now() + Duration::from_millis(timeout_ms.min(MAX_EXPECT_TIMEOUT_MS));
+        let mut last_err = WinError::Os(format!(
+            "ExpectWindow('{needle}') failed: could not read active window title"
+        ));
+        loop {
+            if self.safety.is_aborted() {
+                return Err(WinError::Aborted(self.safety.abort_message().into()));
             }
-            ActionCommand::TypeElement { id, text } => {
-                let el = resolve_element_by_id(ui_elements, *id)?;
-                let (cx, cy) = el.center();
-                self.borrow_and_click(cx, cy, MouseButton::Left, 1).await?;
-                self.type_adaptive(text).await
-            }
-            ActionCommand::InvokeElement { name } => {
-                if let Some(hwnd) = target_hwnd.filter(|&h| h != 0)
-                    && invoke_uia_background(hwnd, name).is_ok()
-                {
-                    return Ok(());
+            let actual = target_hwnd
+                .and_then(window_title_for_hwnd)
+                .or_else(foreground_window_title);
+            if let Some(title) = actual {
+                match check_window_title_matches(&title, needle) {
+                    Ok(()) => return Ok(()),
+                    Err(e) => last_err = e,
                 }
-                let el = resolve_element_by_name(ui_elements, name)?;
-                let (cx, cy) = el.center();
-                self.borrow_and_click(cx, cy, MouseButton::Left, 1).await
             }
-            other => self.execute(other).await,
+            if Instant::now() >= deadline {
+                return Err(last_err);
+            }
+            tokio::time::sleep(Duration::from_millis(EXPECT_POLL_INTERVAL_MS)).await;
+        }
+    }
+
+    async fn verify_expect_text(
+        &self,
+        expected_text: &str,
+        timeout_ms: u64,
+        ui_elements: &[UiElement],
+        target_hwnd: Option<isize>,
+    ) -> Result<(), WinError> {
+        if let Ok(()) = check_ui_text_present(ui_elements, expected_text) {
+            return Ok(());
+        }
+        let deadline =
+            Instant::now() + Duration::from_millis(timeout_ms.min(MAX_EXPECT_TIMEOUT_MS));
+        let mut last_err = check_ui_text_present(ui_elements, expected_text).unwrap_err();
+        let poll_hwnd = target_hwnd.or_else(current_foreground_hwnd);
+
+        while Instant::now() < deadline {
+            if self.safety.is_aborted() {
+                return Err(WinError::Aborted(self.safety.abort_message().into()));
+            }
+            if let Some(hwnd) = poll_hwnd {
+                match capture_uia_elements_for_hwnd(hwnd) {
+                    Ok(fresh) => match check_ui_text_present(&fresh, expected_text) {
+                        Ok(()) => return Ok(()),
+                        Err(e) => last_err = e,
+                    },
+                    Err(e) => last_err = e,
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(EXPECT_POLL_INTERVAL_MS)).await;
+        }
+        Err(last_err)
+    }
+
+    async fn verify_expect_gone(
+        &self,
+        forbidden_text: &str,
+        timeout_ms: u64,
+        ui_elements: &[UiElement],
+        target_hwnd: Option<isize>,
+    ) -> Result<(), WinError> {
+        if let Ok(()) = check_ui_text_gone(ui_elements, forbidden_text) {
+            return Ok(());
+        }
+        let deadline =
+            Instant::now() + Duration::from_millis(timeout_ms.min(MAX_EXPECT_TIMEOUT_MS));
+        let mut last_err = check_ui_text_gone(ui_elements, forbidden_text).unwrap_err();
+        let poll_hwnd = target_hwnd.or_else(current_foreground_hwnd);
+
+        while Instant::now() < deadline {
+            if self.safety.is_aborted() {
+                return Err(WinError::Aborted(self.safety.abort_message().into()));
+            }
+            if let Some(hwnd) = poll_hwnd {
+                match capture_uia_elements_for_hwnd(hwnd) {
+                    Ok(fresh) => match check_ui_text_gone(&fresh, forbidden_text) {
+                        Ok(()) => return Ok(()),
+                        Err(e) => last_err = e,
+                    },
+                    Err(e) => last_err = e,
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(EXPECT_POLL_INTERVAL_MS)).await;
+        }
+        Err(last_err)
+    }
+
+    async fn verify_expect_change(
+        &self,
+        timeout_ms: u64,
+        target_hwnd: Option<isize>,
+    ) -> Result<(), WinError> {
+        let rect = target_patch_rect_for_hwnd(target_hwnd)?;
+        let baseline = crate::capture::capture_target_patch(rect)?;
+        let deadline =
+            Instant::now() + Duration::from_millis(timeout_ms.min(MAX_EXPECT_TIMEOUT_MS));
+        loop {
+            if self.safety.is_aborted() {
+                return Err(WinError::Aborted(self.safety.abort_message().into()));
+            }
+            let current = crate::capture::capture_target_patch(rect)?;
+            if !baseline.matches_patch(&current) {
+                return Ok(());
+            }
+            if Instant::now() >= deadline {
+                return Err(WinError::Os(format!(
+                    "ExpectChange timed out after {} ms: no visual change detected",
+                    timeout_ms.min(MAX_EXPECT_TIMEOUT_MS)
+                )));
+            }
+            tokio::time::sleep(Duration::from_millis(EXPECT_POLL_INTERVAL_MS)).await;
         }
     }
 
@@ -959,7 +1318,67 @@ fn close_window_by_title(title: &str) -> Result<(), String> {
     }
 }
 
+fn current_foreground_hwnd() -> Option<isize> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.is_invalid() {
+            None
+        } else {
+            Some(fg.0 as isize)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+fn target_patch_rect_for_hwnd(
+    target_hwnd: Option<isize>,
+) -> Result<crate::capture::CaptureRect, WinError> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+        let hwnd = target_hwnd
+            .filter(|&h| is_window_handle_valid(h))
+            .map(|h| HWND(h as *mut std::ffi::c_void))
+            .unwrap_or_else(|| unsafe { GetForegroundWindow() });
+        if hwnd.is_invalid() {
+            return Err(WinError::Os(
+                "ExpectChange failed: no valid window available to monitor".into(),
+            ));
+        }
+        let mut r = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut r) }
+            .map_err(|e| WinError::Os(format!("ExpectChange GetWindowRect failed: {e}")))?;
+        let w = (r.right - r.left).max(0) as u32;
+        let h = (r.bottom - r.top).max(0) as u32;
+        if w == 0 || h == 0 {
+            return Err(WinError::Os(
+                "ExpectChange failed: target window has zero area".into(),
+            ));
+        }
+        let cx = r.left + (w as i32) / 2;
+        let cy = r.top + (h as i32) / 2;
+        Ok(crate::capture::CaptureRect::centered_around(
+            cx,
+            cy,
+            w.min(skystrike_core::patch::PATCH_WIDTH),
+            h.min(skystrike_core::patch::PATCH_HEIGHT),
+        ))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = target_hwnd;
+        Err(WinError::Os("ExpectChange requires Windows".into()))
+    }
+}
+
 fn invoke_uia_background(hwnd_raw: isize, name: &str) -> Result<(), String> {
+    validate_private_target_hwnd(Some(hwnd_raw)).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::HWND;
@@ -1004,6 +1423,7 @@ fn invoke_uia_background(hwnd_raw: isize, name: &str) -> Result<(), String> {
 }
 
 fn set_uia_value_background(hwnd_raw: isize, name: &str, text: &str) -> Result<(), String> {
+    validate_private_target_hwnd(Some(hwnd_raw)).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::HWND;
@@ -1050,6 +1470,7 @@ fn set_uia_value_background(hwnd_raw: isize, name: &str, text: &str) -> Result<(
 }
 
 fn post_background_click(hwnd_raw: isize, screen_x: i32, screen_y: i32) -> Result<(), String> {
+    validate_private_target_hwnd(Some(hwnd_raw)).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
@@ -1084,6 +1505,7 @@ fn post_background_click(hwnd_raw: isize, screen_x: i32, screen_y: i32) -> Resul
 }
 
 fn post_background_text(hwnd_raw: isize, text: &str) -> Result<(), String> {
+    validate_private_target_hwnd(Some(hwnd_raw)).map_err(|e| e.to_string())?;
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -1156,5 +1578,175 @@ mod tests {
         assert!(resolve_element_by_id(&elems, 0).is_err());
         assert!(validate_launch_target("notepad.exe").is_ok());
         assert!(validate_launch_target("notepad & calc").is_err());
+    }
+
+    #[test]
+    fn private_target_hwnd_fails_closed_when_missing_zero_or_closed() {
+        assert!(matches!(
+            validate_private_target_hwnd_with(None, |_| true),
+            Err(WinError::PrivacyBlocked(_))
+        ));
+        assert!(matches!(
+            validate_private_target_hwnd_with(Some(0), |_| true),
+            Err(WinError::PrivacyBlocked(_))
+        ));
+        assert!(matches!(
+            validate_private_target_hwnd_with(Some(0x1234), |_| false),
+            Err(WinError::PrivacyBlocked(_))
+        ));
+        assert_eq!(
+            validate_private_target_hwnd_with(Some(0x1234), |_| true).unwrap(),
+            0x1234
+        );
+    }
+
+    #[tokio::test]
+    async fn private_mode_never_falls_through_to_foreground_on_missing_or_invalid_hwnd() {
+        let safety = SafetyHookState::new();
+        let injector = WinInputInjector::new(safety);
+        let click = ActionCommand::Click {
+            x: 100,
+            y: 100,
+            button: MouseButton::Left,
+            count: 1,
+        };
+        let err_none = injector
+            .execute_checked(&click, &[], None, true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_none, WinError::PrivacyBlocked(_)));
+
+        let err_zero = injector
+            .execute_checked(&click, &[], Some(0), true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_zero, WinError::PrivacyBlocked(_)));
+
+        let err_invalid = injector
+            .execute_checked(&click, &[], Some(-1), true)
+            .await
+            .unwrap_err();
+        assert!(matches!(err_invalid, WinError::PrivacyBlocked(_)));
+    }
+
+    #[tokio::test]
+    async fn look_zoom_and_expect_never_return_fake_ok() {
+        let safety = SafetyHookState::new();
+        let injector = WinInputInjector::new(safety);
+
+        assert!(
+            injector
+                .execute(&ActionCommand::Look {
+                    reason: "inspect dialog".into()
+                })
+                .await
+                .is_err()
+        );
+        assert!(
+            injector
+                .execute(&ActionCommand::Zoom {
+                    x: 100,
+                    y: 100,
+                    w: 200,
+                    h: 200
+                })
+                .await
+                .is_err()
+        );
+
+        // Honest ExpectWindow title check.
+        assert!(check_window_title_matches("Untitled - Notepad", "notepad").is_ok());
+        assert!(check_window_title_matches("Calculator", "notepad").is_err());
+
+        // Honest ExpectText / ExpectGone checks against UIA elements.
+        let elems = vec![
+            UiElement {
+                name: "Save Changes".into(),
+                control_type: "Button".into(),
+                bounds: [0, 0, 100, 30],
+                is_enabled: true,
+                is_password: false,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            },
+            UiElement {
+                name: "super-secret".into(),
+                control_type: "Edit".into(),
+                bounds: [0, 40, 100, 70],
+                is_enabled: true,
+                is_password: true,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            },
+        ];
+
+        assert!(check_ui_text_present(&elems, "save").is_ok());
+        assert!(check_ui_text_present(&elems, "super-secret").is_err());
+        assert!(check_ui_text_present(&elems, "missing").is_err());
+        assert!(check_ui_text_present(&[], "save").is_err());
+
+        assert!(check_ui_text_gone(&elems, "loading").is_ok());
+        assert!(check_ui_text_gone(&elems, "save").is_err());
+        assert!(check_ui_text_gone(&[], "loading").is_err());
+
+        // execute_checked verifies ExpectText / ExpectGone honestly against provided snapshot.
+        assert!(
+            injector
+                .execute_checked(
+                    &ActionCommand::ExpectText {
+                        text: "Save".into(),
+                        timeout_ms: 0
+                    },
+                    &elems,
+                    None,
+                    false
+                )
+                .await
+                .is_ok()
+        );
+        assert!(
+            injector
+                .execute_checked(
+                    &ActionCommand::ExpectText {
+                        text: "NotThere".into(),
+                        timeout_ms: 0
+                    },
+                    &elems,
+                    None,
+                    false
+                )
+                .await
+                .is_err()
+        );
+        assert!(
+            injector
+                .execute_checked(
+                    &ActionCommand::ExpectGone {
+                        text: "Loading".into(),
+                        timeout_ms: 0
+                    },
+                    &elems,
+                    None,
+                    false
+                )
+                .await
+                .is_ok()
+        );
+        assert!(
+            injector
+                .execute_checked(
+                    &ActionCommand::ExpectGone {
+                        text: "Save".into(),
+                        timeout_ms: 0
+                    },
+                    &elems,
+                    None,
+                    false
+                )
+                .await
+                .is_err()
+        );
     }
 }

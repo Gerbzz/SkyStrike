@@ -9,7 +9,7 @@
 //!   `SetWinEventHook(WINEVENT_OUTOFCONTEXT)` speculative UIA graph prefetching into `skyproto` SHM.
 //! - [`input`]: Adaptive 32-UTF16 batched `SendInput` (`15 ms/char` fallback on `RichEditD2DPT`),
 //!   `ClipCursor` 1x1 dual-pointer coexistence, UIPI `TokenIntegrityLevel` check, and Background delivery.
-//! - [`hooks`]: `THREAD_PRIORITY_HIGHEST` LL hooks (`<=400 ms` `Esc×2`, `let_go_records`, physical `F8`).
+//! - [`hooks`]: `THREAD_PRIORITY_HIGHEST` LL hooks (`<=600 ms` `Esc×2`, `let_go_records`, physical `F8`).
 
 pub mod capture;
 pub mod hdr;

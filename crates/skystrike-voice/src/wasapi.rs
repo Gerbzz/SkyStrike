@@ -9,6 +9,23 @@ use tokio::sync::mpsc;
 use crate::VoiceError;
 use crate::echo::PlaybackMatch;
 
+// The COM objects live entirely on their worker. A stuck device driver must
+// not block HUD teardown. Leave margin within 250 ms for both audio workers.
+fn stop_audio_worker(stop: &AtomicBool, handle: &mut Option<std::thread::JoinHandle<()>>) {
+    stop.store(true, Ordering::Release);
+    if let Some(worker) = handle.take() {
+        let deadline = Instant::now() + Duration::from_millis(90);
+        while !worker.is_finished() {
+            if Instant::now() >= deadline {
+                tracing::warn!("Audio worker did not exit before the shutdown deadline");
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let _ = worker.join();
+    }
+}
+
 /// Enumerated Windows audio endpoint metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioEndpointInfo {
@@ -324,9 +341,10 @@ impl WasapiCaptureStream {
                             }
                         };
 
-                        while !stop_worker.load(Ordering::Relaxed) {
+                        'capture: while !stop_worker.load(Ordering::Acquire) {
                             let mut processed_any = false;
-                            while let Ok(pkt_frames) = capture.GetNextPacketSize() {
+                            loop {
+                                let Ok(pkt_frames) = capture.GetNextPacketSize() else { break 'capture };
                                 if pkt_frames == 0 || stop_worker.load(Ordering::Relaxed) {
                                     break;
                                 }
@@ -338,7 +356,7 @@ impl WasapiCaptureStream {
                                     .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
                                     .is_err()
                                 {
-                                    break;
+                                    break 'capture;
                                 }
                                 if num_frames > 0 {
                                     let is_silent =
@@ -372,7 +390,9 @@ impl WasapiCaptureStream {
                                         return;
                                     }
                                 }
-                                let _ = capture.ReleaseBuffer(num_frames);
+                                if capture.ReleaseBuffer(num_frames).is_err() {
+                                    break 'capture;
+                                }
                             }
                             if !processed_any {
                                 std::thread::sleep(Duration::from_millis(5));
@@ -409,10 +429,7 @@ impl WasapiCaptureStream {
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        stop_audio_worker(&self.stop, &mut self.handle);
     }
 }
 
@@ -428,6 +445,40 @@ struct RenderQueueState {
     /// Resampled mono PCM16 samples ready at the Windows render mix sample rate.
     samples: VecDeque<i16>,
     generation: u64,
+    submitted: u64,
+    completions: VecDeque<(u64, std::sync::mpsc::Sender<()>)>,
+}
+
+impl RenderQueueState {
+    fn track_reply(&mut self) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.completions
+            .push_back((self.submitted + self.samples.len() as u64, tx));
+        rx
+    }
+
+    // ReleaseBuffer only submits audio. GetCurrentPadding tells us how much
+    // has yet to play. Signal each reply only after its last frame drains.
+    #[cfg(any(windows, test))]
+    fn acknowledge_played(&mut self, padding: u32) {
+        let played = self.submitted.saturating_sub(u64::from(padding));
+        while self
+            .completions
+            .front()
+            .is_some_and(|(end, _)| *end <= played)
+        {
+            if let Some((_, tx)) = self.completions.pop_front() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.samples.clear();
+        self.completions.clear();
+        self.submitted = 0;
+        self.generation = self.generation.wrapping_add(1);
+    }
 }
 
 /// Live Windows WASAPI shared-mode speaker playback stream supporting low-latency duplex voice,
@@ -456,6 +507,7 @@ impl WasapiRenderStream {
         {
             let stop_worker = Arc::clone(&stop);
             let queue_worker = Arc::clone(&queue);
+            let worker_generation = Arc::clone(&queued_generation);
             let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<u32, VoiceError>>(1);
 
             let handle = std::thread::Builder::new()
@@ -519,20 +571,35 @@ impl WasapiRenderStream {
                             }
                         };
 
-                        while !stop_worker.load(Ordering::Relaxed) {
-                            let padding = client.GetCurrentPadding().unwrap_or(0);
+                        let mut active_generation = 0;
+                        while !stop_worker.load(Ordering::Acquire) {
+                            let generation = worker_generation.load(Ordering::Acquire);
+                            if generation != active_generation {
+                                // Clear the hardware padding as well as the application queue.
+                                if client.Stop().is_err() || client.Reset().is_err() || client.Start().is_err() {
+                                    break;
+                                }
+                                active_generation = generation;
+                            }
+                            let Ok(padding) = client.GetCurrentPadding() else { break };
                             let avail = buf_frames.saturating_sub(padding) as usize;
+                            let mut q = match queue_worker.lock() {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            if q.generation != active_generation {
+                                continue;
+                            }
+                            q.acknowledge_played(padding);
                             if avail > 0 {
-                                let to_write: Vec<i16> = {
-                                    let mut q = match queue_worker.lock() {
-                                        Ok(g) => g,
-                                        Err(poisoned) => poisoned.into_inner(),
-                                    };
-                                    let count = q.samples.len().min(avail);
-                                    q.samples.drain(..count).collect()
-                                };
+                                let count = q.samples.len().min(avail);
+                                let to_write: Vec<i16> = q.samples.drain(..count).collect();
                                 if !to_write.is_empty() {
                                     let nframes = to_write.len() as u32;
+                                    // Reserve this range before dropping the lock. Only
+                                    // a subsequent successful padding poll can acknowledge it.
+                                    q.submitted += u64::from(nframes);
+                                    drop(q);
                                     if let Ok(dst_ptr) = render.GetBuffer(nframes) {
                                         let ch = mix_ch as usize;
                                         match sample_fmt {
@@ -559,12 +626,22 @@ impl WasapiRenderStream {
                                                 }
                                             }
                                         }
-                                        let _ = render.ReleaseBuffer(nframes, 0);
+                                        let cancelled = worker_generation.load(Ordering::Acquire) != active_generation;
+                                        if render.ReleaseBuffer(if cancelled { 0 } else { nframes }, 0).is_err() {
+                                            break;
+                                        }
                                         continue;
                                     }
+                                    break;
                                 }
                             }
+                            drop(q);
                             std::thread::sleep(Duration::from_millis(5));
+                        }
+                        stop_worker.store(true, Ordering::Release);
+                        if let Ok(mut q) = queue_worker.lock() {
+                            q.cancel();
+                            worker_generation.store(q.generation, Ordering::Release);
                         }
                         let _ = client.Stop();
                     }
@@ -634,26 +711,65 @@ impl WasapiRenderStream {
     /// Enqueues mono PCM16 audio for speaker playback and updates [`PlaybackMatch`] (`24 kHz`)
     /// so acoustic echo cancellation strips our own spoken voice without blocking `"stop"` barge-in.
     pub fn enqueue_pcm16(&self, sample_rate_hz: u32, samples: &[i16]) {
-        if samples.is_empty() {
-            return;
+        self.enqueue_realtime(sample_rate_hz, samples, self.generation());
+    }
+
+    pub(crate) fn enqueue_realtime(&self, rate: u32, pcm: &[i16], generation: u64) {
+        let _ = self.queue_audio(rate, pcm, generation, false);
+    }
+
+    pub(crate) fn can_play(&self) -> bool {
+        !self.stop.load(Ordering::Acquire)
+            && self
+                .handle
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+    }
+
+    pub(crate) fn enqueue_reply(
+        &self,
+        rate: u32,
+        pcm: &[i16],
+        generation: u64,
+    ) -> Option<std::sync::mpsc::Receiver<()>> {
+        if !self.can_play() {
+            return None;
+        }
+        self.queue_audio(rate, pcm, generation, true)
+    }
+
+    fn queue_audio(
+        &self,
+        sample_rate_hz: u32,
+        samples: &[i16],
+        generation: u64,
+        track_reply: bool,
+    ) -> Option<std::sync::mpsc::Receiver<()>> {
+        if samples.is_empty() || sample_rate_hz == 0 || self.stop.load(Ordering::Acquire) {
+            return None;
         }
         let pcm_24k = resample_mono_i16(samples, sample_rate_hz, 24_000);
-        if let Ok(mut pm) = self.playback_match.lock() {
+        let resampled_mix = resample_mono_i16(samples, sample_rate_hz, self.mix_sample_rate);
+        let mut q = self.queue.lock().ok()?;
+        if self.stop.load(Ordering::Acquire) || q.generation != generation {
+            return None;
+        }
+        q.samples.extend(resampled_mix);
+        let receipt = track_reply.then(|| q.track_reply());
+        drop(q);
+        if let Ok(mut pm) = self.playback_match.lock()
+            && self.generation() == generation
+        {
             let now_s = self.epoch.elapsed().as_secs_f64();
             pm.append_playback(&pcm_24k, now_s);
         }
-
-        let resampled_mix = resample_mono_i16(samples, sample_rate_hz, self.mix_sample_rate);
-        if let Ok(mut q) = self.queue.lock() {
-            q.samples.extend(resampled_mix);
-        }
+        receipt
     }
 
     /// Immediately flushes all pending speaker playback (used on `"stop"` barge-in and `Esc×2`).
     pub fn flush_immediate(&self) {
         if let Ok(mut q) = self.queue.lock() {
-            q.samples.clear();
-            q.generation = q.generation.wrapping_add(1);
+            q.cancel();
             self.queued_generation
                 .store(q.generation, Ordering::Release);
         }
@@ -667,10 +783,7 @@ impl WasapiRenderStream {
     }
 
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        stop_audio_worker(&self.stop, &mut self.handle);
     }
 }
 
@@ -683,6 +796,59 @@ impl Drop for WasapiRenderStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an active Windows audio output endpoint"]
+    fn installed_render_drains_and_recovers_after_flush() {
+        let render = WasapiRenderStream::open_with_playback_match(Arc::new(Mutex::new(
+            PlaybackMatch::new(),
+        )))
+        .unwrap();
+        let enqueue = |samples| {
+            render
+                .enqueue_reply(24_000, &vec![0; samples], render.generation())
+                .unwrap()
+        };
+        let completed = enqueue(2_400);
+        completed.recv_timeout(Duration::from_secs(3)).unwrap();
+        let cancelled = enqueue(48_000);
+        render.flush_immediate();
+        assert_eq!(
+            cancelled.recv_timeout(Duration::from_secs(1)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        enqueue(2_400).recv_timeout(Duration::from_secs(3)).unwrap();
+    }
+
+    #[test]
+    fn playback_receipts_wait_for_hardware_drain_and_cancel_on_stop() {
+        let mut q = RenderQueueState::default();
+        q.samples.extend([1, 2, 3]);
+        let first = q.track_reply();
+        q.samples.extend([4, 5, 6]);
+        let second = q.track_reply();
+        q.submitted = 6;
+        q.samples.clear();
+        q.acknowledge_played(4);
+        assert!(first.try_recv().is_err());
+        q.acknowledge_played(3);
+        assert_eq!(first.try_recv(), Ok(()));
+        assert!(second.try_recv().is_err());
+        q.cancel();
+        q.acknowledge_played(0);
+        assert_eq!(
+            second.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+        let render = WasapiRenderStream::open_headless(Arc::new(Mutex::new(PlaybackMatch::new())));
+        assert!(render.enqueue_reply(24_000, &[1, 2, 3], 0).is_none());
+        assert!(render.queue_audio(24_000, &[1], 1, true).is_none());
+        let old = render.generation();
+        render.flush_immediate();
+        render.enqueue_realtime(24_000, &[1, 2], old);
+        assert_eq!(render.queued_samples(), 0);
+    }
 
     #[test]
     fn resamples_48k_down_to_16k_exact_length() {

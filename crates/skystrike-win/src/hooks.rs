@@ -1,14 +1,25 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Unique `dwExtraInfo` tag (`"SKYS"`) identifying SkyStrike's synthetic `SendInput` events.
 pub const SKYSTRIKE_EXTRA_INFO: usize = 0x534B_5953;
-/// Maximum interval (400 ms) between two physical `Esc` presses to fire emergency kill.
-pub const DOUBLE_ESC_WINDOW_MS: u64 = 400;
+/// Maximum interval (600 ms) between two physical `Esc` presses to fire emergency kill.
+pub const DOUBLE_ESC_WINDOW_MS: u64 = 600;
 /// Grace window (450 ms) after starting Drive mode before physical takeover triggers.
 pub const TAKEOVER_GRACE_MS: u64 = 450;
+/// Minimum physical mouse movement (px) during active Drive mode required to trigger takeover.
+pub const PHYSICAL_MOUSE_TAKEOVER_THRESHOLD_PX: i32 = 16;
+/// Maximum queued PTT edge events retained if the consumer hasn't polled yet.
+const MAX_PTT_EVENT_QUEUE: usize = 64;
+
+/// Edge transition emitted by physical `Right Ctrl` (`VK_RCONTROL`) push-to-talk presses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PttEvent {
+    Pressed,
+    Released,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -31,7 +42,7 @@ impl AbortReason {
 
     pub fn message(self) -> &'static str {
         match self {
-            Self::DoubleEsc => "aborted by <=400 ms double-Esc kill switch",
+            Self::DoubleEsc => "aborted by <=600 ms double-Esc kill switch",
             Self::StopRequested => "aborted by stop request",
             Self::BargeIn => "aborted by voice barge-in",
             Self::None => "aborted",
@@ -39,7 +50,7 @@ impl AbortReason {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputOrigin {
     Physical,
     SkyStrike,
@@ -63,15 +74,22 @@ pub struct SafetyHookState {
     user_takeover: AtomicBool,
     agent_driving: AtomicBool,
     ptt_held: AtomicBool,
+    ptt_edge_seq: AtomicU64,
+    ptt_events: Mutex<VecDeque<PttEvent>>,
     abort_reason: AtomicU8,
     abort_gen: AtomicU64,
+    emergency_stop_seq: AtomicU64,
+    emergency_stop_latched: AtomicBool,
     approval_down: AtomicBool,
     approval_armed: AtomicBool,
     swallow_f8: AtomicBool,
     approval_seq: AtomicU64,
+    f8_approval_seq: AtomicU64,
+    f8_consumed_seq: AtomicU64,
     esc_down: AtomicBool,
     driving_armed_ms: AtomicU64,
     last_esc_ms: AtomicU64,
+    last_physical_mouse_pos: Mutex<Option<(i32, i32)>>,
     held_modifiers: Mutex<BTreeSet<u16>>,
     drag_origin: Mutex<Option<(u8, i32, i32)>>,
 }
@@ -89,8 +107,57 @@ impl SafetyHookState {
         self.user_takeover.load(Ordering::SeqCst)
     }
 
+    /// Returns `true` when physical mouse movement (> threshold) or physical keyboard/click input
+    /// was detected during active Drive execution.
+    pub fn physical_takeover_detected(&self) -> bool {
+        self.user_takeover.load(Ordering::SeqCst)
+    }
+
+    /// Atomically consumes and clears the physical takeover flag so Drive mode pauses cleanly.
+    pub fn take_physical_takeover(&self) -> bool {
+        self.user_takeover.swap(false, Ordering::SeqCst)
+    }
+
     pub fn is_ptt_held(&self) -> bool {
         self.ptt_held.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` while physical `Right Ctrl` (`VK_RCONTROL`) is held down.
+    pub fn ptt_pressed(&self) -> bool {
+        self.ptt_held.load(Ordering::SeqCst)
+    }
+
+    /// Monotonic counter incremented on every real `Right Ctrl` press/release edge (auto-repeat filtered).
+    pub fn ptt_edge_seq(&self) -> u64 {
+        self.ptt_edge_seq.load(Ordering::SeqCst)
+    }
+
+    /// Drains queued physical `Right Ctrl` edge transitions (`Pressed` / `Released`) in FIFO order.
+    pub fn take_ptt_events(&self) -> Vec<PttEvent> {
+        self.ptt_events
+            .lock()
+            .map(|mut q| q.drain(..).collect())
+            .unwrap_or_default()
+    }
+
+    /// Monotonic sequence incremented each time physical `Esc×2` (`<= 600 ms`) trips emergency stop.
+    pub fn emergency_stop_seq(&self) -> u64 {
+        self.emergency_stop_seq.load(Ordering::SeqCst)
+    }
+
+    /// Returns `true` while the emergency-stop latch from `Esc×2` is active.
+    pub fn emergency_stop_latched(&self) -> bool {
+        self.emergency_stop_latched.load(Ordering::SeqCst)
+    }
+
+    /// Clears the `Esc×2` emergency-stop latch and abort state once the session is idle so
+    /// subsequent turns execute cleanly without requiring a manual restart.
+    pub fn clear_emergency_stop_latch(&self) {
+        self.emergency_stop_latched.store(false, Ordering::SeqCst);
+        self.aborted.store(false, Ordering::SeqCst);
+        self.abort_reason
+            .store(AbortReason::None as u8, Ordering::SeqCst);
+        self.last_esc_ms.store(0, Ordering::SeqCst);
     }
 
     pub fn abort_reason(&self) -> AbortReason {
@@ -104,6 +171,10 @@ impl SafetyHookState {
     pub fn abort_with(&self, reason: AbortReason) {
         self.abort_reason.store(reason as u8, Ordering::SeqCst);
         self.abort_gen.fetch_add(1, Ordering::SeqCst);
+        if reason == AbortReason::DoubleEsc {
+            self.emergency_stop_seq.fetch_add(1, Ordering::SeqCst);
+            self.emergency_stop_latched.store(true, Ordering::SeqCst);
+        }
         self.aborted.store(true, Ordering::SeqCst);
     }
 
@@ -123,7 +194,37 @@ impl SafetyHookState {
         self.approval_seq.load(Ordering::SeqCst)
     }
 
+    /// Dedicated monotonic counter incremented ONLY on physical non-injected `F8` keydowns
+    /// (filtering auto-repeat), allowing `session.rs` to consume one fresh confirmation per action.
+    pub fn f8_approval_seq(&self) -> u64 {
+        self.f8_approval_seq.load(Ordering::SeqCst)
+    }
+
+    /// Atomically consumes at most one fresh physical `F8` approval strictly newer than `since_seq`
+    /// so a single physical `F8` press can never confirm multiple pending dangerous actions.
+    pub fn try_consume_fresh_f8(&self, since_seq: u64) -> Option<u64> {
+        let current = self.f8_approval_seq.load(Ordering::SeqCst);
+        if current <= since_seq {
+            return None;
+        }
+        loop {
+            let consumed = self.f8_consumed_seq.load(Ordering::SeqCst);
+            if consumed >= current {
+                return None;
+            }
+            if self
+                .f8_consumed_seq
+                .compare_exchange(consumed, current, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                return Some(current);
+            }
+        }
+    }
+
     /// Handles physical-only (`LLKHF_INJECTED == 0`) `F8` hardware confirmation.
+    /// Increments [`Self::f8_approval_seq`] on every physical non-repeat keydown; also increments
+    /// [`Self::approval_sequence`] and swallows the key when armed via [`Self::arm_approval`].
     pub fn handle_physical_f8(&self, origin: InputOrigin, down: bool) -> bool {
         if origin != InputOrigin::Physical {
             return false;
@@ -132,25 +233,54 @@ impl SafetyHookState {
         if !down {
             return self.swallow_f8.swap(false, Ordering::SeqCst);
         }
-        if !was_down && self.approval_armed.load(Ordering::SeqCst) {
-            self.swallow_f8.store(true, Ordering::SeqCst);
-            self.approval_seq.fetch_add(1, Ordering::SeqCst);
+        if !was_down {
+            self.f8_approval_seq.fetch_add(1, Ordering::SeqCst);
+            if self.approval_armed.swap(false, Ordering::SeqCst) {
+                self.swallow_f8.store(true, Ordering::SeqCst);
+                self.approval_seq.fetch_add(1, Ordering::SeqCst);
+            }
         }
         self.swallow_f8.load(Ordering::SeqCst)
     }
 
+    /// Records a `Right Ctrl` key transition, filtering auto-repeat and emitting [`PttEvent`] edges.
     pub fn record_ptt_key(&self, down: bool) {
-        self.ptt_held.store(down, Ordering::SeqCst);
+        let prev = self.ptt_held.swap(down, Ordering::SeqCst);
+        if prev != down {
+            self.ptt_edge_seq.fetch_add(1, Ordering::SeqCst);
+            if let Ok(mut q) = self.ptt_events.lock() {
+                if q.len() >= MAX_PTT_EVENT_QUEUE {
+                    q.pop_front();
+                }
+                q.push_back(if down {
+                    PttEvent::Pressed
+                } else {
+                    PttEvent::Released
+                });
+            }
+        }
+    }
+
+    /// Handles `Right Ctrl` (`VK_RCONTROL`) only when `origin == InputOrigin::Physical`.
+    /// Returns `true` when a real edge transition occurred.
+    pub fn handle_physical_ptt_key(&self, origin: InputOrigin, down: bool) -> bool {
+        if origin != InputOrigin::Physical {
+            return false;
+        }
+        let before = self.ptt_edge_seq.load(Ordering::SeqCst);
+        self.record_ptt_key(down);
+        self.ptt_edge_seq.load(Ordering::SeqCst) != before
     }
 
     /// Processes physical `Esc` key-down timestamp (ms), filtering key auto-repeat.
-    /// Returns `true` when `Esc×2` trips inside `<= 400 ms`.
+    /// Returns `true` when `Esc×2` trips inside `<= 600 ms`.
     pub fn record_physical_esc(&self, now_ms: u64) -> bool {
         if self.esc_down.swap(true, Ordering::SeqCst) {
             return false;
         }
         let prev = self.last_esc_ms.swap(now_ms, Ordering::SeqCst);
         if prev != 0 && now_ms.saturating_sub(prev) <= DOUBLE_ESC_WINDOW_MS {
+            self.last_esc_ms.store(0, Ordering::SeqCst);
             self.abort_with(AbortReason::DoubleEsc);
             self.let_go_records();
             return true;
@@ -163,21 +293,99 @@ impl SafetyHookState {
     }
 
     pub fn set_driving(&self, driving: bool) {
+        self.set_driving_at(driving, now_epoch_ms());
+    }
+
+    /// Deterministic timestamped variant of [`Self::set_driving`] for Drive orchestration and tests.
+    pub fn set_driving_at(&self, driving: bool, now_ms: u64) {
         if driving {
-            self.driving_armed_ms
-                .store(now_epoch_ms(), Ordering::SeqCst);
+            self.driving_armed_ms.store(now_ms, Ordering::SeqCst);
+            if let Ok(mut pos) = self.last_physical_mouse_pos.lock() {
+                *pos = current_cursor_pos();
+            }
+        } else if let Ok(mut pos) = self.last_physical_mouse_pos.lock() {
+            *pos = None;
         }
         self.agent_driving.store(driving, Ordering::SeqCst);
     }
 
     pub fn record_physical_input(&self) -> bool {
+        self.record_physical_input_at(now_epoch_ms())
+    }
+
+    /// Deterministic timestamped physical input handler (respecting [`TAKEOVER_GRACE_MS`]).
+    pub fn record_physical_input_at(&self, now_ms: u64) -> bool {
         if self.agent_driving.load(Ordering::SeqCst) {
             let armed = self.driving_armed_ms.load(Ordering::SeqCst);
-            if armed != 0 && now_epoch_ms().saturating_sub(armed) < TAKEOVER_GRACE_MS {
+            if armed != 0 && now_ms.saturating_sub(armed) < TAKEOVER_GRACE_MS {
                 return false;
             }
             self.user_takeover.store(true, Ordering::SeqCst);
             true
+        } else {
+            false
+        }
+    }
+
+    /// Handles a keyboard/button event, triggering takeover only for physical non-injected input.
+    pub fn handle_physical_input_origin(&self, origin: InputOrigin, now_ms: u64) -> bool {
+        if origin != InputOrigin::Physical {
+            return false;
+        }
+        self.record_physical_input_at(now_ms)
+    }
+
+    /// Processes a mouse-move hook event; triggers takeover only when `origin == InputOrigin::Physical`
+    /// (`LLMHF_INJECTED == 0`), Drive mode is active past grace, and displacement exceeds
+    /// [`PHYSICAL_MOUSE_TAKEOVER_THRESHOLD_PX`].
+    pub fn record_physical_mouse_move(&self, origin: InputOrigin, x: i32, y: i32) -> bool {
+        self.record_physical_mouse_move_at(
+            origin,
+            x,
+            y,
+            PHYSICAL_MOUSE_TAKEOVER_THRESHOLD_PX,
+            now_epoch_ms(),
+        )
+    }
+
+    /// Deterministic testable variant of [`Self::record_physical_mouse_move`].
+    pub fn record_physical_mouse_move_at(
+        &self,
+        origin: InputOrigin,
+        x: i32,
+        y: i32,
+        threshold_px: i32,
+        now_ms: u64,
+    ) -> bool {
+        if origin != InputOrigin::Physical || !self.agent_driving.load(Ordering::SeqCst) {
+            return false;
+        }
+        let armed = self.driving_armed_ms.load(Ordering::SeqCst);
+        if armed != 0 && now_ms.saturating_sub(armed) < TAKEOVER_GRACE_MS {
+            if let Ok(mut pos) = self.last_physical_mouse_pos.lock() {
+                *pos = Some((x, y));
+            }
+            return false;
+        }
+        let threshold = threshold_px.max(1) as i64;
+        if let Ok(mut pos) = self.last_physical_mouse_pos.lock() {
+            match *pos {
+                None => {
+                    *pos = Some((x, y));
+                    false
+                }
+                Some((ox, oy)) => {
+                    let dx = (x as i64) - (ox as i64);
+                    let dy = (y as i64) - (oy as i64);
+                    if dx * dx + dy * dy > threshold * threshold {
+                        *pos = Some((x, y));
+                        self.user_takeover.store(true, Ordering::SeqCst);
+                        true
+                    } else {
+                        false
+                    }
+                }
+            }
         } else {
             false
         }
@@ -297,12 +505,37 @@ impl SafetyHookState {
         self.disarm_approval();
         self.approval_down.store(false, Ordering::SeqCst);
         self.aborted.store(false, Ordering::SeqCst);
+        self.emergency_stop_latched.store(false, Ordering::SeqCst);
         self.abort_reason
             .store(AbortReason::None as u8, Ordering::SeqCst);
         self.user_takeover.store(false, Ordering::SeqCst);
         self.ptt_held.store(false, Ordering::SeqCst);
         self.esc_down.store(false, Ordering::SeqCst);
         self.last_esc_ms.store(0, Ordering::SeqCst);
+        if let Ok(mut q) = self.ptt_events.lock() {
+            q.clear();
+        }
+        if let Ok(mut pos) = self.last_physical_mouse_pos.lock() {
+            *pos = None;
+        }
+    }
+}
+
+fn current_cursor_pos() -> Option<(i32, i32)> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }
 
@@ -318,6 +551,7 @@ mod win_hooks {
     use super::*;
     use std::sync::OnceLock;
     use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::Threading::{
@@ -330,31 +564,35 @@ mod win_hooks {
         CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
         LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
         SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
-        WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_QUIT, WM_RBUTTONDOWN,
-        WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+        WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN, WM_MOUSEMOVE, WM_QUIT,
+        WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
     };
+
+    const LLKHF_LOWER_IL_INJECTED_BIT: u32 = 0x0000_0002;
+    const LLMHF_LOWER_IL_INJECTED_BIT: u32 = 0x0000_0002;
 
     static HOOK_STATE: OnceLock<Arc<SafetyHookState>> = OnceLock::new();
 
     unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 {
             let kb = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-            let origin =
-                classify_input_origin((kb.flags.0 & LLKHF_INJECTED.0) != 0, kb.dwExtraInfo);
+            let injected = (kb.flags.0 & (LLKHF_INJECTED.0 | LLKHF_LOWER_IL_INJECTED_BIT)) != 0;
+            let origin = classify_input_origin(injected, kb.dwExtraInfo);
             if origin == InputOrigin::Physical
                 && let Some(state) = HOOK_STATE.get()
             {
                 let msg = wparam.0 as u32;
                 let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
-                if kb.vkCode == VK_F8.0 as u32 && state.handle_physical_f8(origin, down) {
-                    return LRESULT(1);
-                }
-                if kb.vkCode == VK_RCONTROL.0 as u32 {
+                if kb.vkCode == VK_F8.0 as u32 {
+                    if state.handle_physical_f8(origin, down) {
+                        return LRESULT(1);
+                    }
+                } else if kb.vkCode == VK_RCONTROL.0 as u32 {
                     if down {
-                        state.record_ptt_key(true);
+                        state.handle_physical_ptt_key(origin, true);
                     } else if up {
-                        state.record_ptt_key(false);
+                        state.handle_physical_ptt_key(origin, false);
                     }
                 } else if kb.vkCode == VK_ESCAPE.0 as u32 {
                     if down {
@@ -373,13 +611,16 @@ mod win_hooks {
     unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         if code >= 0 {
             let ms = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-            let origin = classify_input_origin((ms.flags & LLMHF_INJECTED) != 0, ms.dwExtraInfo);
+            let injected = (ms.flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED_BIT)) != 0;
+            let origin = classify_input_origin(injected, ms.dwExtraInfo);
             if origin == InputOrigin::Physical
                 && let Some(state) = HOOK_STATE.get()
             {
                 let msg = wparam.0 as u32;
                 if matches!(msg, WM_LBUTTONDOWN | WM_RBUTTONDOWN | WM_MBUTTONDOWN) {
                     state.record_physical_input();
+                } else if msg == WM_MOUSEMOVE {
+                    state.record_physical_mouse_move(origin, ms.pt.x, ms.pt.y);
                 }
             }
         }
@@ -389,6 +630,7 @@ mod win_hooks {
     /// Running `THREAD_PRIORITY_HIGHEST` low-level hook guardian with `LostRelease` 500 ms timer.
     pub struct HookMonitor {
         thread_id: u32,
+        finished: Arc<AtomicBool>,
         worker: Option<JoinHandle<()>>,
     }
 
@@ -396,6 +638,8 @@ mod win_hooks {
         pub fn start(state: Arc<SafetyHookState>) -> Result<Self, String> {
             let _ = HOOK_STATE.set(state);
             let (tx, rx) = std::sync::mpsc::sync_channel::<Result<u32, String>>(1);
+            let finished = Arc::new(AtomicBool::new(false));
+            let finished_bg = Arc::clone(&finished);
 
             let worker = thread::Builder::new()
                 .name("skystrike-ll-hooks".into())
@@ -408,6 +652,7 @@ mod win_hooks {
                         Ok(h) => h,
                         Err(e) => {
                             let _ = tx.send(Err(format!("WH_KEYBOARD_LL: {e}")));
+                            finished_bg.store(true, Ordering::Release);
                             return;
                         }
                     };
@@ -416,6 +661,7 @@ mod win_hooks {
                         Err(e) => {
                             let _ = UnhookWindowsHookEx(kh);
                             let _ = tx.send(Err(format!("WH_MOUSE_LL: {e}")));
+                            finished_bg.store(true, Ordering::Release);
                             return;
                         }
                     };
@@ -447,6 +693,7 @@ mod win_hooks {
 
                     let _ = UnhookWindowsHookEx(kh);
                     let _ = UnhookWindowsHookEx(mh);
+                    finished_bg.store(true, Ordering::Release);
                 })
                 .map_err(|e| format!("Hook thread spawn failed: {e}"))?;
 
@@ -455,6 +702,7 @@ mod win_hooks {
                 .map_err(|_| "Hook thread exited prematurely".to_string())??;
             Ok(Self {
                 thread_id,
+                finished,
                 worker: Some(worker),
             })
         }
@@ -465,6 +713,13 @@ mod win_hooks {
             if let Some(worker) = self.worker.take() {
                 unsafe {
                     let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+                }
+                let deadline = Instant::now() + Duration::from_millis(200);
+                while !self.finished.load(Ordering::Acquire) {
+                    if Instant::now() >= deadline {
+                        return;
+                    }
+                    thread::sleep(Duration::from_millis(5));
                 }
                 let _ = worker.join();
             }
@@ -480,7 +735,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn double_esc_within_400ms_triggers_abort_and_let_go_records() {
+    fn double_esc_within_600ms_triggers_abort_latch_and_clear_recovers() {
         let state = SafetyHookState::new();
         state.record_modifier_down(0x11);
         state.record_drag_origin(1, 320, 240);
@@ -490,26 +745,121 @@ mod tests {
         assert!(!state.record_physical_esc(1050));
         state.record_physical_esc_up();
 
-        // Second press >400 ms does not trip.
-        assert!(!state.record_physical_esc(1500));
+        // Second press >600 ms does not trip.
+        assert!(!state.record_physical_esc(1700));
         state.record_physical_esc_up();
+        assert_eq!(state.emergency_stop_seq(), 0);
+        assert!(!state.emergency_stop_latched());
 
-        // Third press within <=400 ms trips emergency kill + rolls back records.
-        assert!(state.record_physical_esc(1800));
+        // Third press within <=600 ms trips emergency kill + increments seq + latches.
+        assert!(state.record_physical_esc(2250));
         assert!(state.is_aborted());
         assert_eq!(state.abort_reason(), AbortReason::DoubleEsc);
+        assert_eq!(state.emergency_stop_seq(), 1);
+        assert!(state.emergency_stop_latched());
+
+        // Clearing latch recovers cleanly while keeping emergency_stop_seq monotonic.
+        state.clear_emergency_stop_latch();
+        assert!(!state.is_aborted());
+        assert!(!state.emergency_stop_latched());
+        assert_eq!(state.emergency_stop_seq(), 1);
     }
 
     #[test]
-    fn physical_only_f8_confirms_armed_approval() {
+    fn ptt_right_ctrl_emits_deduplicated_edges_and_ignores_injected() {
+        let state = SafetyHookState::new();
+        assert!(!state.ptt_pressed());
+        assert_eq!(state.ptt_edge_seq(), 0);
+
+        // Injected Right Ctrl is ignored.
+        assert!(!state.handle_physical_ptt_key(InputOrigin::OtherInjected, true));
+        assert!(!state.handle_physical_ptt_key(InputOrigin::SkyStrike, true));
+        assert!(!state.ptt_pressed());
+        assert_eq!(state.ptt_edge_seq(), 0);
+
+        // Physical press emits one Pressed edge; key auto-repeat is ignored.
+        assert!(state.handle_physical_ptt_key(InputOrigin::Physical, true));
+        assert!(!state.handle_physical_ptt_key(InputOrigin::Physical, true));
+        assert!(state.ptt_pressed());
+        assert_eq!(state.ptt_edge_seq(), 1);
+
+        // Physical release emits one Released edge.
+        assert!(state.handle_physical_ptt_key(InputOrigin::Physical, false));
+        assert!(!state.handle_physical_ptt_key(InputOrigin::Physical, false));
+        assert!(!state.ptt_pressed());
+        assert_eq!(state.ptt_edge_seq(), 2);
+
+        assert_eq!(
+            state.take_ptt_events(),
+            vec![PttEvent::Pressed, PttEvent::Released]
+        );
+        assert!(state.take_ptt_events().is_empty());
+    }
+
+    #[test]
+    fn physical_only_f8_confirms_single_action_and_blocks_injected() {
         let state = SafetyHookState::new();
         let seq0 = state.arm_approval().unwrap();
+        let f8_0 = state.f8_approval_seq();
+
         // Synthetic F8 is ignored!
         assert!(!state.handle_physical_f8(InputOrigin::OtherInjected, true));
+        assert!(!state.handle_physical_f8(InputOrigin::SkyStrike, true));
         assert_eq!(state.approval_sequence(), seq0);
-        // Physical F8 increments sequence & swallows keydown/keyup.
+        assert_eq!(state.f8_approval_seq(), f8_0);
+        assert_eq!(state.try_consume_fresh_f8(f8_0), None);
+
+        // Physical F8 increments both sequences & swallows keydown/keyup; repeat ignored.
+        assert!(state.handle_physical_f8(InputOrigin::Physical, true));
         assert!(state.handle_physical_f8(InputOrigin::Physical, true));
         assert_eq!(state.approval_sequence(), seq0 + 1);
+        assert_eq!(state.f8_approval_seq(), f8_0 + 1);
         assert!(state.handle_physical_f8(InputOrigin::Physical, false));
+
+        // Exactly one consumption succeeds; second attempt fails until next physical F8 press.
+        assert_eq!(state.try_consume_fresh_f8(f8_0), Some(f8_0 + 1));
+        assert_eq!(state.try_consume_fresh_f8(f8_0), None);
+
+        // Unarmed physical F8 still increments dedicated f8_approval_seq for session polling.
+        assert!(!state.handle_physical_f8(InputOrigin::Physical, true));
+        assert_eq!(state.f8_approval_seq(), f8_0 + 2);
+        assert_eq!(state.try_consume_fresh_f8(f8_0 + 1), Some(f8_0 + 2));
+        assert!(!state.handle_physical_f8(InputOrigin::Physical, false));
+    }
+
+    #[test]
+    fn physical_takeover_filters_injected_vs_physical_mouse_and_keyboard() {
+        let state = SafetyHookState::new();
+        state.set_driving_at(true, 1000);
+
+        // Inside grace window (<450 ms) -> does not trip, establishes baseline at (100, 100).
+        assert!(!state.record_physical_mouse_move_at(InputOrigin::Physical, 100, 100, 16, 1200));
+        assert!(!state.physical_takeover_detected());
+
+        // Past grace window: injected / SkyStrike events are ignored.
+        assert!(!state.record_physical_mouse_move_at(InputOrigin::SkyStrike, 400, 400, 16, 1600));
+        assert!(!state.record_physical_mouse_move_at(
+            InputOrigin::OtherInjected,
+            400,
+            400,
+            16,
+            1600
+        ));
+        assert!(!state.handle_physical_input_origin(InputOrigin::SkyStrike, 1600));
+        assert!(!state.physical_takeover_detected());
+
+        // Tiny physical jitter (<= 16 px) does not trip.
+        assert!(!state.record_physical_mouse_move_at(InputOrigin::Physical, 110, 105, 16, 1650));
+        assert!(!state.physical_takeover_detected());
+
+        // Deliberate physical mouse movement (> 16 px) trips takeover!
+        assert!(state.record_physical_mouse_move_at(InputOrigin::Physical, 140, 105, 16, 1700));
+        assert!(state.physical_takeover_detected());
+        assert!(state.take_physical_takeover());
+        assert!(!state.physical_takeover_detected());
+
+        // Physical keyboard input during Drive also trips takeover.
+        assert!(state.handle_physical_input_origin(InputOrigin::Physical, 1800));
+        assert!(state.take_physical_takeover());
     }
 }

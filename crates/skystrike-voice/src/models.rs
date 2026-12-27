@@ -4,6 +4,7 @@
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use flate2::read::{DeflateDecoder, GzDecoder};
@@ -20,7 +21,7 @@ use crate::VoiceError;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SpeechEngineKind {
-    /// NVIDIA Parakeet TDT 0.6B v3 INT8 (`~20x` real-time CPU, `<50 ms` DirectML/CUDA).
+    /// NVIDIA Parakeet TDT 0.6B v3 INT8.
     #[default]
     ParakeetV3,
     /// UsefulSensors Moonshine Base ONNX (lightweight low-footprint edge fallback).
@@ -42,7 +43,7 @@ impl SpeechEngineKind {
 
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::ParakeetV3 => "Parakeet V3 (Recommended — ~20x RT)",
+            Self::ParakeetV3 => "Parakeet V3 (Recommended)",
             Self::Moonshine => "Moonshine Base (Edge Fallback)",
             Self::Whisper => "Whisper (100+ Languages)",
         }
@@ -110,6 +111,22 @@ pub enum VoiceModelId {
 }
 
 impl VoiceModelId {
+    /// SkyStrike currently synthesizes via native Windows voices only.
+    pub const fn is_wired_for_tts(self) -> bool {
+        false
+    }
+
+    /// Compressed transfer sizes (Content-Length), distinct from disk footprint.
+    pub const fn download_bytes(self) -> u64 {
+        match self {
+            Self::ParakeetV3Int8 => 478_517_071,
+            Self::MoonshineBase => 57_901_034,
+            Self::SileroVadV4 => 1_807_522,
+            Self::WhisperSmall => 487_601_967,
+            Self::KokoroV1Onnx => 325_532_387,
+        }
+    }
+
     pub const ALL: &'static [Self] = &[
         Self::ParakeetV3Int8,
         Self::MoonshineBase,
@@ -148,19 +165,22 @@ pub const fn model_spec(id: VoiceModelId) -> ModelSpec {
             id,
             slug: "parakeet-tdt-0.6b-v3-int8",
             title: "NVIDIA Parakeet V3 (INT8)",
-            description: "Default Handy/transcribe-rs ONNX TDT model (~20x RT CPU, <50ms DirectML/CUDA)",
+            description: "Local multilingual recognition with DirectML or CPU inference",
             license: "CC-BY-4.0",
             subdir: "parakeet-tdt-0.6b-v3-int8",
             primary_url: "https://blob.handy.computer/parakeet-v3-int8.tar.gz",
             artifact_kind: ArtifactKind::TarGzDirectory,
-            approx_size_mb: 660,
+            approx_size_mb: 479,
             required_files: &[
                 "encoder-model.int8.onnx",
                 "decoder_joint-model.int8.onnx",
                 "nemo128.onnx",
                 "vocab.txt",
             ],
-            expected_sha256: None,
+            // Handy v0.9.2 src-tauri/src/managers/model.rs (compressed archive).
+            expected_sha256: Some(
+                "43d37191602727524a7d8c6da0eef11c4ba24320f5b4730f1a2497befc2efa77",
+            ),
         },
         VoiceModelId::MoonshineBase => ModelSpec {
             id,
@@ -171,13 +191,15 @@ pub const fn model_spec(id: VoiceModelId) -> ModelSpec {
             subdir: "moonshine-base",
             primary_url: "https://blob.handy.computer/moonshine-base.tar.gz",
             artifact_kind: ArtifactKind::TarGzDirectory,
-            approx_size_mb: 240,
+            approx_size_mb: 58,
             required_files: &[
                 "encoder_model.onnx",
                 "decoder_model_merged.onnx",
                 "tokenizer.json",
             ],
-            expected_sha256: None,
+            expected_sha256: Some(
+                "04bf6ab012cfceebd4ac7cf88c1b31d027bbdd3cd704649b692e2e935236b7e8",
+            ),
         },
         VoiceModelId::SileroVadV4 => ModelSpec {
             id,
@@ -190,7 +212,10 @@ pub const fn model_spec(id: VoiceModelId) -> ModelSpec {
             artifact_kind: ArtifactKind::SingleFile,
             approx_size_mb: 2,
             required_files: &["silero_vad_v4.onnx"],
-            expected_sha256: None,
+            // Matched against both the Handy download and the installed v4 file.
+            expected_sha256: Some(
+                "a35ebf52fd3ce5f1469b2a36158dba761bc47b973ea3382b3186ca15b1f5af28",
+            ),
         },
         VoiceModelId::WhisperSmall => ModelSpec {
             id,
@@ -201,20 +226,23 @@ pub const fn model_spec(id: VoiceModelId) -> ModelSpec {
             subdir: "whisper",
             primary_url: "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin",
             artifact_kind: ArtifactKind::SingleFile,
-            approx_size_mb: 466,
+            approx_size_mb: 488,
             required_files: &["ggml-small.bin"],
-            expected_sha256: None,
+            // ggerganov/whisper.cpp, ggml-small.bin LFS SHA-256.
+            expected_sha256: Some(
+                "1be3a9b2063867b937e64e2ec7483364a79917e157fa98c5d94b5c1fffea987b",
+            ),
         },
         VoiceModelId::KokoroV1Onnx => ModelSpec {
             id,
             slug: "kokoro-v1-onnx",
             title: "Kokoro-82M TTS (ONNX)",
-            description: "Optional local neural TTS model supplementing Windows built-in voices",
+            description: "Unavailable. SkyStrike uses Windows voices for speech.",
             license: "Apache-2.0",
             subdir: "tts",
             primary_url: "https://github.com/thewh1teagle/kokoro-onnx/releases/download/model-files-v1.0/kokoro-v1.0.onnx",
             artifact_kind: ArtifactKind::SingleFile,
-            approx_size_mb: 310,
+            approx_size_mb: 326,
             required_files: &["kokoro-v1.0.onnx"],
             expected_sha256: None,
         },
@@ -249,7 +277,11 @@ pub struct DownloadProgress {
     pub model_id: VoiceModelId,
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
+    /// Overall setup percentage. Use downloaded_bytes / total_bytes for this file alone.
     pub percentage: f32,
+    /// True only after comparing the downloaded artifact to a pinned digest.
+    #[serde(default)]
+    pub checksum_verified: bool,
     pub bytes_per_sec: f64,
     pub stage: String,
 }
@@ -259,9 +291,73 @@ pub struct DownloadProgress {
 pub struct RuntimeDownloadProgress {
     pub downloaded_bytes: u64,
     pub total_bytes: u64,
+    /// Overall setup percentage, including the runtime's installation step.
     pub percentage: f32,
+    #[serde(default)]
+    pub checksum_verified: bool,
     pub bytes_per_sec: f64,
     pub stage: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceSetupStage {
+    Checking,
+    DownloadingRuntime,
+    DownloadingVad,
+    DownloadingModel,
+    LoadingEngine,
+    Ready,
+}
+
+impl VoiceSetupStage {
+    /// Convert a stage-local percentage into overall setup progress. Only a
+    /// successfully loaded engine should transition to Ready.
+    pub fn percentage(self, stage_percent: f32) -> f32 {
+        let (start, end) = match self {
+            Self::Checking => return 2.0,
+            Self::DownloadingRuntime => (5.0, 25.0),
+            Self::DownloadingVad => (25.0, 35.0),
+            Self::DownloadingModel => (35.0, 92.0),
+            Self::LoadingEngine => (92.0, 100.0),
+            Self::Ready => return 100.0,
+        };
+        let percent = if stage_percent.is_finite() {
+            stage_percent.clamp(0.0, 100.0)
+        } else {
+            0.0
+        };
+        start + (end - start) * (percent / 100.0)
+    }
+}
+
+const ORT_DOWNLOAD_BYTES: u64 = 12_411_398;
+
+/// Estimated network bytes still needed for a runtime + Silero + speech setup.
+/// The downloader restarts partial files, so they count as full transfers.
+pub fn required_runtime_and_model_bytes(models_root: &Path, engine: SpeechEngineKind) -> u64 {
+    missing_setup_bytes(
+        models_root,
+        engine,
+        resolve_onnxruntime_dylib(models_root).is_some(),
+    )
+}
+
+fn missing_setup_bytes(
+    models_root: &Path,
+    engine: SpeechEngineKind,
+    runtime_installed: bool,
+) -> u64 {
+    let runtime = if runtime_installed {
+        0
+    } else {
+        ORT_DOWNLOAD_BYTES
+    };
+    runtime
+        + [VoiceModelId::SileroVadV4, engine.model_id()]
+            .into_iter()
+            .filter(|&id| !inspect_model_status(models_root, id).is_ready())
+            .map(VoiceModelId::download_bytes)
+            .sum::<u64>()
 }
 
 /// Pinned ONNX Runtime version aligned with `ort-sys = 2.0.0-rc.12`.
@@ -292,10 +388,14 @@ pub fn default_models_root() -> PathBuf {
     if let Some(local) = std::env::var_os("LOCALAPPDATA")
         && !local.is_empty()
     {
-        return PathBuf::from(local)
-            .join("PWDS")
-            .join("SkyStrike")
-            .join("models");
+        let local = PathBuf::from(local);
+        let canonical = local.join("PWDS/SkyStrike/models");
+        let alternate = local.join("SkyStrike/models");
+        return if !canonical.is_dir() && alternate.is_dir() {
+            alternate
+        } else {
+            canonical
+        };
     }
     if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
         && !xdg.is_empty()
@@ -391,6 +491,9 @@ pub fn default_runtime_dir(models_root: &Path) -> PathBuf {
 
 /// Locates `onnxruntime.dll` (or platform equivalent) for `ort` `load-dynamic`.
 pub fn resolve_onnxruntime_dylib(models_root: &Path) -> Option<PathBuf> {
+    fn usable(file: &Path) -> bool {
+        fs::metadata(file).is_ok_and(|meta| meta.is_file() && meta.len() > 0)
+    }
     let dylib_name = if cfg!(windows) {
         "onnxruntime.dll"
     } else if cfg!(target_os = "macos") {
@@ -401,7 +504,7 @@ pub fn resolve_onnxruntime_dylib(models_root: &Path) -> Option<PathBuf> {
 
     if let Some(env_path) = std::env::var_os("ORT_DYLIB_PATH") {
         let candidate = PathBuf::from(env_path);
-        if candidate.is_file() {
+        if usable(&candidate) {
             return Some(candidate);
         }
     }
@@ -409,18 +512,86 @@ pub fn resolve_onnxruntime_dylib(models_root: &Path) -> Option<PathBuf> {
         && let Some(parent) = exe.parent()
     {
         let beside = parent.join(dylib_name);
-        if beside.is_file() {
+        if usable(&beside) {
             return Some(beside);
         }
     }
-    [
+    let mut candidates = vec![
         default_runtime_dir(models_root).join(dylib_name),
         models_root.join("runtime").join(dylib_name),
-        models_root.join("ort").join(dylib_name),
         models_root.join(dylib_name),
-    ]
-    .into_iter()
-    .find(|candidate| candidate.is_file())
+    ];
+    let mut ort_roots = vec![models_root.join("ort")];
+    if models_root == default_models_root()
+        && let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty())
+    {
+        ort_roots.push(PathBuf::from(local).join("SkyStrike/models/ort"));
+    }
+    for root in ort_roots {
+        candidates.push(root.join(dylib_name));
+        candidates.push(root.join(ORT_RUNTIME_VERSION).join(dylib_name));
+        candidates.push(root.join("runtimes/win-x64/native").join(dylib_name));
+        candidates.push(
+            root.join(ORT_RUNTIME_VERSION)
+                .join("runtimes/win-x64/native")
+                .join(dylib_name),
+        );
+    }
+    candidates.into_iter().find(|candidate| usable(candidate))
+}
+
+/// Initialize before any VAD or recognizer can trigger implicit ORT discovery.
+pub fn ensure_ort_initialized() -> Result<PathBuf, VoiceError> {
+    ensure_ort_for_root(&default_models_root())
+}
+
+pub(crate) fn ensure_ort_for_root(root: &Path) -> Result<PathBuf, VoiceError> {
+    static LOADED: OnceLock<PathBuf> = OnceLock::new();
+    static INIT: Mutex<()> = Mutex::new(());
+    if let Some(path) = LOADED.get() {
+        return Ok(path.clone());
+    }
+    let _guard = INIT
+        .lock()
+        .map_err(|_| VoiceError::Bridge("ORT initialization lock failed".into()))?;
+    if let Some(path) = LOADED.get() {
+        return Ok(path.clone());
+    }
+    // Cache only success. Missing DLLs must be retryable after setup finishes.
+    let path = resolve_onnxruntime_dylib(root).ok_or_else(|| {
+        VoiceError::Bridge("ONNX Runtime is missing. Finish voice setup first.".into())
+    })?;
+    let path = std::path::absolute(path).map_err(|e| VoiceError::Bridge(e.to_string()))?;
+    let result = std::panic::catch_unwind(|| -> ort::Result<()> {
+        let builder = ort::init_from(&path)?.with_logger(std::sync::Arc::new(
+            |level, _, _, location, message| {
+                crate::engine::record_ort_placement(location, message);
+                if matches!(
+                    level,
+                    ort::logging::LogLevel::Warning
+                        | ort::logging::LogLevel::Error
+                        | ort::logging::LogLevel::Fatal
+                ) {
+                    tracing::warn!("ONNX Runtime: {message}");
+                }
+            },
+        ));
+        let _ = builder.commit();
+        ort::environment::Environment::current()?;
+        Ok(())
+    })
+    .map_err(|_| VoiceError::Bridge("ONNX Runtime initialization panicked".into()))?;
+    result.map_err(|e| {
+        VoiceError::Bridge(format!("Cannot load ONNX Runtime {}: {e}", path.display()))
+    })?;
+    // Publish only a working runtime path. init_from above uses the explicit
+    // path even when a prior environment variable points to a missing file.
+    // SAFETY: concurrent process environment updates are supported on Windows.
+    #[cfg(windows)]
+    unsafe {
+        std::env::set_var("ORT_DYLIB_PATH", &path);
+    }
+    Ok(LOADED.get_or_init(|| path).clone())
 }
 
 /// Removes cached files for `id` from `models_root`.
@@ -459,7 +630,7 @@ async fn stream_verified_file<F>(
     expected_sha256: Option<&str>,
     label: &str,
     on_progress: &F,
-) -> Result<(u64, f64), VoiceError>
+) -> Result<(u64, f64, bool), VoiceError>
 where
     F: Fn(u64, u64, f32, f64, &str) + Send + Sync,
 {
@@ -475,13 +646,14 @@ where
         .await
         .map_err(|e| VoiceError::Bridge(format!("{label} request failed: {e}")))?;
     let status = resp.status();
-    if !status.is_success() {
+    if status != reqwest::StatusCode::OK || resp.url().scheme() != "https" {
         return Err(VoiceError::Bridge(format!(
             "{label} HTTP {status} from {url}"
         )));
     }
 
     let total_bytes = resp.content_length().unwrap_or(fallback_total_bytes);
+    on_progress(0, total_bytes, 0.0, 0.0, "Downloading");
     let mut file = fs::File::create(part_path)
         .map_err(|e| VoiceError::Bridge(format!("Create temp file failed: {e}")))?;
     let mut hasher = Sha256::new();
@@ -501,7 +673,7 @@ where
         if last_emit.elapsed().as_millis() >= 100 {
             let elapsed_s = started.elapsed().as_secs_f64().max(0.001);
             let pct = if total_bytes > 0 {
-                ((downloaded as f64 / total_bytes as f64) * 100.0).min(99.9) as f32
+                ((downloaded as f64 / total_bytes as f64) * 100.0).min(99.0) as f32
             } else {
                 0.0
             };
@@ -519,18 +691,28 @@ where
         .map_err(|e| VoiceError::Bridge(format!("Flush temp file failed: {e}")))?;
     drop(file);
 
-    let digest_hex = format!("{:x}", hasher.finalize());
-    if let Some(expected) = expected_sha256
-        && !digest_hex.eq_ignore_ascii_case(expected)
-    {
+    if downloaded == 0 {
         let _ = fs::remove_file(part_path);
-        return Err(VoiceError::Bridge(format!(
-            "SHA-256 mismatch for {label}: got {digest_hex}, expected {expected}"
-        )));
+        return Err(VoiceError::Bridge(format!("Empty download for {label}")));
     }
-
+    let checksum_verified =
+        check_digest(&format!("{:x}", hasher.finalize()), expected_sha256, label).inspect_err(
+            |_| {
+                let _ = fs::remove_file(part_path);
+            },
+        )?;
     let final_rate = downloaded as f64 / started.elapsed().as_secs_f64().max(0.001);
-    Ok((downloaded.max(total_bytes), final_rate))
+    Ok((downloaded, final_rate, checksum_verified))
+}
+
+fn check_digest(digest: &str, expected: Option<&str>, label: &str) -> Result<bool, VoiceError> {
+    match expected {
+        None => Ok(false),
+        Some(pin) if digest.eq_ignore_ascii_case(pin) => Ok(true),
+        Some(pin) => Err(VoiceError::Bridge(format!(
+            "SHA-256 mismatch for {label}: got {digest}, expected {pin}"
+        ))),
+    }
 }
 
 /// Downloads and verifies ONNX Runtime (`onnxruntime.dll`) into `%LOCALAPPDATA%\PWDS\SkyStrike\runtime\` when missing.
@@ -541,7 +723,23 @@ pub async fn download_onnxruntime_to<F>(
 where
     F: Fn(RuntimeDownloadProgress) + Send + Sync,
 {
+    on_progress(RuntimeDownloadProgress {
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        percentage: VoiceSetupStage::Checking.percentage(0.0),
+        checksum_verified: false,
+        bytes_per_sec: 0.0,
+        stage: "Checking".into(),
+    });
     if let Some(existing) = resolve_onnxruntime_dylib(models_root) {
+        on_progress(RuntimeDownloadProgress {
+            downloaded_bytes: 0,
+            total_bytes: 0,
+            percentage: VoiceSetupStage::DownloadingRuntime.percentage(100.0),
+            checksum_verified: false,
+            bytes_per_sec: 0.0,
+            stage: "Cached".into(),
+        });
         return Ok(existing);
     }
 
@@ -550,17 +748,19 @@ where
     let runtime_dir = default_runtime_dir(models_root);
     let part_path = models_root.join("ort-runtime.part");
 
-    let (total_bytes, final_rate) = stream_verified_file(
+    let stage_progress = VoiceSetupStage::DownloadingRuntime;
+    let (total_bytes, final_rate, checksum_verified) = stream_verified_file(
         ORT_RUNTIME_URL,
         &part_path,
-        12_411_398,
+        ORT_DOWNLOAD_BYTES,
         Some(ORT_RUNTIME_SHA256),
         "onnxruntime",
         &|downloaded_bytes, total_bytes, percentage, bytes_per_sec, stage| {
             on_progress(RuntimeDownloadProgress {
                 downloaded_bytes,
                 total_bytes,
-                percentage,
+                percentage: stage_progress.percentage(percentage),
+                checksum_verified: false,
                 bytes_per_sec,
                 stage: stage.to_string(),
             });
@@ -571,7 +771,8 @@ where
     on_progress(RuntimeDownloadProgress {
         downloaded_bytes: total_bytes,
         total_bytes,
-        percentage: 99.5,
+        percentage: stage_progress.percentage(99.5),
+        checksum_verified,
         bytes_per_sec: final_rate,
         stage: "Installing".into(),
     });
@@ -590,7 +791,8 @@ where
     on_progress(RuntimeDownloadProgress {
         downloaded_bytes: total_bytes,
         total_bytes,
-        percentage: 100.0,
+        percentage: stage_progress.percentage(100.0),
+        checksum_verified,
         bytes_per_sec: final_rate,
         stage: "Ready".into(),
     });
@@ -653,15 +855,7 @@ pub fn extract_tar_lzma2_dlls(
         }
 
         let out_path = dest_dir.join(file_name);
-        let mut out_file = fs::File::create(&out_path)
-            .map_err(|e| VoiceError::Bridge(format!("Create ORT library failed: {e}")))?;
-        let mut buf = Vec::new();
-        entry
-            .read_to_end(&mut buf)
-            .map_err(|e| VoiceError::Bridge(format!("Read ORT payload failed: {e}")))?;
-        out_file
-            .write_all(&buf)
-            .map_err(|e| VoiceError::Bridge(format!("Write ORT library failed: {e}")))?;
+        install_file(&out_path, &mut entry)?;
         extracted.push(out_path);
     }
 
@@ -802,8 +996,7 @@ pub fn extract_zip_win_x64_dlls(
         };
 
         let out_path = dest_dir.join(file_name);
-        fs::write(&out_path, &payload)
-            .map_err(|e| VoiceError::Bridge(format!("Write ORT DLL failed: {e}")))?;
+        install_file(&out_path, &mut payload.as_slice())?;
         extracted.push(out_path);
     }
 
@@ -832,10 +1025,15 @@ where
         .map_err(|e| VoiceError::Bridge(format!("Cannot create model dir: {e}")))?;
 
     let part_path = models_root.join(format!("{}.part", spec.slug));
-    let (total_bytes, final_rate) = stream_verified_file(
+    let stage_progress = if id == VoiceModelId::SileroVadV4 {
+        VoiceSetupStage::DownloadingVad
+    } else {
+        VoiceSetupStage::DownloadingModel
+    };
+    let (total_bytes, final_rate, checksum_verified) = stream_verified_file(
         spec.primary_url,
         &part_path,
-        spec.approx_size_mb * 1024 * 1024,
+        id.download_bytes(),
         spec.expected_sha256,
         spec.slug,
         &|downloaded_bytes, total_bytes, percentage, bytes_per_sec, stage| {
@@ -843,7 +1041,8 @@ where
                 model_id: id,
                 downloaded_bytes,
                 total_bytes,
-                percentage,
+                percentage: stage_progress.percentage(percentage),
+                checksum_verified: false,
                 bytes_per_sec,
                 stage: stage.to_string(),
             });
@@ -855,7 +1054,8 @@ where
         model_id: id,
         downloaded_bytes: total_bytes,
         total_bytes,
-        percentage: 99.5,
+        percentage: stage_progress.percentage(99.5),
+        checksum_verified,
         bytes_per_sec: final_rate,
         stage: "Installing".into(),
     });
@@ -868,9 +1068,6 @@ where
         ArtifactKind::SingleFile => {
             let file_name = spec.required_files.first().copied().unwrap_or("model.bin");
             let dest = target_dir.join(file_name);
-            if dest.exists() {
-                let _ = fs::remove_file(&dest);
-            }
             fs::rename(&part_path, &dest)
                 .map_err(|e| VoiceError::Bridge(format!("Install file failed: {e}")))?;
         }
@@ -888,7 +1085,8 @@ where
         model_id: id,
         downloaded_bytes: total_bytes,
         total_bytes,
-        percentage: 100.0,
+        percentage: stage_progress.percentage(100.0),
+        checksum_verified,
         bytes_per_sec: final_rate,
         stage: "Ready".into(),
     });
@@ -977,23 +1175,126 @@ pub fn extract_tar_gz_safe(archive_path: &Path, dest_dir: &Path) -> Result<(), V
             fs::create_dir_all(parent)
                 .map_err(|e| VoiceError::Bridge(format!("Create parent dir failed: {e}")))?;
         }
-        let mut out_file = fs::File::create(&out_path)
-            .map_err(|e| VoiceError::Bridge(format!("Create extracted file failed: {e}")))?;
-        let mut buf = Vec::new();
-        entry
-            .read_to_end(&mut buf)
-            .map_err(|e| VoiceError::Bridge(format!("Read archive payload failed: {e}")))?;
-        out_file
-            .write_all(&buf)
-            .map_err(|e| VoiceError::Bridge(format!("Write extracted file failed: {e}")))?;
+        install_file(&out_path, &mut entry)?;
     }
 
     Ok(())
 }
 
+/// Never expose a partial DLL or model under its final name. A failed
+/// extraction leaves the previous file readable and bounds memory use even
+/// for the Parakeet encoder (over 650 MB uncompressed).
+fn install_file(path: &Path, source: &mut impl Read) -> Result<(), VoiceError> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let tmp = path.with_extension(format!(
+        "install-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut file = fs::File::create_new(&tmp)
+        .map_err(|e| VoiceError::Bridge(format!("Cannot stage {}: {e}", path.display())))?;
+    let copied = std::io::copy(source, &mut file).and_then(|_| file.flush());
+    drop(file);
+    copied.and_then(|_| fs::rename(&tmp, path)).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        VoiceError::Bridge(format!("Cannot install {}: {e}", path.display()))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cached_runtime_emits_checking_then_cached_without_claiming_a_hash() {
+        let root =
+            std::env::temp_dir().join(format!("skystrike-cached-ort-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let runtime = root
+            .join("ort")
+            .join(ORT_RUNTIME_VERSION)
+            .join("runtimes/win-x64/native");
+        fs::create_dir_all(&runtime).unwrap();
+        let name = format!(
+            "{}onnxruntime{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        );
+        fs::write(runtime.join(name), b"stub").unwrap();
+        let events = Mutex::new(Vec::new());
+        download_onnxruntime_to(&root, |e| events.lock().unwrap().push(e))
+            .await
+            .unwrap();
+        let events = events.into_inner().unwrap();
+        assert_eq!(events.len(), 2);
+        assert_eq!((&*events[0].stage, events[0].percentage), ("Checking", 2.0));
+        assert_eq!((&*events[1].stage, events[1].percentage), ("Cached", 25.0));
+        assert!(
+            events
+                .iter()
+                .all(|p| p.downloaded_bytes == 0 && !p.checksum_verified)
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn interrupted_install_does_not_publish_incomplete_weights() {
+        struct Interrupted;
+        impl Read for Interrupted {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("truncated"))
+            }
+        }
+        let root = std::env::temp_dir().join(format!("skystrike-weights-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let path = root.join("encoder.onnx");
+        fs::write(&path, b"working").unwrap();
+        let mut truncated = b"part".as_slice().chain(Interrupted);
+        assert!(install_file(&path, &mut truncated).is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"working");
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 1);
+        install_file(&path, &mut b"complete".as_slice()).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"complete");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn setup_progress_is_monotonic_and_checking_is_never_nearly_done() {
+        use VoiceSetupStage::*;
+        for (stage, low, high) in [
+            (Checking, 2., 2.),
+            (DownloadingRuntime, 5., 25.),
+            (DownloadingVad, 25., 35.),
+            (DownloadingModel, 35., 92.),
+            (LoadingEngine, 92., 100.),
+            (Ready, 100., 100.),
+        ] {
+            assert_eq!(stage.percentage(f32::NAN), low);
+            assert_eq!(stage.percentage(-1.), low);
+            assert_eq!(stage.percentage(50.), (low + high) / 2.);
+            assert_eq!(stage.percentage(150.), high);
+        }
+    }
+
+    #[test]
+    fn checksum_status_requires_comparison_and_unwired_tts_stays_hidden() {
+        let digest = format!("{:x}", Sha256::digest(b"test"));
+        assert!(!check_digest(&digest, None, "test").unwrap());
+        assert!(check_digest(&digest, Some(&digest.to_ascii_uppercase()), "test").unwrap());
+        assert!(check_digest(&digest, Some("wrong"), "test").is_err());
+        for &id in VoiceModelId::ALL {
+            if id != VoiceModelId::KokoroV1Onnx {
+                let pin = model_spec(id).expected_sha256.unwrap();
+                assert_eq!(pin.len(), 64);
+                assert!(pin.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+        }
+        assert!(!VoiceModelId::KokoroV1Onnx.is_wired_for_tts());
+        let previous: RuntimeDownloadProgress = serde_json::from_str(
+            r#"{"downloaded_bytes":1,"total_bytes":1,"percentage":100,"bytes_per_sec":0,"stage":"Ready"}"#).unwrap();
+        assert!(!previous.checksum_verified);
+    }
 
     #[test]
     fn catalog_inspects_missing_and_ready_models_and_extracts_tar_gz() {
@@ -1006,6 +1307,19 @@ mod tests {
         ));
         fs::create_dir_all(&temp_root).unwrap();
 
+        // Runtime availability is process-wide and another test may initialize
+        // ORT concurrently. Exercise both states with an explicit snapshot.
+        let engine = SpeechEngineKind::ParakeetV3;
+        let speech_bytes = VoiceModelId::ParakeetV3Int8.download_bytes();
+        let vad_bytes = VoiceModelId::SileroVadV4.download_bytes();
+        assert_eq!(
+            missing_setup_bytes(&temp_root, engine, false),
+            speech_bytes + vad_bytes + ORT_DOWNLOAD_BYTES
+        );
+        assert_eq!(
+            missing_setup_bytes(&temp_root, engine, true),
+            speech_bytes + vad_bytes
+        );
         assert_eq!(
             inspect_model_status(&temp_root, VoiceModelId::ParakeetV3Int8),
             ModelInstallStatus::Missing
@@ -1044,6 +1358,21 @@ mod tests {
         let catalog = inspect_catalog(&temp_root);
         assert_eq!(catalog.len(), 5);
         assert!(catalog[0].status.is_ready());
+        assert_eq!(
+            missing_setup_bytes(&temp_root, engine, false),
+            vad_bytes + ORT_DOWNLOAD_BYTES
+        );
+        assert_eq!(missing_setup_bytes(&temp_root, engine, true), vad_bytes);
+        let runtime_path = temp_root.join(format!(
+            "{}onnxruntime{}",
+            std::env::consts::DLL_PREFIX,
+            std::env::consts::DLL_SUFFIX
+        ));
+        fs::write(runtime_path, b"stub for discovery only").unwrap();
+        assert_eq!(
+            required_runtime_and_model_bytes(&temp_root, engine),
+            vad_bytes
+        );
 
         delete_model_dir(&temp_root, VoiceModelId::ParakeetV3Int8).unwrap();
         assert_eq!(

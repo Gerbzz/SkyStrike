@@ -1,9 +1,13 @@
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::ProviderError;
+use crate::router::ModelVerificationState;
 
 pub const CODEX_TOOL_NAME: &str = "skystrike_commands";
 pub const MAX_LINES_PER_CALL: usize = 24;
@@ -33,6 +37,11 @@ pub const DISABLE_FEATURES: &[&str] = &[
     "standalone_web_search",
     "skill_mcp_dependency_install",
     "request_permissions_tool",
+    "js_repl",
+    "code_mode",
+    "shell_snapshot",
+    "in_app_local_automation",
+    "plugin_hooks",
 ];
 
 /// Thread item types permitted inside a hardened Codex turn.
@@ -78,8 +87,17 @@ pub fn build_hardened_codex_launch(
             args.push(feat.into());
         }
     }
-    args.push("--sandbox".into());
-    args.push("read-only".into());
+    // app-server accepts configuration overrides, whereas --sandbox is
+    // specific to exec. Fail closed even with a configured user profile.
+    for setting in [
+        "sandbox_mode=\"read-only\"",
+        "approval_policy=\"never\"",
+        "web_search=\"disabled\"",
+        "mcp_servers={}",
+        "project_doc_max_bytes=0",
+    ] {
+        args.extend(["-c".into(), setting.into()]);
+    }
 
     Ok(CodexLaunchSpec {
         binary_path,
@@ -114,9 +132,19 @@ pub fn codex_dynamic_tool_spec() -> Value {
 /// Runtime assertion verifying `mcpServerStatus/list` reports zero enabled external MCP servers
 /// before any desktop screenshot or UIA state is sent to `codex app-server`.
 pub fn assert_no_enabled_mcp_servers(status_response: &Value) -> Result<(), ProviderError> {
+    let result = status_response.get("result").unwrap_or(status_response);
+    if !status_response["error"].is_null() || !result["nextCursor"].is_null() {
+        return Err(ProviderError::PolicyRejected(
+            "Incomplete Codex MCP status".into(),
+        ));
+    }
     let servers = status_response
         .get("result")
-        .and_then(|r| r.get("servers").or_else(|| r.get("mcpServers")))
+        .and_then(|r| {
+            r.get("data")
+                .or_else(|| r.get("servers"))
+                .or_else(|| r.get("mcpServers"))
+        })
         .or_else(|| status_response.get("servers"))
         .and_then(|v| v.as_array())
         .ok_or_else(|| {
@@ -216,28 +244,436 @@ pub fn verify_state_dir_security(path: &Path) -> Result<(), ProviderError> {
     Ok(())
 }
 
+// The Windows npm shim is a shell script. Resolve its native executable instead
+// of passing untrusted prompt/model text to a command interpreter.
+fn native_executable(path: &Path) -> Result<PathBuf, ProviderError> {
+    if !path.is_absolute() {
+        return Err(ProviderError::PolicyRejected(
+            "Choose an absolute Codex path".into(),
+        ));
+    }
+    #[cfg(windows)]
+    let path = match path.extension().and_then(|v| v.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("exe") => path.to_owned(),
+        ext if ext
+            .is_some_and(|v| v.eq_ignore_ascii_case("cmd") || v.eq_ignore_ascii_case("ps1"))
+            || path
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("codex")) =>
+        {
+            let parent = path
+                .parent()
+                .ok_or_else(|| ProviderError::Config("Invalid Codex shim path".into()))?;
+            let modules = parent.join("node_modules");
+            let arch = if cfg!(target_arch = "aarch64") {
+                "aarch64-pc-windows-msvc"
+            } else {
+                "x86_64-pc-windows-msvc"
+            };
+            let package = if cfg!(target_arch = "aarch64") {
+                "@openai/codex-win32-arm64"
+            } else {
+                "@openai/codex-win32-x64"
+            };
+            [
+                modules.join("@openai/codex/node_modules").join(package),
+                modules.join(package),
+                modules.join("@openai/codex"),
+            ]
+            .into_iter()
+            .map(|root| root.join("vendor").join(arch))
+            .flat_map(|vendor| [vendor.join("bin/codex.exe"), vendor.join("codex/codex.exe")])
+            .find(|p| p.is_file())
+            .ok_or_else(|| ProviderError::Config("Codex native executable unavailable".into()))?
+        }
+        _ => {
+            return Err(ProviderError::PolicyRejected(
+                "Expected a native Codex executable".into(),
+            ));
+        }
+    };
+    if !path.is_file() {
+        return Err(ProviderError::Config("Codex executable unavailable".into()));
+    }
+    Ok(path.to_path_buf())
+}
+
+fn exec_args(model: &str) -> Result<Vec<String>, ProviderError> {
+    if model.is_empty()
+        || model.starts_with('-')
+        || !model
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
+    {
+        return Err(ProviderError::Config("Invalid Codex model".into()));
+    }
+    let mut args = vec![
+        "exec",
+        "--json",
+        "--ephemeral",
+        "--skip-git-repo-check",
+        "--ignore-user-config",
+        "--sandbox",
+        "read-only",
+        "--disable",
+        "shell_tool",
+        "--disable",
+        "unified_exec",
+        "-c",
+        "approval_policy=\"never\"",
+        "-c",
+        "web_search=\"disabled\"",
+        "-c",
+        "mcp_servers={}",
+        "-c",
+        "project_doc_max_bytes=0",
+        "-c",
+        "features.skip_host_skill_discovery=true",
+        "-c",
+        "forced_login_method=\"chatgpt\"",
+        "-c",
+        "model_provider=\"openai\"",
+        "--model",
+        model,
+    ]
+    .into_iter()
+    .map(String::from)
+    .collect::<Vec<_>>();
+    // Config keys also work for features which are absent on older versions.
+    for &feature in DISABLE_FEATURES {
+        // The modern web_search="disabled" option covers both deprecated
+        // web flags. Setting either flag emits an error item before the turn.
+        if matches!(
+            feature,
+            "shell_tool" | "unified_exec" | "web_search_cached" | "web_search_request"
+        ) {
+            continue;
+        }
+        args.extend(["-c".into(), format!("features.{feature}=false")]);
+    }
+    args.push("-".into()); // stdin only, including on Windows
+    Ok(args)
+}
+
+fn codex_failure(diagnostic: &str) -> ProviderError {
+    let lower = diagnostic.to_ascii_lowercase();
+    if lower.contains("model")
+        && (lower.contains("not supported") || lower.contains("model_not_found"))
+    {
+        return ProviderError::Config("Choose a model available in this Codex account".into());
+    }
+    if [
+        "401",
+        "403",
+        "authenticat",
+        "unauthorized",
+        "sign in",
+        "log in",
+        "login",
+        "expired token",
+        "refresh token",
+    ]
+    .iter()
+    .any(|s| lower.contains(s))
+    {
+        ProviderError::Config("Sign in to ChatGPT with Codex".into())
+    } else {
+        // The CLI can echo the request or credentials. Never forward raw diagnostics.
+        ProviderError::Transport("Codex failed to complete the turn".into())
+    }
+}
+
+fn parse_exec_output(stdout: &[u8]) -> Result<String, ProviderError> {
+    let invalid = || ProviderError::Transport("Incomplete or malformed Codex turn".into());
+    let mut answer = None;
+    let mut thread_seen = false;
+    let mut started = false;
+    let mut complete = false;
+    for line in std::str::from_utf8(stdout)
+        .map_err(|_| invalid())?
+        .lines()
+        .filter(|s| !s.trim().is_empty())
+    {
+        let event: Value = serde_json::from_str(line).map_err(|_| invalid())?;
+        if !event["error"].is_null() {
+            return Err(codex_failure(line));
+        }
+        match event["type"].as_str() {
+            Some("thread.started") if !thread_seen && !started => thread_seen = true,
+            // CLI 0.177 reports this configuration notice as an error item.
+            // Allow only this notice before the turn. Actual errors, tool
+            // attempts and interrupted turns remain fatal.
+            Some("item.completed")
+                if thread_seen
+                    && !started
+                    && event["item"]["type"] == "error"
+                    && event["item"]["message"].as_str().is_some_and(|msg| {
+                        msg.starts_with(
+                            "Under-development features enabled: skip_host_skill_discovery.",
+                        )
+                    }) => {}
+            Some("turn.started") if !started => started = true,
+            Some("item.started" | "item.updated" | "item.completed") if started && !complete => {
+                let item = &event["item"];
+                match item["type"].as_str() {
+                    Some("reasoning") => {}
+                    Some("agent_message") => {
+                        // Never use an interim explanation when a subsequent
+                        // message is interrupted or only commentary arrives.
+                        answer = None;
+                        if event["type"] == "item.completed"
+                            && item
+                                .get("phase")
+                                .is_none_or(|p| p.is_null() || p == "final_answer")
+                            && item.get("status").is_none_or(|s| s == "completed")
+                        {
+                            answer = item["text"]
+                                .as_str()
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(String::from);
+                        }
+                    }
+                    _ => {
+                        return Err(ProviderError::PolicyRejected(
+                            "Codex attempted a non-text operation".into(),
+                        ));
+                    }
+                }
+            }
+            Some("turn.completed")
+                if started && !complete && event.get("status").is_none_or(|s| s == "completed") =>
+            {
+                complete = true
+            }
+            Some("turn.failed" | "error") => return Err(codex_failure(line)),
+            _ => return Err(invalid()),
+        }
+    }
+    if !complete {
+        return Err(invalid());
+    }
+    answer.ok_or_else(invalid)
+}
+
+/// One ephemeral text-only planning turn. The result still requires normal
+/// DSL parsing and safety review. Dropping this future kills the native child.
+pub async fn run_hardened_codex_turn(
+    binary_path: &Path,
+    model: &str,
+    prompt: &str,
+) -> Result<String, ProviderError> {
+    let binary = native_executable(binary_path)?;
+    let mut cmd = tokio::process::Command::new(binary);
+    cmd.args(exec_args(model)?)
+        .env_clear()
+        .current_dir(std::env::temp_dir())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for key in [
+        "SystemRoot",
+        "WINDIR",
+        "USERPROFILE",
+        "HOME",
+        "LOCALAPPDATA",
+        "APPDATA",
+        "TEMP",
+        "TMP",
+        "CODEX_HOME",
+        "LANG",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    #[cfg(windows)]
+    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
+    let run = async {
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| ProviderError::Transport(format!("Cannot launch Codex: {e}")))?;
+        let mut stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| ProviderError::Transport("Codex stdin unavailable".into()))?;
+        let write = async move {
+            stdin.write_all(prompt.as_bytes()).await?;
+            stdin.shutdown().await
+        };
+        let mut out = child
+            .stdout
+            .take()
+            .ok_or_else(|| ProviderError::Transport("Codex stdout unavailable".into()))?
+            .take(2 * 1024 * 1024);
+        let mut err = child
+            .stderr
+            .take()
+            .ok_or_else(|| ProviderError::Transport("Codex stderr unavailable".into()))?
+            .take(128 * 1024);
+        let (mut stdout, mut stderr) = (Vec::new(), Vec::new());
+        let (_, _, _, status) = tokio::try_join!(
+            write,
+            out.read_to_end(&mut stdout),
+            err.read_to_end(&mut stderr),
+            child.wait()
+        )
+        .map_err(|_| ProviderError::Transport("Codex process I/O failed".into()))?;
+        if out.limit() == 0 || err.limit() == 0 {
+            return Err(ProviderError::Transport("Codex response too large".into()));
+        }
+        if !status.success() {
+            stderr.extend_from_slice(&stdout);
+            return Err(codex_failure(&String::from_utf8_lossy(&stderr)));
+        }
+        parse_exec_output(&stdout)
+    };
+    tokio::time::timeout(Duration::from_secs(60), run)
+        .await
+        .map_err(|_| ProviderError::Transport("Codex turn timed out".into()))?
+}
+
+/// Presence of a binary or auth file alone can never mark a model verified.
+pub async fn verify_codex_connection(binary_path: &Path, model: &str) -> ModelVerificationState {
+    use ModelVerificationState::*;
+    let start = Instant::now();
+    match tokio::time::timeout(
+        Duration::from_secs(10),
+        run_hardened_codex_turn(binary_path, model, "Reply with OK."),
+    )
+    .await
+    {
+        Ok(Ok(text)) if text.trim_end_matches('.').eq_ignore_ascii_case("OK") => {
+            ModelVerificationState::verified(start)
+        }
+        Ok(Ok(_)) => Offline("Unexpected Codex verification response".into()),
+        Ok(Err(ProviderError::Config(msg))) if msg.starts_with("Sign in") => AuthFailed(msg),
+        Ok(Err(err)) => Offline(err.to_string()),
+        Err(_) => Offline("Codex verification timed out".into()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
+    fn exec_turn_requires_terminal_success_and_rejects_tools() {
+        let events = concat!(
+            "{\"type\":\"thread.started\"}\n{\"type\":\"turn.started\"}\n",
+            "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\" OK \"}}\n"
+        );
+        assert!(parse_exec_output(events.as_bytes()).is_err());
+        let complete = format!("{events}{{\"type\":\"turn.completed\"}}\n");
+        assert_eq!(parse_exec_output(complete.as_bytes()).unwrap(), "OK");
+        let notice = r#"{"type":"item.completed","item":{"type":"error","message":"Under-development features enabled: skip_host_skill_discovery."}}"#;
+        let with_notice = complete.replacen('\n', &format!("\n{notice}\n"), 1);
+        assert_eq!(parse_exec_output(with_notice.as_bytes()).unwrap(), "OK");
+        assert!(
+            parse_exec_output(
+                with_notice
+                    .replace("skip_host_skill_discovery", "unrelated")
+                    .as_bytes()
+            )
+            .is_err()
+        );
+        let inside_turn = format!("{events}{notice}\n{{\"type\":\"turn.completed\"}}\n");
+        assert!(parse_exec_output(inside_turn.as_bytes()).is_err());
+        for field in [r#""phase":"commentary","#, r#""status":"incomplete","#] {
+            let interim = complete.replace("\"text\":", &format!("{field}\"text\":"));
+            assert!(parse_exec_output(interim.as_bytes()).is_err());
+        }
+        let failed = complete.replace(
+            "\"turn.completed\"",
+            r#""turn.completed","error":{"code":401}"#,
+        );
+        assert!(matches!(
+            parse_exec_output(failed.as_bytes()),
+            Err(ProviderError::Config(_))
+        ));
+        for kind in [
+            "command_execution",
+            "file_change",
+            "mcp_tool_call",
+            "web_search",
+            "unknown",
+        ] {
+            assert!(matches!(
+                parse_exec_output(complete.replace("agent_message", kind).as_bytes()),
+                Err(ProviderError::PolicyRejected(_))
+            ));
+        }
+        assert!(
+            parse_exec_output(complete.replace("turn.completed", "turn.failed").as_bytes())
+                .is_err()
+        );
+        assert!(parse_exec_output(b"{}").is_err());
+        assert!(
+            matches!(codex_failure("401: secret"),ProviderError::Config(msg) if !msg.contains("secret"))
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires SKYSTRIKE_TEST_CODEX pointing to a signed-in Codex installation"]
+    async fn installed_codex_verifies_a_text_only_turn() {
+        let binary = PathBuf::from(std::env::var_os("SKYSTRIKE_TEST_CODEX").unwrap());
+        let model = crate::router::ProviderRoute::ChatGptCodex.default_model();
+        let result = verify_codex_connection(&binary, model).await;
+        assert!(
+            matches!(result, ModelVerificationState::Verified { .. }),
+            "{result:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn hardened_args_and_missing_binary_never_report_connected() {
+        let args = exec_args("gpt-5.4").unwrap();
+        for required in [
+            "--ephemeral",
+            "--ignore-user-config",
+            "read-only",
+            "shell_tool",
+            "unified_exec",
+            "features.apps=false",
+            "mcp_servers={}",
+            "web_search=\"disabled\"",
+        ] {
+            assert!(args.iter().any(|arg| arg == required), "{required}");
+        }
+        assert_eq!(args.last().unwrap(), "-");
+        assert!(exec_args("--config").is_err());
+        let missing = std::env::temp_dir().join("skystrike-no-such-codex-123456.exe");
+        assert!(matches!(
+            verify_codex_connection(&missing, "gpt-5.4").await,
+            ModelVerificationState::Offline(_)
+        ));
+    }
+
+    #[test]
     fn hardens_codex_and_fails_closed_on_enabled_mcp() {
-        let bin = PathBuf::from(r"C:\Tools\codex.exe");
-        let spec = build_hardened_codex_launch(bin, &["shell_tool".into(), "apps".into()]).unwrap();
+        let bin = std::env::temp_dir().join("codex.exe");
+        let spec = build_hardened_codex_launch(bin.clone(), &["shell_tool".into(), "apps".into()])
+            .unwrap();
         assert_eq!(spec.sandbox_mode, "read-only");
         assert!(!spec.network_access);
         assert!(spec.args.contains(&"shell_tool".into()));
+        assert!(spec.args.contains(&"sandbox_mode=\"read-only\"".into()));
 
-        assert!(
-            build_hardened_codex_launch(PathBuf::from(r"C:\Tools\codex.exe"), &["apps".into()])
-                .is_err()
-        );
+        assert!(build_hardened_codex_launch(bin, &["apps".into()]).is_err());
 
         let clean = json!({ "result": { "servers": [{ "name": "fs", "enabled": false }] } });
         assert!(assert_no_enabled_mcp_servers(&clean).is_ok());
 
         let dirty = json!({ "result": { "servers": [{ "name": "shell", "enabled": true }] } });
         assert!(assert_no_enabled_mcp_servers(&dirty).is_err());
+        assert!(
+            assert_no_enabled_mcp_servers(&json!({"result":{"data":[],"nextCursor":null}})).is_ok()
+        );
+        assert!(
+            assert_no_enabled_mcp_servers(&json!({"result":{"data":[],"nextCursor":"more"}}))
+                .is_err()
+        );
 
         assert!(validate_thread_item_type("dynamicToolCall").is_ok());
         assert!(validate_thread_item_type("commandExecution").is_err());
