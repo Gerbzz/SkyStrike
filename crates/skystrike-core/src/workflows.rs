@@ -305,6 +305,7 @@ mod tests {
         );
 
         let checkbox = UiElement {
+            runtime_id: vec![42, -7, 1],
             name: "Auto-Save".into(),
             control_type: "CheckBox".into(),
             bounds: [0, 0, 20, 20],

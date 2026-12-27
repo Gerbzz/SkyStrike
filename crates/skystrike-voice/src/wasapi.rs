@@ -9,6 +9,176 @@ use tokio::sync::mpsc;
 use crate::VoiceError;
 use crate::echo::PlaybackMatch;
 
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+#[cfg(windows)]
+use windows::Win32::{
+    Foundation::{HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    System::Threading::{CreateEventW, SetEvent, WaitForMultipleObjects, WaitForSingleObject},
+};
+
+/// One-shot cancellation shared with the session even before the endpoint opens.
+pub struct AudioStop {
+    stopped: AtomicBool,
+    #[cfg(windows)]
+    wake: Result<OwnedHandle, VoiceError>,
+    #[cfg(windows)]
+    started: AtomicBool,
+}
+
+impl Default for AudioStop {
+    fn default() -> Self {
+        Self {
+            stopped: AtomicBool::new(false),
+            // Publish the manual-reset event with the token. A simultaneous
+            // signal and startup can never both miss the cancellation.
+            #[cfg(windows)]
+            wake: audio_event(),
+            #[cfg(windows)]
+            started: AtomicBool::new(false),
+        }
+    }
+}
+
+impl AudioStop {
+    pub fn signal(&self) {
+        self.stopped.store(true, Ordering::Release);
+        #[cfg(windows)]
+        if let Ok(event) = &self.wake {
+            let _ = unsafe { SetEvent(HANDLE(event.as_raw_handle())) };
+        }
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.stopped.load(Ordering::Acquire)
+    }
+
+    #[cfg(windows)]
+    fn wait(&self, millis: u32) -> bool {
+        let event = self.wake.as_ref().expect("worker wake event");
+        unsafe { WaitForSingleObject(HANDLE(event.as_raw_handle()), millis) != WAIT_TIMEOUT }
+    }
+}
+
+#[cfg(windows)]
+fn audio_event() -> Result<OwnedHandle, VoiceError> {
+    // Manual reset keeps cancellation visible if it precedes a worker wait.
+    let event = unsafe { CreateEventW(None, true, false, None) }
+        .map_err(|e| VoiceError::AudioDevice(format!("Create audio event: {e}")))?;
+    // SAFETY: CreateEventW transferred a unique, valid handle to us.
+    Ok(unsafe { OwnedHandle::from_raw_handle(event.0) })
+}
+
+#[cfg(windows)]
+fn start_audio_worker<T: Send + 'static>(
+    name: &'static str,
+    stop: &Arc<AudioStop>,
+    run: impl FnOnce(Arc<AudioStop>, Box<dyn FnOnce(Result<T, VoiceError>) + Send>) + Send + 'static,
+) -> Result<(std::thread::JoinHandle<()>, T), VoiceError> {
+    let wake = stop
+        .wake
+        .as_ref()
+        .map_err(|e| VoiceError::AudioDevice(e.to_string()))?;
+    if stop.started.swap(true, Ordering::AcqRel) {
+        return Err(VoiceError::AudioDevice(
+            "Audio worker already started".into(),
+        ));
+    }
+    if stop.is_stopped() {
+        return Err(VoiceError::AudioDevice("Audio startup cancelled".into()));
+    }
+    let ready = Arc::new(audio_event()?);
+    let notify = ready.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let report = Box::new(move |result| {
+        let _ = tx.send(result);
+        let _ = unsafe { SetEvent(HANDLE(notify.as_raw_handle())) };
+    });
+    let worker_stop = stop.clone();
+    let worker = std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || run(worker_stop, report))
+        .map_err(|e| VoiceError::AudioDevice(format!("Spawn {name}: {e}")))?;
+    let handles = [
+        HANDLE(wake.as_raw_handle()),
+        HANDLE(ready.as_raw_handle()),
+        HANDLE(worker.as_raw_handle()),
+    ];
+    let wait = unsafe { WaitForMultipleObjects(&handles, false, 10_000) };
+    let result = if wait.0 == WAIT_OBJECT_0.0 + 1 {
+        rx.try_recv()
+            .unwrap_or_else(|_| Err(VoiceError::AudioDevice("Audio startup failed".into())))
+    } else {
+        Err(VoiceError::AudioDevice(format!(
+            "{name} startup cancelled, failed or timed out"
+        )))
+    };
+    match result {
+        Ok(format) => Ok((worker, format)),
+        Err(err) => {
+            stop_audio_worker(
+                stop,
+                &mut Some(worker),
+                Instant::now() + Duration::from_millis(90),
+            );
+            Err(err)
+        }
+    }
+}
+
+/// Balance every successful CoInitializeEx (including S_FALSE) on its
+/// originating thread. An existing STA remains owned by the host.
+#[cfg(windows)]
+pub(crate) fn audio_com_scope() -> impl Drop {
+    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    struct ComScope(bool, std::marker::PhantomData<*mut ()>);
+    impl Drop for ComScope {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() }
+            }
+        }
+    }
+    let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_ok();
+    ComScope(initialized, std::marker::PhantomData)
+}
+
+// The COM objects live entirely on their worker. A stuck device driver must
+// not block HUD teardown. Both workers share the same absolute deadline.
+fn stop_audio_worker(
+    stop: &AudioStop,
+    handle: &mut Option<std::thread::JoinHandle<()>>,
+    deadline: Instant,
+) {
+    stop.signal();
+    if let Some(worker) = handle.take() {
+        #[cfg(windows)]
+        {
+            let remaining = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u128::from(u32::MAX - 1)) as u32;
+            if unsafe { WaitForSingleObject(HANDLE(worker.as_raw_handle()), remaining) }
+                != WAIT_OBJECT_0
+            {
+                tracing::warn!("Audio worker did not exit before the shutdown deadline");
+                return;
+            }
+        }
+        #[cfg(not(windows))]
+        while !worker.is_finished() {
+            if Instant::now() >= deadline {
+                tracing::warn!("Audio worker did not exit before the shutdown deadline");
+                return;
+            }
+            std::thread::sleep(
+                Duration::from_millis(2).min(deadline.saturating_duration_since(Instant::now())),
+            );
+        }
+        let _ = worker.join();
+    }
+}
+
 /// Enumerated Windows audio endpoint metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AudioEndpointInfo {
@@ -76,20 +246,86 @@ pub fn downmix_i16_to_mono_i16(interleaved: &[i16], channels: u16) -> Vec<i16> {
     out
 }
 
+/// Read PKEY_Device_FriendlyName from IMMDevice::OpenPropertyStore(STGM_READ).
+/// The voice crate enables StructuredStorage but not the Shell PropertiesSystem
+/// feature. These two COM vtable prefixes are the corresponding Windows ABI.
+#[cfg(windows)]
+fn endpoint_friendly_name(device: &windows::Win32::Media::Audio::IMMDevice) -> Option<String> {
+    use std::ffi::c_void;
+    use windows::Win32::Foundation::PROPERTYKEY;
+    use windows::Win32::System::Com::{
+        CoTaskMemFree, STGM, STGM_READ,
+        StructuredStorage::{PROPVARIANT, PropVariantClear, PropVariantToStringAlloc},
+    };
+    use windows::core::{GUID, HRESULT, IUnknown, IUnknown_Vtbl, Interface};
+
+    const PKEY_DEVICE_FRIENDLY_NAME: PROPERTYKEY = PROPERTYKEY {
+        fmtid: GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0),
+        pid: 14,
+    };
+    #[repr(C)]
+    struct DeviceVtbl {
+        base: IUnknown_Vtbl,
+        activate: usize,
+        open_property_store:
+            unsafe extern "system" fn(*mut c_void, STGM, *mut *mut c_void) -> HRESULT,
+    }
+    #[repr(C)]
+    struct PropertyStoreVtbl {
+        base: IUnknown_Vtbl,
+        get_count: usize,
+        get_at: usize,
+        get_value:
+            unsafe extern "system" fn(*mut c_void, *const PROPERTYKEY, *mut PROPVARIANT) -> HRESULT,
+    }
+
+    // SAFETY: both vtables start with IUnknown. The device owns the first,
+    // and the returned IPropertyStore reference keeps the second alive.
+    unsafe {
+        let vt = &**device.as_raw().cast::<*const DeviceVtbl>();
+        let mut raw = std::ptr::null_mut();
+        (vt.open_property_store)(device.as_raw(), STGM_READ, &mut raw)
+            .ok()
+            .ok()?;
+        if raw.is_null() {
+            return None;
+        }
+        let store = IUnknown::from_raw(raw);
+        let vt = &**store.as_raw().cast::<*const PropertyStoreVtbl>();
+        let mut value = PROPVARIANT::default();
+        let result = (vt.get_value)(store.as_raw(), &PKEY_DEVICE_FRIENDLY_NAME, &mut value);
+        let text = result.ok().and_then(|_| PropVariantToStringAlloc(&value));
+        let _ = PropVariantClear(&mut value);
+        let text = text.ok()?;
+        if text.is_null() {
+            return None;
+        }
+        let name = text.to_string().ok();
+        CoTaskMemFree(Some(text.0.cast()));
+        name.filter(|s| !s.trim().is_empty())
+    }
+}
+
 /// Lists active Windows WASAPI capture & render endpoints.
 pub fn enumerate_wasapi_endpoints() -> Result<Vec<AudioEndpointInfo>, VoiceError> {
     #[cfg(windows)]
     {
         use windows::Win32::Media::Audio::{
-            DEVICE_STATE_ACTIVE, EDataFlow, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture,
-            eConsole, eRender,
+            DEVICE_STATE_ACTIVE, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole,
+            eRender,
         };
-        use windows::Win32::System::Com::{
-            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
+        use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
+        let device_id = |dev: &windows::Win32::Media::Audio::IMMDevice| unsafe {
+            let pw = dev.GetId().ok()?;
+            if pw.is_null() {
+                return None;
+            }
+            let id = pw.to_string().ok();
+            CoTaskMemFree(Some(pw.0.cast()));
+            id.filter(|s| !s.is_empty())
         };
-
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _com = audio_com_scope();
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .map_err(|e| VoiceError::AudioDevice(format!("MMDeviceEnumerator: {e}")))?;
@@ -99,34 +335,23 @@ pub fn enumerate_wasapi_endpoints() -> Result<Vec<AudioEndpointInfo>, VoiceError
                 let default_id = enumerator
                     .GetDefaultAudioEndpoint(flow, eConsole)
                     .ok()
-                    .and_then(|dev| dev.GetId().ok())
-                    .map(|pw| {
-                        let s = pw.to_string().unwrap_or_default();
-                        CoTaskMemFree(Some(pw.0.cast()));
-                        s
-                    });
+                    .and_then(|dev| device_id(&dev));
 
                 let coll = enumerator
                     .EnumAudioEndpoints(flow, DEVICE_STATE_ACTIVE)
                     .map_err(|e| VoiceError::AudioDevice(format!("EnumAudioEndpoints: {e}")))?;
-                let count = coll.GetCount().unwrap_or(0);
+                let count = coll
+                    .GetCount()
+                    .map_err(|e| VoiceError::AudioDevice(format!("Endpoint count: {e}")))?;
                 for i in 0..count {
-                    if let Ok(dev) = coll.Item(i) {
-                        let id = dev
-                            .GetId()
-                            .ok()
-                            .map(|pw| {
-                                let s = pw.to_string().unwrap_or_default();
-                                CoTaskMemFree(Some(pw.0.cast()));
-                                s
-                            })
-                            .unwrap_or_else(|| format!("wasapi-{i}"));
+                    if let Ok(dev) = coll.Item(i)
+                        && let Some(id) = device_id(&dev)
+                    {
                         let is_default = default_id.as_deref() == Some(id.as_str());
-                        let label = if is_capture {
-                            format!("Microphone #{}", i + 1)
-                        } else {
-                            format!("Speaker #{}", i + 1)
-                        };
+                        let label = endpoint_friendly_name(&dev).unwrap_or_else(|| {
+                            let kind = if is_capture { "Microphone" } else { "Speaker" };
+                            format!("{kind} ({id})")
+                        });
                         out.push(AudioEndpointInfo {
                             id,
                             name: label,
@@ -136,7 +361,6 @@ pub fn enumerate_wasapi_endpoints() -> Result<Vec<AudioEndpointInfo>, VoiceError
                     }
                 }
             }
-            let _ = EDataFlow::default();
             Ok(out)
         }
     }
@@ -159,6 +383,65 @@ pub fn enumerate_wasapi_endpoints() -> Result<Vec<AudioEndpointInfo>, VoiceError
     }
 }
 
+/// Change the default render endpoint without sending keys to a foreground app.
+pub fn set_output_volume(percent: u8, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    if percent > 100 {
+        return Err("Volume must be between 0 and 100".into());
+    }
+    change_output(Some(percent), false, cancelled)
+}
+
+pub fn set_output_mute(muted: bool, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    change_output(None, muted, cancelled)
+}
+
+fn change_output(
+    percent: Option<u8>,
+    muted: bool,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), String> {
+    if cancelled() {
+        return Err("Volume change cancelled".into());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Media::Audio::{
+                Endpoints::IAudioEndpointVolume, IMMDeviceEnumerator, MMDeviceEnumerator, eConsole,
+                eRender,
+            },
+            System::Com::{CLSCTX_ALL, CoCreateInstance},
+        };
+        let _scope = audio_com_scope();
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                    .map_err(|e| e.to_string())?;
+            let device = enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .map_err(|e| e.to_string())?;
+            let volume: IAudioEndpointVolume = device
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| e.to_string())?;
+            if cancelled() {
+                return Err("Volume change cancelled".into());
+            }
+            match percent {
+                Some(value) => {
+                    volume.SetMasterVolumeLevelScalar(f32::from(value) / 100., std::ptr::null())
+                }
+                None => volume.SetMute(muted, std::ptr::null()),
+            }
+            .map_err(|e| e.to_string())
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (percent, muted);
+        Err("Volume control requires Windows".into())
+    }
+}
+
 /// Validates and opens a WASAPI capture client configuration for the default microphone.
 pub fn probe_default_wasapi_mix_format() -> Result<(u32, u16), VoiceError> {
     #[cfg(windows)]
@@ -166,11 +449,9 @@ pub fn probe_default_wasapi_mix_format() -> Result<(u32, u16), VoiceError> {
         use windows::Win32::Media::Audio::{
             IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole,
         };
-        use windows::Win32::System::Com::{
-            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-        };
+        use windows::Win32::System::Com::{CLSCTX_ALL, CoCreateInstance, CoTaskMemFree};
         unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _com = audio_com_scope();
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                     .map_err(|e| VoiceError::AudioDevice(format!("MMDeviceEnumerator: {e}")))?;
@@ -249,7 +530,7 @@ unsafe fn inspect_mix_format(
 
 /// Live Windows WASAPI shared-mode microphone capture handle streaming `16 kHz` mono PCM16 chunks.
 pub struct WasapiCaptureStream {
-    stop: Arc<AtomicBool>,
+    stop: Arc<AudioStop>,
     handle: Option<std::thread::JoinHandle<()>>,
     pub mix_sample_rate: u32,
     pub mix_channels: u16,
@@ -258,34 +539,47 @@ pub struct WasapiCaptureStream {
 impl WasapiCaptureStream {
     /// Starts capturing the default microphone into an unbounded channel of `16 kHz` mono PCM16 chunks.
     pub fn start(tx: mpsc::UnboundedSender<Vec<i16>>) -> Result<Self, VoiceError> {
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_worker = Arc::clone(&stop);
+        Self::start_on_endpoint(tx, None)
+    }
 
+    /// Open the selected capture endpoint, or follow the Windows default when unset.
+    pub fn start_on_endpoint(
+        tx: mpsc::UnboundedSender<Vec<i16>>,
+        endpoint: Option<String>,
+    ) -> Result<Self, VoiceError> {
+        Self::start_cancellable(tx, endpoint, Arc::default())
+    }
+
+    pub fn start_cancellable(
+        tx: mpsc::UnboundedSender<Vec<i16>>,
+        endpoint: Option<String>,
+        stop: Arc<AudioStop>,
+    ) -> Result<Self, VoiceError> {
         #[cfg(windows)]
         {
-            let (ready_tx, ready_rx) =
-                std::sync::mpsc::sync_channel::<Result<(u32, u16), VoiceError>>(1);
-            let handle = std::thread::Builder::new()
-                .name("skystrike-wasapi-capture".into())
-                .spawn(move || {
+            let (handle, (mix_sample_rate, mix_channels)) = start_audio_worker(
+                "skystrike-wasapi-capture",
+                &stop,
+                move |stop_worker, ready| {
                     use windows::Win32::Media::Audio::{
                         AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, IAudioCaptureClient,
                         IAudioClient, IMMDeviceEnumerator, MMDeviceEnumerator, eCapture, eConsole,
                     };
                     use windows::Win32::System::Com::{
-                        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-                        CoTaskMemFree,
+                        CLSCTX_ALL, CoCreateInstance, CoTaskMemFree,
                     };
 
                     unsafe {
-                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                        let _com = audio_com_scope();
                         let init = (|| -> Result<(IAudioClient, IAudioCaptureClient, u32, u16, WasapiSampleFormat), VoiceError> {
                             let enumerator: IMMDeviceEnumerator =
                                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                                     .map_err(|e| VoiceError::AudioDevice(format!("MMDeviceEnumerator: {e}")))?;
-                            let dev = enumerator
-                                .GetDefaultAudioEndpoint(eCapture, eConsole)
-                                .map_err(|e| VoiceError::AudioDevice(format!("No default microphone: {e}")))?;
+                            let dev = match endpoint.as_deref() {
+                                Some(id) => enumerator.GetDevice(&windows::core::HSTRING::from(id)),
+                                None => enumerator.GetDefaultAudioEndpoint(eCapture, eConsole),
+                            }
+                            .map_err(|e| VoiceError::AudioDevice(format!("Microphone unavailable: {e}")))?;
                             let client: IAudioClient = dev
                                 .Activate(CLSCTX_ALL, None)
                                 .map_err(|e| VoiceError::AudioDevice(format!("Capture Activate: {e}")))?;
@@ -293,8 +587,7 @@ impl WasapiCaptureStream {
                                 .GetMixFormat()
                                 .map_err(|e| VoiceError::AudioDevice(format!("Capture GetMixFormat: {e}")))?;
                             let parsed = inspect_mix_format(fmt_ptr);
-                            let res = match parsed {
-                                Ok((rate, ch, sample_fmt)) => {
+                            let init = parsed.and_then(|(rate, ch, sample_fmt)| {
                                     // 100 ms shared buffer in 100-ns reference time units.
                                     client
                                         .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, fmt_ptr, None)
@@ -302,32 +595,36 @@ impl WasapiCaptureStream {
                                     let capture: IAudioCaptureClient = client
                                         .GetService()
                                         .map_err(|e| VoiceError::AudioDevice(format!("GetService<IAudioCaptureClient>: {e}")))?;
+                                    if stop_worker.is_stopped() {
+                                        return Err(VoiceError::AudioDevice("Capture cancelled during startup".into()));
+                                    }
                                     client
                                         .Start()
                                         .map_err(|e| VoiceError::AudioDevice(format!("Capture Start: {e}")))?;
                                     Ok((client, capture, rate, ch, sample_fmt))
-                                }
-                                Err(e) => Err(e),
-                            };
+                            });
                             CoTaskMemFree(Some(fmt_ptr.cast()));
-                            res
+                            init
                         })();
 
                         let (client, capture, mix_rate, mix_ch, sample_fmt) = match init {
                             Ok(tup) => {
-                                let _ = ready_tx.send(Ok((tup.2, tup.3)));
+                                ready(Ok((tup.2, tup.3)));
                                 tup
                             }
                             Err(err) => {
-                                let _ = ready_tx.send(Err(err));
+                                ready(Err(err));
                                 return;
                             }
                         };
 
-                        while !stop_worker.load(Ordering::Relaxed) {
+                        'capture: while !stop_worker.is_stopped() {
                             let mut processed_any = false;
-                            while let Ok(pkt_frames) = capture.GetNextPacketSize() {
-                                if pkt_frames == 0 || stop_worker.load(Ordering::Relaxed) {
+                            loop {
+                                let Ok(pkt_frames) = capture.GetNextPacketSize() else {
+                                    break 'capture;
+                                };
+                                if pkt_frames == 0 || stop_worker.is_stopped() {
                                     break;
                                 }
                                 processed_any = true;
@@ -335,19 +632,26 @@ impl WasapiCaptureStream {
                                 let mut num_frames = 0u32;
                                 let mut flags = 0u32;
                                 if capture
-                                    .GetBuffer(&mut data_ptr, &mut num_frames, &mut flags, None, None)
+                                    .GetBuffer(
+                                        &mut data_ptr,
+                                        &mut num_frames,
+                                        &mut flags,
+                                        None,
+                                        None,
+                                    )
                                     .is_err()
                                 {
-                                    break;
+                                    break 'capture;
                                 }
                                 if num_frames > 0 {
-                                    let is_silent =
-                                        (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0
-                                            || data_ptr.is_null();
+                                    let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32))
+                                        != 0
+                                        || data_ptr.is_null();
                                     let mono_mix = if is_silent {
                                         vec![0i16; num_frames as usize]
                                     } else {
-                                        let total_samples = (num_frames as usize) * (mix_ch as usize);
+                                        let total_samples =
+                                            (num_frames as usize) * (mix_ch as usize);
                                         match sample_fmt {
                                             WasapiSampleFormat::Float32 => {
                                                 let floats = std::slice::from_raw_parts(
@@ -372,20 +676,18 @@ impl WasapiCaptureStream {
                                         return;
                                     }
                                 }
-                                let _ = capture.ReleaseBuffer(num_frames);
+                                if capture.ReleaseBuffer(num_frames).is_err() {
+                                    break 'capture;
+                                }
                             }
-                            if !processed_any {
-                                std::thread::sleep(Duration::from_millis(5));
+                            if !processed_any && stop_worker.wait(5) {
+                                break;
                             }
                         }
                         let _ = client.Stop();
                     }
-                })
-                .map_err(|e| VoiceError::AudioDevice(format!("Spawn capture thread failed: {e}")))?;
-
-            let (mix_sample_rate, mix_channels) = ready_rx.recv().map_err(|_| {
-                VoiceError::AudioDevice("Capture thread exited prematurely".into())
-            })??;
+                },
+            )?;
 
             Ok(Self {
                 stop,
@@ -397,8 +699,7 @@ impl WasapiCaptureStream {
 
         #[cfg(not(windows))]
         {
-            let _ = tx;
-            let _ = stop_worker;
+            let _ = (tx, endpoint);
             Ok(Self {
                 stop,
                 handle: None,
@@ -408,11 +709,16 @@ impl WasapiCaptureStream {
         }
     }
 
+    pub fn signal_stop(&self) {
+        self.stop.signal();
+    }
+
+    pub fn stop_before(&mut self, deadline: Instant) {
+        stop_audio_worker(&self.stop, &mut self.handle, deadline);
+    }
+
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        self.stop_before(Instant::now() + Duration::from_millis(90));
     }
 }
 
@@ -428,13 +734,49 @@ struct RenderQueueState {
     /// Resampled mono PCM16 samples ready at the Windows render mix sample rate.
     samples: VecDeque<i16>,
     generation: u64,
+    #[cfg(all(windows, test))]
+    reset_generation: u64,
+    submitted: u64,
+    completions: VecDeque<(u64, std::sync::mpsc::Sender<()>)>,
+}
+
+impl RenderQueueState {
+    fn track_reply(&mut self) -> std::sync::mpsc::Receiver<()> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.completions
+            .push_back((self.submitted + self.samples.len() as u64, tx));
+        rx
+    }
+
+    // ReleaseBuffer only submits audio. GetCurrentPadding tells us how much
+    // has yet to play. Signal each reply only after its last frame drains.
+    #[cfg(any(windows, test))]
+    fn acknowledge_played(&mut self, padding: u32) {
+        let played = self.submitted.saturating_sub(u64::from(padding));
+        while self
+            .completions
+            .front()
+            .is_some_and(|(end, _)| *end <= played)
+        {
+            if let Some((_, tx)) = self.completions.pop_front() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    fn cancel(&mut self) {
+        self.samples.clear();
+        self.completions.clear();
+        self.submitted = 0;
+        self.generation = self.generation.wrapping_add(1);
+    }
 }
 
 /// Live Windows WASAPI shared-mode speaker playback stream supporting low-latency duplex voice,
 /// TTS output, instant `"stop"` barge-in flush, and automatic [`PlaybackMatch`] acoustic sync.
 pub struct WasapiRenderStream {
-    stop: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    stop: Arc<AudioStop>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     queue: Arc<Mutex<RenderQueueState>>,
     playback_match: Arc<Mutex<PlaybackMatch>>,
     mix_sample_rate: u32,
@@ -447,31 +789,35 @@ impl WasapiRenderStream {
     pub fn open_with_playback_match(
         playback_match: Arc<Mutex<PlaybackMatch>>,
     ) -> Result<Self, VoiceError> {
-        let stop = Arc::new(AtomicBool::new(false));
+        Self::open_cancellable(playback_match, Arc::default())
+    }
+
+    pub fn open_cancellable(
+        playback_match: Arc<Mutex<PlaybackMatch>>,
+        stop: Arc<AudioStop>,
+    ) -> Result<Self, VoiceError> {
         let queue = Arc::new(Mutex::new(RenderQueueState::default()));
         let queued_generation = Arc::new(AtomicU64::new(0));
         let epoch = Instant::now();
 
         #[cfg(windows)]
         {
-            let stop_worker = Arc::clone(&stop);
             let queue_worker = Arc::clone(&queue);
-            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<u32, VoiceError>>(1);
-
-            let handle = std::thread::Builder::new()
-                .name("skystrike-wasapi-render".into())
-                .spawn(move || {
+            let worker_generation = Arc::clone(&queued_generation);
+            let (handle, mix_sample_rate) = start_audio_worker(
+                "skystrike-wasapi-render",
+                &stop,
+                move |stop_worker, ready| {
                     use windows::Win32::Media::Audio::{
                         AUDCLNT_SHAREMODE_SHARED, IAudioClient, IAudioRenderClient,
                         IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
                     };
                     use windows::Win32::System::Com::{
-                        CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
-                        CoTaskMemFree,
+                        CLSCTX_ALL, CoCreateInstance, CoTaskMemFree,
                     };
 
                     unsafe {
-                        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                        let _com = audio_com_scope();
                         let init = (|| -> Result<(IAudioClient, IAudioRenderClient, u32, u32, u16, WasapiSampleFormat), VoiceError> {
                             let enumerator: IMMDeviceEnumerator =
                                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
@@ -486,8 +832,7 @@ impl WasapiRenderStream {
                                 .GetMixFormat()
                                 .map_err(|e| VoiceError::AudioDevice(format!("Render GetMixFormat: {e}")))?;
                             let parsed = inspect_mix_format(fmt_ptr);
-                            let res = match parsed {
-                                Ok((rate, ch, sample_fmt)) => {
+                            let init = parsed.and_then(|(rate, ch, sample_fmt)| {
                                     client
                                         .Initialize(AUDCLNT_SHAREMODE_SHARED, 0, 1_000_000, 0, fmt_ptr, None)
                                         .map_err(|e| VoiceError::AudioDevice(format!("Render Initialize: {e}")))?;
@@ -497,42 +842,68 @@ impl WasapiRenderStream {
                                     let render: IAudioRenderClient = client
                                         .GetService()
                                         .map_err(|e| VoiceError::AudioDevice(format!("GetService<IAudioRenderClient>: {e}")))?;
+                                    if stop_worker.is_stopped() {
+                                        return Err(VoiceError::AudioDevice("Render cancelled during startup".into()));
+                                    }
                                     client
                                         .Start()
                                         .map_err(|e| VoiceError::AudioDevice(format!("Render Start: {e}")))?;
                                     Ok((client, render, buf_frames, rate, ch, sample_fmt))
-                                }
-                                Err(e) => Err(e),
-                            };
+                            });
                             CoTaskMemFree(Some(fmt_ptr.cast()));
-                            res
+                            init
                         })();
 
-                        let (client, render, buf_frames, _mix_rate, mix_ch, sample_fmt) = match init {
+                        let (client, render, buf_frames, _mix_rate, mix_ch, sample_fmt) = match init
+                        {
                             Ok(tup) => {
-                                let _ = ready_tx.send(Ok(tup.3));
+                                ready(Ok(tup.3));
                                 tup
                             }
                             Err(err) => {
-                                let _ = ready_tx.send(Err(err));
+                                ready(Err(err));
                                 return;
                             }
                         };
 
-                        while !stop_worker.load(Ordering::Relaxed) {
-                            let padding = client.GetCurrentPadding().unwrap_or(0);
+                        let mut active_generation = 0;
+                        while !stop_worker.is_stopped() {
+                            let generation = worker_generation.load(Ordering::Acquire);
+                            if generation != active_generation {
+                                // Clear the hardware padding as well as the application queue.
+                                if client.Stop().is_err()
+                                    || client.Reset().is_err()
+                                    || client.Start().is_err()
+                                {
+                                    break;
+                                }
+                                active_generation = generation;
+                                #[cfg(test)]
+                                {
+                                    queue_worker.lock().unwrap().reset_generation = generation;
+                                }
+                            }
+                            let Ok(padding) = client.GetCurrentPadding() else {
+                                break;
+                            };
                             let avail = buf_frames.saturating_sub(padding) as usize;
+                            let mut q = match queue_worker.lock() {
+                                Ok(g) => g,
+                                Err(poisoned) => poisoned.into_inner(),
+                            };
+                            if q.generation != active_generation {
+                                continue;
+                            }
+                            q.acknowledge_played(padding);
                             if avail > 0 {
-                                let to_write: Vec<i16> = {
-                                    let mut q = match queue_worker.lock() {
-                                        Ok(g) => g,
-                                        Err(poisoned) => poisoned.into_inner(),
-                                    };
-                                    let count = q.samples.len().min(avail);
-                                    q.samples.drain(..count).collect()
-                                };
+                                let count = q.samples.len().min(avail);
+                                let to_write: Vec<i16> = q.samples.drain(..count).collect();
                                 if !to_write.is_empty() {
                                     let nframes = to_write.len() as u32;
+                                    // Reserve this range before dropping the lock. Only
+                                    // a subsequent successful padding poll can acknowledge it.
+                                    q.submitted += u64::from(nframes);
+                                    drop(q);
                                     if let Ok(dst_ptr) = render.GetBuffer(nframes) {
                                         let ch = mix_ch as usize;
                                         match sample_fmt {
@@ -559,25 +930,37 @@ impl WasapiRenderStream {
                                                 }
                                             }
                                         }
-                                        let _ = render.ReleaseBuffer(nframes, 0);
+                                        let cancelled = worker_generation.load(Ordering::Acquire)
+                                            != active_generation;
+                                        if render
+                                            .ReleaseBuffer(if cancelled { 0 } else { nframes }, 0)
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
                                         continue;
                                     }
+                                    break;
                                 }
                             }
-                            std::thread::sleep(Duration::from_millis(5));
+                            drop(q);
+                            if stop_worker.wait(5) {
+                                break;
+                            }
+                        }
+                        stop_worker.signal();
+                        if let Ok(mut q) = queue_worker.lock() {
+                            q.cancel();
+                            worker_generation.store(q.generation, Ordering::Release);
                         }
                         let _ = client.Stop();
                     }
-                })
-                .map_err(|e| VoiceError::AudioDevice(format!("Spawn render thread failed: {e}")))?;
-
-            let mix_sample_rate = ready_rx.recv().map_err(|_| {
-                VoiceError::AudioDevice("Render thread exited prematurely".into())
-            })??;
+                },
+            )?;
 
             Ok(Self {
                 stop,
-                handle: Some(handle),
+                handle: Mutex::new(Some(handle)),
                 queue,
                 playback_match,
                 mix_sample_rate,
@@ -590,7 +973,7 @@ impl WasapiRenderStream {
         {
             Ok(Self {
                 stop,
-                handle: None,
+                handle: Mutex::new(None),
                 queue,
                 playback_match,
                 mix_sample_rate: 48_000,
@@ -603,8 +986,8 @@ impl WasapiRenderStream {
     /// Creates a silent queue-only render stream for tests or headless machines lacking an audio endpoint.
     pub fn open_headless(playback_match: Arc<Mutex<PlaybackMatch>>) -> Self {
         Self {
-            stop: Arc::new(AtomicBool::new(false)),
-            handle: None,
+            stop: Arc::default(),
+            handle: Mutex::new(None),
             queue: Arc::new(Mutex::new(RenderQueueState::default())),
             playback_match,
             mix_sample_rate: 48_000,
@@ -634,26 +1017,67 @@ impl WasapiRenderStream {
     /// Enqueues mono PCM16 audio for speaker playback and updates [`PlaybackMatch`] (`24 kHz`)
     /// so acoustic echo cancellation strips our own spoken voice without blocking `"stop"` barge-in.
     pub fn enqueue_pcm16(&self, sample_rate_hz: u32, samples: &[i16]) {
-        if samples.is_empty() {
-            return;
+        self.enqueue_realtime(sample_rate_hz, samples, self.generation());
+    }
+
+    pub(crate) fn enqueue_realtime(&self, rate: u32, pcm: &[i16], generation: u64) {
+        let _ = self.queue_audio(rate, pcm, generation, false);
+    }
+
+    pub(crate) fn can_play(&self) -> bool {
+        !self.stop.is_stopped()
+            && self
+                .handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .is_some_and(|worker| !worker.is_finished())
+    }
+
+    pub(crate) fn enqueue_reply(
+        &self,
+        rate: u32,
+        pcm: &[i16],
+        generation: u64,
+    ) -> Option<std::sync::mpsc::Receiver<()>> {
+        if !self.can_play() {
+            return None;
+        }
+        self.queue_audio(rate, pcm, generation, true)
+    }
+
+    fn queue_audio(
+        &self,
+        sample_rate_hz: u32,
+        samples: &[i16],
+        generation: u64,
+        track_reply: bool,
+    ) -> Option<std::sync::mpsc::Receiver<()>> {
+        if samples.is_empty() || sample_rate_hz == 0 || self.stop.is_stopped() {
+            return None;
         }
         let pcm_24k = resample_mono_i16(samples, sample_rate_hz, 24_000);
-        if let Ok(mut pm) = self.playback_match.lock() {
+        let resampled_mix = resample_mono_i16(samples, sample_rate_hz, self.mix_sample_rate);
+        let mut q = self.queue.lock().ok()?;
+        if self.stop.is_stopped() || q.generation != generation {
+            return None;
+        }
+        q.samples.extend(resampled_mix);
+        let receipt = track_reply.then(|| q.track_reply());
+        drop(q);
+        if let Ok(mut pm) = self.playback_match.lock()
+            && self.generation() == generation
+        {
             let now_s = self.epoch.elapsed().as_secs_f64();
             pm.append_playback(&pcm_24k, now_s);
         }
-
-        let resampled_mix = resample_mono_i16(samples, sample_rate_hz, self.mix_sample_rate);
-        if let Ok(mut q) = self.queue.lock() {
-            q.samples.extend(resampled_mix);
-        }
+        receipt
     }
 
     /// Immediately flushes all pending speaker playback (used on `"stop"` barge-in and `Esc×2`).
     pub fn flush_immediate(&self) {
         if let Ok(mut q) = self.queue.lock() {
-            q.samples.clear();
-            q.generation = q.generation.wrapping_add(1);
+            q.cancel();
             self.queued_generation
                 .store(q.generation, Ordering::Release);
         }
@@ -666,11 +1090,17 @@ impl WasapiRenderStream {
         self.queued_generation.load(Ordering::Acquire)
     }
 
+    pub fn signal_stop(&self) {
+        self.stop.signal();
+    }
+
+    pub fn stop_before(&self, deadline: Instant) {
+        let mut worker = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        stop_audio_worker(&self.stop, &mut worker, deadline);
+    }
+
     pub fn stop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        self.stop_before(Instant::now() + Duration::from_millis(90));
     }
 }
 
@@ -683,6 +1113,106 @@ impl Drop for WasapiRenderStream {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_rejects_invalid_or_cancelled_requests_before_opening_an_endpoint() {
+        assert_eq!(
+            set_output_volume(101, || false).unwrap_err(),
+            "Volume must be between 0 and 100"
+        );
+        assert_eq!(
+            set_output_volume(50, || true).unwrap_err(),
+            "Volume change cancelled"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an active Windows audio output endpoint"]
+    fn installed_render_drains_and_recovers_after_flush() {
+        let endpoints = enumerate_wasapi_endpoints().unwrap();
+        let render_endpoint = endpoints
+            .iter()
+            .find(|endpoint| !endpoint.is_capture && endpoint.is_default)
+            .expect("The output test requires a default render endpoint");
+        assert!(!render_endpoint.name.trim().is_empty());
+        assert_ne!(
+            render_endpoint.name,
+            format!("Speaker ({})", render_endpoint.id),
+            "Expected PKEY_Device_FriendlyName on the active output device"
+        );
+        let render = WasapiRenderStream::open_with_playback_match(Arc::new(Mutex::new(
+            PlaybackMatch::new(),
+        )))
+        .unwrap();
+        let enqueue = |samples| {
+            render
+                .enqueue_reply(24_000, &vec![0; samples], render.generation())
+                .unwrap()
+        };
+        let completed = enqueue(2_400);
+        completed.recv_timeout(Duration::from_secs(3)).unwrap();
+        let cancelled = enqueue(48_000);
+        let ready = Instant::now();
+        while render.queue.lock().unwrap().submitted == 0 {
+            assert!(ready.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(render.queued_samples() > 0);
+        let start = Instant::now();
+        render.flush_immediate();
+        assert_eq!(
+            cancelled.recv_timeout(Duration::from_millis(200)),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
+        );
+        while render.queue.lock().unwrap().reset_generation != render.generation() {
+            assert!(
+                start.elapsed() < Duration::from_millis(200),
+                "endpoint did not reset"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(start.elapsed() < Duration::from_millis(200));
+        eprintln!("Active WASAPI playback cancelled in {:?}", start.elapsed());
+        enqueue(2_400).recv_timeout(Duration::from_secs(3)).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        render.stop_before(deadline);
+        assert_eq!(
+            Arc::strong_count(&render.stop),
+            1,
+            "render worker still running"
+        );
+        assert!(Instant::now() < deadline);
+    }
+
+    #[test]
+    fn playback_receipts_wait_for_hardware_drain_and_cancel_on_stop() {
+        let mut q = RenderQueueState::default();
+        q.samples.extend([1, 2, 3]);
+        let first = q.track_reply();
+        q.samples.extend([4, 5, 6]);
+        let second = q.track_reply();
+        q.submitted = 6;
+        q.samples.clear();
+        q.acknowledge_played(4);
+        assert!(first.try_recv().is_err());
+        q.acknowledge_played(3);
+        assert_eq!(first.try_recv(), Ok(()));
+        assert!(second.try_recv().is_err());
+        q.cancel();
+        q.acknowledge_played(0);
+        assert_eq!(
+            second.try_recv(),
+            Err(std::sync::mpsc::TryRecvError::Disconnected)
+        );
+        let render = WasapiRenderStream::open_headless(Arc::new(Mutex::new(PlaybackMatch::new())));
+        assert!(render.enqueue_reply(24_000, &[1, 2, 3], 0).is_none());
+        assert!(render.queue_audio(24_000, &[1], 1, true).is_none());
+        let old = render.generation();
+        render.flush_immediate();
+        render.enqueue_realtime(24_000, &[1, 2], old);
+        assert_eq!(render.queued_samples(), 0);
+    }
 
     #[test]
     fn resamples_48k_down_to_16k_exact_length() {
@@ -708,5 +1238,119 @@ mod tests {
         render.flush_immediate();
         assert_eq!(render.queued_samples(), 0);
         assert_eq!(render.generation(), 1);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn endpoint_enumeration_uses_device_labels_without_recording_or_rendering() {
+        let Ok(endpoints) = enumerate_wasapi_endpoints() else {
+            return;
+        };
+        for endpoint in endpoints {
+            assert!(!endpoint.id.is_empty() && !endpoint.id.starts_with("wasapi-"));
+            assert!(!endpoint.name.trim().is_empty());
+            assert!(
+                !endpoint.name.starts_with("Microphone #")
+                    && !endpoint.name.starts_with("Speaker #")
+            );
+        }
+    }
+
+    #[test]
+    fn shared_audio_shutdown_signals_both_workers_and_joins_before_deadline() {
+        let finished = Arc::new(AtomicU64::new(0));
+        let worker = |stop: Arc<AudioStop>| {
+            let finished = Arc::clone(&finished);
+            std::thread::spawn(move || {
+                while !stop.is_stopped() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                finished.fetch_add(1, Ordering::Release);
+            })
+        };
+        let stop = Arc::new(AudioStop::default());
+        let mut capture = WasapiCaptureStream {
+            handle: Some(worker(stop.clone())),
+            stop,
+            mix_channels: 1,
+            mix_sample_rate: 48000,
+        };
+        let render = WasapiRenderStream::open_headless(Arc::new(Mutex::new(PlaybackMatch::new())));
+        *render.handle.lock().unwrap() = Some(worker(render.stop.clone()));
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(250);
+        capture.signal_stop();
+        render.signal_stop();
+        capture.stop_before(deadline);
+        render.stop_before(deadline);
+        assert!(capture.handle.is_none() && render.handle.lock().unwrap().is_none());
+        assert_eq!(finished.load(Ordering::Acquire), 2);
+        eprintln!("Both audio workers joined in {:?}", start.elapsed());
+        assert!(Instant::now() < deadline);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn early_stop_is_latched_before_worker_startup() {
+        let stop = Arc::new(AudioStop::default());
+        stop.signal();
+        assert!(stop.wait(0));
+        assert!(stop.wait(0), "manual reset must remain signalled");
+        assert!(
+            start_audio_worker::<()>("cancelled audio", &stop, |_, _| panic!(
+                "started after cancellation"
+            ))
+            .is_err()
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn blocked_capture_render_and_startup_exit_within_one_deadline() {
+        // Exercise the production OS waits with a timeout far beyond the budget.
+        let blocked = |stop: &Arc<AudioStop>| {
+            start_audio_worker("blocked audio", stop, |token, ready| {
+                ready(Ok(()));
+                assert!(token.wait(5_000));
+                assert!(token.is_stopped());
+            })
+            .unwrap()
+            .0
+        };
+        let stop = Arc::new(AudioStop::default());
+        let mut capture = WasapiCaptureStream {
+            handle: Some(blocked(&stop)),
+            stop,
+            mix_channels: 1,
+            mix_sample_rate: 48000,
+        };
+        let render = WasapiRenderStream::open_headless(Arc::new(Mutex::new(PlaybackMatch::new())));
+        *render.handle.lock().unwrap() = Some(blocked(&render.stop));
+        let starting = Arc::new(AudioStop::default());
+        let pending = starting.clone();
+        let (entered, waiting) = std::sync::mpsc::channel();
+        let opening = std::thread::spawn(move || {
+            let result =
+                start_audio_worker::<()>("blocked startup", &pending, move |token, _ready| {
+                    entered.send(()).unwrap();
+                    assert!(token.wait(5_000));
+                });
+            assert!(result.is_err());
+        });
+        waiting.recv_timeout(Duration::from_secs(2)).unwrap();
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(250);
+        capture.signal_stop();
+        render.signal_stop();
+        starting.signal();
+        capture.stop_before(deadline);
+        render.stop_before(deadline);
+        opening.join().unwrap();
+        // Taking a JoinHandle alone would also succeed for a detached thread.
+        for token in [&capture.stop, &render.stop, &starting] {
+            assert_eq!(Arc::strong_count(token), 1);
+        }
+        eprintln!("Blocked audio workers exited in {:?}", start.elapsed());
+        assert!(Instant::now() < deadline);
     }
 }

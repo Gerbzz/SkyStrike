@@ -49,6 +49,17 @@ pub struct SileroNeuralVad {
 
 impl SileroNeuralVad {
     pub fn load(model_path: &Path, threshold: f32) -> Result<Self, VoiceError> {
+        let root = model_path.parent().and_then(Path::parent);
+        if let Some(root) = root
+            && model_path == root.join("vad/silero_vad_v4.onnx")
+        {
+            crate::models::verify_cached_model(root, crate::models::VoiceModelId::SileroVadV4)?;
+        }
+        if let Some(root) = root.filter(|r| crate::models::resolve_onnxruntime_dylib(r).is_some()) {
+            crate::models::ensure_ort_for_root(root)?;
+        } else {
+            crate::models::ensure_ort_initialized()?;
+        }
         let inner = SileroVad::new(model_path, threshold.clamp(0.0, 1.0))
             .map_err(|e| VoiceError::Bridge(format!("Silero VAD load failed: {e}")))?;
         Ok(Self { inner })
@@ -80,9 +91,12 @@ pub struct HybridVoiceDetector {
     energy: AdaptiveEnergyVad,
     earshot: EarshotNeuralVad,
     silero: Option<SileroNeuralVad>,
+    speech_threshold: f32,
+    silence_threshold: f32,
     earshot_pending: Vec<i16>,
     silero_pending: Vec<i16>,
     last_neural_prob: f32,
+    inference_failed: bool,
     last_vu_level: f32,
     last_db: f32,
 }
@@ -93,9 +107,12 @@ impl HybridVoiceDetector {
             energy: AdaptiveEnergyVad::new(sample_rate_hz),
             earshot: EarshotNeuralVad::new(0.45),
             silero: None,
+            speech_threshold: 0.45,
+            silence_threshold: 0.3,
             earshot_pending: Vec::with_capacity(EARSHOT_FRAME_SAMPLES * 2),
             silero_pending: Vec::with_capacity(960),
             last_neural_prob: 0.0,
+            inference_failed: false,
             last_vu_level: 0.0,
             last_db: -120.0,
         }
@@ -103,12 +120,42 @@ impl HybridVoiceDetector {
 
     /// Attaches an initialized ONNX `SileroNeuralVad` instance when available.
     pub fn attach_silero(&mut self, silero: SileroNeuralVad) {
+        self.reset();
+        self.speech_threshold = silero.inner.threshold().clamp(0.01, 1.0);
+        self.silence_threshold = self.speech_threshold * (2.0 / 3.0);
         self.silero = Some(silero);
+    }
+
+    fn feed_neural_frame(&mut self, frame: &[i16], probability: f32) -> Vec<VadSignal> {
+        // A broken inference must not turn a partial utterance into a
+        // completed command by fabricating 500 ms of silence.
+        if !probability.is_finite() {
+            if !self.inference_failed {
+                tracing::warn!("Silero inference failed. Discarding incomplete utterance.");
+            }
+            self.inference_failed = true;
+            self.last_neural_prob = 0.0;
+            self.energy.reset();
+            if let Some(silero) = &mut self.silero {
+                silero.reset();
+            }
+            return Vec::new();
+        }
+        self.inference_failed = false;
+        self.last_neural_prob = probability.clamp(0., 1.);
+        let voiced = if self.energy.is_active() {
+            self.last_neural_prob > self.silence_threshold
+        } else {
+            self.last_neural_prob >= self.speech_threshold
+        };
+        // The shared 90 ms onset and 500 ms hangover count only complete
+        // neural frames. Short microphone chunks cannot reuse stale scores.
+        self.energy.feed_classified(frame, Some(voiced))
     }
 
     pub fn neural_backend_name(&self) -> &'static str {
         if self.silero.is_some() {
-            "Silero ONNX + Earshot"
+            "Silero ONNX"
         } else {
             "Earshot Pure-Rust"
         }
@@ -146,6 +193,27 @@ impl HybridVoiceDetector {
         self.last_db = db;
         self.last_vu_level = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
 
+        if self.silero.is_some() {
+            self.silero_pending.extend_from_slice(samples_16k);
+            let mut signals = Vec::new();
+            let mut pending = std::mem::take(&mut self.silero_pending);
+            let mut consumed = 0;
+            while let Some(silero) = self.silero.as_mut() {
+                let end = consumed + silero.frame_samples();
+                let Some(frame) = pending.get(consumed..end) else {
+                    break;
+                };
+                let score = silero.speech_probability(frame);
+                // A failed inference is not evidence of speech. In particular,
+                // a loud transient must not override a silent neural result.
+                signals.extend(self.feed_neural_frame(frame, score.unwrap_or(f32::NAN)));
+                consumed = end;
+            }
+            pending.drain(..consumed);
+            self.silero_pending = pending;
+            return signals;
+        }
+
         self.earshot_pending.extend_from_slice(samples_16k);
         while self.earshot_pending.len() >= EARSHOT_FRAME_SAMPLES {
             let frame: Vec<i16> = self
@@ -154,17 +222,6 @@ impl HybridVoiceDetector {
                 .collect();
             let (_voice, prob) = self.earshot.predict_frame(&frame);
             self.last_neural_prob = prob;
-        }
-
-        if let Some(ref mut silero) = self.silero {
-            self.silero_pending.extend_from_slice(samples_16k);
-            let frame_len = silero.frame_samples();
-            while self.silero_pending.len() >= frame_len {
-                let frame: Vec<i16> = self.silero_pending.drain(..frame_len).collect();
-                if let Ok(prob) = silero.speech_probability(&frame) {
-                    self.last_neural_prob = prob;
-                }
-            }
         }
 
         self.energy.feed(samples_16k)
@@ -178,14 +235,75 @@ impl HybridVoiceDetector {
         }
         self.earshot_pending.clear();
         self.silero_pending.clear();
+        self.inference_failed = false;
         self.last_neural_prob = 0.0;
         self.last_vu_level = 0.0;
+        self.last_db = -120.0;
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn missing_scores_cannot_trigger_a_partial_utterance_or_reuse_onset() {
+        let mut detector = HybridVoiceDetector::new(16_000);
+        for _ in 0..3 {
+            detector.feed_neural_frame(&[1; 480], 0.8);
+        }
+        assert!(detector.is_active());
+        for _ in 0..20 {
+            assert!(
+                detector
+                    .feed_neural_frame(&[20_000; 480], f32::NAN)
+                    .is_empty()
+            );
+        }
+        assert!(!detector.is_active());
+        assert!(detector.feed_neural_frame(&[1; 480], 0.8).is_empty());
+    }
+
+    #[test]
+    fn neural_onset_offset_and_hangover_override_energy_in_both_directions() {
+        let mut detector = HybridVoiceDetector::new(16_000);
+        let loud = [20000; 480];
+        let soft = [1; 480];
+        for _ in 0..10 {
+            assert!(detector.feed_neural_frame(&loud, 0.4).is_empty());
+        }
+        for _ in 0..2 {
+            assert!(detector.feed_neural_frame(&soft, 0.9).is_empty());
+        }
+        assert_eq!(
+            detector.feed_neural_frame(&soft, 0.9),
+            [VadSignal::SpeechStart]
+        );
+        for _ in 0..25 {
+            detector.feed_neural_frame(&soft, 0.4);
+        }
+        assert!(detector.is_active());
+        let mut signals = Vec::new();
+        for _ in 0..16 {
+            signals.extend(detector.feed_neural_frame(&loud, 0.05));
+        }
+        assert!(detector.is_active());
+        assert!(
+            signals
+                .iter()
+                .any(|s| matches!(s, VadSignal::EarlySttTrigger { .. }))
+        );
+        assert!(
+            signals
+                .iter()
+                .any(|s| matches!(s, VadSignal::ShortcutPauseReached { .. }))
+        );
+        let end = detector.feed_neural_frame(&loud, 0.05);
+        assert!(matches!(end.as_slice(),[VadSignal::SpeechEnd{pcm}] if pcm.ends_with(&loud)));
+        assert!(!detector.is_active());
+        detector.reset();
+        assert_eq!(detector.last_neural_probability(), 0.);
+    }
 
     #[test]
     fn earshot_scores_silence_below_voice_and_hybrid_tracks_vu_and_signals() {

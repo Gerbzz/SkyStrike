@@ -143,8 +143,15 @@ mod platform {
     use std::sync::{Arc, Condvar, Mutex, OnceLock};
     use std::time::Duration;
 
+    #[repr(C, align(64))]
+    struct AlignedBlock([u8; 64]);
+
+    // Access is through the same atomic headers as the Windows mapping.
+    unsafe impl Sync for SharedSlab {}
+
     struct SharedSlab {
-        data: Box<[u8]>,
+        data: Box<[std::cell::UnsafeCell<AlignedBlock>]>,
+        len: usize,
         notify: Mutex<()>,
         cv: Condvar,
     }
@@ -169,6 +176,12 @@ mod platform {
                 .lock()
                 .map_err(|_| ProtoError::Ipc("shm registry poisoned".into()))?;
             if let Some(existing) = reg.get(name) {
+                if existing.len < len {
+                    return Err(ProtoError::BufferTooSmall {
+                        expected: len,
+                        actual: existing.len,
+                    });
+                }
                 return Ok((
                     Self {
                         slab: Arc::clone(existing),
@@ -177,7 +190,10 @@ mod platform {
                 ));
             }
             let slab = Arc::new(SharedSlab {
-                data: vec![0u8; len].into_boxed_slice(),
+                data: (0..len.div_ceil(64))
+                    .map(|_| std::cell::UnsafeCell::new(AlignedBlock([0; 64])))
+                    .collect(),
+                len,
                 notify: Mutex::new(()),
                 cv: Condvar::new(),
             });
@@ -192,10 +208,10 @@ mod platform {
             let slab = reg
                 .get(name)
                 .ok_or_else(|| ProtoError::Ipc(format!("SHM mapping {name} not found")))?;
-            if slab.data.len() < len {
+            if slab.len < len {
                 return Err(ProtoError::BufferTooSmall {
                     expected: len,
-                    actual: slab.data.len(),
+                    actual: slab.len,
                 });
             }
             Ok(Self {
@@ -420,63 +436,86 @@ impl ShmRingBuffer {
     }
 }
 
-/// Shared double-buffered UIA Graph Arena header (`A <-> B` atomic pointer swap).
-const ARENA_MAGIC: u32 = 0x5549_4132; // "UIA2"
+// UIA6 widens compact node flags from a raw byte to a postcard u16.
+const ARENA_MAGIC: u32 = 0x5549_4136;
 const MAX_ARENA_SLOT_BYTES: usize = 256 * 1024;
 
 #[repr(C)]
-struct UiaArenaControl {
-    magic: u32,
-    active_slot: AtomicU32,
-    generation: AtomicU64,
+struct UiaSlot {
+    // Even = committed publication * 2. Odd = a writer owns this slot.
+    sequence: AtomicU64,
     hwnd: AtomicU64,
-    slot_len: [AtomicU32; 2],
+    creation_time_100ns: AtomicU64,
+    generation: AtomicU64,
+    request_id: AtomicU64,
+    capture_epoch_ms: AtomicU64,
+    pid: AtomicU32,
+    payload_len: AtomicU32,
+    // Copying plain bytes concurrently would be a Rust data race even if the
+    // sequence check detected the overlap afterwards.
+    payload: [AtomicU64; MAX_ARENA_SLOT_BYTES / 8],
 }
 
-const ARENA_CTRL_BYTES: usize = std::mem::size_of::<UiaArenaControl>();
+#[repr(C)]
+struct UiaArenaControl {
+    magic: AtomicU32,
+    active_publication: AtomicU64,
+    slots: [UiaSlot; 2],
+}
 
-/// Double-buffered Shared-Memory UIA Graph Arena (`~0.05 ms` post-speech RAM read).
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct UiaSnapshot {
+    /// Changes only with the window identity or serialized nodes. For freshness
+    /// check request_id and capture_epoch_ms, even for the same generation.
+    pub generation: u64,
+    pub hwnd: i64,
+    pub pid: u32,
+    pub creation_time_100ns: u64,
+    pub request_id: u64,
+    pub capture_epoch_ms: u64,
+    pub nodes: Vec<UiaCompactNode>,
+}
+
 pub struct UiaShmArena {
     region: platform::MappedRegion,
 }
 
 impl UiaShmArena {
-    /// Creates or opens a named UIA shared-memory double buffer (`~512 KiB`).
     pub fn create_or_open(name: &str) -> Result<Self, ProtoError> {
-        let total = ARENA_CTRL_BYTES + MAX_ARENA_SLOT_BYTES * 2;
-        let (region, fresh) = platform::MappedRegion::create(name, total)?;
-        if fresh {
-            unsafe {
-                std::ptr::write_bytes(region.as_ptr(), 0, ARENA_CTRL_BYTES);
-                let ctrl = &mut *(region.as_ptr() as *mut UiaArenaControl);
-                ctrl.magic = ARENA_MAGIC;
-                ctrl.active_slot = AtomicU32::new(0);
-                ctrl.generation = AtomicU64::new(0);
-                ctrl.hwnd = AtomicU64::new(0);
-                ctrl.slot_len = [AtomicU32::new(0), AtomicU32::new(0)];
-            }
-        }
+        // Fresh page-file mappings and the portable implementation are zeroed.
+        let (region, fresh) = platform::MappedRegion::create(name, size_of::<UiaArenaControl>())?;
         let arena = Self { region };
-        if arena.control().magic != ARENA_MAGIC {
-            return Err(ProtoError::Ipc("UiaShmArena magic mismatch".into()));
+        if fresh {
+            arena.control().magic.store(ARENA_MAGIC, Ordering::Release);
+        }
+        if arena.control().magic.load(Ordering::Acquire) != ARENA_MAGIC {
+            return Err(ProtoError::Ipc(
+                "UIA arena schema mismatch (expected UIA6)".into(),
+            ));
         }
         Ok(arena)
     }
 
     fn control(&self) -> &UiaArenaControl {
-        unsafe { &*(self.region.as_ptr() as *const UiaArenaControl) }
+        // SAFETY: the mapping is aligned, zero-initialized and retained by self.
+        unsafe { &*self.region.as_ptr().cast::<UiaArenaControl>() }
     }
 
-    fn slot_ptr(&self, idx: usize) -> *mut u8 {
-        unsafe {
-            self.region
-                .as_ptr()
-                .add(ARENA_CTRL_BYTES + idx * MAX_ARENA_SLOT_BYTES)
-        }
-    }
-
-    /// Writes `nodes` into the inactive SHM slot, then atomically flips `active_slot`.
     pub fn publish_nodes(&self, hwnd: i64, nodes: &[UiaCompactNode]) -> Result<u64, ProtoError> {
+        // Diagnostic payloads lack a process identity and cannot authorize input.
+        self.publish_snapshot(hwnd, 0, 0, 0, 0, nodes)
+    }
+
+    /// The capture time is the start of acquisition, never the later publication time.
+    pub fn publish_snapshot(
+        &self,
+        hwnd: i64,
+        pid: u32,
+        creation_time_100ns: u64,
+        request_id: u64,
+        capture_epoch_ms: u64,
+        nodes: &[UiaCompactNode],
+    ) -> Result<u64, ProtoError> {
         let encoded = postcard::to_allocvec(nodes).map_err(|e| ProtoError::Codec(e.to_string()))?;
         if encoded.len() > MAX_ARENA_SLOT_BYTES {
             return Err(ProtoError::BufferTooSmall {
@@ -485,33 +524,112 @@ impl UiaShmArena {
             });
         }
         let ctrl = self.control();
-        let active = ctrl.active_slot.load(Ordering::Acquire) as usize & 1;
-        let back = 1 - active;
-        unsafe {
-            std::ptr::copy_nonoverlapping(encoded.as_ptr(), self.slot_ptr(back), encoded.len());
+        let current = ctrl.active_publication.load(Ordering::Acquire);
+        let next = current
+            .checked_add(1)
+            .filter(|n| *n <= u64::MAX / 2)
+            .ok_or_else(|| ProtoError::Ipc("UIA publication counter exhausted".into()))?;
+        let active = &ctrl.slots[current as usize & 1];
+        let previous = active.generation.load(Ordering::Acquire);
+        if previous > current || (current != 0 && previous == 0) {
+            return Err(ProtoError::Ipc("Invalid UIA content generation".into()));
         }
-        ctrl.slot_len[back].store(encoded.len() as u32, Ordering::Release);
-        ctrl.hwnd.store(hwnd as u64, Ordering::Release);
-        let next_gen = ctrl.generation.fetch_add(1, Ordering::AcqRel) + 1;
-        ctrl.active_slot.store(back as u32, Ordering::Release);
-        Ok(next_gen)
+        let slot = &ctrl.slots[next as usize & 1];
+        // Also serialize competing writers. A stale writer cannot reclaim a newer slot.
+        slot.sequence
+            .compare_exchange(
+                current.saturating_sub(1) * 2,
+                next * 2 - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| ProtoError::Ipc("Concurrent UIA publication".into()))?;
+        // With the inactive slot claimed, no other publisher can flip the active
+        // slot. Compare the complete payload, including order, flags and focus.
+        let mut unchanged = current != 0
+            && active.hwnd.load(Ordering::Acquire) == hwnd as u64
+            && active.pid.load(Ordering::Acquire) == pid
+            && active.creation_time_100ns.load(Ordering::Acquire) == creation_time_100ns
+            && active.payload_len.load(Ordering::Acquire) as usize == encoded.len();
+        slot.hwnd.store(hwnd as u64, Ordering::Release);
+        slot.pid.store(pid, Ordering::Release);
+        slot.creation_time_100ns
+            .store(creation_time_100ns, Ordering::Release);
+        slot.request_id.store(request_id, Ordering::Release);
+        slot.capture_epoch_ms
+            .store(capture_epoch_ms, Ordering::Release);
+        slot.payload_len
+            .store(encoded.len() as u32, Ordering::Release);
+        for (index, chunk) in encoded.chunks(8).enumerate() {
+            let mut bytes = [0; 8];
+            bytes[..chunk.len()].copy_from_slice(chunk);
+            let word = u64::from_le_bytes(bytes);
+            unchanged = unchanged && active.payload[index].load(Ordering::Acquire) == word;
+            slot.payload[index].store(word, Ordering::Release);
+        }
+        let generation = previous + u64::from(!unchanged);
+        slot.generation.store(generation, Ordering::Release);
+        slot.sequence.store(next * 2, Ordering::Release);
+        ctrl.active_publication.store(next, Ordering::Release);
+        Ok(generation)
     }
 
-    /// Reads the currently active UIA graph arena snapshot (`(generation, hwnd, nodes)`).
     pub fn read_active(&self) -> Result<(u64, i64, Vec<UiaCompactNode>), ProtoError> {
+        let snapshot = self.read_snapshot()?;
+        Ok((snapshot.generation, snapshot.hwnd, snapshot.nodes))
+    }
+
+    /// Copy before decoding. A reader observing any word of an overlapping
+    /// publication must also observe the odd or newer sequence on recheck.
+    pub fn read_snapshot(&self) -> Result<UiaSnapshot, ProtoError> {
         let ctrl = self.control();
-        let active = ctrl.active_slot.load(Ordering::Acquire) as usize & 1;
-        let generation = ctrl.generation.load(Ordering::Acquire);
-        let hwnd = ctrl.hwnd.load(Ordering::Acquire) as i64;
-        let len =
-            (ctrl.slot_len[active].load(Ordering::Acquire) as usize).min(MAX_ARENA_SLOT_BYTES);
-        if len == 0 {
-            return Ok((generation, hwnd, Vec::new()));
+        for _ in 0..4 {
+            let publication = ctrl.active_publication.load(Ordering::Acquire);
+            if publication == 0 {
+                return Ok(UiaSnapshot::default());
+            }
+            let sequence = publication
+                .checked_mul(2)
+                .ok_or_else(|| ProtoError::Ipc("Invalid UIA publication".into()))?;
+            let slot = &ctrl.slots[publication as usize & 1];
+            if slot.sequence.load(Ordering::Acquire) != sequence {
+                continue;
+            }
+            let generation = slot.generation.load(Ordering::Acquire);
+            let hwnd = slot.hwnd.load(Ordering::Acquire) as i64;
+            let pid = slot.pid.load(Ordering::Acquire);
+            let creation_time_100ns = slot.creation_time_100ns.load(Ordering::Acquire);
+            let request_id = slot.request_id.load(Ordering::Acquire);
+            let capture_epoch_ms = slot.capture_epoch_ms.load(Ordering::Acquire);
+            let len = slot.payload_len.load(Ordering::Acquire) as usize;
+            if !(1..=MAX_ARENA_SLOT_BYTES).contains(&len)
+                || !(1..=publication).contains(&generation)
+            {
+                continue;
+            }
+            let mut bytes = Vec::with_capacity(len.next_multiple_of(8));
+            for word in &slot.payload[..len.div_ceil(8)] {
+                bytes.extend_from_slice(&word.load(Ordering::Acquire).to_le_bytes());
+            }
+            if slot.sequence.load(Ordering::Acquire) != sequence {
+                continue;
+            }
+            let (nodes, trailing) = postcard::take_from_bytes(&bytes[..len])
+                .map_err(|e| ProtoError::Codec(e.to_string()))?;
+            if !trailing.is_empty() {
+                return Err(ProtoError::Ipc("UIA snapshot length mismatch".into()));
+            }
+            return Ok(UiaSnapshot {
+                generation,
+                hwnd,
+                pid,
+                creation_time_100ns,
+                request_id,
+                capture_epoch_ms,
+                nodes,
+            });
         }
-        let slice = unsafe { std::slice::from_raw_parts(self.slot_ptr(active), len) };
-        let nodes: Vec<UiaCompactNode> =
-            postcard::from_bytes(slice).map_err(|e| ProtoError::Codec(e.to_string()))?;
-        Ok((generation, hwnd, nodes))
+        Err(ProtoError::Ipc("UIA snapshot changed during read".into()))
     }
 }
 
@@ -536,11 +654,24 @@ mod tests {
     }
 
     #[test]
+    fn rejects_uia5_arena_before_reading_legacy_flags() {
+        let name = format!("Local\\SkyStrikeLegacyArena-{}", std::process::id());
+        let legacy = UiaShmArena::create_or_open(&name).unwrap();
+        legacy.control().magic.store(0x5549_4135, Ordering::Release);
+        assert!(matches!(
+            UiaShmArena::create_or_open(&name),
+            Err(ProtoError::Ipc(message)) if message.contains("schema mismatch")
+        ));
+        assert_eq!(legacy.control().magic.load(Ordering::Acquire), 0x5549_4135);
+    }
+
+    #[test]
     fn uia_shm_arena_double_buffer_swap() {
         let name = format!("Local\\SkyStrikeArenaTest-{}", std::process::id());
         let arena = UiaShmArena::create_or_open(&name).unwrap();
         let nodes = vec![
             UiaCompactNode {
+                runtime_id: vec![42, -7, 1],
                 id: 1,
                 role: UiaRole::Button,
                 flags: node_flags::ENABLED,
@@ -548,6 +679,7 @@ mod tests {
                 name: "Export".into(),
             },
             UiaCompactNode {
+                runtime_id: vec![42, -7, 1],
                 id: 2,
                 role: UiaRole::Edit,
                 flags: node_flags::ENABLED | node_flags::FOCUSABLE,
@@ -562,5 +694,126 @@ mod tests {
         assert_eq!(read_gen, 1);
         assert_eq!(hwnd, 0xABCD);
         assert_eq!(read_nodes, nodes);
+    }
+
+    #[test]
+    fn identical_captures_refresh_metadata_but_only_content_changes_advance_generation() {
+        let arena =
+            UiaShmArena::create_or_open(&format!("Local\\Stable-{}", std::process::id())).unwrap();
+        let mut node = UiaCompactNode {
+            runtime_id: vec![42, 10],
+            id: 1,
+            role: UiaRole::Button,
+            flags: node_flags::ENABLED,
+            bounds: [10, 20, 110, 50],
+            name: "Export".into(),
+        };
+        let mut request = 0;
+        let mut check = |window: (i64, u32, u64), nodes: &[UiaCompactNode], generation| {
+            request += 1;
+            let (hwnd, pid, created) = window;
+            let time = request * 500;
+            assert_eq!(
+                arena
+                    .publish_snapshot(hwnd, pid, created, request, time, nodes)
+                    .unwrap(),
+                generation
+            );
+            let snap = arena.read_snapshot().unwrap();
+            assert_eq!(
+                (snap.generation, snap.request_id, snap.capture_epoch_ms),
+                (generation, request, time)
+            );
+            assert_eq!(snap.nodes, nodes);
+        };
+        let window = (12, 5, 6);
+        for _ in 0..5 {
+            check(window, std::slice::from_ref(&node), 1);
+        }
+        node.flags |= node_flags::FOCUSED;
+        check(window, std::slice::from_ref(&node), 2);
+        node.name = "Import".into();
+        check(window, std::slice::from_ref(&node), 3);
+        node.bounds[0] += 1;
+        check(window, std::slice::from_ref(&node), 4);
+        node.runtime_id[1] += 1;
+        check(window, std::slice::from_ref(&node), 5);
+        check(window, &[], 6);
+        check((13, 5, 6), &[], 7);
+        check((13, 8, 6), &[], 8);
+        check((13, 8, 9), &[], 9);
+        check((13, 8, 9), &[], 9);
+    }
+
+    #[test]
+    fn rejects_in_progress_reused_or_invalid_slots() {
+        let arena =
+            UiaShmArena::create_or_open(&format!("Local\\Torn-{}", std::process::id())).unwrap();
+        arena.publish_snapshot(12, 5, 6, 3, 4, &[]).unwrap();
+        let slot = &arena.control().slots[1];
+        for seq in [3, 6] {
+            slot.sequence.store(seq, Ordering::Release);
+            assert!(arena.read_snapshot().is_err());
+        }
+        slot.sequence.store(2, Ordering::Release);
+        slot.payload_len.store(2, Ordering::Release);
+        assert!(arena.read_snapshot().is_err());
+        slot.payload_len.store(u32::MAX, Ordering::Release);
+        assert!(arena.read_snapshot().is_err());
+    }
+
+    #[test]
+    fn repeated_slot_reuse_keeps_all_metadata_with_the_payload() {
+        let name = format!("Local\\Race-{}", std::process::id());
+        let arena = UiaShmArena::create_or_open(&name).unwrap();
+        let reader = UiaShmArena::create_or_open(&name).unwrap();
+        let writer = std::thread::spawn(move || {
+            for i in 1..=1000 {
+                let node = UiaCompactNode {
+                    runtime_id: vec![42, -7, 1],
+                    id: i as u16,
+                    role: UiaRole::Button,
+                    flags: 0,
+                    bounds: [0; 4],
+                    name: format!("{i:0100}"),
+                };
+                assert_eq!(
+                    i,
+                    arena
+                        .publish_snapshot(
+                            -(i as i64),
+                            i as u32 + 1,
+                            (1 << 48) + i,
+                            i + 10,
+                            i + 20,
+                            &[node]
+                        )
+                        .unwrap()
+                );
+            }
+        });
+        loop {
+            if let Ok(s) = reader.read_snapshot() {
+                let i = s.generation;
+                if i > 0 {
+                    assert_eq!(
+                        (
+                            s.hwnd,
+                            s.pid,
+                            s.creation_time_100ns,
+                            s.request_id,
+                            s.capture_epoch_ms
+                        ),
+                        (-(i as i64), i as u32 + 1, (1 << 48) + i, i + 10, i + 20)
+                    );
+                    assert_eq!(s.nodes[0].name, format!("{i:0100}"));
+                }
+            }
+            if writer.is_finished() {
+                break;
+            }
+        }
+        writer.join().unwrap();
+        assert_eq!(reader.read_snapshot().unwrap().generation, 1000);
     }
 }

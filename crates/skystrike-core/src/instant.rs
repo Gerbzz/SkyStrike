@@ -15,6 +15,8 @@ const MAX_NOTCHES: i32 = 30;
 #[derive(Debug, Clone, Default)]
 pub struct InstantContext {
     pub active_app: Option<String>,
+    /// Sampled at command time in virtual desktop coordinates.
+    pub cursor_pos: Option<(i32, i32)>,
     pub last_scroll: Option<(f64, i32, i32)>,
     pub now_secs: f64,
 }
@@ -31,7 +33,6 @@ struct InstantPatterns {
     tab_num: Regex,
     zoom: Regex,
     click: Regex,
-    click_el: Regex,
     press_chord: Regex,
     type_cmd: Regex,
     open_cmd: Regex,
@@ -67,17 +68,16 @@ fn patterns() -> &'static InstantPatterns {
             tab_num: rx(r"(?i)^(?:(?:go|switch)\s+to\s+)?tab\s+([1-9])$"),
             zoom: rx(r"(?i)^zoom\s+(in|out|reset)$|^acercar$|^alejar$|^heranzoomen$|^herauszoomen$"),
             click: rx(r"(?i)^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$"),
-            click_el: rx(r"(?i)^click\s+#?([1-9]\d?)$"),
             press_chord: rx(r"(?i)^(?:press|hit|hotkey)\s+([a-z0-9_+ -]{1,40})$"),
             type_cmd: rx(r#"(?i)^type\s+"?(.+?)"?$"#),
             open_cmd: rx(r"(?i)^(?:open|launch|switch\s+to|abrir|ouvrir|[oö]ffnen)\s+(?:the\s+|my\s+)?([a-z0-9 ._'&/-]{1,60})$"),
             stop: rx(
-                r"(?i)^(?:stop|cancel|abort|never\s*mind|halt|parar|detener|arr[eê]ter|stopp|停止|やめて)$",
+                r"(?i)^(?:stop|cancel|abort|never\s*mind|halt|wait|freeze|shut\s+up|quiet|parar|detener|arr[eê]ter|stopp|停止|やめて)$",
             ),
             undo: rx(r"(?i)^(?:undo(?:\s+(?:that|it|this))?|deshac(?:er|e)|annuler|r[uü]ckg[aä]ngig|元に戻す)$"),
             redo: rx(r"(?i)^(?:redo(?:\s+(?:that|it|this))?|rehacer|r[eé]tablir|wiederherstellen)$"),
             shortcut: rx(
-                r"(?i)^(?P<kind>find|find\s+(?:on|in)\s+(?:this\s+|the\s+)?page|go\s+back|back|go\s+forward|reload|refresh(?:\s+page)?|copy(?:\s+that)?|paste(?:\s+it)?|cut(?:\s+that)?|select\s+all|save(?:\s+file)?|mute|unmute)$",
+                r"(?i)^(?P<kind>find|find\s+text|search|find\s+(?:on|in)\s+(?:this\s+|the\s+)?page|go\s+back|back|go\s+forward|reload|refresh(?:\s+page)?|copy(?:\s+that)?|paste(?:\s+it)?|cut(?:\s+that)?|select\s+all|save(?:\s+file)?|mute|unmute)$",
             ),
         }
     })
@@ -103,19 +103,75 @@ fn is_browser(app: Option<&str>) -> bool {
     )
 }
 
+pub(crate) fn trim_command(input: &str) -> &str {
+    let punctuation = |c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '.' | '!'
+                    | '?'
+                    | ','
+                    | ';'
+                    | '"'
+                    | '\''
+                    | '“'
+                    | '”'
+                    | '‘'
+                    | '’'
+                    | '«'
+                    | '»'
+                    | '…'
+                    | '。'
+                    | '！'
+                    | '？'
+            )
+    };
+    let trimmed = input.trim_end_matches(punctuation);
+    let start = trimmed.trim_start_matches(punctuation);
+    // Keep the decimal point in a bare ".5" even inside quotes or a polite
+    // wrapper. Dropping it would turn malformed input into a valid badge.
+    let offset = trimmed.len() - start.len();
+    if start.starts_with(|c: char| c.is_ascii_digit()) && trimmed[..offset].ends_with('.') {
+        &trimmed[offset - 1..]
+    } else {
+        start
+    }
+}
+
 fn strip_polite(input: &str, pats: &InstantPatterns) -> String {
-    let mut s = input
-        .trim()
-        .trim_end_matches(['.', '!', '。', '！'])
-        .trim()
-        .to_string();
-    if let Some(m) = pats.polite_prefix.find(&s) {
-        s = s[m.end()..].trim().to_string();
+    let mut s = input.trim();
+    if let Some(m) = pats.polite_prefix.find(s) {
+        s = s[m.end()..].trim();
     }
-    if let Some(m) = pats.polite_suffix.find(&s) {
-        s = s[..m.start()].trim().to_string();
+    // Punctuation in a dictation payload is data.
+    if pats.type_cmd.is_match(s) {
+        return s.to_owned();
     }
-    s
+    s = trim_command(s);
+    if let Some(m) = pats.polite_prefix.find(s) {
+        s = trim_command(&s[m.end()..]);
+    }
+    if let Some(m) = pats.polite_suffix.find(s) {
+        s = trim_command(&s[..m.start()]);
+    }
+    s.to_owned()
+}
+
+pub(crate) fn clean_command(input: &str) -> String {
+    strip_polite(input, patterns())
+}
+
+/// Use the exact same complete-utterance match for barge-in and instant Stop.
+/// This check does not depend on a previous command, focus, or the active model.
+pub fn is_stop_command(text: &str) -> bool {
+    let pats = patterns();
+    pats.stop.is_match(&strip_polite(text, pats))
+}
+
+/// A missing cursor must not turn an instant click into a planner request.
+pub fn is_cursor_click(text: &str) -> bool {
+    let pats = patterns();
+    pats.click.is_match(&strip_polite(text, pats))
 }
 
 /// Precompiled `<10 µs` zero-LLM fast-path grammar (`instant.match`).
@@ -124,7 +180,7 @@ fn strip_polite(input: &str, pats: &InstantPatterns) -> String {
 /// `undo`/`redo`, `stop`, and `again` without invoking any LLM or screenshot.
 pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> {
     let raw = text.trim();
-    if raw.is_empty() || raw.ends_with('?') {
+    if raw.is_empty() {
         return None;
     }
 
@@ -308,27 +364,34 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         });
     }
 
-    let mut caps = pats.click_el.create_captures();
-    pats.click_el.captures(&clean, &mut caps);
-    if caps.is_match()
-        && let Ok(id) = clean[caps.get_group(1)?.range()].parse::<usize>()
+    if let Some((verb, rest)) = clean.split_once(char::is_whitespace)
+        && (verb.eq_ignore_ascii_case("type") || verb.eq_ignore_ascii_case("click"))
+        && crate::parser::looks_like_element(rest)
     {
-        return Some(ActionCommand::ClickElement { id });
+        return crate::parser::parse_action_line(&clean)
+            .ok()
+            .filter(|action| {
+                matches!(
+                    action,
+                    ActionCommand::TypeElement { .. } | ActionCommand::ClickElement { .. }
+                )
+            });
     }
 
     let mut caps = pats.click.create_captures();
     pats.click.captures(&clean, &mut caps);
     if caps.is_match() {
+        let (x, y) = ctx.cursor_pos.filter(|pos| *pos != (0, 0))?;
         return match caps
             .get_group(1)
             .map(|sp| clean[sp.range()].to_ascii_lowercase())
             .as_deref()
         {
-            Some("double") => Some(ActionCommand::DoubleClick { x: 0, y: 0 }),
-            Some("right") => Some(ActionCommand::RightClick { x: 0, y: 0 }),
+            Some("double") => Some(ActionCommand::DoubleClick { x, y }),
+            Some("right") => Some(ActionCommand::RightClick { x, y }),
             _ => Some(ActionCommand::Click {
-                x: 0,
-                y: 0,
+                x,
+                y,
                 button: MouseButton::Left,
                 count: 1,
             }),
@@ -339,7 +402,12 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
     pats.press_chord.captures(&clean, &mut caps);
     if caps.is_match() {
         let raw_combo = &clean[caps.get_group(1)?.range()];
-        if let Ok(norm) = crate::parser::normalize_combo(&raw_combo.replace(' ', "+")) {
+        let combo = if raw_combo.contains('+') {
+            raw_combo.to_owned()
+        } else {
+            raw_combo.split_whitespace().collect::<Vec<_>>().join("+")
+        };
+        if let Ok(norm) = crate::parser::normalize_combo(&combo) {
             return Some(ActionCommand::Press { combo: norm });
         }
     }
@@ -350,9 +418,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         let body = clean[caps.get_group(1)?.range()].trim();
         let lower = body.to_ascii_lowercase();
         if !lower.starts_with("a ") && !lower.starts_with("an ") && !lower.starts_with("the ") {
-            return Some(ActionCommand::Type {
-                text: body.to_string(),
-            });
+            return crate::parser::parse_action_line(&clean).ok();
         }
     }
 
@@ -360,6 +426,14 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
     pats.shortcut.captures(&clean, &mut caps);
     if caps.is_match() {
         let lower = clean.to_ascii_lowercase();
+        if matches!(
+            lower.split_whitespace().collect::<Vec<_>>().as_slice(),
+            ["find"] | ["find", "text"] | ["search"]
+        ) {
+            return Some(ActionCommand::Press {
+                combo: "Ctrl+F".into(),
+            });
+        }
         if lower.starts_with("find") {
             return is_browser(ctx.active_app.as_deref()).then(|| ActionCommand::Press {
                 combo: "ctrl+f".into(),
@@ -406,7 +480,13 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
             });
         }
         if lower == "mute" || lower == "unmute" {
-            return Some(ActionCommand::ToggleMute);
+            return Some(ActionCommand::MediaKey {
+                action: if lower == "mute" {
+                    crate::MediaAction::Mute
+                } else {
+                    crate::MediaAction::Unmute
+                },
+            });
         }
     }
 
@@ -419,15 +499,21 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
             .trim_end_matches(" folder")
             .trim();
         let lower = target.to_ascii_lowercase();
-        let disallowed = [
-            "and", "then", "into", "with", "for", "from", "tab", "window", "it", "this", "that",
-        ];
-        if !target.is_empty()
-            && target.split_whitespace().count() <= 4
+        let disallowed = ["tab", "window", "it", "this", "that"];
+        if crate::parser::single_launch_target(target)
             && !target
                 .split_whitespace()
                 .any(|w| disallowed.contains(&w.to_ascii_lowercase().as_str()))
         {
+            if clean
+                .split_whitespace()
+                .next()?
+                .eq_ignore_ascii_case("switch")
+            {
+                return Some(ActionCommand::FocusWindow {
+                    title: target.into(),
+                });
+            }
             return match lower.as_str() {
                 "youtube" => Some(ActionCommand::OpenUrl {
                     url: "https://www.youtube.com".into(),
@@ -453,12 +539,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn punctuation_never_turns_a_sentence_into_a_stop() {
+        let ctx = InstantContext::default();
+        for s in [
+            "Stop.",
+            "stop!",
+            "cancel?",
+            " ‘Stop;’ ",
+            "\"STOP.\"",
+            "“Please stop, please!”",
+            "«Stop…»",
+            "Hey SkyStrike, quiet.",
+            "wait!",
+        ] {
+            assert!(is_stop_command(s), "{s}");
+            assert_eq!(
+                match_instant(s, &ctx),
+                Some(ActionCommand::Done {
+                    summary: "Stopped.".into()
+                }),
+                "{s}"
+            );
+        }
+        for s in [
+            "Stop sending emails to Bob",
+            "Stop. Keep typing",
+            "cancel my meeting?",
+            "please stop by",
+        ] {
+            assert!(!is_stop_command(s), "{s}");
+            assert_eq!(match_instant(s, &ctx), None, "{s}");
+        }
+        for s in ["wait 1000", "please type 'Stop.'"] {
+            assert!(!is_stop_command(s), "{s}");
+            assert!(
+                !matches!(match_instant(s, &ctx), Some(ActionCommand::Done { .. })),
+                "{s}"
+            );
+        }
+        assert!(matches!(
+            match_instant("Scroll down.", &ctx),
+            Some(ActionCommand::Scroll { dy: -360, .. })
+        ));
+        assert_eq!(
+            match_instant("type \"Stop!\"", &ctx),
+            Some(ActionCommand::Type {
+                text: "Stop!".into()
+            })
+        );
+    }
+
+    #[test]
     fn matches_multilingual_shortcuts_and_repeat_window() {
         warmup_instant_grammar();
         let mut ctx = InstantContext {
             active_app: Some("msedge.exe".into()),
             last_scroll: Some((10.0, 0, -360)),
             now_secs: 15.0,
+            cursor_pos: None,
         };
 
         assert_eq!(
@@ -530,5 +668,88 @@ mod tests {
         );
         assert_eq!(match_instant("type a reply to Anna", &ctx), None);
         assert_eq!(match_instant("what is on my screen?", &ctx), None);
+    }
+
+    #[test]
+    fn cursor_clicks_and_targeted_dictation_do_not_guess() {
+        let mut ctx = InstantContext::default();
+        for pos in [None, Some((0, 0))] {
+            ctx.cursor_pos = pos;
+            for click in ["click here", "right click", "double click there"] {
+                assert_eq!(match_instant(click, &ctx), None);
+            }
+        }
+        ctx.cursor_pos = Some((-45, 230));
+        assert!(matches!(
+            match_instant("click here", &ctx),
+            Some(ActionCommand::Click { x: -45, y: 230, .. })
+        ));
+        assert_eq!(
+            match_instant("type #7 hello", &ctx),
+            Some(ActionCommand::TypeElement {
+                id: 7,
+                text: "hello".into()
+            })
+        );
+        assert_eq!(
+            match_instant("please click #123", &ctx),
+            Some(ActionCommand::ClickElement { id: 123 })
+        );
+        assert_eq!(match_instant("type #0 hi", &ctx), None);
+        for invalid in [
+            "type #-1 hello",
+            "type # 7 hello",
+            "type #7",
+            "type #7x hello",
+        ] {
+            assert_eq!(match_instant(invalid, &ctx), None);
+        }
+        assert_eq!(
+            match_instant(&format!("type {}", "x".repeat(2001)), &ctx),
+            None
+        );
+        assert!(matches!(
+            match_instant("type {ENTER}", &ctx),
+            Some(ActionCommand::Press { .. })
+        ));
+    }
+
+    #[test]
+    fn find_is_a_desktop_shortcut_and_switch_and_mute_are_explicit() {
+        for app in [None, Some("notepad.exe"), Some("chrome.exe")] {
+            let ctx = InstantContext {
+                active_app: app.map(str::to_owned),
+                ..Default::default()
+            };
+            for phrase in ["find", "Find text.", "search"] {
+                assert_eq!(
+                    match_instant(phrase, &ctx),
+                    Some(ActionCommand::Press {
+                        combo: "Ctrl+F".into()
+                    })
+                );
+            }
+            assert_eq!(
+                match_instant("switch to Notepad", &ctx),
+                Some(ActionCommand::FocusWindow {
+                    title: "Notepad".into()
+                })
+            );
+            assert_eq!(
+                match_instant("open Notepad", &ctx),
+                Some(ActionCommand::LaunchApp {
+                    target: "Notepad".into()
+                })
+            );
+            for (phrase, action) in [
+                ("mute", crate::MediaAction::Mute),
+                ("unmute", crate::MediaAction::Unmute),
+            ] {
+                assert_eq!(
+                    match_instant(phrase, &ctx),
+                    Some(ActionCommand::MediaKey { action })
+                );
+            }
+        }
     }
 }

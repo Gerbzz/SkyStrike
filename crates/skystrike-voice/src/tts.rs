@@ -23,7 +23,7 @@ pub enum TtsBackend {
     /// Built-in Windows WinRT OneCore voices (`SpeechSynthesizer`), zero download required.
     #[default]
     WindowsNative,
-    /// Optional local Kokoro-82M ONNX slot when cached; falls back cleanly to Windows native voices.
+    /// Reserved for future use. Only Windows native synthesis is wired.
     KokoroOnnx,
 }
 
@@ -40,13 +40,9 @@ pub fn enumerate_tts_voices() -> Vec<TtsVoiceInfo> {
     #[cfg(windows)]
     {
         use windows::Media::SpeechSynthesis::SpeechSynthesizer;
-        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
+        let _com = crate::wasapi::audio_com_scope();
         let Ok(list) = SpeechSynthesizer::AllVoices() else {
-            return default_fallback_voice();
+            return Vec::new();
         };
         let count = list.Size().unwrap_or(0);
         let mut out = Vec::with_capacity(count as usize);
@@ -70,24 +66,12 @@ pub fn enumerate_tts_voices() -> Vec<TtsVoiceInfo> {
                 }
             }
         }
-        if out.is_empty() {
-            default_fallback_voice()
-        } else {
-            out
-        }
+        out
     }
     #[cfg(not(windows))]
     {
-        default_fallback_voice()
+        Vec::new()
     }
-}
-
-fn default_fallback_voice() -> Vec<TtsVoiceInfo> {
-    vec![TtsVoiceInfo {
-        id: "default".to_string(),
-        display_name: "System Default Voice".to_string(),
-        language: "en-US".to_string(),
-    }]
 }
 
 /// Synthesizes `text` into `(sample_rate_hz, mono_pcm16)` via native WinRT `SpeechSynthesizer`.
@@ -105,33 +89,30 @@ pub fn synthesize_text_to_pcm16(
         use crate::packetizer::decode_wav_pcm16;
         use windows::Media::SpeechSynthesis::SpeechSynthesizer;
         use windows::Storage::Streams::DataReader;
-        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
         use windows::core::HSTRING;
 
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        }
+        let _com = crate::wasapi::audio_com_scope();
 
         let synth = SpeechSynthesizer::new().map_err(|e| {
             VoiceError::AudioDevice(format!("WinRT SpeechSynthesizer::new failed: {e}"))
         })?;
 
-        if let Some(wanted) = preferred_voice_id
-            && !wanted.is_empty()
-            && wanted != "default"
-            && let Ok(voices) = SpeechSynthesizer::AllVoices()
-        {
-            let count = voices.Size().unwrap_or(0);
-            for i in 0..count {
-                if let Ok(v) = voices.GetAt(i) {
-                    let vid = v.Id().map(|h| h.to_string()).unwrap_or_default();
-                    let vname = v.DisplayName().map(|h| h.to_string()).unwrap_or_default();
-                    if vid == wanted || vname.eq_ignore_ascii_case(wanted) {
-                        let _ = synth.SetVoice(&v);
-                        break;
-                    }
-                }
-            }
+        if let Some(wanted) = preferred_voice_id.filter(|id| !id.is_empty() && *id != "default") {
+            let voices = SpeechSynthesizer::AllVoices()
+                .map_err(|e| VoiceError::AudioDevice(format!("Cannot enumerate voices: {e}")))?;
+            let voice = (0..voices.Size().unwrap_or_default())
+                .filter_map(|i| voices.GetAt(i).ok())
+                .find(|v| {
+                    v.Id().is_ok_and(|id| id == wanted)
+                        || v.DisplayName()
+                            .is_ok_and(|name| name.to_string().eq_ignore_ascii_case(wanted))
+                })
+                .ok_or_else(|| {
+                    VoiceError::AudioDevice("Selected voice is no longer available".into())
+                })?;
+            synth
+                .SetVoice(&voice)
+                .map_err(|e| VoiceError::AudioDevice(format!("Cannot select voice: {e}")))?;
         }
 
         let htext = HSTRING::from(trimmed);
@@ -208,11 +189,11 @@ impl VoiceSpeaker {
     }
 
     pub fn is_muted(&self) -> bool {
-        self.muted.load(Ordering::Relaxed)
+        self.muted.load(Ordering::Acquire)
     }
 
     pub fn set_muted(&self, muted: bool) {
-        self.muted.store(muted, Ordering::Relaxed);
+        self.muted.store(muted, Ordering::Release);
         if muted {
             self.stop_speaking();
         }
@@ -247,48 +228,111 @@ impl VoiceSpeaker {
     /// Streams raw realtime audio (e.g. OpenAI Realtime `24 kHz` / WebRTC `48 kHz` audio track)
     /// directly to WASAPI speaker output with automatic [`PlaybackMatch`] echo tracking.
     pub fn push_realtime_pcm16(&self, sample_rate_hz: u32, samples: &[i16]) {
+        let generation = self.render.generation();
         if self.is_muted() || samples.is_empty() {
             return;
         }
-        self.render.enqueue_pcm16(sample_rate_hz, samples);
+        self.render
+            .enqueue_realtime(sample_rate_hz, samples, generation);
     }
 
-    /// Records the spoken text for [`TranscriptEcho`] suppression and speaks it on a background
-    /// synthesis worker thread so caller/HUD loops remain strictly non-blocking.
+    /// Fire-and-forget entry point for existing callers.
     pub fn speak_async(&self, text: impl Into<String>) {
-        let text = text.into();
-        let trimmed = text.trim().to_string();
-        if trimmed.is_empty() {
-            return;
+        let _ = self.start_reply(text);
+    }
+
+    /// Await synthesis and actual WASAPI drain, for example for a setup sample.
+    /// Muted, cancelled and headless replies never return success.
+    pub fn speak_and_wait(
+        &self,
+        text: impl Into<String>,
+    ) -> impl Future<Output = Result<(), VoiceError>> + Send + 'static {
+        // Capture the generation before the waiter can be scheduled. A Stop
+        // between scheduling and first poll must invalidate this reply too.
+        let reply = self.start_reply(text);
+        async move {
+            reply?
+                .await
+                .map_err(|_| VoiceError::AudioDevice("Speech worker stopped".into()))?
         }
-        if let Ok(mut last) = self.last_spoken.lock() {
-            *last = Some(trimmed.clone());
-        }
-        if let Ok(mut echo) = self.transcript_echo.lock() {
-            echo.record_tts(&trimmed, self.now_secs());
-        }
+    }
+
+    fn start_reply(
+        &self,
+        text: impl Into<String>,
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<(), VoiceError>>, VoiceError> {
+        let generation = self.render.generation();
         if self.is_muted() {
-            return;
+            return Err(VoiceError::AudioDevice("Spoken replies are muted".into()));
         }
-
-        let render = Arc::clone(&self.render);
+        if !self.render.can_play() {
+            return Err(VoiceError::AudioDevice("No active speaker endpoint".into()));
+        }
+        let text = text.into().trim().to_owned();
+        if text.is_empty() {
+            return Err(VoiceError::AudioDevice("Empty spoken reply".into()));
+        }
+        let render = Arc::downgrade(&self.render);
         let muted = Arc::clone(&self.muted);
-        let gen_before = render.generation();
+        let record = self.playback_recorder(generation);
         let voice = self.selected_voice_id();
-
-        let _ = std::thread::Builder::new()
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::Builder::new()
             .name("skystrike-tts-speak".into())
             .spawn(move || {
-                if muted.load(Ordering::Relaxed) {
-                    return;
-                }
-                if let Ok((rate, pcm)) = synthesize_text_to_pcm16(&trimmed, voice.as_deref())
-                    && !muted.load(Ordering::Relaxed)
-                    && render.generation() == gen_before
-                {
-                    render.enqueue_pcm16(rate, &pcm);
-                }
-            });
+                let cancelled = || VoiceError::AudioDevice("Speech playback interrupted".into());
+                let play = || {
+                    if muted.load(Ordering::Acquire) {
+                        return Err(cancelled());
+                    }
+                    let (rate, pcm) = synthesize_text_to_pcm16(&text, voice.as_deref())?;
+                    if rate == 0 || pcm.is_empty() {
+                        return Err(VoiceError::AudioDevice(
+                            "Speech synthesis returned no audio".into(),
+                        ));
+                    }
+                    if muted.load(Ordering::Acquire) {
+                        return Err(cancelled());
+                    }
+                    let played = render
+                        .upgrade()
+                        .and_then(|stream| stream.enqueue_reply(rate, &pcm, generation))
+                        .ok_or_else(cancelled)?;
+                    // Flushing, render failure and stream shutdown disconnect
+                    // all outstanding replies, without holding the stream open.
+                    played.recv().map_err(|_| cancelled())?;
+                    record(text).then_some(()).ok_or_else(cancelled)
+                };
+                let _ = tx.send(play());
+            })
+            .map_err(|e| VoiceError::AudioDevice(format!("Cannot start speech worker: {e}")))?;
+        Ok(rx)
+    }
+
+    fn playback_recorder(&self, generation: u64) -> impl FnOnce(String) -> bool + Send + 'static {
+        let last_spoken = Arc::clone(&self.last_spoken);
+        let transcript_echo = Arc::clone(&self.transcript_echo);
+        let epoch = self.epoch;
+        let muted = Arc::clone(&self.muted);
+        let render = Arc::downgrade(&self.render);
+        move |text| {
+            let Ok(mut echo) = transcript_echo.lock() else {
+                return false;
+            };
+            let Ok(mut last) = last_spoken.lock() else {
+                return false;
+            };
+            if muted.load(Ordering::Acquire)
+                || render
+                    .upgrade()
+                    .is_none_or(|r| r.generation() != generation)
+            {
+                return false;
+            }
+            echo.record_tts(&text, epoch.elapsed().as_secs_f64());
+            *last = Some(text);
+            true
+        }
     }
 
     /// Immediately stops all queued TTS / realtime voice playback (e.g. `"stop"` barge-in or `Esc×2`).
@@ -301,8 +345,25 @@ impl VoiceSpeaker {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn headless_and_muted_samples_never_report_playback() {
+        let pm = Arc::new(Mutex::new(PlaybackMatch::new()));
+        let render = Arc::new(WasapiRenderStream::open_headless(Arc::clone(&pm)));
+        let speaker = VoiceSpeaker::new(
+            Arc::clone(&render),
+            pm,
+            Arc::new(Mutex::new(TranscriptEcho::new())),
+        );
+        assert!(speaker.speak_and_wait("Headless").await.is_err());
+        speaker.set_muted(true);
+        let err = speaker.speak_and_wait("Muted").await.unwrap_err();
+        assert!(err.to_string().contains("muted"));
+        assert_eq!(render.queued_samples(), 0);
+        assert_eq!(speaker.last_spoken_text(), None);
+    }
+
     #[test]
-    fn voice_speaker_records_echo_streams_pcm_and_barge_in_flushes() {
+    fn muted_replies_never_update_telemetry_or_echo() {
         let pm = Arc::new(Mutex::new(PlaybackMatch::new()));
         let te = Arc::new(Mutex::new(TranscriptEcho::new()));
         let render = Arc::new(WasapiRenderStream::open_headless(Arc::clone(&pm)));
@@ -316,17 +377,32 @@ mod tests {
 
         speaker.set_muted(true);
         speaker.speak_async("Opening Notepad application right now.");
-        assert_eq!(
-            speaker.last_spoken_text().as_deref(),
-            Some("Opening Notepad application right now.")
-        );
+        assert_eq!(speaker.last_spoken_text(), None);
+        assert_eq!(render.queued_samples(), 0);
         let is_echo = speaker.transcript_echo().lock().unwrap().is_self_echo(
             "opening notepad application right now",
             speaker.now_secs() + 0.05,
         );
-        assert!(is_echo);
+        assert!(!is_echo);
+        speaker.set_muted(false);
+        let finished = speaker.playback_recorder(render.generation());
+        let interrupted = speaker.playback_recorder(render.generation());
+        finished("Previously spoken sentence played successfully".into());
+        assert!(te.lock().unwrap().is_self_echo(
+            "Previously spoken sentence played successfully",
+            speaker.now_secs()
+        ));
+        speaker.set_muted(true);
+        speaker.set_muted(false);
+        interrupted("Cancelled during synthesis".into());
+        speaker.set_muted(true);
+        speaker.speak_async("Muted reply");
+        assert_eq!(
+            speaker.last_spoken_text().as_deref(),
+            Some("Previously spoken sentence played successfully")
+        );
 
         let voices = enumerate_tts_voices();
-        assert!(!voices.is_empty());
+        assert!(voices.iter().all(|v| !v.id.is_empty() && v.id != "default"));
     }
 }

@@ -378,7 +378,8 @@ impl WgcPrivateCapture {
         let _ = session.Close();
         let _ = pool.Close();
 
-        let pm_rects = crate::capture::visible_password_manager_rects_win();
+        let pm_rects = crate::capture::visible_password_manager_rects_win()
+            .inspect_err(|_| d3d.bgra_buf.clear())?;
         let origin = [chosen.rect[0], chosen.rect[1]];
         let local_pm: Vec<[i32; 4]> = pm_rects
             .into_iter()

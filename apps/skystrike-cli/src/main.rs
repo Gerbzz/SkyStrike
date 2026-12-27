@@ -16,10 +16,20 @@ use skyproto::{
 use skystrike_core::{
     AgentMode, CoordinateSpace,
     instant::{InstantContext, match_instant},
+    numbers::{BADGE_HELP, NumberCommand, parse_number_command},
     parser::LineParser,
     safety::{PermissionMode, SafetyDecision, SafetyGate},
 };
-use skystrike_providers::router::ProviderRoute;
+use skystrike_providers::{
+    ModelVerificationState,
+    cli_agents::{
+        find_claude_binary, find_gemini_binary, verify_claude_identity, verify_gemini_identity,
+    },
+    codex::verify_codex_identity,
+    router::{ActiveModelConfig, ProviderRoute, is_placeholder_base_url},
+    streaming::StreamingProviderClient,
+    vault::CredentialScope,
+};
 use skystrike_voice::{
     engine::{LocalMultiEngineRecognizer, SpeechEngineConfig, ensure_ort_initialized},
     local_bridge::detect_local_gpu_adapters,
@@ -31,7 +41,10 @@ use skystrike_voice::{
     wasapi::{enumerate_wasapi_endpoints, probe_default_wasapi_mix_format, resample_mono_i16},
 };
 use skystrike_win::{
-    capture::DxgiScreenCapture, input::check_uipi_integrity, uia_worker::UiaPrefetchSupervisor,
+    capture::DxgiScreenCapture,
+    hooks::current_cursor_pos,
+    input::check_uipi_for_hwnd,
+    uia_worker::{UiaPrefetchSupervisor, capture_foreground_window},
 };
 
 #[derive(Debug, Parser)]
@@ -94,10 +107,14 @@ enum Command {
     DryRun {
         #[arg(long)]
         script: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, conflicts_with = "script")]
         line: Option<String>,
-        #[arg(long, value_enum, default_value_t = ModeArg::Drive)]
-        mode: ModeArg,
+        /// Preview an instant natural-language command instead of a DSL script.
+        #[arg(long, conflicts_with_all=["line","script"])]
+        natural: Option<String>,
+        /// Force a specific policy. Keyboard previews otherwise use Dry-Run since the CLI has no live focus.
+        #[arg(long, value_enum)]
+        mode: Option<ModeArg>,
         #[arg(long, value_enum, default_value_t = PermArg::Auto)]
         permission: PermArg,
     },
@@ -108,11 +125,24 @@ enum Command {
     },
     /// Run loopback self-tests across SkyProto framing, SHM ring/arena, dirty tiles, UIA delta, and QUIC TLS 1.3.
     ProtoSelftest,
-    /// Run full non-destructive end-to-end voice, STT, instant match, safety, UIA/DXGI, SkyProto, and TTS verification.
+    /// Run synthesized component checks and live environment probes without desktop input.
+    #[command(visible_alias = "e2e")]
     E2eVerify {
-        /// Approve downloading ONNX Runtime, Silero VAD v4, and Parakeet V3 INT8 (~680 MB total) if not yet cached.
+        /// Approve downloading ONNX Runtime, Silero VAD v4, and Parakeet V3 INT8 if not yet cached.
         #[arg(long, default_value_t = false)]
         approve_downloads: bool,
+        /// Test authenticated Codex inference using a fixed prompt with no desktop data.
+        #[arg(long)]
+        verify_codex: bool,
+        /// Test the saved provider or a provider ID (e.g. ollama, openai) with a fixed prompt.
+        #[arg(long, visible_alias = "check-provider", num_args = 0..=1, default_missing_value = "active")]
+        verify_provider: Option<String>,
+        /// Exact model for the requested provider check.
+        #[arg(long, requires = "verify_provider")]
+        model: Option<String>,
+        /// Save the successful JSON report to a file as well as printing it.
+        #[arg(long)]
+        output: Option<PathBuf>,
     },
 }
 
@@ -154,6 +184,7 @@ fn run_bench_ipc(iterations: usize) -> serde_json::Value {
     let _ = decode_tile_packet(&tile_bytes).unwrap();
 
     let nodes = vec![UiaCompactNode {
+        runtime_id: vec![42, -7, 1],
         id: 1,
         role: UiaRole::Button,
         flags: node_flags::ENABLED,
@@ -175,19 +206,45 @@ fn run_bench_ipc(iterations: usize) -> serde_json::Value {
 
 fn evaluate_dry_run(
     text: &str,
-    mode: AgentMode,
+    mode: Option<AgentMode>,
     permission: PermissionMode,
 ) -> (Vec<serde_json::Value>, bool) {
     let mut parser = LineParser::new(CoordinateSpace::Pixels, 1920, 1080);
     let mut cmds = parser.feed_chunk(text);
     cmds.extend(parser.finish());
+    evaluate_commands(
+        cmds.into_iter().map(|res| res.map_err(|e| e.to_string())),
+        mode,
+        permission,
+    )
+}
+
+fn evaluate_commands(
+    cmds: impl IntoIterator<Item = Result<skystrike_core::ActionCommand, String>>,
+    mode: Option<AgentMode>,
+    permission: PermissionMode,
+) -> (Vec<serde_json::Value>, bool) {
     let gate = SafetyGate;
     let mut has_block = false;
     let mut items = Vec::new();
     for res in cmds {
         match res {
             Ok(cmd) => {
-                let verdict = gate.evaluate_with_permission(mode, permission, &cmd);
+                // There is no live UIA focus in the CLI. Only a non-executing
+                // preview can describe a shortcut without verifying its receiver.
+                let policy = mode.unwrap_or(
+                    if matches!(
+                        cmd,
+                        skystrike_core::ActionCommand::Press { .. }
+                            | skystrike_core::ActionCommand::Type { .. }
+                            | skystrike_core::ActionCommand::WindowSnap { .. }
+                    ) {
+                        AgentMode::DryRun
+                    } else {
+                        AgentMode::Drive
+                    },
+                );
+                let verdict = gate.evaluate_with_permission(policy, permission, &cmd);
                 let label = match &verdict {
                     SafetyDecision::Allow => "allow",
                     SafetyDecision::RequireConfirm { .. } => "confirm",
@@ -210,6 +267,10 @@ fn evaluate_dry_run(
                 }));
             }
         }
+    }
+    if items.is_empty() {
+        items.push(json!({"error":"No command supplied","decision":"parse_error"}));
+        has_block = true;
     }
     (items, has_block)
 }
@@ -245,6 +306,7 @@ fn run_proto_selftest() -> Result<serde_json::Value, String> {
     let arena_name = format!("Local\\SkyStrikeCliArena-{pid}");
     let arena = UiaShmArena::create_or_open(&arena_name).map_err(|e| e.to_string())?;
     let nodes = [UiaCompactNode {
+        runtime_id: vec![42, -7, 1],
         id: 1,
         role: UiaRole::Button,
         flags: node_flags::ENABLED,
@@ -298,7 +360,75 @@ fn run_proto_selftest() -> Result<serde_json::Value, String> {
     }))
 }
 
-fn run_e2e_verify(approve_downloads: bool) -> Result<serde_json::Value, String> {
+fn saved_model() -> ActiveModelConfig {
+    let mut config = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .and_then(|root| std::fs::read(root.join("PWDS/SkyStrike/settings.json")).ok())
+        .and_then(|raw| serde_json::from_slice::<serde_json::Value>(&raw).ok())
+        .and_then(|v| serde_json::from_value::<ActiveModelConfig>(v["active_model"].clone()).ok())
+        .unwrap_or_default();
+    config.reset_verification();
+    config
+}
+
+async fn live_probe(
+    route: ProviderRoute,
+    model: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    let config = saved_model();
+    let same = config.route == Some(route);
+    let id = model
+        .or_else(|| same.then_some(config.model_id.as_deref()).flatten())
+        .unwrap_or_else(|| route.default_model());
+    let base = same.then_some(config.base_url.as_deref()).flatten();
+    let state = if route == ProviderRoute::ChatGptCodex {
+        let path = std::env::var_os("PATH")
+            .and_then(|path| {
+                std::env::split_paths(&path)
+                    .flat_map(|dir| ["codex.exe", "codex.cmd", "codex"].map(|name| dir.join(name)))
+                    .find(|p| p.is_file())
+            })
+            .ok_or("Codex CLI was not found on PATH")?;
+        verify_codex_identity(&path, id).await
+    } else if route == ProviderRoute::ClaudeCode {
+        verify_claude_identity(
+            &find_claude_binary().ok_or("Claude Code not installed")?,
+            id,
+        )
+        .await
+    } else if route == ProviderRoute::GeminiCli {
+        verify_gemini_identity(&find_gemini_binary().ok_or("Gemini CLI not installed")?, id).await
+    } else {
+        if route.requires_custom_base_url() && base.is_none_or(is_placeholder_base_url) {
+            return Err("Configure the Azure deployment endpoint in SkyStrike first.".into());
+        }
+        let key = CredentialScope::new(route, base, Some(id)).and_then(|scope| scope.read());
+        StreamingProviderClient::new()
+            .verify_model_identity(route, base, key.as_deref(), id)
+            .await
+    };
+    match state {
+        ModelVerificationState::Verified {
+            latency_ms,
+            served_model,
+            ..
+        } => Ok(json!({
+            "served_model":served_model,
+            "route": route.id(), "model": id, "verified": true, "latency_ms": latency_ms
+        })),
+        other => Err(format!(
+            "Live Environment Checks failed for {} / {id}: {other:?}",
+            route.id()
+        )),
+    }
+}
+
+fn run_e2e_verify(
+    approve_downloads: bool,
+    verify_codex: bool,
+    verify_provider: Option<String>,
+    model: Option<String>,
+) -> Result<serde_json::Value, String> {
     let models_root = default_models_root();
     let need_ort = resolve_onnxruntime_dylib(&models_root).is_none();
     let need_silero = !inspect_model_status(&models_root, VoiceModelId::SileroVadV4).is_ready();
@@ -306,10 +436,14 @@ fn run_e2e_verify(approve_downloads: bool) -> Result<serde_json::Value, String> 
         !inspect_model_status(&models_root, VoiceModelId::ParakeetV3Int8).is_ready();
 
     if (need_ort || need_silero || need_parakeet) && !approve_downloads {
-        return Err(
-            "Local voice runtime/models (~680 MB) are not yet installed. Pass --approve-downloads to download ONNX Runtime, Silero VAD v4, and Parakeet V3 INT8 into %LOCALAPPDATA%\\PWDS\\SkyStrike\\."
-                .into(),
+        let left = skystrike_voice::models::required_runtime_and_model_bytes(
+            &models_root,
+            SpeechEngineKind::ParakeetV3,
         );
+        return Err(format!(
+            "Local voice setup needs {:.2} MB. Pass --approve-downloads to install the missing components.",
+            left as f64 / 1e6
+        ));
     }
 
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -373,6 +507,17 @@ fn run_e2e_verify(approve_downloads: bool) -> Result<serde_json::Value, String> 
     // Run zero-LLM instant.match + SafetyGate on the real Parakeet transcript.
     let matched_cmd = match_instant(&transcript_clean, &InstantContext::default())
         .ok_or_else(|| format!("instant.match did not match '{transcript_clean}'"))?;
+    if !matches!(
+        matched_cmd,
+        skystrike_core::ActionCommand::Scroll {
+            x: None,
+            y: None,
+            dx: 0,
+            dy: -360
+        }
+    ) {
+        return Err(format!("Expected one downward scroll, got {matched_cmd:?}"));
+    }
     let safety_decision =
         SafetyGate.evaluate_with_permission(AgentMode::Drive, PermissionMode::Auto, &matched_cmd);
     if !matches!(safety_decision, SafetyDecision::Allow) {
@@ -386,39 +531,93 @@ fn run_e2e_verify(approve_downloads: bool) -> Result<serde_json::Value, String> 
 
     // Verify DXGI/GPU + UIA supervisor + UIPI check.
     let gpus = detect_local_gpu_adapters();
-    let dxgi_capture = DxgiScreenCapture::new(0);
+    let mut dxgi_capture = DxgiScreenCapture::new(0);
+    // The first 16 ms Desktop Duplication interval may be idle. Only retry an
+    // empty interval, never turn a driver error or an absent frame into success.
+    let frame_deadline = Instant::now() + std::time::Duration::from_millis(500);
+    let (frame_ready, frame_status) = loop {
+        match dxgi_capture.capture_bgra_frame() {
+            Ok(Some(_)) => break (true, "Frame acquired".to_owned()),
+            Ok(None) if Instant::now() < frame_deadline => continue,
+            Ok(None) => break (false, "No frame within 500 ms".to_owned()),
+            Err(error) => break (false, error),
+        }
+    };
     let uia_sup_ok =
         UiaPrefetchSupervisor::new(format!("Local\\SkyStrikeE2eUia-{}", std::process::id()))
             .is_ok();
-    let uipi = check_uipi_integrity(0).map_err(|e| format!("UIPI check failed: {e}"))?;
+    let target = capture_foreground_window(std::process::id()).map(|t| t.hwnd);
+    let uipi = check_uipi_for_hwnd(target);
 
     // Verify two-way spoken TTS voice-back synthesis.
-    let (reply_hz, reply_pcm) = synthesize_text_to_pcm16("Scrolled down.", None)
+    let (reply_hz, reply_pcm) = synthesize_text_to_pcm16("Dry-Run: would scroll down.", None)
         .map_err(|e| format!("Windows TTS reply synthesis failed: {e}"))?;
     if reply_pcm.is_empty() {
         return Err("Windows TTS reply produced 0 PCM samples".into());
     }
 
+    let mut checks = vec![];
+    if verify_codex {
+        checks.push(rt.block_on(live_probe(ProviderRoute::ChatGptCodex, model.as_deref()))?);
+    }
+    if let Some(name) = verify_provider {
+        let route = if name == "active" {
+            saved_model()
+                .route
+                .ok_or("Select a model or specify --verify-provider <id>.")?
+        } else {
+            ProviderRoute::ALL
+                .iter()
+                .copied()
+                .find(|r| r.id().eq_ignore_ascii_case(&name))
+                .ok_or_else(|| format!("Unknown provider ID: {name}"))?
+        };
+        checks.push(rt.block_on(live_probe(route, model.as_deref()))?);
+    }
     Ok(json!({
-        "status": "ok",
-        "onnxruntime_path": ort_path,
-        "parakeet_ready": inspect_model_status(&models_root, VoiceModelId::ParakeetV3Int8).is_ready(),
-        "silero_ready": inspect_model_status(&models_root, VoiceModelId::SileroVadV4).is_ready(),
-        "input_tts_hz": tts_hz,
-        "input_pcm_16k_samples": pcm_16k.len(),
-        "stt_engine": stt_out.engine_used.id(),
-        "stt_transcript": transcript_clean,
-        "stt_ms": stt_out.stt_ms,
-        "instant_command": format!("{matched_cmd:?}"),
-        "safety_decision": "allow",
-        "gpu_count": gpus.len(),
-        "dxgi_first_frame_ready": dxgi_capture.latest_bgra().is_some(),
-        "uia_supervisor_ready": uia_sup_ok,
-        "uipi_allowed": uipi.allowed,
-        "reply_tts_hz": reply_hz,
-        "reply_tts_pcm_samples": reply_pcm.len(),
-        "proto_selftest": proto_report,
+        // Report the build revision, never the working directory of a running binary.
+        "source_commit": option_env!("SKYSTRIKE_SOURCE_COMMIT").or(option_env!("GITHUB_SHA")),
+        "tracked_changes": option_env!("SKYSTRIKE_TRACKED_CHANGES").and_then(|s| s.parse::<bool>().ok()),
+        "status": if frame_ready && uia_sup_ok { "synthesized_ok" } else { "partial" },
+        "synthesized_ok": true,
+        "live_verified": false,
+        "Live Environment Checks": {
+            "onnxruntime_path": ort_path,
+            "gpu_count": gpus.len(),
+            "dxgi_frame_captured": frame_ready,
+            "dxgi_status": frame_status,
+            "uia_shared_memory_open": uia_sup_ok,
+            "uipi_target_hwnd":target,
+            "uipi_allowed":uipi.as_ref().map(|result|result.allowed),
+            "uipi_status": if uipi.is_some() {"Target tested"}else{"No target tested"},
+            "provider_inference": checks,
+            "microphone_capture": "not tested",
+            "desktop_execution": "not tested",
+            "audible_playback": "not tested"
+        },
+        "Synthesized Component Checks": {
+            "parakeet_ready": inspect_model_status(&models_root, VoiceModelId::ParakeetV3Int8).is_ready(),
+            "silero_ready": inspect_model_status(&models_root, VoiceModelId::SileroVadV4).is_ready(),
+            "input_tts_hz": tts_hz,
+            "input_pcm_16k_samples": pcm_16k.len(),
+            "stt_engine": stt_out.engine_used.id(),
+            "stt_transcript": transcript_clean,
+            "stt_ms": stt_out.stt_ms,
+            "actual_accelerator": recognizer.actual_accelerator_label(),
+            "instant_command": format!("{matched_cmd:?}"),
+            "safety_decision": "allow",
+            "reply_tts_hz": reply_hz,
+            "reply_tts_pcm_samples": reply_pcm.len(),
+            "proto_selftest": proto_report
+        }
     }))
+}
+
+fn save_report(path: &std::path::Path, json: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir)?;
+    }
+    std::fs::write(path, json)
 }
 
 fn main() {
@@ -428,7 +627,8 @@ fn main() {
             let endpoints = enumerate_wasapi_endpoints().unwrap_or_default();
             let mix = probe_default_wasapi_mix_format().ok();
             let gpus = detect_local_gpu_adapters();
-            let uipi = check_uipi_integrity(0).ok();
+            let uipi =
+                check_uipi_for_hwnd(capture_foreground_window(std::process::id()).map(|t| t.hwnd));
             let routes: Vec<&str> = ProviderRoute::ALL.iter().map(|r| r.id()).collect();
             let models_root = default_models_root();
             let speech_models: Vec<serde_json::Value> = inspect_catalog(&models_root)
@@ -471,6 +671,7 @@ fn main() {
         Command::DryRun {
             script,
             line,
+            natural,
             mode,
             permission,
         } => {
@@ -485,9 +686,25 @@ fn main() {
             } else if let Some(l) = line {
                 l
             } else {
-                "scroll down\nclick 500 400\nwait 100".to_string()
+                "scroll 0 -360\nclick 500 400\nwait 100".to_string()
             };
-            let (results, has_block) = evaluate_dry_run(&text, mode.into(), permission.into());
+            let (results, has_block) = if let Some(phrase) = natural {
+                let ctx = InstantContext {
+                    cursor_pos: current_cursor_pos(),
+                    ..Default::default()
+                };
+                let cmd = match parse_number_command(&phrase) {
+                    Some(NumberCommand::Invalid) => Err(BADGE_HELP.into()),
+                    Some(NumberCommand::Click(_)) => {
+                        Err("Badge clicks require a visible Numbers overlay in SkyStrike.".into())
+                    }
+                    _ => match_instant(&phrase, &ctx)
+                        .ok_or_else(|| "No instant command matched".to_string()),
+                };
+                evaluate_commands([cmd], mode.map(Into::into), permission.into())
+            } else {
+                evaluate_dry_run(&text, mode.map(Into::into), permission.into())
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&json!({ "results": results, "blocked": has_block }))
@@ -497,7 +714,13 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Command::VerifyUipi { hwnd } => match check_uipi_integrity(hwnd) {
+        Command::VerifyUipi { hwnd } => match check_uipi_for_hwnd(if hwnd == 0 {
+            capture_foreground_window(std::process::id()).map(|t| t.hwnd)
+        } else {
+            Some(hwnd)
+        })
+        .ok_or("No target tested")
+        {
             Ok(u) => {
                 println!(
                     "{}",
@@ -526,9 +749,22 @@ fn main() {
                 std::process::exit(1);
             }
         },
-        Command::E2eVerify { approve_downloads } => match run_e2e_verify(approve_downloads) {
+        Command::E2eVerify {
+            approve_downloads,
+            verify_codex,
+            verify_provider,
+            model,
+            output,
+        } => match run_e2e_verify(approve_downloads, verify_codex, verify_provider, model) {
             Ok(report) => {
-                println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                let json = serde_json::to_string_pretty(&report).unwrap();
+                if let Some(path) = output
+                    && let Err(e) = save_report(&path, &json)
+                {
+                    eprintln!("Could not write {}: {e}", path.display());
+                    std::process::exit(1);
+                }
+                println!("{json}");
             }
             Err(e) => {
                 eprintln!("e2e-verify failed: {e}");
@@ -543,6 +779,27 @@ mod tests {
     use super::*;
 
     #[test]
+    fn e2e_aliases_preserve_provider_selection_and_output_path() {
+        for (verb, flag) in [
+            ("e2e", "--check-provider"),
+            ("e2e-verify", "--verify-provider"),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "skystrike-cli",
+                verb,
+                flag,
+                "chatgpt",
+                "--output",
+                "report.json",
+            ])
+            .unwrap();
+            assert!(matches!(parsed.command, Command::E2eVerify {
+                verify_provider: Some(id), output: Some(path), approve_downloads: false, verify_codex: false, ..
+            } if id == "chatgpt" && path == std::path::Path::new("report.json")));
+        }
+    }
+
+    #[test]
     fn bench_ipc_and_proto_selftest_succeed() {
         let bench = run_bench_ipc(64);
         assert_eq!(bench["iterations"], 64);
@@ -555,7 +812,7 @@ mod tests {
     fn dry_run_blocks_and_gates_risky_commands() {
         let (safe_items, safe_blocked) = evaluate_dry_run(
             "wait 50\nclick 100 100",
-            AgentMode::Drive,
+            Some(AgentMode::Drive),
             PermissionMode::Auto,
         );
         assert!(!safe_blocked);
@@ -563,7 +820,7 @@ mod tests {
 
         let (ps_items, ps_blocked) = evaluate_dry_run(
             "type powershell -EncodedCommand AAA",
-            AgentMode::Drive,
+            Some(AgentMode::DryRun),
             PermissionMode::Auto,
         );
         assert!(!ps_blocked);
@@ -571,29 +828,108 @@ mod tests {
 
         let (_, js_blocked) = evaluate_dry_run(
             "open_url javascript:alert(1)",
-            AgentMode::Drive,
+            Some(AgentMode::Drive),
             PermissionMode::Auto,
         );
         assert!(js_blocked);
     }
 
     #[test]
+    fn natural_and_script_modes_are_explicit() {
+        let parsed =
+            Cli::try_parse_from(["skystrike-cli", "dry-run", "--natural", "scroll down"]).unwrap();
+        assert!(
+            matches!(parsed.command,Command::DryRun{natural:Some(text),..} if text=="scroll down")
+        );
+        assert!(
+            Cli::try_parse_from([
+                "skystrike-cli",
+                "dry-run",
+                "--line",
+                "wait 30",
+                "--natural",
+                "scroll down"
+            ])
+            .is_err()
+        );
+        assert!(evaluate_dry_run("", Some(AgentMode::Drive), PermissionMode::Auto).1);
+        assert!(
+            evaluate_dry_run(
+                "scroll sideways",
+                Some(AgentMode::Drive),
+                PermissionMode::Auto
+            )
+            .1
+        );
+        let (commands, blocked) = evaluate_dry_run(
+            "scroll 0 -360",
+            Some(AgentMode::Drive),
+            PermissionMode::Auto,
+        );
+        assert!(!blocked);
+        assert_eq!(commands.len(), 1);
+        assert!(
+            commands[0]["command"]
+                .as_str()
+                .unwrap()
+                .contains("dy: -360")
+        );
+        // The shared DSL also supports the explicit up/down aliases.
+        assert_eq!(
+            evaluate_dry_run("scroll down", Some(AgentMode::Drive), PermissionMode::Auto).0,
+            commands
+        );
+    }
+
+    #[test]
     fn cli_parses_e2e_verify_approve_downloads_flag() {
+        let active =
+            Cli::try_parse_from(["skystrike-cli", "e2e-verify", "--verify-provider"]).unwrap();
+        assert!(matches!(
+            active.command,
+            Command::E2eVerify { verify_provider: Some(id), .. } if id == "active"
+        ));
         let cli_default = Cli::try_parse_from(["skystrike-cli", "e2e-verify"]).unwrap();
         assert!(matches!(
             cli_default.command,
             Command::E2eVerify {
-                approve_downloads: false
+                approve_downloads: false,
+                ..
             }
         ));
 
+        assert!(
+            Cli::try_parse_from([
+                "skystrike-cli",
+                "e2e-verify",
+                "--verify-codex",
+                "--verify-provider",
+                "ollama",
+                "--model",
+                "test"
+            ])
+            .is_ok()
+        );
         let cli_approved =
             Cli::try_parse_from(["skystrike-cli", "e2e-verify", "--approve-downloads"]).unwrap();
         assert!(matches!(
             cli_approved.command,
             Command::E2eVerify {
-                approve_downloads: true
+                approve_downloads: true,
+                ..
             }
         ));
+    }
+
+    #[test]
+    fn keyboard_previews_never_grant_implicit_drive_authority() {
+        let cmd = match_instant("find", &Default::default()).unwrap();
+        let (natural, blocked) = evaluate_commands([Ok(cmd.clone())], None, PermissionMode::Auto);
+        assert!(!blocked);
+        assert_eq!(natural[0]["decision"], "confirm");
+        let (line, blocked) = evaluate_dry_run("press Ctrl+F", None, PermissionMode::Auto);
+        assert!(!blocked);
+        assert_eq!(line[0]["decision"], "confirm");
+        assert!(evaluate_commands([Ok(cmd)], Some(AgentMode::Drive), PermissionMode::Auto).1);
     }
 }

@@ -21,20 +21,30 @@ pub enum UiaRole {
     Text = 10,
     Window = 11,
     Other = 255,
+    SplitButton = 12,
+    Document = 13,
+    TreeItem = 14,
+    List = 15,
+    Tree = 16,
 }
 
 impl UiaRole {
     pub fn from_role_str(role: &str) -> Self {
         match role.trim().to_ascii_lowercase().as_str() {
-            "button" | "splitbutton" => Self::Button,
-            "edit" | "document" => Self::Edit,
+            "button" => Self::Button,
+            "splitbutton" => Self::SplitButton,
+            "edit" => Self::Edit,
+            "document" => Self::Document,
             "link" | "hyperlink" => Self::Link,
             "tab" | "tabitem" => Self::Tab,
             "checkbox" => Self::CheckBox,
             "radio" | "radiobutton" => Self::RadioButton,
             "menuitem" => Self::MenuItem,
             "switch" | "toggleswitch" => Self::Switch,
-            "listitem" | "treeitem" => Self::ListItem,
+            "listitem" => Self::ListItem,
+            "treeitem" => Self::TreeItem,
+            "list" => Self::List,
+            "tree" => Self::Tree,
             "combobox" => Self::ComboBox,
             "text" => Self::Text,
             "window" => Self::Window,
@@ -57,18 +67,43 @@ impl UiaRole {
             Self::Text => "Text",
             Self::Window => "Window",
             Self::Other => "Other",
+            Self::SplitButton => "SplitButton",
+            Self::Document => "Document",
+            Self::TreeItem => "TreeItem",
+            Self::List => "List",
+            Self::Tree => "Tree",
         }
     }
 }
 
 /// Compact UIA node bitflags.
 pub mod node_flags {
-    pub const ENABLED: u8 = 1 << 0;
-    pub const PASSWORD: u8 = 1 << 1;
-    pub const OFFSCREEN: u8 = 1 << 2;
-    pub const FOCUSABLE: u8 = 1 << 3;
-    pub const EXPANDED: u8 = 1 << 4;
-    pub const SELECTED: u8 = 1 << 5;
+    pub const ENABLED: u16 = 1 << 0;
+    pub const PASSWORD: u16 = 1 << 1;
+    pub const OFFSCREEN: u16 = 1 << 2;
+    pub const FOCUSABLE: u16 = 1 << 3;
+    pub const EXPANDED: u16 = 1 << 4;
+    pub const SELECTED: u16 = 1 << 5;
+    pub const FOCUSED: u16 = 1 << 6;
+    /// The capture lost names, bounds or part of its tree. Absence is unproven.
+    pub const INCOMPLETE: u16 = 1 << 7;
+    pub const CHECKED: u16 = 1 << 8;
+    // Preserve Some(false) separately from a missing or indeterminate state.
+    pub const CHECKED_KNOWN: u16 = 1 << 9;
+    pub const SELECTED_KNOWN: u16 = 1 << 10;
+    pub const EXPANDED_KNOWN: u16 = 1 << 11;
+
+    pub fn encode_state(state: Option<bool>, known: u16, positive: u16) -> u16 {
+        match state {
+            Some(true) => known | positive,
+            Some(false) => known,
+            None => 0,
+        }
+    }
+
+    pub fn decode_state(flags: u16, known: u16, positive: u16) -> Option<bool> {
+        (flags & (known | positive) != 0).then_some(flags & positive != 0)
+    }
 }
 
 /// Delta operation type in [`UiaDeltaPacket`].
@@ -83,9 +118,11 @@ pub enum UiaOpKind {
 /// Compact binary UIA node representation for Stream 2 (`postcard`) and SHM arenas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiaCompactNode {
+    #[serde(default)]
+    pub runtime_id: Vec<i32>,
     pub id: u16,
     pub role: UiaRole,
-    pub flags: u8,
+    pub flags: u16,
     pub bounds: [i16; 4],
     pub name: String,
 }
@@ -157,7 +194,10 @@ pub fn build_uia_delta_packet(
             if p_node.role == c_node.role && p_node.name == c_node.name {
                 prev_matched[p_pos] = true;
                 curr_matched[c_pos] = true;
-                if p_node.bounds != c_node.bounds || p_node.flags != c_node.flags {
+                if p_node.runtime_id != c_node.runtime_id
+                    || p_node.bounds != c_node.bounds
+                    || p_node.flags != c_node.flags
+                {
                     ops.push(UiaNodeDelta {
                         op: UiaOpKind::Mod,
                         node: c_node.clone(),
@@ -186,7 +226,8 @@ pub fn build_uia_delta_packet(
             prev_matched[p_pos] = true;
             curr_matched[c_pos] = true;
             let p_node = &prev[p_pos];
-            if p_node.bounds != c_node.bounds
+            if p_node.runtime_id != c_node.runtime_id
+                || p_node.bounds != c_node.bounds
                 || p_node.flags != c_node.flags
                 || p_node.id != c_node.id
             {
@@ -237,14 +278,26 @@ pub fn build_uia_delta_packet(
     }
 }
 
+// Version only the UIA payload. In a legacy packet the first two ASCII bytes
+// would consume generation and hwnd, leaving 'A' as an invalid full_sync bool.
+const UIA_WIRE_VERSION: [u8; 4] = *b"UIA6";
+
 /// Encodes a [`UiaDeltaPacket`] using compact binary `postcard`.
 pub fn encode_uia_delta(packet: &UiaDeltaPacket) -> Result<Vec<u8>, ProtoError> {
-    postcard::to_allocvec(packet).map_err(|e| ProtoError::Codec(e.to_string()))
+    postcard::to_allocvec(&(UIA_WIRE_VERSION, packet)).map_err(|e| ProtoError::Codec(e.to_string()))
 }
 
 /// Decodes a [`UiaDeltaPacket`] from `postcard` bytes.
 pub fn decode_uia_delta(bytes: &[u8]) -> Result<UiaDeltaPacket, ProtoError> {
-    postcard::from_bytes(bytes).map_err(|e| ProtoError::Codec(e.to_string()))
+    let payload = bytes
+        .strip_prefix(&UIA_WIRE_VERSION)
+        .ok_or_else(|| ProtoError::Codec("UIA delta schema mismatch (expected UIA6)".into()))?;
+    let (packet, trailing) =
+        postcard::take_from_bytes(payload).map_err(|e| ProtoError::Codec(e.to_string()))?;
+    if !trailing.is_empty() {
+        return Err(ProtoError::Codec("UIA delta length mismatch".into()));
+    }
+    Ok(packet)
 }
 
 #[cfg(test)]
@@ -253,12 +306,27 @@ mod tests {
 
     fn node(id: u16, role: UiaRole, name: &str, bounds: [i16; 4]) -> UiaCompactNode {
         UiaCompactNode {
+            runtime_id: vec![42, -7, 1],
             id,
             role,
             flags: node_flags::ENABLED,
             bounds,
             name: name.to_string(),
         }
+    }
+
+    #[test]
+    fn uia6_and_legacy_deltas_cannot_be_misread_in_either_direction() {
+        let packet = build_uia_delta_packet(&[], &[], 1, 42);
+        let legacy = postcard::to_allocvec(&packet).unwrap();
+        assert!(
+            matches!(decode_uia_delta(&legacy), Err(ProtoError::Codec(e)) if e.contains("schema mismatch"))
+        );
+        let mut current = encode_uia_delta(&packet).unwrap();
+        assert!(current.starts_with(b"UIA6"));
+        assert!(postcard::from_bytes::<UiaDeltaPacket>(&current).is_err());
+        current.push(0);
+        assert!(decode_uia_delta(&current).is_err());
     }
 
     #[test]
@@ -306,5 +374,21 @@ mod tests {
         assert!(packet.full_sync);
         assert_eq!(packet.ops.len(), 4);
         assert!(packet.ops.iter().all(|op| op.op == UiaOpKind::Add));
+    }
+
+    #[test]
+    fn replacement_at_identical_bounds_sends_signed_runtime_id_delta() {
+        let previous = [
+            node(1, UiaRole::Button, "Send", [0, 0, 40, 30]),
+            node(2, UiaRole::Button, "Cancel", [50, 0, 90, 30]),
+        ];
+        let mut current = previous.clone();
+        current[0].runtime_id = vec![42, -8, i32::MIN, i32::MAX];
+        let delta = build_uia_delta_packet(&previous, &current, 2, 123);
+        assert!(!delta.full_sync);
+        let decoded = decode_uia_delta(&encode_uia_delta(&delta).unwrap()).unwrap();
+        assert_eq!(decoded.ops.len(), 1);
+        assert_eq!(decoded.ops[0].op, UiaOpKind::Mod);
+        assert_eq!(decoded.ops[0].node, current[0]);
     }
 }

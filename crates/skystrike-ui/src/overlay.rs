@@ -1,7 +1,8 @@
-//! Win32 per-monitor `tiny-skia` layered HUD overlay (`UpdateLayeredWindowIndirect`) with
+//! Win32 virtual-desktop `tiny-skia` layered HUD overlay (`UpdateLayeredWindowIndirect`) with
 //! dirty vertical-band rasterization, `WDA_EXCLUDEFROMCAPTURE` self-exclusion readback,
-//! clickable Stop / Confirm floating pill (`WM_NCHITTEST` `HTCLIENT` vs `HTTRANSPARENT`), and
-//! `show numbers` UIA badge rendering.
+//! clickable Stop floating pill + non-clickable (`HTTRANSPARENT`) physical-`F8` confirmation
+//! indicator (`WM_NCHITTEST` `HTCLIENT` vs `HTTRANSPARENT`), and `show numbers` UIA badge
+//! rendering aligned to `SM_XVIRTUALSCREEN`/`SM_YVIRTUALSCREEN`.
 
 use std::sync::{
     Arc,
@@ -9,7 +10,7 @@ use std::sync::{
 };
 
 use parking_lot::Mutex;
-use skystrike_core::numbers::NumberBadge;
+use skystrike_core::numbers::{BadgeTarget, NumberBadge};
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 /// Visual shape rendered onto the layered ink overlay.
@@ -98,13 +99,46 @@ impl OverlayAnnotation {
     }
 }
 
-/// User interaction emitted by clickable overlay controls (`WM_LBUTTONDOWN` inside `HTCLIENT`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Hit-test results and actions emitted by clickable overlay controls.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayAction {
     None,
     StopClicked,
     ConfirmClicked,
-    BadgeClicked(usize),
+    /// A hit alone never submits a turn.
+    BadgeHit(usize),
+    /// The same displayed target received both down and up.
+    BadgeClicked(BadgeTarget),
+}
+
+#[cfg(any(windows, test))]
+fn cancel_stale_press(pressed: &mut Option<BadgeTarget>, targets: &[BadgeTarget]) -> bool {
+    pressed
+        .take_if(|target| !targets.contains(target))
+        .is_some()
+}
+
+#[cfg(any(windows, test))]
+fn handle_overlay_button(
+    pressed: &mut Option<BadgeTarget>,
+    down: bool,
+    hit: OverlayAction,
+    targets: &[BadgeTarget],
+) -> OverlayAction {
+    let previous = pressed.take();
+    let OverlayAction::BadgeHit(index) = hit else {
+        // The Stop pill must remain immediate.
+        return if down { hit } else { OverlayAction::None };
+    };
+    let target = targets.iter().find(|target| target.badge.index == index);
+    if down {
+        *pressed = target.cloned();
+    } else if let Some(previous) = previous
+        && Some(&previous) == target
+    {
+        return OverlayAction::BadgeClicked(previous);
+    }
+    OverlayAction::None
 }
 
 /// Axis-aligned rectangle in overlay-local coordinates for hit-testing clickable regions.
@@ -120,9 +154,85 @@ impl HitRect {
     pub fn contains(self, x: i32, y: i32) -> bool {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
+
+    #[cfg(windows)]
+    fn translated(self, x: i32, y: i32) -> Self {
+        Self {
+            left: self.left + x,
+            top: self.top + y,
+            right: self.right + x,
+            bottom: self.bottom + y,
+        }
+    }
+
+    #[cfg(any(windows, test))]
+    fn obscured_by(self, visible: bool, cloaked: bool, bounds: Option<Self>) -> bool {
+        // Unknown bounds on a visible window cannot prove clear presentation.
+        visible
+            && !cloaked
+            && bounds.is_none_or(|other| {
+                self.left.max(other.left) < self.right.min(other.right)
+                    && self.top.max(other.top) < self.bottom.min(other.bottom)
+            })
+    }
 }
 
-/// Layout geometry for the floating Stop / Confirm HUD pill near the top center of an output.
+/// Queries the Windows virtual-desktop origin and dimensions
+/// (`SM_XVIRTUALSCREEN`, `SM_YVIRTUALSCREEN`, `SM_CXVIRTUALSCREEN`, `SM_CYVIRTUALSCREEN`).
+pub fn virtual_desktop_bounds() -> (i32, i32, u32, u32) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+            SM_YVIRTUALSCREEN,
+        };
+        unsafe {
+            let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+            let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+            let w = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+            let h = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+            if w > 0 && h > 0 {
+                return (x, y, w as u32, h as u32);
+            }
+        }
+    }
+    (0, 0, 1920, 1080)
+}
+
+const CONFIRM_PREFIX: &str = "PRESS F8";
+
+fn confirm_width(frame_width: u32) -> i32 {
+    ((frame_width as i32 - 32).clamp(236, 760) - 136).max(100)
+}
+
+/// Reserve the keyboard hint, separator and padding before fitting drag labels.
+pub(crate) fn confirmation_context_capacity(frame_width: u32) -> usize {
+    let chars = ((confirm_width(frame_width) - 20) / 7) as usize;
+    chars.saturating_sub(CONFIRM_PREFIX.len() + 3)
+}
+
+/// An incomplete pill must direct the user to the full banner, never invite
+/// approval of a shortened operation or one containing replacement glyphs.
+pub fn format_confirm_indicator_label(
+    confirmation_context: Option<&str>,
+    max_chars: usize,
+) -> String {
+    let Some(context) = confirmation_context.filter(|s| !s.trim().is_empty()) else {
+        return CONFIRM_PREFIX.into();
+    };
+    const REVIEW: &str = "REVIEW IN SKYSTRIKE";
+    if context.chars().count() + CONFIRM_PREFIX.len() + 3 <= max_chars
+        && context.chars().all(|c| glyph_rows(c).is_some())
+    {
+        format!("{CONFIRM_PREFIX} · {context}")
+    } else if max_chars >= REVIEW.len() {
+        REVIEW.into()
+    } else {
+        "SEE HUD".into()
+    }
+}
+
+/// Layout geometry for the floating Stop / physical-F8 indicator pill near the top center of an output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PillLayout {
     pub container: HitRect,
@@ -132,10 +242,26 @@ pub struct PillLayout {
 
 impl PillLayout {
     pub fn compute(frame_width: u32, show_confirm: bool) -> Option<Self> {
+        Self::compute_with_context(frame_width, show_confirm, None)
+    }
+
+    pub fn compute_with_context(
+        frame_width: u32,
+        show_confirm: bool,
+        confirmation_context: Option<&str>,
+    ) -> Option<Self> {
         if frame_width < 220 {
             return None;
         }
-        let total_w = if show_confirm { 236 } else { 132 };
+        let total_w = if show_confirm {
+            let avail_confirm_w = confirm_width(frame_width);
+            let max_chars = ((avail_confirm_w - 20) / 7).max(8) as usize;
+            let label = format_confirm_indicator_label(confirmation_context, max_chars);
+            let confirm_w = (label.chars().count() as i32 * 7 + 20).clamp(100, avail_confirm_w);
+            130 + confirm_w + 6
+        } else {
+            132
+        };
         let left = (frame_width as i32 - total_w) / 2;
         let top = 14;
         let height = 34;
@@ -168,20 +294,19 @@ impl PillLayout {
         })
     }
 
+    /// Only the Stop button captures pointer input (`HTCLIENT`); the physical-F8 confirmation
+    /// indicator intentionally returns `OverlayAction::None` (`HTTRANSPARENT`) so mouse clicks
+    /// pass through and never silently fail.
     pub fn hit_test(self, x: i32, y: i32) -> OverlayAction {
         if self.stop_button.contains(x, y) {
             return OverlayAction::StopClicked;
-        }
-        if let Some(confirm) = self.confirm_button
-            && confirm.contains(x, y)
-        {
-            return OverlayAction::ConfirmClicked;
         }
         OverlayAction::None
     }
 }
 
-/// Hit-tests clickable regions (`WM_NCHITTEST` `HTCLIENT` vs `HTTRANSPARENT`).
+/// Hit-tests clickable regions (`WM_NCHITTEST` `HTCLIENT` vs `HTTRANSPARENT`) in overlay-local
+/// coordinates when the virtual desktop origin is `(0, 0)`.
 pub fn hit_test_overlay(
     frame_width: u32,
     show_pill: bool,
@@ -190,14 +315,50 @@ pub fn hit_test_overlay(
     x: i32,
     y: i32,
 ) -> OverlayAction {
-    if show_pill && let Some(pill) = PillLayout::compute(frame_width, show_confirm) {
+    hit_test_scene(
+        frame_width,
+        u32::MAX / 2,
+        0,
+        0,
+        show_pill,
+        show_confirm,
+        None,
+        badges,
+        x,
+        y,
+    )
+}
+
+/// Hit-tests clickable regions (`WM_NCHITTEST` `HTCLIENT` vs `HTTRANSPARENT`) in overlay-local
+/// coordinates aligned to the Windows virtual-desktop origin `(origin_x, origin_y)`.
+#[allow(clippy::too_many_arguments)]
+pub fn hit_test_scene(
+    frame_width: u32,
+    frame_height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    show_pill: bool,
+    show_confirm: bool,
+    confirmation_context: Option<&str>,
+    badges: &[NumberBadge],
+    x: i32,
+    y: i32,
+) -> OverlayAction {
+    if show_pill
+        && let Some(pill) =
+            PillLayout::compute_with_context(frame_width, show_confirm, confirmation_context)
+    {
         let action = pill.hit_test(x, y);
         if action != OverlayAction::None {
             return action;
         }
     }
     for badge in badges {
-        let [bx, by, bw, bh] = badge_rect(badge);
+        let Some([bx, by, bw, bh]) =
+            badge_rect_in_frame(badge, origin_x, origin_y, frame_width, frame_height)
+        else {
+            continue;
+        };
         let rect = HitRect {
             left: bx,
             top: by,
@@ -205,19 +366,38 @@ pub fn hit_test_overlay(
             bottom: by + bh,
         };
         if rect.contains(x, y) {
-            return OverlayAction::BadgeClicked(badge.index);
+            return OverlayAction::BadgeHit(badge.index);
         }
     }
     OverlayAction::None
 }
 
-fn badge_rect(badge: &NumberBadge) -> [i32; 4] {
-    let label = badge.index.to_string();
-    let width = (label.len() as i32 * 8 + 10).max(24);
+fn badge_rect_in_frame(
+    badge: &NumberBadge,
+    origin_x: i32,
+    origin_y: i32,
+    frame_width: u32,
+    frame_height: u32,
+) -> Option<[i32; 4]> {
+    let digits = badge.index.checked_ilog10().unwrap_or(0) as i32 + 1;
+    let width = (digits * 8 + 10).max(24);
     let height = 20;
-    let x = (badge.badge_x - width / 2).max(2);
-    let y = (badge.badge_y - height / 2).max(2);
-    [x, y, width, height]
+    let local_bx = badge.badge_x.saturating_sub(origin_x);
+    let local_by = badge.badge_y.saturating_sub(origin_y);
+    let fw = frame_width.min(i32::MAX as u32) as i32;
+    let fh = frame_height.min(i32::MAX as u32) as i32;
+    if local_bx < -(width / 2)
+        || local_by < -(height / 2)
+        || local_bx.saturating_sub(width / 2) >= fw
+        || local_by.saturating_sub(height / 2) >= fh
+    {
+        return None;
+    }
+    let max_x = (fw - width - 2).max(2);
+    let max_y = (fh - height - 2).max(2);
+    let x = (local_bx - width / 2).clamp(2, max_x);
+    let y = (local_by - height / 2).clamp(2, max_y);
+    Some([x, y, width, height])
 }
 
 /// Dirty row range determined between previous and current overlay pixmap frames.
@@ -300,8 +480,8 @@ pub fn rgba_to_bgra_band(
     }
 }
 
-/// Renders all overlay shapes, optional `show numbers` badges, and the floating Stop/Confirm
-/// pill into a fresh premultiplied RGBA `tiny_skia::Pixmap`.
+/// Renders all overlay shapes, optional `show numbers` badges, and the floating Stop/F8
+/// indicator pill into a fresh premultiplied RGBA `tiny_skia::Pixmap`.
 pub fn render_annotations_pixmap(
     width: u32,
     height: u32,
@@ -311,21 +491,54 @@ pub fn render_annotations_pixmap(
     show_confirm: bool,
     active_status: &str,
 ) -> Option<Pixmap> {
+    render_scene_pixmap(
+        width,
+        height,
+        0,
+        0,
+        annotations,
+        badges,
+        show_pill,
+        show_confirm,
+        None,
+        active_status,
+    )
+}
+
+/// Renders all overlay shapes, `show numbers` badges, and the floating Stop / physical-F8
+/// indicator pill in overlay-local pixels shifted from the Windows virtual-desktop origin
+/// `(origin_x, origin_y)`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_scene_pixmap(
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    annotations: &[OverlayAnnotation],
+    badges: &[NumberBadge],
+    show_pill: bool,
+    show_confirm: bool,
+    confirmation_context: Option<&str>,
+    active_status: &str,
+) -> Option<Pixmap> {
     if width == 0 || height == 0 {
         return None;
     }
     let mut pixmap = Pixmap::new(width, height)?;
 
     for ann in annotations {
-        draw_annotation(&mut pixmap, ann);
+        draw_annotation(&mut pixmap, ann, origin_x, origin_y);
     }
 
     for badge in badges {
-        draw_number_badge(&mut pixmap, badge);
+        draw_number_badge(&mut pixmap, badge, origin_x, origin_y, width, height);
     }
 
-    if show_pill && let Some(pill) = PillLayout::compute(width, show_confirm) {
-        draw_control_pill(&mut pixmap, pill, active_status);
+    if show_pill
+        && let Some(pill) =
+            PillLayout::compute_with_context(width, show_confirm, confirmation_context)
+    {
+        draw_control_pill(&mut pixmap, pill, confirmation_context, active_status);
     }
 
     Some(pixmap)
@@ -376,7 +589,9 @@ fn rounded_rect_path(
     pb.finish()
 }
 
-fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
+fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation, origin_x: i32, origin_y: i32) {
+    let ox = origin_x as f32;
+    let oy = origin_y as f32;
     let stroke = Stroke {
         width: ann.stroke_width.max(1.5),
         line_cap: LineCap::Round,
@@ -409,7 +624,9 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
             if *width <= 1.0 || *height <= 1.0 {
                 return;
             }
-            if let Some(fill_path) = rounded_rect_path(*x, *y, *width, *height, 8.0) {
+            let lx = *x - ox;
+            let ly = *y - oy;
+            if let Some(fill_path) = rounded_rect_path(lx, ly, *width, *height, 8.0) {
                 pixmap.fill_path(
                     &fill_path,
                     &fill_paint,
@@ -421,24 +638,24 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
             if *width >= 32.0 && *height >= 24.0 {
                 let leg = 14.0_f32.min(*width * 0.3).min(*height * 0.35);
                 let mut pb = PathBuilder::new();
-                let r = *x + *width;
-                let b = *y + *height;
+                let r = lx + *width;
+                let b = ly + *height;
                 // Top-left bracket
-                pb.move_to(*x, *y + leg);
-                pb.line_to(*x, *y);
-                pb.line_to(*x + leg, *y);
+                pb.move_to(lx, ly + leg);
+                pb.line_to(lx, ly);
+                pb.line_to(lx + leg, ly);
                 // Top-right bracket
-                pb.move_to(r - leg, *y);
-                pb.line_to(r, *y);
-                pb.line_to(r, *y + leg);
+                pb.move_to(r - leg, ly);
+                pb.line_to(r, ly);
+                pb.line_to(r, ly + leg);
                 // Bottom-right bracket
                 pb.move_to(r, b - leg);
                 pb.line_to(r, b);
                 pb.line_to(r - leg, b);
                 // Bottom-left bracket
-                pb.move_to(*x + leg, b);
-                pb.line_to(*x, b);
-                pb.line_to(*x, b - leg);
+                pb.move_to(lx + leg, b);
+                pb.line_to(lx, b);
+                pb.line_to(lx, b - leg);
                 if let Some(brackets) = pb.finish() {
                     pixmap.stroke_path(
                         &brackets,
@@ -455,7 +672,7 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
                         None,
                     );
                 }
-            } else if let Some(path) = rounded_rect_path(*x, *y, *width, *height, 6.0) {
+            } else if let Some(path) = rounded_rect_path(lx, ly, *width, *height, 6.0) {
                 pixmap.stroke_path(
                     &path,
                     &halo_paint,
@@ -470,7 +687,9 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
             if *radius <= 1.0 {
                 return;
             }
-            if let Some(path) = PathBuilder::from_circle(*cx, *cy, *radius) {
+            let lcx = *cx - ox;
+            let lcy = *cy - oy;
+            if let Some(path) = PathBuilder::from_circle(lcx, lcy, *radius) {
                 pixmap.fill_path(
                     &path,
                     &fill_paint,
@@ -487,7 +706,7 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
                 );
                 pixmap.stroke_path(&path, &edge_paint, &stroke, Transform::identity(), None);
             }
-            if let Some(dot) = PathBuilder::from_circle(*cx, *cy, 3.0) {
+            if let Some(dot) = PathBuilder::from_circle(lcx, lcy, 3.0) {
                 pixmap.fill_path(
                     &dot,
                     &edge_paint,
@@ -503,9 +722,13 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
             to_x,
             to_y,
         } => {
+            let lfx = *from_x - ox;
+            let lfy = *from_y - oy;
+            let ltx = *to_x - ox;
+            let lty = *to_y - oy;
             let mut pb = PathBuilder::new();
-            pb.move_to(*from_x, *from_y);
-            pb.line_to(*to_x, *to_y);
+            pb.move_to(lfx, lfy);
+            pb.line_to(ltx, lty);
             if let Some(shaft) = pb.finish() {
                 pixmap.stroke_path(
                     &shaft,
@@ -517,8 +740,8 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
                 pixmap.stroke_path(&shaft, &edge_paint, &stroke, Transform::identity(), None);
             }
 
-            let dx = to_x - from_x;
-            let dy = to_y - from_y;
+            let dx = ltx - lfx;
+            let dy = lty - lfy;
             let len = (dx * dx + dy * dy).sqrt();
             if len > 2.0 {
                 let ux = dx / len;
@@ -527,10 +750,10 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
                 let py = ux;
                 let head_len = 13.0;
                 let head_half = 6.0;
-                let bx = to_x - ux * head_len;
-                let by = to_y - uy * head_len;
+                let bx = ltx - ux * head_len;
+                let by = lty - uy * head_len;
                 let mut head = PathBuilder::new();
-                head.move_to(*to_x, *to_y);
+                head.move_to(ltx, lty);
                 head.line_to(bx + px * head_half, by + py * head_half);
                 head.line_to(bx - px * head_half, by - py * head_half);
                 head.close();
@@ -546,7 +769,9 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
             }
         }
         OverlayShape::Step { x, y, label } => {
-            if let Some(circle) = PathBuilder::from_circle(*x, *y, 12.0) {
+            let lx = *x - ox;
+            let ly = *y - oy;
+            if let Some(circle) = PathBuilder::from_circle(lx, ly, 12.0) {
                 pixmap.fill_path(
                     &circle,
                     &edge_paint,
@@ -558,16 +783,27 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation) {
             draw_bitmap_text(
                 pixmap,
                 label,
-                (*x as i32) - (label.len() as i32 * 3),
-                (*y as i32) - 4,
+                (lx as i32) - (label.len() as i32 * 3),
+                (ly as i32) - 4,
                 [0x0b, 0x0d, 0x11, 0xff],
             );
         }
     }
 }
 
-fn draw_number_badge(pixmap: &mut Pixmap, badge: &NumberBadge) {
-    let [x, y, w, h] = badge_rect(badge);
+fn draw_number_badge(
+    pixmap: &mut Pixmap,
+    badge: &NumberBadge,
+    origin_x: i32,
+    origin_y: i32,
+    frame_width: u32,
+    frame_height: u32,
+) {
+    let Some([x, y, w, h]) =
+        badge_rect_in_frame(badge, origin_x, origin_y, frame_width, frame_height)
+    else {
+        return;
+    };
     let Some(path) = rounded_rect_path(x as f32, y as f32, w as f32, h as f32, 6.0) else {
         return;
     };
@@ -588,7 +824,12 @@ fn draw_number_badge(pixmap: &mut Pixmap, badge: &NumberBadge) {
     );
 }
 
-fn draw_control_pill(pixmap: &mut Pixmap, pill: PillLayout, _status: &str) {
+fn draw_control_pill(
+    pixmap: &mut Pixmap,
+    pill: PillLayout,
+    confirmation_context: Option<&str>,
+    _status: &str,
+) {
     let container_w = (pill.container.right - pill.container.left) as f32;
     let container_h = (pill.container.bottom - pill.container.top) as f32;
     if let Some(bg_path) = rounded_rect_path(
@@ -646,14 +887,11 @@ fn draw_control_pill(pixmap: &mut Pixmap, pill: PillLayout, _status: &str) {
     }
 
     if let Some(confirm) = pill.confirm_button {
+        let c_w = (confirm.right - confirm.left) as f32;
         let c_h = (confirm.bottom - confirm.top) as f32;
-        if let Some(c_path) = rounded_rect_path(
-            confirm.left as f32,
-            confirm.top as f32,
-            (confirm.right - confirm.left) as f32,
-            c_h,
-            c_h * 0.5,
-        ) {
+        if let Some(c_path) =
+            rounded_rect_path(confirm.left as f32, confirm.top as f32, c_w, c_h, c_h * 0.5)
+        {
             let c_paint = paint_rgba([0xf9, 0x73, 0x16, 0xf8]);
             pixmap.fill_path(
                 &c_path,
@@ -662,9 +900,11 @@ fn draw_control_pill(pixmap: &mut Pixmap, pill: PillLayout, _status: &str) {
                 Transform::identity(),
                 None,
             );
+            let max_chars = ((confirm.right - confirm.left - 20) / 7).max(8) as usize;
+            let label = format_confirm_indicator_label(confirmation_context, max_chars);
             draw_bitmap_text(
                 pixmap,
-                "CONFIRM F8",
+                &label,
                 confirm.left + 10,
                 confirm.top + 9,
                 [0x0b, 0x0d, 0x11, 0xff],
@@ -673,10 +913,18 @@ fn draw_control_pill(pixmap: &mut Pixmap, pill: PillLayout, _status: &str) {
     }
 }
 
-/// Compact 5x7 crisp bitmap font renderer for overlay badges and pill labels without runtime
-/// font loading dependencies.
-fn glyph_rows(ch: char) -> [u8; 7] {
-    match ch.to_ascii_uppercase() {
+const QUESTION_MARK: [u8; 7] = [0x0e, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04];
+
+// Drag labels are checked before UIA whitespace is normalized to spaces.
+pub(crate) fn supports_label(label: &str) -> bool {
+    label
+        .chars()
+        .all(|ch| ch.is_whitespace() || glyph_rows(ch).is_some())
+}
+
+/// Compact 5x7 bitmap font for overlay badges and pill labels.
+fn glyph_rows(ch: char) -> Option<[u8; 7]> {
+    Some(match ch {
         '0' => [0x0e, 0x11, 0x13, 0x15, 0x19, 0x11, 0x0e],
         '1' => [0x04, 0x0c, 0x04, 0x04, 0x04, 0x04, 0x0e],
         '2' => [0x0e, 0x11, 0x01, 0x02, 0x04, 0x08, 0x1f],
@@ -687,28 +935,93 @@ fn glyph_rows(ch: char) -> [u8; 7] {
         '7' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x08, 0x08],
         '8' => [0x0e, 0x11, 0x11, 0x0e, 0x11, 0x11, 0x0e],
         '9' => [0x0e, 0x11, 0x11, 0x0f, 0x01, 0x02, 0x0c],
+        'A' => [0x0e, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
+        'B' => [0x1e, 0x11, 0x11, 0x1e, 0x11, 0x11, 0x1e],
         'C' => [0x0e, 0x11, 0x10, 0x10, 0x10, 0x11, 0x0e],
+        'D' => [0x1c, 0x12, 0x11, 0x11, 0x11, 0x12, 0x1c],
         'E' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x1f],
         'F' => [0x1f, 0x10, 0x10, 0x1e, 0x10, 0x10, 0x10],
+        'G' => [0x0e, 0x11, 0x10, 0x17, 0x11, 0x11, 0x0f],
+        'H' => [0x11, 0x11, 0x11, 0x1f, 0x11, 0x11, 0x11],
         'I' => [0x0e, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+        'J' => [0x07, 0x02, 0x02, 0x02, 0x12, 0x12, 0x0c],
+        'K' => [0x11, 0x12, 0x14, 0x18, 0x14, 0x12, 0x11],
+        'L' => [0x10, 0x10, 0x10, 0x10, 0x10, 0x10, 0x1f],
         'M' => [0x11, 0x1b, 0x15, 0x15, 0x11, 0x11, 0x11],
         'N' => [0x11, 0x19, 0x15, 0x13, 0x11, 0x11, 0x11],
         'O' => [0x0e, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
         'P' => [0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10, 0x10],
+        'Q' => [0x0e, 0x11, 0x11, 0x11, 0x15, 0x12, 0x0d],
         'R' => [0x1e, 0x11, 0x11, 0x1e, 0x14, 0x12, 0x11],
         'S' => [0x0f, 0x10, 0x10, 0x0e, 0x01, 0x01, 0x1e],
         'T' => [0x1f, 0x04, 0x04, 0x04, 0x04, 0x04, 0x04],
+        'U' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x11, 0x0e],
+        'V' => [0x11, 0x11, 0x11, 0x11, 0x11, 0x0a, 0x04],
+        'W' => [0x11, 0x11, 0x11, 0x15, 0x15, 0x1b, 0x11],
         'X' => [0x11, 0x11, 0x0a, 0x04, 0x0a, 0x11, 0x11],
+        'Y' => [0x11, 0x11, 0x0a, 0x04, 0x04, 0x04, 0x04],
+        'Z' => [0x1f, 0x01, 0x02, 0x04, 0x08, 0x10, 0x1f],
+        // Case is part of the approved payload, including in escape sequences.
+        'a' => [0x00, 0x00, 0x0e, 0x01, 0x0f, 0x11, 0x0f],
+        'b' => [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x1e],
+        'c' => [0x00, 0x00, 0x0e, 0x10, 0x10, 0x11, 0x0e],
+        'd' => [0x01, 0x01, 0x0d, 0x13, 0x11, 0x11, 0x0f],
+        'e' => [0x00, 0x00, 0x0e, 0x11, 0x1f, 0x10, 0x0e],
+        'f' => [0x06, 0x09, 0x08, 0x1c, 0x08, 0x08, 0x08],
+        'g' => [0x00, 0x0f, 0x11, 0x11, 0x0f, 0x01, 0x0e],
+        'h' => [0x10, 0x10, 0x16, 0x19, 0x11, 0x11, 0x11],
+        'i' => [0x04, 0x00, 0x0c, 0x04, 0x04, 0x04, 0x0e],
+        'j' => [0x02, 0x00, 0x06, 0x02, 0x02, 0x12, 0x0c],
+        'k' => [0x10, 0x10, 0x12, 0x14, 0x18, 0x14, 0x12],
+        'l' => [0x0c, 0x04, 0x04, 0x04, 0x04, 0x04, 0x0e],
+        'm' => [0x00, 0x00, 0x1a, 0x15, 0x15, 0x11, 0x11],
+        'n' => [0x00, 0x00, 0x16, 0x19, 0x11, 0x11, 0x11],
+        'o' => [0x00, 0x00, 0x0e, 0x11, 0x11, 0x11, 0x0e],
+        'p' => [0x00, 0x1e, 0x11, 0x11, 0x1e, 0x10, 0x10],
+        'q' => [0x00, 0x0d, 0x13, 0x11, 0x0f, 0x01, 0x01],
+        'r' => [0x00, 0x00, 0x16, 0x19, 0x10, 0x10, 0x10],
+        's' => [0x00, 0x00, 0x0f, 0x10, 0x0e, 0x01, 0x1e],
+        't' => [0x08, 0x08, 0x1c, 0x08, 0x08, 0x09, 0x06],
+        'u' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x13, 0x0d],
+        'v' => [0x00, 0x00, 0x11, 0x11, 0x11, 0x0a, 0x04],
+        'w' => [0x00, 0x00, 0x11, 0x11, 0x15, 0x15, 0x0a],
+        'x' => [0x00, 0x00, 0x11, 0x0a, 0x04, 0x0a, 0x11],
+        'y' => [0x00, 0x11, 0x11, 0x11, 0x0f, 0x01, 0x0e],
+        'z' => [0x00, 0x00, 0x1f, 0x02, 0x04, 0x08, 0x1f],
+        '\\' => [0x10, 0x10, 0x08, 0x04, 0x02, 0x02, 0x01],
+        '{' => [0x02, 0x04, 0x04, 0x08, 0x04, 0x04, 0x02],
+        '}' => [0x08, 0x04, 0x04, 0x02, 0x04, 0x04, 0x08],
+        '·' => [0x00, 0x00, 0x04, 0x0e, 0x04, 0x00, 0x00],
+        '.' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x0c, 0x0c],
+        ',' => [0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x08],
+        ':' => [0x00, 0x0c, 0x0c, 0x00, 0x0c, 0x0c, 0x00],
+        '-' => [0x00, 0x00, 0x00, 0x1f, 0x00, 0x00, 0x00],
+        '_' => [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1f],
+        '/' => [0x01, 0x02, 0x02, 0x04, 0x08, 0x08, 0x10],
+        '#' => [0x0a, 0x1f, 0x0a, 0x0a, 0x1f, 0x0a, 0x00],
+        '+' => [0x00, 0x04, 0x04, 0x1f, 0x04, 0x04, 0x00],
+        '(' => [0x02, 0x04, 0x08, 0x08, 0x08, 0x04, 0x02],
+        ')' => [0x08, 0x04, 0x02, 0x02, 0x02, 0x04, 0x08],
+        '[' => [0x0e, 0x08, 0x08, 0x08, 0x08, 0x08, 0x0e],
+        ']' => [0x0e, 0x02, 0x02, 0x02, 0x02, 0x02, 0x0e],
+        '\'' => [0x04, 0x04, 0x08, 0x00, 0x00, 0x00, 0x00],
+        '"' => [0x0a, 0x0a, 0x00, 0x00, 0x00, 0x00, 0x00],
+        '!' => [0x04, 0x04, 0x04, 0x04, 0x04, 0x00, 0x04],
+        '?' => QUESTION_MARK,
+        '&' => [0x0c, 0x12, 0x14, 0x08, 0x15, 0x12, 0x0d],
+        '=' => [0x00, 0x00, 0x1f, 0x00, 0x1f, 0x00, 0x00],
+        '>' => [0x08, 0x04, 0x02, 0x01, 0x02, 0x04, 0x08],
+        '<' => [0x02, 0x04, 0x08, 0x10, 0x08, 0x04, 0x02],
         ' ' => [0; 7],
-        _ => [0x0e, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04],
-    }
+        _ => return None,
+    })
 }
 
 fn draw_bitmap_text(pixmap: &mut Pixmap, text: &str, x: i32, y: i32, color: [u8; 4]) {
     let paint = paint_rgba(color);
     let mut cursor_x = x;
     for ch in text.chars() {
-        let rows = glyph_rows(ch);
+        let rows = glyph_rows(ch).unwrap_or(QUESTION_MARK);
         for (ry, bits) in rows.iter().enumerate() {
             for col in 0..5 {
                 if (bits >> (4 - col)) & 1 == 1
@@ -726,12 +1039,17 @@ fn draw_bitmap_text(pixmap: &mut Pixmap, text: &str, x: i32, y: i32, color: [u8;
 /// Shared overlay scene state replicated to the native Win32 layered window thread.
 #[derive(Debug, Clone)]
 pub struct OverlaySceneState {
+    pub origin_x: i32,
+    pub origin_y: i32,
     pub width: u32,
     pub height: u32,
     pub annotations: Vec<OverlayAnnotation>,
     pub badges: Vec<NumberBadge>,
+    pub badge_targets: Vec<BadgeTarget>,
     pub show_pill: bool,
     pub show_confirm: bool,
+    pub prompt_id: Option<u64>,
+    pub confirmation_context: Option<String>,
     pub status_label: String,
     pub capture_excluded: bool,
 }
@@ -739,21 +1057,61 @@ pub struct OverlaySceneState {
 impl Default for OverlaySceneState {
     fn default() -> Self {
         Self {
+            origin_x: 0,
+            origin_y: 0,
             width: 1920,
             height: 1080,
             annotations: Vec::new(),
             badges: Vec::new(),
-            show_pill: true,
+            badge_targets: Vec::new(),
+            show_pill: false,
             show_confirm: false,
+            prompt_id: None,
+            confirmation_context: None,
             status_label: String::from("READY"),
             capture_excluded: false,
         }
     }
 }
 
+impl OverlaySceneState {
+    fn complete_prompt(&self) -> Option<(u64, HitRect)> {
+        let id = self.prompt_id.filter(|&id| id != 0)?;
+        let context = self.confirmation_context.as_deref()?;
+        if !self.show_pill || !self.show_confirm || context.trim().is_empty() {
+            return None;
+        }
+        let pill = PillLayout::compute_with_context(self.width, true, Some(context))?;
+        let button = pill.confirm_button?;
+        let limit = ((button.right - button.left - 20) / 7) as usize;
+        let label = format_confirm_indicator_label(Some(context), limit);
+        (pill.container.left >= 0
+            && pill.container.right <= self.width as i32
+            && pill.container.bottom <= self.height as i32
+            && label == format!("{CONFIRM_PREFIX} · {context}"))
+        .then_some((id, pill.container))
+    }
+
+    fn badge_generation(&self) -> Option<u64> {
+        let generation = self.badge_targets.first()?.snapshot_generation;
+        // A monitor change can leave old positions outside the new frame.
+        // Use the same clipping rule as the renderer and hit test.
+        (generation != 0
+            && self.badge_targets.len() == self.badges.len()
+            && self.badge_targets.iter().zip(&self.badges).all(|(t, b)| {
+                t.snapshot_generation == generation
+                    && &t.badge == b
+                    && badge_rect_in_frame(b, self.origin_x, self.origin_y, self.width, self.height)
+                        .is_some()
+            }))
+        .then_some(generation)
+    }
+}
+
 /// Handle to a running or headless SkyStrike per-monitor click-through layered overlay session.
 pub struct OverlaySession {
     state: Arc<Mutex<OverlaySceneState>>,
+    displayed: Arc<Mutex<OverlaySceneState>>,
     actions: Arc<Mutex<Vec<OverlayAction>>>,
     shutdown: Arc<AtomicBool>,
     #[cfg(windows)]
@@ -775,6 +1133,7 @@ impl OverlaySession {
             ..Default::default()
         }));
         let actions = Arc::new(Mutex::new(Vec::new()));
+        let displayed = Arc::new(Mutex::new(OverlaySceneState::default()));
         let shutdown = Arc::new(AtomicBool::new(false));
 
         #[cfg(windows)]
@@ -783,12 +1142,13 @@ impl OverlaySession {
             let worker_done = Arc::new(AtomicBool::new(!spawn_native_window));
             let thread = if spawn_native_window {
                 let s = Arc::clone(&state);
+                let shown = Arc::clone(&displayed);
                 let a = Arc::clone(&actions);
                 let stop = Arc::clone(&shutdown);
                 let h = Arc::clone(&redraw_hwnd);
                 let done = Arc::clone(&worker_done);
                 Some(std::thread::spawn(move || {
-                    win_layered::run_layered_overlay_thread(s, a, stop, h);
+                    win_layered::run_layered_overlay_thread(s, shown, a, stop, h);
                     done.store(true, Ordering::Release);
                 }))
             } else {
@@ -796,6 +1156,7 @@ impl OverlaySession {
             };
             Self {
                 state,
+                displayed,
                 actions,
                 shutdown,
                 worker_done,
@@ -809,10 +1170,168 @@ impl OverlaySession {
             let _ = spawn_native_window;
             Self {
                 state,
+                displayed,
                 actions,
                 shutdown,
             }
         }
+    }
+
+    /// Starts an overlay session initialized to the Windows virtual desktop bounds
+    /// (`SM_XVIRTUALSCREEN`, `SM_YVIRTUALSCREEN`, `SM_CXVIRTUALSCREEN`, `SM_CYVIRTUALSCREEN`).
+    pub fn start_virtual(spawn_native_window: bool) -> Self {
+        let (ox, oy, w, h) = virtual_desktop_bounds();
+        let session = Self::start(w, h, spawn_native_window);
+        session.set_virtual_origin(ox, oy);
+        session
+    }
+
+    fn visible_scene(&self) -> Option<parking_lot::MutexGuard<'_, OverlaySceneState>> {
+        if self.shutdown.load(Ordering::Acquire) {
+            return None;
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindowVisible};
+            let raw = (*self.redraw_hwnd.lock())?;
+            if !unsafe { IsWindowVisible(HWND(raw as _)) }.as_bool() {
+                return None;
+            }
+        }
+        Some(self.displayed.lock())
+    }
+
+    /// Only a successfully presented native scene can authorize bare numbers.
+    pub fn displayed_badge_generation(&self) -> Option<u64> {
+        self.visible_scene()?.badge_generation()
+    }
+
+    pub(crate) fn displayed_confirmation(&self) -> Option<u64> {
+        let scene = self.visible_scene()?;
+        let (id, pill) = scene.complete_prompt()?;
+        #[cfg(windows)]
+        {
+            use windows::Win32::Foundation::HWND;
+            let hwnd = HWND((*self.redraw_hwnd.lock())? as _);
+            let region = pill.translated(scene.origin_x, scene.origin_y);
+            let bounds = win_layered::window_bounds(hwnd)?;
+            if bounds.left != scene.origin_x
+                || bounds.top != scene.origin_y
+                || bounds.right < region.right
+                || bounds.bottom < region.bottom
+                || !win_layered::unobscured(hwnd, region, None)
+            {
+                return None;
+            }
+        }
+        #[cfg(not(windows))]
+        let _ = pill;
+        Some(id)
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn banner_unobscured(
+        &self,
+        hwnd: windows::Win32::Foundation::HWND,
+        banner: HitRect,
+    ) -> bool {
+        use windows::Win32::Foundation::HWND;
+        // Our own layered window spans the entire desktop. Only its pill
+        // occupies that region, not the transparent backdrop.
+        let overlay = self.redraw_hwnd.lock().map(|raw| HWND(raw as _));
+        if let Some(overlay) = overlay {
+            if hwnd == overlay {
+                return false;
+            }
+            let scene = self.displayed.lock();
+            if scene.show_pill
+                && let Some(pill) = PillLayout::compute_with_context(
+                    scene.width,
+                    scene.show_confirm,
+                    scene.confirmation_context.as_deref(),
+                )
+                && banner.obscured_by(
+                    true,
+                    false,
+                    Some(pill.container.translated(scene.origin_x, scene.origin_y)),
+                )
+            {
+                return false;
+            }
+        }
+        win_layered::unobscured(hwnd, banner, overlay)
+    }
+
+    /// Update all visible layers together, without rasterizing an unchanged desktop.
+    pub fn sync_scene(
+        &self,
+        annotations: &[OverlayAnnotation],
+        badges: &[NumberBadge],
+        targets: &[BadgeTarget],
+        show_pill: bool,
+        show_confirm: bool,
+        confirmation_context: Option<&str>,
+    ) {
+        // Unbound indicators may be drawn but cannot acknowledge a live prompt.
+        self.sync_prompt_scene(
+            annotations,
+            badges,
+            targets,
+            show_pill,
+            show_confirm.then_some(0),
+            confirmation_context,
+        );
+    }
+
+    pub(crate) fn sync_prompt_scene(
+        &self,
+        annotations: &[OverlayAnnotation],
+        badges: &[NumberBadge],
+        targets: &[BadgeTarget],
+        show_pill: bool,
+        prompt_id: Option<u64>,
+        confirmation_context: Option<&str>,
+    ) {
+        let mut state = self.state.lock();
+        let show_confirm = prompt_id.is_some();
+        if state.annotations == annotations
+            && state.badges == badges
+            && state.badge_targets == targets
+            && state.show_pill == show_pill
+            && state.show_confirm == show_confirm
+            && state.prompt_id == prompt_id
+            && state.confirmation_context.as_deref() == confirmation_context
+        {
+            return;
+        }
+        state.annotations = annotations.to_vec();
+        state.badges = badges.to_vec();
+        state.badge_targets = targets.to_vec();
+        state.show_confirm = show_confirm;
+        state.prompt_id = prompt_id;
+        state.confirmation_context = confirmation_context.map(str::to_owned);
+        state.show_pill = show_pill;
+        drop(state);
+        self.notify_redraw();
+    }
+
+    pub fn set_virtual_origin(&self, origin_x: i32, origin_y: i32) {
+        let mut state = self.state.lock();
+        if state.origin_x == origin_x && state.origin_y == origin_y {
+            return;
+        }
+        state.origin_x = origin_x;
+        state.origin_y = origin_y;
+        drop(state);
+        self.notify_redraw();
+    }
+
+    pub fn set_confirmation_context(&self, confirmation_context: Option<String>) {
+        let mut state = self.state.lock();
+        state.prompt_id = None;
+        state.confirmation_context = confirmation_context;
+        drop(state);
+        self.notify_redraw();
     }
 
     pub fn set_annotations(&self, annotations: Vec<OverlayAnnotation>) {
@@ -821,7 +1340,10 @@ impl OverlaySession {
     }
 
     pub fn set_badges(&self, badges: Vec<NumberBadge>) {
-        self.state.lock().badges = badges;
+        let mut state = self.state.lock();
+        state.badges = badges;
+        state.badge_targets.clear();
+        drop(state);
         self.notify_redraw();
     }
 
@@ -842,13 +1364,16 @@ impl OverlaySession {
     /// Renders a local snapshot pixmap for previewing or offline verification.
     pub fn render_snapshot(&self) -> Option<Pixmap> {
         let st = self.state.lock();
-        render_annotations_pixmap(
+        render_scene_pixmap(
             st.width,
             st.height,
+            st.origin_x,
+            st.origin_y,
             &st.annotations,
             &st.badges,
             st.show_pill,
             st.show_confirm,
+            st.confirmation_context.as_deref(),
             &st.status_label,
         )
     }
@@ -870,35 +1395,47 @@ impl OverlaySession {
     }
 }
 
-impl Drop for OverlaySession {
-    fn drop(&mut self) {
+impl OverlaySession {
+    pub fn signal_shutdown(&self) {
         self.shutdown.store(true, Ordering::SeqCst);
         #[cfg(windows)]
+        if self.thread.is_some()
+            && let Some(raw_hwnd) = *self.redraw_hwnd.lock()
         {
-            use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-            use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE};
-
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(250);
-            while !self.worker_done.load(Ordering::Acquire) && std::time::Instant::now() < deadline
-            {
-                if let Some(raw_hwnd) = *self.redraw_hwnd.lock() {
-                    unsafe {
-                        let _ = PostMessageW(
-                            Some(HWND(raw_hwnd as *mut core::ffi::c_void)),
-                            WM_CLOSE,
-                            WPARAM(0),
-                            LPARAM(0),
-                        );
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            if self.worker_done.load(Ordering::Acquire)
-                && let Some(handle) = self.thread.take()
-            {
-                let _ = handle.join();
+            use windows::Win32::{
+                Foundation::{HWND, LPARAM, WPARAM},
+                UI::WindowsAndMessaging::{PostMessageW, WM_CLOSE},
+            };
+            unsafe {
+                let _ = PostMessageW(
+                    Some(HWND(raw_hwnd as *mut core::ffi::c_void)),
+                    WM_CLOSE,
+                    WPARAM(0),
+                    LPARAM(0),
+                );
             }
         }
+    }
+    pub fn wait_until(&mut self, deadline: std::time::Instant) {
+        #[cfg(not(windows))]
+        let _ = deadline;
+        #[cfg(windows)]
+        if let Some(handle) = self.thread.take() {
+            while !self.worker_done.load(Ordering::Acquire) || !handle.is_finished() {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    return;
+                }
+                std::thread::sleep(remaining.min(std::time::Duration::from_millis(2)));
+            }
+            let _ = handle.join();
+        }
+    }
+}
+impl Drop for OverlaySession {
+    fn drop(&mut self) {
+        self.signal_shutdown();
+        self.wait_until(std::time::Instant::now() + std::time::Duration::from_millis(250));
     }
 }
 
@@ -914,26 +1451,104 @@ mod win_layered {
         HBITMAP, HDC, HGDIOBJ, ReleaseDC, SelectObject,
     };
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetMessageW, GetSystemMetrics, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST,
-        MSG, PostMessageW, PostQuitMessage, RegisterClassExW, SM_CXVIRTUALSCREEN,
-        SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_SHOWNOACTIVATE,
-        SWP_NOACTIVATE, SWP_SHOWWINDOW, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-        TranslateMessage, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow,
-        UpdateLayeredWindowIndirect, WM_APP, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-        WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+        GetMessageW, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MSG, PostMessageW,
+        PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
+        UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow, UpdateLayeredWindowIndirect, WM_APP,
+        WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
         WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
     use windows::core::PCWSTR;
 
     pub const WM_SKY_REDRAW: u32 = WM_APP + 11;
 
+    pub(super) fn window_bounds(hwnd: HWND) -> Option<HitRect> {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+        let mut rect = RECT::default();
+        unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+        Some(HitRect {
+            left: rect.left,
+            top: rect.top,
+            right: rect.right,
+            bottom: rect.bottom,
+        })
+    }
+
+    fn cloaked(hwnd: HWND) -> Option<bool> {
+        use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+        let mut value = 0u32;
+        unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                std::ptr::from_mut(&mut value).cast(),
+                size_of::<u32>() as u32,
+            )
+        }
+        .ok()?;
+        Some(value != 0)
+    }
+
+    pub(super) fn unobscured(hwnd: HWND, region: HitRect, transparent_layer: Option<HWND>) -> bool {
+        use windows::Win32::{
+            Graphics::Gdi::{
+                GetMonitorInfoW, MONITOR_DEFAULTTONULL, MONITORINFO, MonitorFromPoint,
+            },
+            UI::WindowsAndMessaging::{
+                GW_HWNDPREV, GetTopWindow, GetWindow, IsIconic, IsWindowVisible,
+            },
+        };
+        let visible = |h| unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
+        if !visible(hwnd) || cloaked(hwnd) != Some(false) {
+            return false;
+        }
+        // A virtual desktop can contain gaps between physical monitors.
+        let mut x = region.left;
+        while x < region.right {
+            let monitor =
+                unsafe { MonitorFromPoint(POINT { x, y: region.top }, MONITOR_DEFAULTTONULL) };
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !unsafe { GetMonitorInfoW(monitor, &mut info) }.as_bool()
+                || info.rcMonitor.bottom < region.bottom
+                || info.rcMonitor.right <= x
+            {
+                return false;
+            }
+            x = info.rcMonitor.right;
+        }
+
+        // Hit testing misses click-through windows. Bound the walk in case
+        // the z-order changes and verify that we actually reached the top.
+        let mut current = hwnd;
+        for _ in 0..512 {
+            let Ok(above) = (unsafe { GetWindow(current, GW_HWNDPREV) }) else {
+                return unsafe { GetTopWindow(None) }.ok() == Some(current);
+            };
+            current = above;
+            if Some(above) == transparent_layer {
+                continue;
+            }
+            let shown = visible(above);
+            let hidden = shown && cloaked(above) == Some(true);
+            let bounds = (shown && !hidden).then(|| window_bounds(above)).flatten();
+            if region.obscured_by(shown, hidden, bounds) {
+                return false;
+            }
+        }
+        false
+    }
+
     struct HostContext {
         state: Arc<Mutex<OverlaySceneState>>,
+        pressed_badge: Mutex<Option<BadgeTarget>>,
         actions: Arc<Mutex<Vec<OverlayAction>>>,
-        offset_x: i32,
-        offset_y: i32,
     }
 
     struct DibSurface {
@@ -1035,16 +1650,20 @@ mod win_layered {
             WM_NCHITTEST => {
                 if !ctx_ptr.is_null() {
                     let ctx = unsafe { &*ctx_ptr };
-                    let screen_x = signed_lo_word(lparam.0 as usize) - ctx.offset_x;
-                    let screen_y = signed_hi_word(lparam.0 as usize) - ctx.offset_y;
                     let st = ctx.state.lock();
-                    if hit_test_overlay(
+                    let local_x = signed_lo_word(lparam.0 as usize).saturating_sub(st.origin_x);
+                    let local_y = signed_hi_word(lparam.0 as usize).saturating_sub(st.origin_y);
+                    if hit_test_scene(
                         st.width,
+                        st.height,
+                        st.origin_x,
+                        st.origin_y,
                         st.show_pill,
                         st.show_confirm,
+                        st.confirmation_context.as_deref(),
                         &st.badges,
-                        screen_x,
-                        screen_y,
+                        local_x,
+                        local_y,
                     ) != OverlayAction::None
                     {
                         return LRESULT(HTCLIENT as isize);
@@ -1052,22 +1671,47 @@ mod win_layered {
                 }
                 LRESULT(HTTRANSPARENT as isize)
             }
-            WM_LBUTTONDOWN => {
+            WM_CAPTURECHANGED | WM_CANCELMODE => {
+                if let Some(ctx) = unsafe { ctx_ptr.as_ref() } {
+                    ctx.pressed_badge.lock().take();
+                }
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_LBUTTONDOWN | WM_LBUTTONUP => {
                 if !ctx_ptr.is_null() {
                     let ctx = unsafe { &*ctx_ptr };
                     let local_x = signed_lo_word(lparam.0 as usize);
                     let local_y = signed_hi_word(lparam.0 as usize);
-                    let action = {
+                    let down = msg == WM_LBUTTONDOWN;
+                    let (action, capture) = {
                         let st = ctx.state.lock();
-                        hit_test_overlay(
+                        let hit = hit_test_scene(
                             st.width,
+                            st.height,
+                            st.origin_x,
+                            st.origin_y,
                             st.show_pill,
                             st.show_confirm,
+                            st.confirmation_context.as_deref(),
                             &st.badges,
                             local_x,
                             local_y,
-                        )
+                        );
+                        let mut pressed = ctx.pressed_badge.lock();
+                        let action =
+                            handle_overlay_button(&mut pressed, down, hit, &st.badge_targets);
+                        (action, pressed.is_some())
                     };
+                    // Capture loss may synchronously re-enter this window procedure.
+                    // Never hold the scene or press lock across these calls.
+                    if capture {
+                        unsafe { SetCapture(hwnd) };
+                        if unsafe { GetCapture() } != hwnd {
+                            ctx.pressed_badge.lock().take();
+                        }
+                    } else if unsafe { GetCapture() } == hwnd {
+                        let _ = unsafe { ReleaseCapture() };
+                    }
                     if action != OverlayAction::None {
                         ctx.actions.lock().push(action);
                         return LRESULT(0);
@@ -1099,17 +1743,19 @@ mod win_layered {
 
     pub fn run_layered_overlay_thread(
         state: Arc<Mutex<OverlaySceneState>>,
+        displayed: Arc<Mutex<OverlaySceneState>>,
         actions: Arc<Mutex<Vec<OverlayAction>>>,
         shutdown: Arc<AtomicBool>,
         redraw_hwnd: Arc<Mutex<Option<isize>>>,
     ) {
-        let vx = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
-        let vy = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
-        let vw = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN) }.max(640) as u32;
-        let vh = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN) }.max(480) as u32;
+        let (mut vx, mut vy, raw_vw, raw_vh) = virtual_desktop_bounds();
+        let mut vw = raw_vw.max(640);
+        let mut vh = raw_vh.max(480);
 
         {
             let mut st = state.lock();
+            st.origin_x = vx;
+            st.origin_y = vy;
             st.width = vw;
             st.height = vh;
         }
@@ -1149,13 +1795,14 @@ mod win_layered {
             Err(_) => return,
         };
 
+        // Hit-test only the last successfully presented image. The producer
+        // can publish another scene while a redraw is still in the queue.
         let host = Box::new(HostContext {
-            state: Arc::clone(&state),
+            state: Arc::clone(&displayed),
+            pressed_badge: Mutex::new(None),
             actions,
-            offset_x: vx,
-            offset_y: vy,
         });
-        let host_ptr = Box::into_raw(host);
+        let host_ptr = std::ptr::from_ref(host.as_ref());
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, host_ptr as isize);
             let _ = SetWindowPos(
@@ -1178,14 +1825,14 @@ mod win_layered {
             Ok(d) => d,
             Err(_) => {
                 unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     let _ = DestroyWindow(hwnd);
-                    drop(Box::from_raw(host_ptr));
                 }
                 return;
             }
         };
         let mut prev_rgba: Option<Vec<u8>> = None;
-        present_scene(hwnd, &state, &mut dib, &mut prev_rgba, vx, vy);
+        present_scene(hwnd, &state, &host, &mut dib, &mut prev_rgba, vx, vy);
 
         let mut msg: MSG = unsafe { zeroed() };
         while !shutdown.load(Ordering::Relaxed) {
@@ -1194,7 +1841,38 @@ mod win_layered {
                 break;
             }
             if msg.message == WM_SKY_REDRAW {
-                present_scene(hwnd, &state, &mut dib, &mut prev_rgba, vx, vy);
+                let (nx, ny, nw_raw, nh_raw) = virtual_desktop_bounds();
+                let nw = nw_raw.max(640);
+                let nh = nh_raw.max(480);
+                if (nx, ny, nw, nh) != (vx, vy, vw, vh)
+                    && let Ok(new_dib) = DibSurface::new(nw, nh)
+                {
+                    vx = nx;
+                    vy = ny;
+                    vw = nw;
+                    vh = nh;
+                    dib = new_dib;
+                    prev_rgba = None;
+                    {
+                        let mut st = state.lock();
+                        st.origin_x = vx;
+                        st.origin_y = vy;
+                        st.width = vw;
+                        st.height = vh;
+                    }
+                    unsafe {
+                        let _ = SetWindowPos(
+                            hwnd,
+                            Some(HWND_TOPMOST),
+                            vx,
+                            vy,
+                            vw as i32,
+                            vh as i32,
+                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                        );
+                    }
+                }
+                present_scene(hwnd, &state, &host, &mut dib, &mut prev_rgba, vx, vy);
                 continue;
             }
             unsafe {
@@ -1206,35 +1884,61 @@ mod win_layered {
         *redraw_hwnd.lock() = None;
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(host_ptr));
         }
     }
 
     fn present_scene(
         hwnd: HWND,
         state: &Arc<Mutex<OverlaySceneState>>,
+        host: &HostContext,
         dib: &mut DibSurface,
         prev_rgba: &mut Option<Vec<u8>>,
         offset_x: i32,
         offset_y: i32,
     ) {
         let st = state.lock().clone();
-        let Some(pixmap) = render_annotations_pixmap(
+        let Some(pixmap) = render_scene_pixmap(
             dib.width,
             dib.height,
+            offset_x,
+            offset_y,
             &st.annotations,
             &st.badges,
             st.show_pill,
             st.show_confirm,
+            st.confirmation_context.as_deref(),
             &st.status_label,
         ) else {
             return;
         };
 
         let rgba = pixmap.data();
-        let band = compute_dirty_band(prev_rgba.as_deref(), rgba, dib.width, dib.height);
+        // A control can change even if the rendered badge pixels do not.
+        // Never revive a cancelled press when an old scene reappears.
+        let presented = |scene: OverlaySceneState| {
+            let cancelled = {
+                let mut displayed = host.state.lock();
+                let cancelled =
+                    cancel_stale_press(&mut host.pressed_badge.lock(), &scene.badge_targets);
+                *displayed = scene;
+                cancelled
+            };
+            if cancelled && unsafe { GetCapture() } == hwnd {
+                let _ = unsafe { ReleaseCapture() };
+            }
+        };
+        // A repeated action can have identical pixels but a different prompt
+        // ID. Require a successful presentation for the new ID as well.
+        let band = if st.prompt_id.is_some() && st.prompt_id != host.state.lock().prompt_id {
+            DirtyBand::Full
+        } else {
+            compute_dirty_band(prev_rgba.as_deref(), rgba, dib.width, dib.height)
+        };
         let (top_row, bottom_row, dirty_rect) = match band {
-            DirtyBand::Identical => return,
+            DirtyBand::Identical => {
+                presented(st);
+                return;
+            }
             DirtyBand::Full => (0, dib.height, None),
             DirtyBand::Rows { top, bottom } => (
                 top,
@@ -1250,7 +1954,6 @@ mod win_layered {
 
         let dib_width = dib.width;
         rgba_to_bgra_band(rgba, dib.as_bytes_mut(), dib_width, top_row, bottom_row);
-        *prev_rgba = Some(rgba.to_vec());
 
         let pt_dst = POINT {
             x: offset_x,
@@ -1283,10 +1986,12 @@ mod win_layered {
                     prcDirty: &dirty,
                 };
                 if UpdateLayeredWindowIndirect(hwnd, &info).as_bool() {
+                    *prev_rgba = Some(rgba.to_vec());
+                    presented(st);
                     return;
                 }
             }
-            let _ = UpdateLayeredWindow(
+            if UpdateLayeredWindow(
                 hwnd,
                 None,
                 Some(&pt_dst),
@@ -1296,7 +2001,14 @@ mod win_layered {
                 windows::Win32::Foundation::COLORREF(0),
                 Some(&blend),
                 ULW_ALPHA,
-            );
+            )
+            .is_ok()
+            {
+                *prev_rgba = Some(rgba.to_vec());
+                presented(st);
+            } else {
+                *prev_rgba = None;
+            }
         }
     }
 }
@@ -1304,6 +2016,327 @@ mod win_layered {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_only_shm_change_cancels_a_pressed_badge() {
+        use skyproto::shm::UiaShmArena;
+        use skystrike_core::{UiElement, numbers::NumbersIndex};
+        use skystrike_win::uia_worker::{from_compact_nodes, to_compact_nodes};
+        let arena =
+            UiaShmArena::create_or_open(&format!("Local\\BadgeState-{}", std::process::id()))
+                .unwrap();
+        let mut el = UiElement {
+            runtime_id: vec![42, 7],
+            name: "Autosave".into(),
+            control_type: "CheckBox".into(),
+            bounds: [120, 80, 200, 130],
+            is_enabled: true,
+            is_password: false,
+            is_checked: Some(false),
+            is_selected: None,
+            is_expanded: None,
+        };
+        let publish = |el: &UiElement| {
+            let generation = arena
+                .publish_nodes(8, &to_compact_nodes(std::slice::from_ref(el)))
+                .unwrap();
+            let snapshot = arena.read_snapshot().unwrap();
+            let elements = from_compact_nodes(&snapshot.nodes);
+            assert_eq!(snapshot.generation, generation);
+            assert_eq!(elements, std::slice::from_ref(el));
+            NumbersIndex::build_in_virtual_desktop(&elements, 0, 0, 800, 600, generation)
+                .badge_target(1)
+                .unwrap()
+        };
+        let before = publish(&el);
+        let mut pressed = None;
+        let hit = OverlayAction::BadgeHit(1);
+        handle_overlay_button(
+            &mut pressed,
+            true,
+            hit.clone(),
+            std::slice::from_ref(&before),
+        );
+        assert_eq!(pressed.as_ref(), Some(&before));
+        assert!(!cancel_stale_press(&mut pressed, &[publish(&el)]));
+        el.is_checked = Some(true);
+        let after = publish(&el);
+        assert_eq!(after.snapshot_generation, before.snapshot_generation + 1);
+        assert!(cancel_stale_press(
+            &mut pressed,
+            std::slice::from_ref(&after)
+        ));
+        assert_eq!(
+            handle_overlay_button(&mut pressed, false, hit, &[after]),
+            OverlayAction::None
+        );
+        let mut generation = before.snapshot_generation + 1;
+        for value in [Some(false), Some(true), None] {
+            el.is_selected = value;
+            generation += 1;
+            assert_eq!(publish(&el).snapshot_generation, generation);
+            el.is_expanded = value;
+            generation += 1;
+            assert_eq!(publish(&el).snapshot_generation, generation);
+        }
+    }
+
+    #[test]
+    fn only_visible_uncloaked_overlap_obscures_a_confirmation() {
+        let pill = HitRect {
+            left: -60,
+            top: 14,
+            right: 120,
+            bottom: 48,
+        };
+        let mut above = HitRect {
+            left: 119,
+            top: 47,
+            right: 300,
+            bottom: 120,
+        };
+        assert!(pill.obscured_by(true, false, Some(above)));
+        assert!(!pill.obscured_by(false, false, Some(pill)));
+        assert!(!pill.obscured_by(true, true, Some(pill)));
+        assert!(pill.obscured_by(true, false, None));
+        above.left = 120;
+        assert!(!pill.obscured_by(true, false, Some(above)));
+        above.left += 80;
+        assert!(!pill.obscured_by(true, false, Some(above)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an interactive Windows desktop with DWM"]
+    fn topmost_window_blocks_native_confirmation_until_uncovered() {
+        use std::time::{Duration, Instant};
+        use windows::{
+            Win32::{
+                Foundation::HWND,
+                Graphics::Gdi::UpdateWindow,
+                UI::WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_SHOWWINDOW,
+                    SetWindowPos, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+                    WS_EX_TRANSPARENT, WS_POPUP,
+                },
+            },
+            core::w,
+        };
+        struct Cover(HWND);
+        impl Drop for Cover {
+            fn drop(&mut self) {
+                let _ = unsafe { DestroyWindow(self.0) };
+            }
+        }
+
+        let overlay = OverlaySession::start_virtual(true);
+        overlay.sync_prompt_scene(&[], &[], &[], true, Some(42), Some("drag Report -> Delete"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while overlay.displayed_confirmation() != Some(42) {
+            assert!(
+                Instant::now() < deadline,
+                "The test pill never became visible"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let pill = {
+            let scene = overlay.displayed.lock();
+            scene
+                .complete_prompt()
+                .unwrap()
+                .1
+                .translated(scene.origin_x, scene.origin_y)
+        };
+        let cover = Cover(unsafe {
+            CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT,
+                w!("STATIC"),
+                w!("Review occlusion fixture"),
+                WS_POPUP,
+                pill.left,
+                pill.top,
+                pill.right - pill.left,
+                pill.bottom - pill.top,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        });
+        let move_cover = |y| unsafe {
+            SetWindowPos(
+                cover.0,
+                Some(HWND_TOPMOST),
+                pill.left,
+                y,
+                pill.right - pill.left,
+                pill.bottom - pill.top,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .unwrap();
+            let _ = UpdateWindow(cover.0);
+        };
+        move_cover(pill.top);
+        assert_eq!(overlay.displayed_confirmation(), None);
+        move_cover(pill.bottom + 1);
+        assert_eq!(overlay.displayed_confirmation(), Some(42));
+        move_cover(pill.bottom - 1);
+        assert_eq!(overlay.displayed_confirmation(), None);
+        drop(cover);
+        assert_eq!(overlay.displayed_confirmation(), Some(42));
+    }
+
+    #[test]
+    fn typing_pill_preserves_case_spaces_and_escapes_or_defers_to_the_hud() {
+        let mut bitmaps = std::collections::HashSet::new();
+        for ch in (' '..='~').chain(['·']) {
+            if let Some(rows) = glyph_rows(ch) {
+                assert!(bitmaps.insert(rows), "ambiguous bitmap for {ch}");
+            }
+        }
+        let mut scene = OverlaySceneState {
+            width: 1280,
+            height: 800,
+            show_pill: true,
+            show_confirm: true,
+            prompt_id: Some(7),
+            ..Default::default()
+        };
+        for target in [
+            r#"type "rm -rf  /\n" into "Box""#,
+            r#"type "echo\tOk" into #1 "Field""#,
+        ] {
+            scene.confirmation_context = Some(target.into());
+            assert_eq!(scene.complete_prompt().unwrap().0, 7);
+            assert_eq!(
+                format_confirm_indicator_label(Some(target), 86),
+                format!("PRESS F8 · {target}")
+            );
+            // The last available column is reviewable. One extra character
+            // must revoke the pill's ability to acknowledge this prompt.
+            let padding = confirmation_context_capacity(scene.width) - target.chars().count();
+            let exact = target.replace("type \"", &format!("type \"{}", "x".repeat(padding)));
+            assert_eq!(
+                format_confirm_indicator_label(Some(&exact), 86)
+                    .chars()
+                    .count(),
+                86
+            );
+            scene.confirmation_context = Some(exact.clone());
+            assert_eq!(scene.complete_prompt().unwrap().0, 7);
+            let long = exact.replacen("type \"", "type \"x", 1);
+            assert_eq!(
+                format_confirm_indicator_label(Some(&long), 86),
+                "REVIEW IN SKYSTRIKE"
+            );
+            scene.confirmation_context = Some(long);
+            assert_eq!(scene.complete_prompt(), None);
+        }
+    }
+
+    #[test]
+    fn only_a_presented_untruncated_pill_can_acknowledge_its_own_prompt() {
+        let overlay = OverlaySession::start(640, 480, false);
+        let target = "drag Report -> Delete";
+        overlay.sync_prompt_scene(&[], &[], &[], true, Some(1), Some(target));
+        assert_eq!(overlay.displayed_confirmation(), None);
+        let mut scene = overlay.state.lock().clone();
+        assert_eq!(scene.complete_prompt().unwrap().0, 1);
+        overlay.sync_prompt_scene(&[], &[], &[], true, Some(2), Some(target));
+        assert_eq!(overlay.state.lock().complete_prompt().unwrap().0, 2);
+        assert_eq!(scene.complete_prompt().unwrap().0, 1);
+        for text in ["x".repeat(90), "Delete résumé".into(), String::new()] {
+            scene.confirmation_context = Some(text);
+            assert_eq!(scene.complete_prompt(), None);
+        }
+        scene.confirmation_context = Some(target.into());
+        scene.height = 20;
+        assert_eq!(scene.complete_prompt(), None);
+    }
+
+    #[test]
+    fn matched_badge_release_submits_after_the_physical_hook_without_takeover() {
+        use skystrike_core::{UiElement, numbers::NumbersIndex};
+        use skystrike_win::hooks::SafetyHookState;
+        let element = UiElement {
+            runtime_id: vec![3, 22],
+            name: "Open".into(),
+            control_type: "Button".into(),
+            bounds: [120, 80, 200, 130],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        let index = NumbersIndex::build_in_virtual_desktop(&[element], 0, 0, 800, 600, 9);
+        let target = index.badge_target(1).unwrap();
+        let targets = std::slice::from_ref(&target);
+        let overlay = OverlaySession::start(800, 600, false);
+        overlay.sync_scene(&[], &index.badges, targets, false, false, None);
+        let mut scene = overlay.state.lock().clone();
+        assert_eq!(scene.badge_generation(), Some(9));
+        scene.origin_x = 1920;
+        assert_eq!(scene.badge_generation(), None, "off-screen badge");
+        assert_eq!(
+            overlay.displayed_badge_generation(),
+            None,
+            "queued scene is not displayed"
+        );
+        let hooks = SafetyHookState::new();
+        let mut pressed = None;
+        let hit = OverlayAction::BadgeHit(1);
+        // Low-level hooks run before Windows delivers each button message.
+        assert!(!hooks.record_physical_input());
+        assert_eq!(
+            handle_overlay_button(&mut pressed, true, hit.clone(), targets),
+            OverlayAction::None
+        );
+        let refreshed = index.badge_target(1).unwrap();
+        assert!(!cancel_stale_press(
+            &mut pressed,
+            std::slice::from_ref(&refreshed)
+        ));
+        assert!(!hooks.record_physical_input());
+        assert_eq!(
+            handle_overlay_button(&mut pressed, false, hit.clone(), targets),
+            OverlayAction::BadgeClicked(target.clone())
+        );
+        let turn = hooks.begin_input_turn(false);
+        assert_eq!(turn, hooks.turn_cancel_gen());
+        assert!(!hooks.take_physical_takeover());
+        assert!(
+            hooks.record_physical_input(),
+            "subsequent physical input must still cancel"
+        );
+        assert!(hooks.take_physical_takeover());
+        let mut replacement = target.clone();
+        replacement.snapshot_generation += 1;
+        handle_overlay_button(&mut pressed, true, hit.clone(), targets);
+        assert!(cancel_stale_press(
+            &mut pressed,
+            std::slice::from_ref(&replacement)
+        ));
+        assert_eq!(
+            handle_overlay_button(&mut pressed, false, hit.clone(), targets),
+            OverlayAction::None
+        );
+        for (release, scene) in [
+            (OverlayAction::None, targets),
+            (hit.clone(), std::slice::from_ref(&replacement)),
+        ] {
+            handle_overlay_button(&mut pressed, true, hit.clone(), targets);
+            assert_eq!(
+                handle_overlay_button(&mut pressed, false, release, scene),
+                OverlayAction::None
+            );
+            assert_eq!(
+                handle_overlay_button(&mut pressed, false, hit.clone(), targets),
+                OverlayAction::None
+            );
+        }
+    }
 
     #[test]
     fn dirty_band_skips_identical_and_detects_changed_rows() {
@@ -1337,27 +2370,124 @@ mod tests {
     }
 
     #[test]
-    fn pill_hit_test_is_click_through_outside_and_handles_buttons() {
-        let pill = PillLayout::compute(1280, true).unwrap();
+    fn pill_hit_test_is_click_through_outside_and_on_physical_f8_indicator() {
+        let ctx = Some("Notepad · Delete");
+        let pill = PillLayout::compute_with_context(1280, true, ctx).unwrap();
         let stop_x = (pill.stop_button.left + pill.stop_button.right) / 2;
         let stop_y = (pill.stop_button.top + pill.stop_button.bottom) / 2;
         assert_eq!(
-            hit_test_overlay(1280, true, true, &[], stop_x, stop_y),
+            hit_test_scene(1280, 720, 0, 0, true, true, ctx, &[], stop_x, stop_y),
             OverlayAction::StopClicked
         );
 
+        // The physical-F8 confirmation indicator must be non-clickable (HTTRANSPARENT -> None).
         let confirm = pill.confirm_button.unwrap();
         let cx = (confirm.left + confirm.right) / 2;
         let cy = (confirm.top + confirm.bottom) / 2;
         assert_eq!(
-            hit_test_overlay(1280, true, true, &[], cx, cy),
-            OverlayAction::ConfirmClicked
+            hit_test_scene(1280, 720, 0, 0, true, true, ctx, &[], cx, cy),
+            OverlayAction::None
         );
 
-        // Anywhere outside pill or badges is click-through (`None` -> `HTTRANSPARENT`).
+        // Anywhere outside Stop or badges is click-through (`None` -> `HTTRANSPARENT`).
         assert_eq!(
-            hit_test_overlay(1280, true, true, &[], 50, 500),
+            hit_test_scene(1280, 720, 0, 0, true, true, ctx, &[], 50, 500),
             OverlayAction::None
+        );
+    }
+
+    #[test]
+    fn confirm_indicator_label_includes_physical_f8_and_target_context() {
+        assert_eq!(format_confirm_indicator_label(None, 32), "PRESS F8");
+        assert_eq!(
+            format_confirm_indicator_label(Some("Notepad · Click Delete"), 48),
+            "PRESS F8 · Notepad · Click Delete"
+        );
+        let redirect = format_confirm_indicator_label(
+            Some("Very Long Application Title · Click Permanently Delete Account"),
+            24,
+        );
+        assert_eq!(redirect, "REVIEW IN SKYSTRIKE");
+    }
+
+    #[test]
+    fn virtual_desktop_negative_coordinates_align_rendering_and_badge_hit_testing() {
+        let origin_x = -1920;
+        let origin_y = -120;
+        let width = 3840;
+        let height = 1200;
+        let annotations = vec![OverlayAnnotation::strike_box(
+            "neg-box", -600.0, 120.0, 140.0, 48.0,
+        )];
+        let badges = vec![NumberBadge {
+            index: 7,
+            element_id: 7,
+            badge_x: -500,
+            badge_y: 180,
+            target_x: -500,
+            target_y: 200,
+            label: "Send".into(),
+        }];
+
+        // Screen (-500, 180) maps to overlay-local (1420, 300).
+        assert_eq!(
+            hit_test_scene(
+                width,
+                height,
+                origin_x,
+                origin_y,
+                true,
+                true,
+                Some("Mail · Click Send"),
+                &badges,
+                1420,
+                300,
+            ),
+            OverlayAction::BadgeHit(7)
+        );
+        // Unshifted screen coordinate must not erroneously hit the shifted badge.
+        assert_eq!(
+            hit_test_scene(
+                width,
+                height,
+                origin_x,
+                origin_y,
+                true,
+                true,
+                Some("Mail · Click Send"),
+                &badges,
+                20,
+                180,
+            ),
+            OverlayAction::None
+        );
+
+        let pixmap = render_scene_pixmap(
+            width,
+            height,
+            origin_x,
+            origin_y,
+            &annotations,
+            &badges,
+            true,
+            true,
+            Some("Mail · Click Send"),
+            "CONFIRM",
+        )
+        .expect("virtual desktop pixmap");
+        // Check pixels around overlay-local (-600 - (-1920) = 1320, 120 - (-120) = 240).
+        let mut lit_in_target_region = 0usize;
+        for y in 236..292 {
+            for x in 1316..1464 {
+                let idx = (y * width as usize + x) * 4;
+                if pixmap.data()[idx + 3] > 0 {
+                    lit_in_target_region += 1;
+                }
+            }
+        }
+        assert!(
+            lit_in_target_region > 100,
+            "expected shifted annotation pixels in local region, found {lit_in_target_region}"
         );
     }
 

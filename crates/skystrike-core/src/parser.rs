@@ -17,7 +17,16 @@ pub enum DslError {
 
 /// Canonicalizes common modifier/key aliases across planner outputs.
 pub fn canonical_key_name(key: &str) -> String {
-    let lower = key.trim().to_ascii_lowercase();
+    let lower = key
+        .trim()
+        .trim_matches(['{', '}', '"', '\'', '`'])
+        .trim()
+        .to_ascii_lowercase();
+    // Windows accepts zero-padded function key numbers. Risk evaluation
+    // and dispatch must agree that "Alt+F04" closes the active window.
+    if let Some(n @ 1..=12) = lower.strip_prefix('f').and_then(|s| s.parse::<u16>().ok()) {
+        return format!("f{n}");
+    }
     match lower.as_str() {
         "control" | "ctl" => "ctrl".into(),
         "command" | "cmd" | "meta" | "super" => "win".into(),
@@ -49,25 +58,84 @@ pub fn normalize_combo(raw: &str) -> Result<String, DslError> {
             "empty key combo".into(),
         ));
     }
-    if cleaned.ends_with("++") {
-        let prefix = cleaned.trim_end_matches('+');
-        let mut parts: Vec<String> = prefix
-            .split('+')
-            .map(canonical_key_name)
-            .filter(|s| !s.is_empty())
-            .collect();
-        parts.push("plus".into());
-        return Ok(parts.join("+"));
-    }
-    let parts: Vec<String> = cleaned
+    let mut parts: Vec<String> = cleaned
+        .strip_suffix("++")
+        .unwrap_or(cleaned)
         .split('+')
         .map(canonical_key_name)
-        .filter(|s| !s.is_empty())
         .collect();
-    if parts.is_empty() {
+    if cleaned.ends_with("++") {
+        parts.push("plus".into());
+    }
+    // A bad chord at the end of a plan must invalidate the entire plan
+    // before earlier steps can run. Keep the vocabulary in sync with Win32.
+    if parts.iter().any(|part| !supported_key(part)) {
         return Err(DslError::InvalidArgs("press".into(), raw.to_string()));
     }
     Ok(parts.join("+"))
+}
+
+fn supported_key(token: &str) -> bool {
+    (token.len() == 1 && token.as_bytes()[0].is_ascii_alphanumeric())
+        || token
+            .strip_prefix('f')
+            .and_then(|s| s.parse::<u16>().ok())
+            .is_some_and(|n| (1..=12).contains(&n))
+        || matches!(
+            token,
+            "ctrl"
+                | "shift"
+                | "alt"
+                | "win"
+                | "enter"
+                | "tab"
+                | "esc"
+                | "space"
+                | "backspace"
+                | "del"
+                | "up"
+                | "down"
+                | "left"
+                | "right"
+                | "home"
+                | "end"
+                | "pageup"
+                | "pagedown"
+                | "equal"
+                | "equals"
+                | "="
+                | "plus"
+                | "minus"
+                | "hyphen"
+                | "-"
+                | "period"
+                | "dot"
+                | "."
+                | "volume_up"
+                | "volume_down"
+                | "volume_mute"
+                | "mute"
+                | "media_play_pause"
+                | "media_stop"
+                | "media_next"
+                | "media_prev"
+        )
+}
+
+// Shared by both fast paths. A rejected instant launch must not be resurrected
+// by the direct DSL pass that runs before the planner.
+pub(crate) fn single_launch_target(target: &str) -> bool {
+    !target.trim().is_empty()
+        && !target.contains([',', ';', '\n', '\r', '&', '|', '"', '?', '!'])
+        && !target.contains("://")
+        && target.split_whitespace().enumerate().all(|(i, word)| {
+            let token = word.trim_matches(|c: char| !c.is_alphanumeric());
+            i < 4
+                && !word.ends_with('.')
+                && !["and", "then", "to", "so", "into", "with", "for", "from"]
+                    .iter()
+                    .any(|connector| token.eq_ignore_ascii_case(connector))
+        })
 }
 
 /// Streaming 1-command-per-line DSL parser that skips `<think>...</think>` blocks and markdown
@@ -184,6 +252,81 @@ impl LineParser {
     }
 }
 
+#[derive(Debug, PartialEq)]
+pub enum PlannerResponse {
+    Prose(String),
+    Actions(Vec<ActionCommand>),
+}
+
+/// A model may quote the DSL in advice. Only an entire, explicitly tagged
+/// response can be a plan. The caller still authorizes each action separately.
+pub fn parse_planner_response(text: &str) -> Result<PlannerResponse, DslError> {
+    let mut body = text.trim();
+    while let Some(thought) = body.strip_prefix("<think>") {
+        let Some((reasoning, rest)) = thought.split_once("</think>") else {
+            return Err(DslError::InvalidArgs(
+                "plan".into(),
+                "incomplete reasoning block".into(),
+            ));
+        };
+        if reasoning.contains("<think>") {
+            return Err(DslError::InvalidArgs(
+                "plan".into(),
+                "nested reasoning block".into(),
+            ));
+        }
+        body = rest.trim();
+    }
+    let Some(plan) = body.strip_prefix("<actions>") else {
+        return Ok(PlannerResponse::Prose(body.to_owned()));
+    };
+    let invalid = || {
+        DslError::InvalidArgs(
+            "plan".into(),
+            "empty, mixed or incomplete action plan".into(),
+        )
+    };
+    let plan = plan.strip_suffix("</actions>").ok_or_else(invalid)?.trim();
+    if ["<actions>", "</actions>", "<think>", "</think>"]
+        .iter()
+        .any(|tag| plan.contains(tag))
+    {
+        return Err(invalid());
+    }
+    // Fences may wrap the whole plan. A trailing comment, swallowed line or
+    // second block must never silently alter which commands are executed.
+    let plan = if plan.starts_with("```") {
+        let (opener, body) = plan.split_once('\n').ok_or_else(invalid)?;
+        if !matches!(opener.trim(), "```" | "```dsl") {
+            return Err(invalid());
+        }
+        body.strip_suffix("```")
+            .filter(|s| s.ends_with('\n'))
+            .ok_or_else(invalid)?
+    } else {
+        plan
+    };
+    if plan.contains("```") || plan.contains('\0') {
+        return Err(invalid());
+    }
+    let mut parser = LineParser::new(CoordinateSpace::Pixels, 1, 1);
+    let mut lines = Vec::new();
+    for line in plan.lines().filter(|s| !s.trim().is_empty()) {
+        let commands = parser.feed_chunk(&format!("{line}\n"));
+        if commands.len() != 1 {
+            return Err(invalid());
+        }
+        lines.extend(commands);
+    }
+    lines.extend(parser.finish());
+    if lines.is_empty() || parser.in_think || parser.in_fence {
+        return Err(invalid());
+    }
+    Ok(PlannerResponse::Actions(
+        lines.into_iter().collect::<Result<_, _>>()?,
+    ))
+}
+
 fn strip_list_prefix(s: &str) -> &str {
     let trimmed = s.trim();
     if let Some(rest) = trimmed
@@ -271,56 +414,58 @@ pub fn parse_action_line_in_space(
             Ok(ActionCommand::Move { x, y })
         }
         "scroll" => {
+            if rest.eq_ignore_ascii_case("up") || rest.eq_ignore_ascii_case("down") {
+                return crate::instant::match_instant(trimmed, &Default::default())
+                    .ok_or_else(|| DslError::InvalidArgs("scroll".into(), rest.into()));
+            }
+            let deltas = |x, y, dx_s: &str, dy_s: &str| {
+                let dx = parse_i32("scroll", dx_s)?;
+                let dy = parse_i32("scroll", dy_s)?;
+                if dx == 0 && dy == 0 {
+                    return Err(DslError::InvalidArgs(
+                        "scroll".into(),
+                        "empty movement".into(),
+                    ));
+                }
+                Ok(ActionCommand::Scroll { x, y, dx, dy })
+            };
             let tokens: Vec<&str> = strip_trailing_markup(rest)
                 .split(|c: char| c.is_whitespace() || c == ',')
                 .filter(|t| !t.is_empty())
                 .collect();
             match tokens.as_slice() {
-                [dx_s, dy_s] => {
-                    let dx = parse_i32("scroll", dx_s)?;
-                    let dy = parse_i32("scroll", dy_s)?;
-                    Ok(ActionCommand::Scroll {
-                        x: None,
-                        y: None,
-                        dx,
-                        dy,
-                    })
-                }
+                [dx_s, dy_s] => deltas(None, None, dx_s, dy_s),
                 [x_s, y_s, dx_s, dy_s] => {
                     let rx = parse_i32("scroll", x_s)?;
                     let ry = parse_i32("scroll", y_s)?;
                     let (x, y) = map_pt(rx, ry);
-                    let dx = parse_i32("scroll", dx_s)?;
-                    let dy = parse_i32("scroll", dy_s)?;
-                    Ok(ActionCommand::Scroll {
-                        x: Some(x),
-                        y: Some(y),
-                        dx,
-                        dy,
-                    })
+                    deltas(Some(x), Some(y), dx_s, dy_s)
                 }
                 _ => Err(DslError::InvalidArgs("scroll".into(), rest.to_string())),
             }
         }
-        "type" => {
+        "type" | "type_el" => {
             let mut split = rest.splitn(2, char::is_whitespace);
             if let (Some(first), Some(tail)) = (split.next(), split.next())
                 && let Some(id) = try_parse_element_id(first)
             {
                 let text = unquote(tail);
+                if text.is_empty() || text.contains('\0') {
+                    return Err(DslError::InvalidArgs("type".into(), "empty text".into()));
+                }
                 if text.chars().count() > MAX_TYPE_CHARS {
                     return Err(DslError::InvalidArgs("type".into(), "text too long".into()));
                 }
                 return Ok(ActionCommand::TypeElement { id, text });
             }
-            if try_parse_element_id(rest).is_some() {
+            if verb == "type_el" || looks_like_element(rest) {
                 return Err(DslError::InvalidArgs(
                     "type".into(),
-                    "missing text for element".into(),
+                    "invalid element or missing text for element".into(),
                 ));
             }
             let text = unquote(rest);
-            if text.is_empty() {
+            if text.is_empty() || text.contains('\0') {
                 return Err(DslError::InvalidArgs("type".into(), "empty text".into()));
             }
             if text.chars().count() > MAX_TYPE_CHARS {
@@ -333,21 +478,21 @@ pub fn parse_action_line_in_space(
             }
             Ok(ActionCommand::Type { text })
         }
-        "type_el" => {
-            let mut split = rest.splitn(2, char::is_whitespace);
-            let id = split
-                .next()
-                .and_then(try_parse_element_id)
-                .ok_or_else(|| DslError::InvalidArgs("type_el".into(), rest.to_string()))?;
-            let text = split.next().map(unquote).unwrap_or_default();
-            Ok(ActionCommand::TypeElement { id, text })
-        }
         "press" | "hotkey" => {
             if let Some(id) = try_parse_element_id(rest) {
                 return Ok(ActionCommand::ClickElement { id });
             }
             let combo = normalize_combo(rest)?;
             Ok(ActionCommand::Press { combo })
+        }
+        "set_volume" => {
+            let percent = rest
+                .trim()
+                .parse::<u8>()
+                .ok()
+                .filter(|p| *p <= 100)
+                .ok_or_else(|| DslError::InvalidArgs(verb, "expected 0–100".into()))?;
+            Ok(ActionCommand::SetVolume { percent })
         }
         "wait" => {
             let ms = rest
@@ -398,10 +543,19 @@ pub fn parse_action_line_in_space(
             if target.is_empty() {
                 return Err(DslError::InvalidArgs(verb, "missing target".into()));
             }
-            if target.starts_with("https://") || target.starts_with("http://") {
+            let scheme = target.split_once("://").map(|(scheme, _)| scheme);
+            if scheme
+                .is_some_and(|s| s.eq_ignore_ascii_case("https") || s.eq_ignore_ascii_case("http"))
+                && !target.contains(char::is_whitespace)
+            {
                 Ok(ActionCommand::OpenUrl { url: target })
-            } else {
+            } else if single_launch_target(&target) {
                 Ok(ActionCommand::LaunchApp { target })
+            } else {
+                Err(DslError::InvalidArgs(
+                    verb,
+                    "expected one app or URL".into(),
+                ))
             }
         }
         "open_url" => {
@@ -491,9 +645,20 @@ fn strip_trailing_markup(token: &str) -> &str {
     trimmed
 }
 
+pub(crate) fn looks_like_element(rest: &str) -> bool {
+    rest.trim_start().strip_prefix('#').is_some_and(|tail| {
+        tail.trim_start()
+            .trim_start_matches(['+', '-'])
+            .starts_with(|c: char| c.is_ascii_digit())
+    })
+}
+
 fn try_parse_element_id(token: &str) -> Option<usize> {
     let trimmed = strip_trailing_markup(token);
     let num = trimmed.strip_prefix('#')?;
+    if !num.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
     let id = num.parse::<usize>().ok()?;
     (id > 0).then_some(id)
 }
@@ -535,24 +700,28 @@ fn parse_click_args(verb: &str, rest: &str) -> Result<(i32, i32, MouseButton, u8
     }
     let x = parse_i32(verb, tokens[0])?;
     let y = parse_i32(verb, tokens[1])?;
-    let mut button = MouseButton::Left;
-    let mut count = 1u8;
+    let mut button = None;
+    let mut count = None;
     for tok in &tokens[2..] {
         let lower = tok.to_ascii_lowercase();
         match lower.as_str() {
-            "left" => button = MouseButton::Left,
-            "right" => button = MouseButton::Right,
-            "middle" => button = MouseButton::Middle,
-            "x2" | "double" => count = 2,
-            "x3" | "triple" => count = 3,
+            "left" if button.is_none() => button = Some(MouseButton::Left),
+            "right" if button.is_none() => button = Some(MouseButton::Right),
+            "middle" if button.is_none() => button = Some(MouseButton::Middle),
+            "x1" | "single" if count.is_none() => count = Some(1),
+            "x2" | "double" if count.is_none() => count = Some(2),
+            "x3" | "triple" if count.is_none() => count = Some(3),
             _ => {
-                if let Some(num) = lower.strip_prefix('x').and_then(|s| s.parse::<u8>().ok()) {
-                    count = num.clamp(1, 3);
-                }
+                return Err(DslError::InvalidArgs(verb.into(), rest.into()));
             }
         }
     }
-    Ok((x, y, button, count))
+    Ok((
+        x,
+        y,
+        button.unwrap_or(MouseButton::Left),
+        count.unwrap_or(1),
+    ))
 }
 
 fn parse_four_ints(verb: &str, rest: &str) -> Result<(i32, i32, i32, i32), DslError> {
@@ -657,6 +826,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn requests_with_multiple_steps_reach_the_planner() {
+        for request in [
+            "Open settings and enable dark mode",
+            "Open notepad and type hello",
+            "Open mail THEN reply",
+            "Open settings to update",
+            "launch mail so I can reply",
+            "open one two three four five",
+            "open https://example.org and click",
+            "open mail, reply",
+            "open mail; send",
+            "open settings  AnD\tclose",
+            "open settings then: close",
+            "open mail&&send",
+            "open settings. Enable dark",
+            "open https://example.org click",
+            "open \"   \"",
+            "open \"mail and send\"",
+        ] {
+            assert!(
+                crate::instant::match_instant(request, &Default::default()).is_none(),
+                "{request}"
+            );
+            assert!(parse_action_line(request).is_err(), "{request}");
+            let mut direct = LineParser::new(CoordinateSpace::Pixels, 1920, 1080);
+            assert!(
+                direct
+                    .feed_chunk(&format!("{request}\n"))
+                    .into_iter()
+                    .all(|r| r.is_err()),
+                "{request}"
+            );
+        }
+        assert!(matches!(
+            parse_action_line("open Visual Studio Code"),
+            Ok(ActionCommand::LaunchApp { .. })
+        ));
+        assert!(matches!(
+            parse_action_line("open https://example.org/?x=1&y=2"),
+            Ok(ActionCommand::OpenUrl { .. })
+        ));
+    }
+
+    #[test]
     fn streaming_parser_skips_think_and_fences_and_maps_norm1000() {
         let mut parser = LineParser::new(CoordinateSpace::Norm1000, 2000, 1000);
         assert!(parser.feed_chunk("<think>\nplanning step 1\n").is_empty());
@@ -727,6 +940,9 @@ mod tests {
 
     #[test]
     fn parses_all_required_verbs_and_key_aliases() {
+        assert_eq!(normalize_combo("ctrl++").unwrap(), "ctrl+plus");
+        assert_eq!(normalize_combo("alt+f04").unwrap(), "alt+f4");
+        assert!(parse_action_line("click 3 4 x1 left").is_ok());
         assert_eq!(
             parse_action_line("press control+shift+return").unwrap(),
             ActionCommand::Press {
@@ -750,5 +966,38 @@ mod tests {
             parse_action_line("wait 50000").unwrap(),
             ActionCommand::Wait { ms: 30_000 }
         );
+    }
+
+    #[test]
+    fn prose_is_never_an_implicit_action_plan() {
+        assert!(matches!(
+            parse_planner_response("Press Enter").unwrap(),
+            PlannerResponse::Prose(_)
+        ));
+        assert!(
+            matches!(parse_planner_response("<think>why</think><actions>\n```dsl\npress Enter\n```\n</actions>").unwrap(),PlannerResponse::Actions(actions) if actions.len()==1)
+        );
+        for text in [
+            "<actions>press Enter",
+            "<actions></actions>",
+            "<actions>press Enter\nwrong verb</actions>",
+            "<actions>```dsl\npress Enter</actions>",
+            "<actions>click 10 20 then open file</actions>",
+            "<actions>click 10 20 left right</actions>",
+            "<actions>click 10 20 x2 x3</actions>",
+            "<actions>click 10 20\npress not a key</actions>",
+            "<actions>press ctrl++enter</actions>",
+            "<actions>```python\npress Enter\n```</actions>",
+            "<actions>press Enter\n# unparsed explanation</actions>",
+            "<actions>type_el #4</actions>",
+            "<actions>scroll 0 0</actions>",
+        ] {
+            assert!(parse_planner_response(text).is_err());
+        }
+        assert!(parse_action_line("type #0 hello").is_err());
+        assert!(matches!(
+            parse_action_line("scroll down"),
+            Ok(ActionCommand::Scroll { dy: -360, .. })
+        ));
     }
 }

@@ -10,7 +10,7 @@
   2. Zero-LLM `<10 µs` fast paths, safety gate + speculative `prefetch_risk`, and drift verification (`skystrike-core`)
   3. Native Windows 11 DXGI/WGC capture, pre-JPEG PII blackout, Job-Object `--uia-worker` + `SetWinEventHook` prefetch, adaptive `SendInput`, UIPI checks, and LL hardware safety hooks (`skystrike-win`)
   4. WASAPI + adaptive VAD + fast echo suppression + local GPU bridge (`skystrike-voice`)
-  5. BYOK 9-route key auto-router, DPAPI Credential Manager vault, hardened `codex app-server`, streaming Realtime/SSE, and guarded MCP client (`skystrike-providers`)
+  5. BYOK 9-route key auto-router, DPAPI Credential Manager vault, hardened `codex exec` transport, legacy app-server protocol tests, streaming Realtime/SSE, and guarded MCP client (`skystrike-providers`)
   6. PWDS 2026 Dark-Studio HUD & per-monitor `tiny-skia` `UpdateLayeredWindowIndirect` click-through overlay (`skystrike-ui`)
 
 ## Packaging & Release Contract
