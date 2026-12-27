@@ -115,8 +115,10 @@ pub fn decode_wire_audio_frame(meta: u32, payload: &[u8]) -> Result<(u32, Vec<i1
                 )));
             }
             payload
-                .chunks_exact(2)
-                .map(|b| i16::from_le_bytes([b[0], b[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|&b| i16::from_le_bytes(b))
                 .collect()
         }
         1 => decode_opus_20ms_envelope(payload)?,

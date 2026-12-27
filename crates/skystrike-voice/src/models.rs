@@ -367,15 +367,12 @@ pub fn resolve_onnxruntime_dylib(models_root: &Path) -> Option<PathBuf> {
             return Some(beside);
         }
     }
-    for candidate in [
+    [
         models_root.join("ort").join(dylib_name),
         models_root.join(dylib_name),
-    ] {
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
+    ]
+    .into_iter()
+    .find(|candidate| candidate.is_file())
 }
 
 /// Removes cached files for `id` from `models_root`.

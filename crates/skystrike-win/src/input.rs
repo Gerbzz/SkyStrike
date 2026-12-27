@@ -782,10 +782,7 @@ impl WinInputInjector {
 }
 
 /// Resolves a `1`-based UI element ID against an active [`UiElement`] slice.
-pub fn resolve_element_by_id<'a>(
-    ui_elements: &'a [UiElement],
-    id: usize,
-) -> Result<&'a UiElement, String> {
+pub fn resolve_element_by_id(ui_elements: &[UiElement], id: usize) -> Result<&UiElement, String> {
     if id == 0 {
         return Err("UI element id must be >= 1".to_string());
     }
