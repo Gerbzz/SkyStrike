@@ -631,6 +631,7 @@ mod tests {
         let arena = UiaShmArena::create_or_open(&name).unwrap();
         let nodes = vec![
             UiaCompactNode {
+                runtime_id: vec![42, -7, 1],
                 id: 1,
                 role: UiaRole::Button,
                 flags: node_flags::ENABLED,
@@ -638,6 +639,7 @@ mod tests {
                 name: "Export".into(),
             },
             UiaCompactNode {
+                runtime_id: vec![42, -7, 1],
                 id: 2,
                 role: UiaRole::Edit,
                 flags: node_flags::ENABLED | node_flags::FOCUSABLE,
@@ -679,6 +681,7 @@ mod tests {
         let writer = std::thread::spawn(move || {
             for i in 1..=1000 {
                 let node = UiaCompactNode {
+                    runtime_id: vec![42, -7, 1],
                     id: i as u16,
                     role: UiaRole::Button,
                     flags: 0,

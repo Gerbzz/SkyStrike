@@ -27,7 +27,7 @@ use skystrike_providers::{
     codex::verify_codex_identity,
     router::{ActiveModelConfig, ProviderRoute, is_placeholder_base_url},
     streaming::StreamingProviderClient,
-    vault::read_secret,
+    vault::CredentialScope,
 };
 use skystrike_voice::{
     engine::{LocalMultiEngineRecognizer, SpeechEngineConfig, ensure_ort_initialized},
@@ -111,8 +111,9 @@ enum Command {
         /// Preview an instant natural-language command instead of a DSL script.
         #[arg(long, conflicts_with_all=["line","script"])]
         natural: Option<String>,
-        #[arg(long, value_enum, default_value_t = ModeArg::Drive)]
-        mode: ModeArg,
+        /// Force a specific policy. Keyboard previews otherwise use Dry-Run since the CLI has no live focus.
+        #[arg(long, value_enum)]
+        mode: Option<ModeArg>,
         #[arg(long, value_enum, default_value_t = PermArg::Auto)]
         permission: PermArg,
     },
@@ -178,6 +179,7 @@ fn run_bench_ipc(iterations: usize) -> serde_json::Value {
     let _ = decode_tile_packet(&tile_bytes).unwrap();
 
     let nodes = vec![UiaCompactNode {
+        runtime_id: vec![42, -7, 1],
         id: 1,
         role: UiaRole::Button,
         flags: node_flags::ENABLED,
@@ -199,7 +201,7 @@ fn run_bench_ipc(iterations: usize) -> serde_json::Value {
 
 fn evaluate_dry_run(
     text: &str,
-    mode: AgentMode,
+    mode: Option<AgentMode>,
     permission: PermissionMode,
 ) -> (Vec<serde_json::Value>, bool) {
     let mut parser = LineParser::new(CoordinateSpace::Pixels, 1920, 1080);
@@ -214,7 +216,7 @@ fn evaluate_dry_run(
 
 fn evaluate_commands(
     cmds: impl IntoIterator<Item = Result<skystrike_core::ActionCommand, String>>,
-    mode: AgentMode,
+    mode: Option<AgentMode>,
     permission: PermissionMode,
 ) -> (Vec<serde_json::Value>, bool) {
     let gate = SafetyGate;
@@ -223,7 +225,21 @@ fn evaluate_commands(
     for res in cmds {
         match res {
             Ok(cmd) => {
-                let verdict = gate.evaluate_with_permission(mode, permission, &cmd);
+                // There is no live UIA focus in the CLI. Only a non-executing
+                // preview can describe a shortcut without verifying its receiver.
+                let policy = mode.unwrap_or(
+                    if matches!(
+                        cmd,
+                        skystrike_core::ActionCommand::Press { .. }
+                            | skystrike_core::ActionCommand::Type { .. }
+                            | skystrike_core::ActionCommand::WindowSnap { .. }
+                    ) {
+                        AgentMode::DryRun
+                    } else {
+                        AgentMode::Drive
+                    },
+                );
+                let verdict = gate.evaluate_with_permission(policy, permission, &cmd);
                 let label = match &verdict {
                     SafetyDecision::Allow => "allow",
                     SafetyDecision::RequireConfirm { .. } => "confirm",
@@ -285,6 +301,7 @@ fn run_proto_selftest() -> Result<serde_json::Value, String> {
     let arena_name = format!("Local\\SkyStrikeCliArena-{pid}");
     let arena = UiaShmArena::create_or_open(&arena_name).map_err(|e| e.to_string())?;
     let nodes = [UiaCompactNode {
+        runtime_id: vec![42, -7, 1],
         id: 1,
         role: UiaRole::Button,
         flags: node_flags::ENABLED,
@@ -380,14 +397,7 @@ async fn live_probe(
         if route.requires_custom_base_url() && base.is_none_or(is_placeholder_base_url) {
             return Err("Configure the Azure deployment endpoint in SkyStrike first.".into());
         }
-        let key = read_secret(route.id(), "default")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                route
-                    .env_var_name()
-                    .and_then(|name| std::env::var(name).ok())
-            });
+        let key = CredentialScope::new(route, base, Some(id)).and_then(|scope| scope.read());
         StreamingProviderClient::new()
             .verify_model_identity(route, base, key.as_deref(), id)
             .await
@@ -517,7 +527,17 @@ fn run_e2e_verify(
     // Verify DXGI/GPU + UIA supervisor + UIPI check.
     let gpus = detect_local_gpu_adapters();
     let mut dxgi_capture = DxgiScreenCapture::new(0);
-    let frame_ready = dxgi_capture.capture_bgra_frame().ok().flatten().is_some();
+    // The first 16 ms Desktop Duplication interval may be idle. Only retry an
+    // empty interval, never turn a driver error or an absent frame into success.
+    let frame_deadline = Instant::now() + std::time::Duration::from_millis(500);
+    let (frame_ready, frame_status) = loop {
+        match dxgi_capture.capture_bgra_frame() {
+            Ok(Some(_)) => break (true, "Frame acquired".to_owned()),
+            Ok(None) if Instant::now() < frame_deadline => continue,
+            Ok(None) => break (false, "No frame within 500 ms".to_owned()),
+            Err(error) => break (false, error),
+        }
+    };
     let uia_sup_ok =
         UiaPrefetchSupervisor::new(format!("Local\\SkyStrikeE2eUia-{}", std::process::id()))
             .is_ok();
@@ -557,6 +577,7 @@ fn run_e2e_verify(
             "onnxruntime_path": ort_path,
             "gpu_count": gpus.len(),
             "dxgi_frame_captured": frame_ready,
+            "dxgi_status": frame_status,
             "uia_shared_memory_open": uia_sup_ok,
             "uipi_target_hwnd":target,
             "uipi_allowed":uipi.as_ref().map(|result|result.allowed),
@@ -659,9 +680,9 @@ fn main() {
                 };
                 let cmd = match_instant(&phrase, &ctx)
                     .ok_or_else(|| "No instant command matched".to_string());
-                evaluate_commands([cmd], mode.into(), permission.into())
+                evaluate_commands([cmd], mode.map(Into::into), permission.into())
             } else {
-                evaluate_dry_run(&text, mode.into(), permission.into())
+                evaluate_dry_run(&text, mode.map(Into::into), permission.into())
             };
             println!(
                 "{}",
@@ -741,7 +762,7 @@ mod tests {
     fn dry_run_blocks_and_gates_risky_commands() {
         let (safe_items, safe_blocked) = evaluate_dry_run(
             "wait 50\nclick 100 100",
-            AgentMode::Drive,
+            Some(AgentMode::Drive),
             PermissionMode::Auto,
         );
         assert!(!safe_blocked);
@@ -749,7 +770,7 @@ mod tests {
 
         let (ps_items, ps_blocked) = evaluate_dry_run(
             "type powershell -EncodedCommand AAA",
-            AgentMode::Drive,
+            Some(AgentMode::DryRun),
             PermissionMode::Auto,
         );
         assert!(!ps_blocked);
@@ -757,7 +778,7 @@ mod tests {
 
         let (_, js_blocked) = evaluate_dry_run(
             "open_url javascript:alert(1)",
-            AgentMode::Drive,
+            Some(AgentMode::Drive),
             PermissionMode::Auto,
         );
         assert!(js_blocked);
@@ -781,10 +802,20 @@ mod tests {
             ])
             .is_err()
         );
-        assert!(evaluate_dry_run("", AgentMode::Drive, PermissionMode::Auto).1);
-        assert!(evaluate_dry_run("scroll sideways", AgentMode::Drive, PermissionMode::Auto).1);
-        let (commands, blocked) =
-            evaluate_dry_run("scroll 0 -360", AgentMode::Drive, PermissionMode::Auto);
+        assert!(evaluate_dry_run("", Some(AgentMode::Drive), PermissionMode::Auto).1);
+        assert!(
+            evaluate_dry_run(
+                "scroll sideways",
+                Some(AgentMode::Drive),
+                PermissionMode::Auto
+            )
+            .1
+        );
+        let (commands, blocked) = evaluate_dry_run(
+            "scroll 0 -360",
+            Some(AgentMode::Drive),
+            PermissionMode::Auto,
+        );
         assert!(!blocked);
         assert_eq!(commands.len(), 1);
         assert!(
@@ -795,7 +826,7 @@ mod tests {
         );
         // The shared DSL also supports the explicit up/down aliases.
         assert_eq!(
-            evaluate_dry_run("scroll down", AgentMode::Drive, PermissionMode::Auto).0,
+            evaluate_dry_run("scroll down", Some(AgentMode::Drive), PermissionMode::Auto).0,
             commands
         );
     }
@@ -838,5 +869,17 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn keyboard_previews_never_grant_implicit_drive_authority() {
+        let cmd = match_instant("find", &Default::default()).unwrap();
+        let (natural, blocked) = evaluate_commands([Ok(cmd.clone())], None, PermissionMode::Auto);
+        assert!(!blocked);
+        assert_eq!(natural[0]["decision"], "confirm");
+        let (line, blocked) = evaluate_dry_run("press Ctrl+F", None, PermissionMode::Auto);
+        assert!(!blocked);
+        assert_eq!(line[0]["decision"], "confirm");
+        assert!(evaluate_commands([Ok(cmd)], Some(AgentMode::Drive), PermissionMode::Auto).1);
     }
 }

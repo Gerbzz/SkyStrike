@@ -1,4 +1,4 @@
-use crate::types::UiElement;
+use crate::types::{UiElement, WindowIdentity};
 
 /// Maximum numeric overlay badges shown at once (`show numbers`), matching OpenSky.
 pub const MAX_NUMBER_BADGES: usize = 48;
@@ -20,6 +20,7 @@ pub struct NumberBadge {
 /// Send this identity with the overlay click instead of resolving a reused number.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BadgeTarget {
+    pub window: Option<WindowIdentity>,
     pub snapshot_generation: u64,
     pub badge: NumberBadge,
     pub element: UiElement,
@@ -28,6 +29,7 @@ pub struct BadgeTarget {
 /// Active `show numbers` session index.
 #[derive(Debug, Default, Clone)]
 pub struct NumbersIndex {
+    pub window: Option<WindowIdentity>,
     pub badges: Vec<NumberBadge>,
     pub snapshot_generation: u64,
     // Keep only the (at most 48) visible controls. Matching the centre alone
@@ -44,7 +46,7 @@ pub enum NumberCommand {
 
 /// Parses `"show numbers"`, `"hide numbers"`, or `"click 1..48"` (digits or English number words).
 pub fn parse_number_command(input: &str) -> Option<NumberCommand> {
-    let clean = crate::instant::trim_command(input).to_ascii_lowercase();
+    let clean = crate::instant::clean_command(input).to_ascii_lowercase();
     if clean == "show numbers" || clean == "show the numbers" || clean == "显示编号" {
         return Some(NumberCommand::Show);
     }
@@ -53,7 +55,13 @@ pub fn parse_number_command(input: &str) -> Option<NumberCommand> {
     }
     let rest = clean
         .strip_prefix("click number ")
-        .or_else(|| clean.strip_prefix("click "))?;
+        .or_else(|| clean.strip_prefix("click "))
+        .or_else(|| {
+            clean
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+                .then_some(clean.as_str())
+        })?;
     let val = parse_badge_number(rest.trim())?;
     (1..=MAX_NUMBER_BADGES)
         .contains(&val)
@@ -105,6 +113,7 @@ fn parse_badge_number(s: &str) -> Option<usize> {
 pub fn resolve_numbered_target(id: usize, elements: &[UiElement]) -> Option<&UiElement> {
     elements.get(id.checked_sub(1)?).filter(|el| {
         el.is_enabled
+            && !el.runtime_id.is_empty()
             && !el.is_password
             && !el.name.trim().is_empty()
             && el.bounds[2] > el.bounds[0]
@@ -193,6 +202,7 @@ impl NumbersIndex {
         }
 
         Self {
+            window: None,
             badges,
             targets,
             snapshot_generation,
@@ -207,6 +217,7 @@ impl NumbersIndex {
         let badge = self.resolve(index)?.clone();
         let element = self.targets.get(index - 1)?.clone();
         Some(BadgeTarget {
+            window: self.window,
             snapshot_generation: self.snapshot_generation,
             badge,
             element,
@@ -219,7 +230,8 @@ impl NumbersIndex {
         live_generation: u64,
         elements: &[UiElement],
     ) -> Option<crate::ActionCommand> {
-        if live_generation == 0
+        if displayed.element.runtime_id.is_empty()
+            || live_generation == 0
             || live_generation != self.snapshot_generation
             || &self.badge_target(displayed.badge.index)? != displayed
         {
@@ -254,6 +266,7 @@ mod tests {
     fn builds_non_overlapping_badges_and_parses_commands() {
         let elements = vec![
             UiElement {
+                runtime_id: vec![42, -7, 1],
                 name: "File".into(),
                 control_type: "MenuItem".into(),
                 bounds: [40, 20, 80, 44],
@@ -264,6 +277,7 @@ mod tests {
                 is_expanded: None,
             },
             UiElement {
+                runtime_id: vec![42, -7, 1],
                 name: "Secret".into(),
                 control_type: "Edit".into(),
                 bounds: [100, 20, 220, 44],
@@ -274,6 +288,7 @@ mod tests {
                 is_expanded: None,
             },
             UiElement {
+                runtime_id: vec![42, -7, 1],
                 name: "Save".into(),
                 control_type: "Button".into(),
                 bounds: [250, 20, 310, 44],
@@ -335,6 +350,7 @@ mod tests {
     #[test]
     fn negative_monitor_badges_reject_stale_generation_or_changed_bounds() {
         let mut els = [UiElement {
+            runtime_id: vec![42, -7, 1],
             name: "Export".into(),
             control_type: "Button".into(),
             bounds: [-640, -510, -560, -490],

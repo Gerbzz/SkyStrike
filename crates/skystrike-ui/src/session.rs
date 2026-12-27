@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 use crate::{overlay::OverlayAnnotation, theme::ThemeChoice};
 use skyproto::webrtc::run_webrtc_loopback_selftest;
 use skystrike_core::{
-    ActionCommand, AgentMode, MediaAction, SnapDirection, UiElement,
+    ActionCommand, AgentMode, MediaAction, SnapDirection, UiElement, WindowIdentity,
     instant::{InstantContext, is_cursor_click, is_stop_command, match_instant},
     numbers::{
         BadgeTarget, NumberCommand, NumbersIndex, parse_number_command, resolve_numbered_target,
@@ -32,7 +32,7 @@ use skystrike_providers::{
         is_placeholder_base_url, redact_provider_text, resolve_route_for_key,
     },
     streaming::{ChatMessage, StreamingProviderClient},
-    vault::{delete_secret, read_secret, write_secret},
+    vault::CredentialScope,
 };
 use skystrike_voice::{
     echo::{PlaybackMatch, TranscriptEcho},
@@ -51,7 +51,7 @@ use skystrike_voice::{
 use skystrike_win::{
     capture::{PatchDigest, capture_click_drift_patch, capture_target_patch},
     hooks::{AbortReason, PttEvent, SafetyHookState, current_cursor_pos, now_epoch_ms},
-    input::{WinInputInjector, resolve_element_by_name, resolve_named_window},
+    input::{LaunchReceipt, WinInputInjector, resolve_element_by_name, resolve_named_window},
     uia_worker::{
         BoundPrivateWindow, ForegroundTarget, ForegroundWindowTracker, UiaPrefetchSupervisor,
         bind_private_window, capture_foreground_window, is_bound_window_still_valid,
@@ -110,7 +110,7 @@ pub(crate) fn destination(config: &ActiveModelConfig) -> String {
         .trim()
         .trim_end_matches('/');
     // A loopback Ollama bridge can route different aliases to different hosts.
-    if route == ProviderRoute::Ollama {
+    if route.is_local() || route == ProviderRoute::AzureOpenAi {
         let mut target = format!(
             "{} · {base} · {}",
             route.id(),
@@ -216,6 +216,9 @@ pub fn load_user_settings_from(path: &Path) -> UserSettings {
         settings.active_model.base_url = None;
         settings.active_model.reset_verification();
         settings.brain_chosen = false;
+    }
+    if settings.mode == AgentMode::Drive && settings.private_target.is_some() {
+        settings.mode = AgentMode::Background;
     }
     if settings.mode == AgentMode::Background
         && settings
@@ -469,9 +472,11 @@ pub enum LiveSessionCommand {
     SaveProviderKey {
         key: String,
         preferred_route: Option<ProviderRoute>,
+        azure_target: Option<PinnedModel>,
     },
     ClearProviderKey {
         route: ProviderRoute,
+        azure_target: Option<PinnedModel>,
     },
     SetAzureEndpoint(String),
     SetLocalEndpoint(ProviderRoute, String),
@@ -498,6 +503,7 @@ pub enum LiveSessionCommand {
     RevokeCloudConsent(String),
     RunSafeVoiceCheck,
     AcceptVoice,
+    ClearPrivateTarget,
     UpdatePolicy {
         mode: AgentMode,
         permission: PermissionMode,
@@ -614,13 +620,13 @@ impl LiveSessionSnapshot {
         } else {
             UserSettings::default()
         };
+        let private_target = private_target.or_else(|| settings.private_target.clone());
         let mode = if private_target.is_some() && mode.unwrap_or(settings.mode) == AgentMode::Drive
         {
             AgentMode::Background
         } else {
             mode.unwrap_or(settings.mode)
         };
-        let private_target = private_target.or_else(|| settings.private_target.clone());
         let available_voices = if live {
             enumerate_tts_voices()
         } else {
@@ -874,26 +880,15 @@ impl Drop for LiveSessionHandle {
 }
 
 fn resolve_provider_api_key(
-    route: ProviderRoute,
-    session_keys: &HashMap<ProviderRoute, String>,
+    model: &ActiveModelConfig,
+    session_keys: &HashMap<CredentialScope, String>,
 ) -> Option<String> {
-    let var = route.env_var_name()?;
-    if let Some(cached) = session_keys.get(&route)
-        && !cached.trim().is_empty()
-    {
-        return Some(cached.clone());
-    }
-    if let Ok(secret) = read_secret(route.id(), "default")
-        && !secret.trim().is_empty()
-    {
-        return Some(secret);
-    }
-    if let Ok(val) = std::env::var(var)
-        && !val.trim().is_empty()
-    {
-        return Some(val);
-    }
-    None
+    let scope = CredentialScope::new(
+        model.route?,
+        model.base_url.as_deref(),
+        model.model_id.as_deref(),
+    )?;
+    session_keys.get(&scope).cloned().or_else(|| scope.read())
 }
 
 fn same_model(a: &ActiveModelConfig, b: &ActiveModelConfig) -> bool {
@@ -993,7 +988,8 @@ impl Discovery {
         let model = self.models.iter().find(|m| {
             m.route == route
                 && !cli_agents::codex_utility(&m.model_id)
-                && (route == ChatGptCodex || m.model_id == route.default_model())
+                && (matches!(route, ChatGptCodex | GeminiCli)
+                    || m.model_id == route.default_model())
         });
         Some(PinnedModel {
             route,
@@ -1005,7 +1001,7 @@ impl Discovery {
 }
 
 async fn discover(
-    keys: HashMap<ProviderRoute, String>,
+    keys: HashMap<CredentialScope, String>,
     settings: UserSettings,
     refresh_cloud: bool,
     generation: u64,
@@ -1037,18 +1033,20 @@ async fn discover(
             }
             d.routes.push(r);
         } else if !r.is_local() {
-            key = resolve_provider_api_key(r, &keys);
+            let config = ActiveModelConfig {
+                route: Some(r),
+                base_url: base.clone(),
+                model_id: (settings.active_model.route == Some(r))
+                    .then(|| settings.active_model.model_id.clone())
+                    .flatten(),
+                ..Default::default()
+            };
+            key = resolve_provider_api_key(&config, &keys);
             if key.is_none() {
                 continue;
             }
             d.routes.push(r);
-            if !refresh_cloud
-                || !settings.allows(&ActiveModelConfig {
-                    route: Some(r),
-                    base_url: base.clone(),
-                    ..Default::default()
-                })
-            {
+            if !refresh_cloud || !settings.allows(&config) {
                 continue;
             }
         } else if base.is_some() {
@@ -1110,7 +1108,7 @@ enum Event {
     DestinationChanged(u64, ModelLocality, Option<String>),
     Delta(u64, String),
     Planned(u64, Result<StreamCompletionResult, String>),
-    Executed(u64, Result<(), String>),
+    Executed(u64, Result<Option<LaunchReceipt>, String>),
     SetupProgress(u64, VoiceSetupState, u64),
     Loaded(u64, Result<Box<Loaded>, String>),
     MicOpened(u64, Result<WasapiCaptureStream, String>),
@@ -1237,9 +1235,11 @@ struct Desktop {
     tracker: ForegroundWindowTracker,
     target: Option<ForegroundTarget>,
     generation: u64,
+    // Do not import an old snapshot for a recycled HWND when its owner changes.
+    first_request: Option<u64>,
     bound: Option<BoundPrivateWindow>,
     named: Option<BoundPrivateWindow>,
-    before_launch: Option<ForegroundTarget>,
+    launch: Option<LaunchReceipt>,
     request_id: u64,
     capture_ms: u64,
     focused: Option<UiElement>,
@@ -1254,8 +1254,12 @@ struct Desktop {
     emergency_seq: u64,
 }
 
-fn target_id(t: &ForegroundTarget) -> (isize, u32) {
-    (t.hwnd, t.pid)
+fn target_id(t: &ForegroundTarget) -> WindowIdentity {
+    WindowIdentity {
+        hwnd: t.hwnd,
+        pid: t.pid,
+        creation_time_100ns: t.creation_time_100ns,
+    }
 }
 fn independent(cmd: &ActionCommand) -> bool {
     use ActionCommand::*;
@@ -1305,6 +1309,8 @@ impl Desktop {
                     std::process::id()
                 ))
                 .ok()?;
+                // Resolve the initial privacy policy before the worker can inspect any HWND.
+                uia.suspend_capture();
                 uia.start_background_refresh(std::process::id()).ok()?;
                 Some(uia)
             })
@@ -1314,9 +1320,10 @@ impl Desktop {
             tracker: ForegroundWindowTracker::for_current_process(),
             target: None,
             generation: 0,
+            first_request: None,
             bound: None,
             named: None,
-            before_launch: None,
+            launch: None,
             request_id: 0,
             capture_ms: 0,
             focused: None,
@@ -1351,11 +1358,12 @@ impl Desktop {
 
     fn poll(&mut self, s: &mut LiveSessionSnapshot) -> bool {
         self.last_poll = Instant::now();
-        let target = if s.mode == AgentMode::Background {
+        let target = if s.private_target.is_some() || s.mode == AgentMode::Background {
             self.bound
                 .as_ref()
                 .filter(|b| is_bound_window_still_valid(b))
                 .map(|b| ForegroundTarget {
+                    creation_time_100ns: b.creation_time_100ns,
                     hwnd: b.hwnd,
                     pid: b.pid,
                     title: String::new(),
@@ -1382,11 +1390,15 @@ impl Desktop {
         };
         if changed || self.refresh.elapsed() >= Duration::from_millis(500) {
             self.refresh = Instant::now();
-            uia.request_fresh_snapshot_for_nonblocking(Some(t.hwnd));
+            let request = uia.request_fresh_snapshot_for_nonblocking(Some(t.hwnd));
+            if changed {
+                self.first_request = Some(request);
+            }
         }
         let (generation, hwnd, request_id, capture_ms, elements) = uia.latest_live_snapshot();
         let valid = generation != 0
             && hwnd as isize == t.hwnd
+            && self.first_request.is_none_or(|first| request_id >= first)
             && uia.last_refresh_error().is_none()
             && now_epoch_ms()
                 .checked_sub(capture_ms)
@@ -1394,6 +1406,9 @@ impl Desktop {
         let generation = if valid { generation } else { 0 };
         if generation == self.generation {
             return changed;
+        }
+        if valid {
+            self.first_request = None;
         }
         self.generation = generation;
         self.request_id = request_id;
@@ -1413,6 +1428,7 @@ impl Desktop {
             h as i32,
             generation,
         );
+        s.numbers.window = Some(target_id(t));
         true
     }
 }
@@ -1425,7 +1441,8 @@ struct Session {
     audio: Audio,
     events: Events,
     rx: mpsc::UnboundedReceiver<Event>,
-    keys: HashMap<ProviderRoute, String>,
+    keys: HashMap<CredentialScope, String>,
+    last_verified_model: Option<ActiveModelConfig>,
     verification: u64,
     discovery: u64,
     discovery_task: Option<AbortHandle>,
@@ -1435,7 +1452,7 @@ struct Session {
     turn: u64,
     turn_cancel_gen: u64,
     started: Instant,
-    origin: Option<(isize, u32)>,
+    origin: Option<WindowIdentity>,
     original_elements: Vec<UiElement>,
     task: Option<AbortHandle>,
     plan: VecDeque<ActionCommand>,
@@ -1457,6 +1474,7 @@ impl Session {
             events,
             rx,
             keys: HashMap::new(),
+            last_verified_model: None,
             verification: 0,
             discovery: 0,
             discovery_task: None,
@@ -1486,7 +1504,7 @@ impl Session {
 
     fn bind_mode(&mut self) {
         self.desktop.bound = None;
-        if self.s.mode == AgentMode::Background {
+        if self.s.private_target.is_some() || self.s.mode == AgentMode::Background {
             self.desktop.bound = self
                 .s
                 .private_target
@@ -1495,23 +1513,33 @@ impl Session {
             self.check_binding();
         }
         if let Some(uia) = &self.desktop.supervisor {
-            uia.set_private_window(self.desktop.bound.clone());
+            if self.s.private_target.is_some() && self.desktop.bound.is_none() {
+                uia.suspend_capture();
+            } else {
+                uia.set_private_window(self.desktop.bound.clone());
+            }
         }
     }
 
     fn check_binding(&mut self) -> bool {
-        if self.s.mode != AgentMode::Background
-            || self.desktop.bound.as_ref().is_some_and(|bound| {
-                self.s.private_target.as_deref().is_some_and(|app| {
-                    skystrike_win::wgc::matches_private_exe(&bound.process_name, app)
-                }) && is_bound_window_still_valid(bound)
-            })
+        if (self.s.mode != AgentMode::Background
+            && !(self.s.mode == AgentMode::Drive && self.s.private_target.is_some()))
+            || (self.s.mode == AgentMode::Background
+                && self.desktop.bound.as_ref().is_some_and(|bound| {
+                    self.s.private_target.as_deref().is_some_and(|app| {
+                        skystrike_win::wgc::matches_private_exe(&bound.process_name, app)
+                    }) && is_bound_window_still_valid(bound)
+                }))
         {
             return true;
         }
         self.desktop.bound = None;
         if let Some(uia) = &self.desktop.supervisor {
-            uia.set_private_window(None);
+            if self.s.private_target.is_some() {
+                uia.suspend_capture();
+            } else {
+                uia.set_private_window(None);
+            }
         }
         self.s.mode = AgentMode::DryRun;
         self.s.permission = PermissionMode::Auto;
@@ -1585,7 +1613,20 @@ impl Session {
                 }
             }
         }
+        let deadline = shutdown
+            .lock()
+            .deadline
+            .unwrap_or_else(|| Instant::now() + Duration::from_millis(250));
+        let mut capture = self.audio.mic.take();
+        self.audio.render.signal_stop();
+        if let Some(mic) = &capture {
+            mic.signal_stop();
+        }
         self.stop("Stopped");
+        if let Some(mic) = &mut capture {
+            mic.stop_before(deadline);
+        }
+        self.audio.render.stop_before(deadline);
         self.audio.abort_setup();
         self.invalidate_probe();
         self.cancel_discovery();
@@ -1648,7 +1689,7 @@ impl Session {
             .trim_end_matches('/')
             != base
         {
-            // Only one key is stored per route. Never reuse an old deployment
+            // Never reuse an old deployment
             // with the next key, including through Switch back.
             if self.s.active_model.route == Some(route) {
                 self.select(None, None, None);
@@ -1660,6 +1701,13 @@ impl Session {
                 .is_some_and(|m| m.route == Some(route))
             {
                 self.s.previous_model = None;
+            }
+            if self
+                .last_verified_model
+                .as_ref()
+                .is_some_and(|m| m.route == Some(route))
+            {
+                self.last_verified_model = None;
             }
             self.s.discovered_models.retain(|m| m.route != route);
         }
@@ -1705,7 +1753,14 @@ impl Session {
                 self.cancel_turn("Model changed");
             }
             self.history.clear();
-            self.s.previous_model = Some(self.s.active_model.clone());
+            if self.s.active_model.is_verified() {
+                self.last_verified_model = Some(self.s.active_model.clone());
+            }
+            self.s.previous_model = self
+                .last_verified_model
+                .clone()
+                .filter(|m| !same_model(m, &model))
+                .or_else(|| model.route.map(|_| ActiveModelConfig::default()));
         }
         model.reasoning_effort = self.s.reasoning_effort;
         // Consent belongs to the exact Cloud row drawn at click time. Discovery,
@@ -1731,7 +1786,7 @@ impl Session {
         self.invalidate_probe();
         let id = self.verification;
         let tx = self.events.clone();
-        let key = resolve_provider_api_key(route, &self.keys);
+        let key = resolve_provider_api_key(&candidate, &self.keys);
         let model = candidate.model_id.clone().unwrap_or_default();
         let consents = self.s.cloud_consent_destinations.clone();
         candidate.verification = Verification::Testing;
@@ -1804,9 +1859,15 @@ impl Session {
         candidate.remote_origin = origin;
         candidate.apply_verification(result);
         if candidate.is_verified() && self.s.allows(&candidate) {
+            self.last_verified_model = Some(candidate.clone());
             if !self.s.configured_routes.contains(&route) {
                 self.s.configured_routes.push(route);
             }
+        } else if matches!(
+            candidate.verification,
+            Verification::ConnectedUnverifiedModel { .. }
+        ) {
+            self.s.provider_notice = Some("Connected · model unverified. Desktop actions are disabled for unidentified responses.".into());
         } else if let Verification::AuthFailed(e)
         | Verification::ModelUnavailable(e)
         | Verification::Offline(e) = &candidate.verification
@@ -1815,6 +1876,19 @@ impl Session {
             self.s.provider_notice = Some(format!("{} / {model} · {e}", provider_name(route)));
         }
         self.s.settings.active_model = candidate;
+    }
+
+    fn key_scope(
+        &self,
+        route: ProviderRoute,
+        azure: Option<&PinnedModel>,
+    ) -> Option<CredentialScope> {
+        if route == ProviderRoute::AzureOpenAi {
+            let pin = azure.filter(|pin| pin.route == route && self.s.in_catalog(pin))?;
+            CredentialScope::new(route, pin.base_url.as_deref(), Some(&pin.model_id))
+        } else {
+            CredentialScope::new(route, None, None)
+        }
     }
 
     fn command(&mut self, cmd: LiveSessionCommand) {
@@ -1857,29 +1931,53 @@ impl Session {
                     let _ = tx.send(Event::Login(route, result));
                 });
             }
+            ClearPrivateTarget => {
+                self.history.clear();
+                self.cancel_turn("Private target cleared. Choose Drive to control the foreground.");
+                self.s.private_target = None;
+                self.s.mode = AgentMode::DryRun;
+                self.s.permission = PermissionMode::Auto;
+                self.bind_mode();
+                self.persist_policy();
+                self.desktop.poll(&mut self.s);
+            }
             UpdatePolicy {
                 mode,
                 permission,
                 private_target,
                 show_numbers,
             } => {
+                if (self.s.private_target.is_some() && private_target.is_none())
+                    || (mode == AgentMode::Drive
+                        && (self.s.private_target.is_some() || private_target.is_some()))
+                {
+                    self.s.status_message =
+                        "Clear the private target in Settings before enabling Drive.".into();
+                    return;
+                }
                 if (mode, permission, &private_target)
                     != (self.s.mode, self.s.permission, &self.s.private_target)
                     && self.s.busy
                 {
                     self.cancel_turn("Safety settings changed. Run the command again.");
                 }
-                let rebind = mode != self.s.mode || private_target != self.s.private_target;
+                if private_target != self.s.private_target {
+                    self.history.clear();
+                }
+                let rebind = private_target != self.s.private_target
+                    || (mode == AgentMode::Background && self.desktop.bound.is_none());
                 self.s.mode = mode;
                 self.s.permission = permission;
                 self.s.private_target = private_target;
                 self.s.show_numbers = show_numbers;
                 if rebind {
                     self.bind_mode();
+                } else if !self.check_binding() {
+                    return;
                 }
                 self.persist_policy();
                 self.desktop.poll(&mut self.s);
-                if show_numbers && self.s.numbers.badges.is_empty() {
+                if self.s.mode == mode && show_numbers && self.s.numbers.badges.is_empty() {
                     self.s.status_message = NO_WINDOW.into();
                 }
             }
@@ -1955,6 +2053,7 @@ impl Session {
             }
             SaveProviderKey {
                 preferred_route,
+                azure_target,
                 key,
             } => {
                 let key = key.trim().to_owned();
@@ -1986,7 +2085,14 @@ impl Session {
                     self.s.provider_notice = Some("Enter a custom Azure endpoint.".into());
                     return;
                 }
-                let note = if write_secret(route.id(), "default", &key).is_ok() {
+                let Some(scope) = self.key_scope(route, azure_target.as_ref()) else {
+                    self.s.provider_notice = Some(
+                        "Confirm the current Azure endpoint and deployment, then enter its key."
+                            .into(),
+                    );
+                    return;
+                };
+                let note = if scope.save(&key).is_ok() {
                     "saved to Windows Credential Manager"
                 } else {
                     "available for this session only"
@@ -1998,8 +2104,13 @@ impl Session {
                     self.history.clear();
                     self.s.settings.active_model.reset_verification();
                 }
-                self.keys.insert(route, key);
-                let model = if self.s.selection().route == Some(route) {
+                self.keys.insert(scope, key);
+                let model = if route == ProviderRoute::AzureOpenAi {
+                    let pin = azure_target.expect("validated Azure scope");
+                    let id = pin.model_id.clone();
+                    self.command(AddCustomModel(pin));
+                    Some(id)
+                } else if self.s.selection().route == Some(route) {
                     self.s.selection().model_id.clone()
                 } else {
                     None
@@ -2010,9 +2121,20 @@ impl Session {
                 self.s.provider_notice = Some(format!("{} key {note}.", provider_name(route)));
                 self.discover(false);
             }
-            ClearProviderKey { route } => {
-                self.keys.remove(&route);
-                self.s.provider_notice = Some(match delete_secret(route.id(), "default") {
+            ClearProviderKey {
+                route,
+                azure_target,
+            } => {
+                let Some(scope) = self.key_scope(route, azure_target.as_ref()) else {
+                    self.s.provider_notice =
+                        Some("Select the Azure deployment whose key you want to remove.".into());
+                    return;
+                };
+                self.keys.remove(&scope);
+                self.s.provider_notice = Some(match scope.delete() {
+                    Ok(()) if route == ProviderRoute::AzureOpenAi => {
+                        "Deployment key removed.".into()
+                    }
                     Ok(()) => "Saved key removed. Environment keys still apply.".into(),
                     Err(e) => format!("Could not remove saved key: {e}"),
                 });
@@ -2363,25 +2485,37 @@ impl Session {
                 match result {
                     Ok(reply) if reply.completed_cleanly && !reply.text.trim().is_empty() => {
                         self.s.turn_log[0].latency.wire_ms = reply.latency_ms as f64;
-                        if self.s.active_model.route.is_some() {
-                            self.s.settings.active_model.apply_verification(
-                                ProbeResult::Verified {
-                                    latency_ms: reply.latency_ms,
-                                    verified_at_epoch_s: now_epoch_ms() / 1000,
-                                    served_model: reply.served_model.clone(),
-                                },
-                            );
-                            if !self.s.active_model.is_verified() {
-                                self.model_failure(ProbeResult::ModelUnavailable(
-                                    "Unexpected serving model. No actions ran.".into(),
-                                ));
-                                return;
-                            }
-                            self.s.provider_notice = None;
+                        let Some(route) = self.s.active_model.route else {
+                            self.finish("Model selection changed. No actions ran.".into(), false);
+                            return;
+                        };
+                        self.s
+                            .settings
+                            .active_model
+                            .apply_verification(ProbeResult::completed(
+                                reply.latency_ms,
+                                now_epoch_ms() / 1000,
+                                reply.served_model.clone(),
+                            ));
+                        if matches!(
+                            self.s.active_model.verification,
+                            Verification::ConnectedUnverifiedModel { .. }
+                        ) {
+                            let message =
+                                "Connected · model unverified. No actions ran.".to_owned();
+                            self.s.provider_notice = Some(message.clone());
+                            self.finish(message, false);
+                            return;
                         }
-                        if let Some(served) = reply.served_model
-                            && let Some(route) = self.s.active_model.route
-                        {
+                        if !self.s.active_model.is_verified() {
+                            self.model_failure(ProbeResult::ModelUnavailable(
+                                "Unexpected serving model. No actions ran.".into(),
+                            ));
+                            return;
+                        }
+                        self.last_verified_model = Some(self.s.active_model.clone());
+                        self.s.provider_notice = None;
+                        if let Some(served) = reply.served_model {
                             self.s.turn_log[0].path_summary =
                                 format!("{} / {served}", provider_name(route));
                             self.s.turn_log[0].served_model = Some(served);
@@ -2395,7 +2529,7 @@ impl Session {
                                 let reply = if self.s.mode == AgentMode::DryRun {
                                     format!("Dry-Run preview (model note): {note}")
                                 } else {
-                                    note
+                                    format!("Model note (no action run): {note}")
                                 };
                                 self.finish(reply, true);
                             }
@@ -2435,16 +2569,19 @@ impl Session {
             }
             Event::Executed(id, result) if id == self.turn && self.s.busy => {
                 self.task = None;
-                if self.hooks.is_aborted() || self.hooks.physical_takeover_detected() {
+                if self.hooks.is_aborted()
+                    || self.hooks.physical_takeover_detected()
+                    || self.hooks.turn_cancel_gen() != self.turn_cancel_gen
+                {
                     self.tick();
                     return;
                 }
                 match result {
-                    Ok(()) => {
+                    Ok(launch) => {
+                        self.desktop.launch = launch;
                         let Some(cmd) = self.plan.pop_front() else {
                             return;
                         };
-                        self.s.turn_log[0].commands_executed += 1;
                         if matches!(
                             cmd,
                             ActionCommand::LaunchApp { .. } | ActionCommand::FocusWindow { .. }
@@ -2457,6 +2594,7 @@ impl Session {
                             self.poll_transition();
                             return;
                         }
+                        self.s.turn_log[0].commands_executed += 1;
                         let app = self
                             .s
                             .target_window_summary
@@ -2489,7 +2627,7 @@ impl Session {
                         if self.plan.front().is_some_and(|next| {
                             !independent(next) && extract_spoken_reply(next).is_none()
                         }) && !independent(&cmd)
-                            && let Some((hwnd, _)) = self.origin
+                            && let Some(WindowIdentity { hwnd, .. }) = self.origin
                         {
                             self.desktop.refreshing = self.desktop.request(hwnd);
                             if self.desktop.refreshing.is_some() {
@@ -2957,13 +3095,15 @@ impl Session {
         matches_transition(cmd, target)
             && match cmd {
                 ActionCommand::LaunchApp { .. } => {
-                    self.desktop.before_launch.as_ref() != Some(target)
+                    self.desktop.launch.as_ref().is_some_and(|receipt| {
+                        receipt.attributes(target_id(target), &target.process_name)
+                    })
                 }
                 ActionCommand::FocusWindow { .. } => self
                     .desktop
                     .named
                     .as_ref()
-                    .is_some_and(|w| (w.hwnd, w.pid) == target_id(target)),
+                    .is_some_and(|w| w.identity() == target_id(target)),
                 _ => false,
             }
     }
@@ -3036,6 +3176,7 @@ impl Session {
                         self.cancel_turn(DRIFT);
                         return true;
                     }
+                    self.s.turn_log[0].commands_executed += 1;
                     let app = self.s.target_window_summary.as_deref().unwrap_or("window");
                     self.append(if matches!(cmd, ActionCommand::LaunchApp { .. }) {
                         format!("Verified {app} opened")
@@ -3108,9 +3249,6 @@ impl Session {
         stt_ms: f64,
         displayed: Option<BadgeTarget>,
     ) {
-        if !self.check_binding() {
-            return;
-        }
         let text = text.trim();
         if text.is_empty() {
             return;
@@ -3134,14 +3272,23 @@ impl Session {
             self.hooks.clear_emergency_stop_latch();
         }
         self.hooks.take_physical_takeover();
-        self.turn_cancel_gen = self.hooks.turn_cancel_gen();
+        self.desktop.driving = matches!(self.s.mode, AgentMode::Drive | AgentMode::Background);
+        self.turn_cancel_gen = if self.desktop.driving {
+            self.hooks.begin_input_turn(source == "Typed")
+        } else {
+            self.hooks.turn_cancel_gen()
+        };
+        if !self.check_binding() {
+            self.hooks.set_driving(false);
+            self.desktop.driving = false;
+            return;
+        }
         self.turn += 1;
         self.model_turn = false;
         self.replies.clear();
         self.started = Instant::now();
         self.s.busy = true;
         self.s.pending_annotations.clear();
-        let numbered_window = self.desktop.target.as_ref().map(target_id);
         let numbers = self.s.numbers.clone();
         self.desktop.poll(&mut self.s);
         self.origin = self.desktop.target.as_ref().map(target_id);
@@ -3188,35 +3335,21 @@ impl Session {
             self.finish(msg.into(), true);
             return;
         }
-        let badge = displayed
-            .as_ref()
-            .map(|b| b.badge.index)
-            .or(match (number, &instant) {
-                (Some(NumberCommand::Click(id)), _) => Some(id),
-                (_, Some(ActionCommand::ClickElement { id })) => Some(*id),
-                _ => None,
-            });
-        if let Some(id) = badge {
-            if numbered_window != self.origin {
+        let instant = match resolve_instant_target(
+            instant,
+            number,
+            displayed,
+            &numbers,
+            &self.s,
+            self.desktop.generation,
+        ) {
+            Ok(cmd) => cmd,
+            Err(()) => {
                 self.finish(NO_WINDOW.into(), false);
                 return;
             }
-            let Some(cmd) = displayed
-                .or_else(|| numbers.badge_target(id))
-                .and_then(|target| {
-                    self.s.numbers.resolve_click_for_snapshot(
-                        &target,
-                        self.desktop.generation,
-                        &self.s.latest_ui_elements,
-                    )
-                })
-            else {
-                self.finish(NO_WINDOW.into(), false);
-                return;
-            };
-            self.s.turn_log[0].latency.fast_path = true;
-            self.plan.push_back(cmd);
-        } else if let Some(cmd) = instant {
+        };
+        if let Some(cmd) = instant {
             self.s.turn_log[0].latency.fast_path = true;
             self.plan.push_back(cmd);
         } else if let Some(plan) = parse_direct_commands(text) {
@@ -3293,7 +3426,13 @@ impl Session {
             serde_json::Value::Array(ui)
         );
         let history: Vec<_> = self.history.iter().cloned().collect();
-        let key = resolve_provider_api_key(route, &self.keys);
+        let key = resolve_provider_api_key(&model, &self.keys);
+        if route == ProviderRoute::AzureOpenAi && key.is_none() {
+            self.model_failure(ProbeResult::AuthFailed(
+                "Enter a key for this Azure endpoint and deployment.".into(),
+            ));
+            return;
+        }
         let (id, tx) = (self.turn, self.events.clone());
         self.task = Some(
             tokio::spawn(async move {
@@ -3434,7 +3573,10 @@ impl Session {
     fn advance(&mut self) {
         use ActionCommand::*;
         while let Some(cmd) = self.plan.front().cloned() {
-            if self.hooks.is_aborted() || self.hooks.physical_takeover_detected() {
+            if self.hooks.is_aborted()
+                || self.hooks.physical_takeover_detected()
+                || self.hooks.turn_cancel_gen() != self.turn_cancel_gen
+            {
                 self.tick();
                 return;
             }
@@ -3468,7 +3610,7 @@ impl Session {
                 && extract_spoken_reply(&cmd).is_none()
                 && fresh.is_none()
             {
-                let Some((hwnd, _)) = self.origin else {
+                let Some(WindowIdentity { hwnd, .. }) = self.origin else {
                     self.finish(NO_WINDOW.into(), false);
                     return;
                 };
@@ -3481,12 +3623,16 @@ impl Session {
                 return;
             }
             let elements = &self.s.latest_ui_elements;
-            let decision = self.desktop.gate.evaluate_with_context(
+            let decision = self.desktop.gate.evaluate_in_app(
                 self.s.mode,
                 self.s.permission,
                 &cmd,
                 elements,
                 self.desktop.focused.as_ref(),
+                self.desktop
+                    .target
+                    .as_ref()
+                    .map(|t| t.process_name.as_str()),
             );
             let element = target_element(&cmd, elements);
             let needs_element = matches!(
@@ -3566,8 +3712,6 @@ impl Session {
                 }),
             };
             if let Some(reason) = reason {
-                self.hooks.set_driving(false);
-                self.desktop.driving = false;
                 let f8 = self.hooks.f8_approval_seq();
                 let operation = plain_action(&cmd);
                 let application = if needs_target {
@@ -3578,11 +3722,15 @@ impl Session {
                         .as_ref()
                         .map(|w| w.process_name.trim_end_matches(".exe").to_owned())
                 };
-                let pending = if needs_element || matches!(cmd, Press { .. } | Type { .. }) {
+                let pending = if needs_element
+                    || point.is_some()
+                    || matches!(cmd, Press { .. } | Type { .. } | WindowSnap { .. })
+                {
                     self.desktop.gate.arm_pending_with_context(
                         cmd,
                         elements,
                         self.desktop.focused.as_ref(),
+                        self.origin,
                         reason,
                         f8,
                     )
@@ -3619,7 +3767,7 @@ impl Session {
                 }
                 return;
             }
-            self.execute(cmd, baseline);
+            self.execute(cmd, baseline, None);
             return;
         }
         if self.s.mode != AgentMode::DryRun || self.s.turn_log[0].action_summary.is_empty() {
@@ -3629,7 +3777,7 @@ impl Session {
                         self.append(if self.s.mode == AgentMode::DryRun {
                             format!("Dry-Run preview (model note): {reply}")
                         } else {
-                            format!("Model note: {reply}")
+                            format!("Model note (no action run): {reply}")
                         });
                     }
                 } else {
@@ -3641,14 +3789,16 @@ impl Session {
     }
 
     fn focus(&self) -> Result<(), ()> {
-        if self.s.mode == AgentMode::Background {
+        if self.s.mode == AgentMode::Background || self.s.private_target.is_some() {
             return Err(());
         }
         if self.hooks.is_aborted() || self.hooks.turn_cancel_gen() != self.turn_cancel_gen {
             return Err(());
         }
         let target = self.desktop.target.as_ref().ok_or(())?;
-        if Some(target_id(target)) != self.origin {
+        if Some(target_id(target)) != self.origin
+            || !skystrike_win::uia_worker::same_window(target_id(target))
+        {
             return Err(());
         }
         refocus_target_window(target.hwnd).map_err(|_| ())?;
@@ -3671,6 +3821,7 @@ impl Session {
         if p.esc != self.hooks.esc_press_seq()
             || p.armed.elapsed() > Duration::from_secs(30)
             || self.hooks.is_aborted()
+            || self.hooks.turn_cancel_gen() != self.turn_cancel_gen
         {
             self.cancel_turn("Confirmation cancelled or expired");
             return;
@@ -3686,8 +3837,7 @@ impl Session {
                     self.cancel_turn(NO_WINDOW);
                     return;
                 }
-                let Some(request) = self.origin.and_then(|(hwnd, _)| self.desktop.request(hwnd))
-                else {
+                let Some(request) = self.origin.and_then(|w| self.desktop.request(w.hwnd)) else {
                     self.cancel_turn(NO_WINDOW);
                     return;
                 };
@@ -3718,6 +3868,7 @@ impl Session {
             seq,
             &self.s.latest_ui_elements,
             self.desktop.focused.as_ref(),
+            request.and_then(|_| self.desktop.target.as_ref().map(target_id)),
         ) else {
             self.cancel_turn(DRIFT);
             return;
@@ -3736,10 +3887,20 @@ impl Session {
             self.cancel_turn(NO_WINDOW);
             return;
         }
-        self.execute(p.action, baseline);
+        if p.window.is_some() && p.window != self.origin {
+            self.cancel_turn(DRIFT);
+            return;
+        }
+        let approved_point = p.target.filter(|_| click_point(&p.action, None).is_some());
+        self.execute(p.action, baseline, approved_point);
     }
 
-    fn execute(&mut self, cmd: ActionCommand, baseline: Option<PatchDigest>) {
+    fn execute(
+        &mut self,
+        cmd: ActionCommand,
+        baseline: Option<PatchDigest>,
+        approved_point: Option<UiElement>,
+    ) {
         let (id, tx, hooks) = (self.turn, self.events.clone(), self.hooks.clone());
         if !self.check_binding() {
             return;
@@ -3752,16 +3913,10 @@ impl Session {
         };
         let bound = self.desktop.bound.clone();
         let named = self.desktop.named.clone();
-        if matches!(cmd, ActionCommand::LaunchApp { .. }) && !private {
-            self.desktop.before_launch = capture_foreground_window(std::process::id());
-        }
+        self.desktop.launch = None;
         let focused = self.desktop.focused.clone();
         let turn_cancel_gen = self.turn_cancel_gen;
         let elements = self.s.latest_ui_elements.clone();
-        if !self.desktop.driving {
-            self.desktop.driving = true;
-            self.hooks.set_driving(true);
-        }
         self.task = Some(
             tokio::spawn(async move {
                 let run = async {
@@ -3786,18 +3941,48 @@ impl Session {
                     {
                         return Err(NO_WINDOW.into());
                     }
-                    if let ActionCommand::SetVolume { percent } = cmd
-                        && !private
-                    {
-                        return skystrike_voice::wasapi::set_output_volume(percent, || {
+                    if !private {
+                        let cancelled = || {
                             hooks.is_aborted()
                                 || hooks.is_user_takeover()
                                 || hooks.turn_cancel_gen() != turn_cancel_gen
-                        });
+                        };
+                        match cmd {
+                            ActionCommand::LaunchApp { ref target } => {
+                                return WinInputInjector::for_turn(hooks, turn_cancel_gen)
+                                    .launch(target)
+                                    .map(Some);
+                            }
+                            ActionCommand::SetVolume { percent } => {
+                                return skystrike_voice::wasapi::set_output_volume(
+                                    percent, cancelled,
+                                )
+                                .map(|_| None);
+                            }
+                            ActionCommand::MediaKey {
+                                action: action @ (MediaAction::Mute | MediaAction::Unmute),
+                            } => {
+                                return skystrike_voice::wasapi::set_output_mute(
+                                    action == MediaAction::Mute,
+                                    cancelled,
+                                )
+                                .map(|_| None);
+                            }
+                            _ => {}
+                        }
                     }
                     let mut injector = WinInputInjector::for_turn(hooks, turn_cancel_gen);
+                    if let Some(window) = target {
+                        injector = injector.with_window(window);
+                    }
+                    if let Some(el) = approved_point {
+                        injector = injector.with_approved_point(el);
+                    }
                     if private {
                         let binding = bound.filter(is_bound_window_still_valid).ok_or(DRIFT)?;
+                        if Some(binding.identity()) != target {
+                            return Err(DRIFT.into());
+                        }
                         injector = injector.with_private_window(binding);
                     }
                     if let Some(focus) = &focused {
@@ -3807,8 +3992,9 @@ impl Session {
                         injector = injector.with_named_window(window);
                     }
                     injector
-                        .execute_checked(&cmd, &elements, target.map(|t| t.0), private)
+                        .execute_checked(&cmd, &elements, target.map(|t| t.hwnd), private)
                         .await
+                        .map(|_| None)
                         .map_err(|e| e.to_string())
                 }
                 .await;
@@ -3817,6 +4003,33 @@ impl Session {
             .abort_handle(),
         );
     }
+}
+
+/// Only bare numbers address the spatial index. An explicit #id remains
+/// relative to the UIA vector that the user or model saw.
+fn resolve_instant_target(
+    instant: Option<ActionCommand>,
+    number: Option<NumberCommand>,
+    displayed: Option<BadgeTarget>,
+    previous: &NumbersIndex,
+    snapshot: &LiveSessionSnapshot,
+    generation: u64,
+) -> Result<Option<ActionCommand>, ()> {
+    let target = if let Some(target) = displayed {
+        target
+    } else if let Some(NumberCommand::Click(id)) = number {
+        previous.badge_target(id).ok_or(())?
+    } else {
+        return Ok(instant);
+    };
+    if target.window.is_none() || target.window != snapshot.numbers.window {
+        return Err(());
+    }
+    snapshot
+        .numbers
+        .resolve_click_for_snapshot(&target, generation, &snapshot.latest_ui_elements)
+        .map(Some)
+        .ok_or(())
 }
 
 fn parse_direct_commands(text: &str) -> Option<VecDeque<ActionCommand>> {
@@ -3862,7 +4075,7 @@ fn contains(e: &UiElement, x: i32, y: i32) -> bool {
     let [l, t, r, b] = e.bounds;
     (l..r).contains(&x) && (t..b).contains(&y)
 }
-fn point_on_target(x: i32, y: i32, origin: Option<(isize, u32)>) -> bool {
+fn point_on_target(x: i32, y: i32, origin: Option<WindowIdentity>) -> bool {
     #[cfg(windows)]
     {
         use windows::Win32::{
@@ -3870,7 +4083,7 @@ fn point_on_target(x: i32, y: i32, origin: Option<(isize, u32)>) -> bool {
             UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint},
         };
         let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
-        origin.is_some_and(|(hwnd, _)| hwnd != 0 && root.0 as isize == hwnd)
+        origin.is_some_and(|w| w.hwnd != 0 && root.0 as isize == w.hwnd)
     }
     #[cfg(not(windows))]
     {
@@ -3917,6 +4130,8 @@ fn plain_action(cmd: &ActionCommand) -> String {
         ("Opened", "open"),
         ("Copied", "copy"),
         ("Toggled", "toggle"),
+        ("Muted", "mute"),
+        ("Unmuted", "unmute"),
         ("Stopped", "stop"),
         ("Skipped", "skip"),
         ("Returned", "return"),
@@ -4077,6 +4292,8 @@ pub fn humanize_command(cmd: &ActionCommand) -> String {
             MediaAction::Stop => "Stopped media".into(),
             MediaAction::Next => "Skipped to next track".into(),
             MediaAction::Prev => "Returned to previous track".into(),
+            MediaAction::Mute => "Muted output".into(),
+            MediaAction::Unmute => "Unmuted output".into(),
         },
         ActionCommand::WindowSnap { direction } => match direction {
             SnapDirection::Left => "Snapped window left".into(),
@@ -4242,6 +4459,7 @@ mod tests {
         });
         save_user_settings_to(&path, &settings).unwrap();
         settings.active_model.reset_verification();
+        settings.mode = AgentMode::Background;
         let actual = load_user_settings_from(&path);
         assert_eq!(actual, settings);
         assert_eq!(
@@ -4692,6 +4910,7 @@ mod tests {
     #[test]
     fn truncated_streams_and_mixed_prose_do_not_run_embedded_actions() {
         let mut session = actor();
+        session.s.settings.active_model = verified(ProviderRoute::OpenAi);
         for (clean, text) in [
             (false, "launch notepad"),
             (true, "Here is an example.\nlaunch notepad"),
@@ -4707,7 +4926,7 @@ mod tests {
                     text: text.into(),
                     completed_cleanly: clean,
                     latency_ms: 640,
-                    served_model: None,
+                    served_model: session.s.active_model.model_id.clone(),
                 }),
             ));
             let row = &session.s.turn_log[0];
@@ -4794,6 +5013,7 @@ mod tests {
         session.command(LiveSessionCommand::SaveProviderKey {
             key: "sk-ambiguous".into(),
             preferred_route: None,
+            azure_target: None,
         });
         assert!(session.keys.is_empty());
         assert!(
@@ -4850,6 +5070,10 @@ mod tests {
             Some("unavailable".into()),
             Some("http://127.0.0.1:0/v1".into()),
         );
+        assert!(!session.s.allows(session.s.selection()));
+        session.command(LiveSessionCommand::AcknowledgeCloudDisclosure(destination(
+            session.s.selection(),
+        )));
         assert_eq!(session.s.selection().verification, Verification::Testing);
         assert_eq!(session.s.active_model.route, Some(ProviderRoute::LmStudio));
         let event = tokio::time::timeout(Duration::from_secs(10), session.rx.recv())
@@ -4875,6 +5099,10 @@ mod tests {
             Some("unit".into()),
             Some("http://127.0.0.1:0/v1".into()),
         );
+        assert!(!session.s.allows(session.s.selection()));
+        session.command(LiveSessionCommand::AcknowledgeCloudDisclosure(destination(
+            session.s.selection(),
+        )));
         session.submit("Why is the sky blue?", "Typed", 0.);
         assert!(session.s.thinking_summary.is_some());
         while session.s.busy {
@@ -4916,6 +5144,10 @@ mod tests {
             Some("unit".into()),
             Some(base),
         );
+        assert!(!session.s.allows(session.s.selection()));
+        session.command(LiveSessionCommand::AcknowledgeCloudDisclosure(destination(
+            session.s.selection(),
+        )));
         assert_eq!(session.s.selection().verification, Verification::Testing);
         let probe = session.verification;
         // No yield or successful test between selection and the first real turn.
@@ -5093,7 +5325,7 @@ mod tests {
         }
     }
 
-    fn deliver_response(session: &mut Session, text: &str) {
+    fn deliver_response(session: &mut Session, text: &str, served_model: Option<String>) {
         session.submit("say init", "Typed", 0.);
         session.s.turn_log[0].action_summary.clear();
         session.s.busy = true;
@@ -5105,7 +5337,7 @@ mod tests {
                 text: text.into(),
                 completed_cleanly: true,
                 latency_ms: 12,
-                served_model: None,
+                served_model,
             }),
         ));
     }
@@ -5113,9 +5345,12 @@ mod tests {
     #[test]
     fn production_plan_and_prose_take_distinct_paths() {
         let mut session = actor();
+        session.s.settings.active_model = verified(ProviderRoute::OpenAi);
+        let served = session.s.active_model.model_id.clone();
         deliver_response(
             &mut session,
             "<think>prepare</think>\n<actions>\nlaunch notepad\nwait 100\ntype hello\n</actions>",
+            served.clone(),
         );
         let row = &session.s.turn_log[0];
         assert_eq!(
@@ -5124,8 +5359,11 @@ mod tests {
         );
         assert_eq!(row.commands_executed, 0);
         session.s.mode = AgentMode::Drive;
-        deliver_response(&mut session, "Press Enter");
-        assert_eq!(session.s.turn_log[0].action_summary, "Press Enter");
+        deliver_response(&mut session, "Press Enter", served);
+        assert_eq!(
+            session.s.turn_log[0].action_summary,
+            "Model note (no action run): Press Enter"
+        );
         assert!(session.plan.is_empty() && session.task.is_none() && !session.s.busy);
     }
 
@@ -5135,6 +5373,7 @@ mod tests {
         session.submit("say init", "Typed", 0.);
         session.s.mode = AgentMode::Drive;
         let button = UiElement {
+            runtime_id: vec![42, -7, 1],
             name: "Delete".into(),
             control_type: "Button".into(),
             bounds: [10, 10, 80, 50],
@@ -5146,7 +5385,11 @@ mod tests {
         };
         session.s.latest_ui_elements = vec![button.clone()];
         session.desktop.focused = Some(button);
-        session.origin = Some((42, 22));
+        session.origin = Some(WindowIdentity {
+            hwnd: 42,
+            pid: 22,
+            creation_time_100ns: 1,
+        });
         session.desktop.refreshing = Some(SnapshotRequest {
             hwnd: 42,
             id: 42,
@@ -5180,6 +5423,7 @@ mod tests {
     #[test]
     fn fresh_follow_up_resolves_new_menu_items_without_reassigning_numbers() {
         let item = UiElement {
+            runtime_id: vec![42, -7, 1],
             name: "Save as".into(),
             control_type: "MenuItem".into(),
             bounds: [10, 10, 50, 50],
@@ -5204,6 +5448,7 @@ mod tests {
         assert!(!matches_plan_target(&numbered, &[], current, true));
         assert!(target_element(&named, &[item.clone(), item.clone()]).is_none());
         let moved = UiElement {
+            runtime_id: vec![42, -7, 1],
             bounds: [20, 20, 60, 60],
             ..item.clone()
         };
@@ -5260,6 +5505,7 @@ mod tests {
         session.s.mode = AgentMode::Drive;
         for escape in [false, true] {
             session.command(LiveSessionCommand::SubmitTextTurn("wait 30000".into()));
+            // Make sure this measures an in-flight wait.
             tokio::task::yield_now().await;
             let task = session.task.clone().expect("live WinInputInjector wait");
             assert!(session.s.busy && !task.is_finished());
@@ -5280,7 +5526,12 @@ mod tests {
             .await
             .unwrap();
             assert!(!session.s.busy && session.task.is_none() && session.plan.is_empty());
-            assert!(start.elapsed() < Duration::from_millis(200));
+            let elapsed = start.elapsed();
+            eprintln!(
+                "Active Wait cancellation via {} took {elapsed:?}",
+                if escape { "Esc x2" } else { "Stop" }
+            );
+            assert!(elapsed < Duration::from_millis(200));
         }
     }
 
@@ -5395,6 +5646,7 @@ mod tests {
     fn request_correlation_rejects_old_unrelated_or_unsolicited_captures() {
         let mut desktop = Desktop::new(false);
         desktop.target = Some(ForegroundTarget {
+            creation_time_100ns: 1,
             hwnd: 15,
             pid: 7,
             title: "test".into(),
@@ -5432,11 +5684,13 @@ mod tests {
             desktop.target.as_ref().unwrap()
         ));
         let mut session = actor();
-        session.desktop.before_launch = desktop.target.clone();
         let mut window = desktop.target.unwrap();
         assert!(!session.transition_matches(&launch, &window));
         window.hwnd += 1;
-        assert!(session.transition_matches(&launch, &window));
+        assert!(
+            !session.transition_matches(&launch, &window),
+            "an uncorrelated new HWND cannot prove launch"
+        );
         let focus = ActionCommand::FocusWindow {
             title: "test".into(),
         };
@@ -5769,7 +6023,7 @@ mod tests {
                                 assert!(window.process_name.eq_ignore_ascii_case("notepad.exe"));
                                 assert!(!has_find(window.hwnd), "Close Find first");
                                 target = Some(target_id(&window));
-                                let instant = match_instant(text, &InstantContext::default());
+                                let instant = match_instant(text, &InstantContext { active_app:Some(window.process_name.clone()), ..Default::default() });
                                 if cloud {
                                     assert!(instant.is_none() && parse_direct_commands(text).is_none());
                                     assert!(session.s.latest_ui_elements.is_empty());
@@ -5780,6 +6034,8 @@ mod tests {
                             }
                             Event::Planned(_, result) => {
                                 assert!(cloud && !saw_plan);
+                                assert!(result.as_ref().unwrap().completed_cleanly);
+                                assert!(result.as_ref().unwrap().served_model.is_some(), "Serving model not identified");
                                 let PlannerResponse::Actions(commands) = parse_planner_response(
                                     &result.as_ref().unwrap().text).unwrap()
                                     else {panic!("Expected an explicit action plan")};
@@ -5814,8 +6070,9 @@ mod tests {
         assert_eq!(row.commands_executed, 1, "{}", row.action_summary);
         assert_eq!(row.speech, SpeechState::Spoken);
         assert!(row.spoken_reply.is_some());
-        let (hwnd, pid) = target.unwrap();
-        assert_eq!(target_id(&fg()), (hwnd, pid));
+        let identity = target.unwrap();
+        let hwnd = identity.hwnd;
+        assert_eq!(target_id(&fg()), identity);
         assert!(has_find(hwnd), "Notepad did not expose a new Find field");
         drop(monitor);
         drop(session);
@@ -5888,5 +6145,236 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn private_target_requires_explicit_clear_even_after_fallback() {
+        let mut session = actor();
+        let update = |mode, private_target| LiveSessionCommand::UpdatePolicy {
+            mode,
+            permission: PermissionMode::Auto,
+            private_target,
+            show_numbers: false,
+        };
+        let target = Some("skystrike-missing-test.exe".to_owned());
+        session.command(update(AgentMode::Background, target.clone()));
+        assert_eq!(session.s.mode, AgentMode::DryRun);
+        for mode in [AgentMode::Guide, AgentMode::DryRun] {
+            session.command(update(mode, target.clone()));
+            for candidate in [target.clone(), None] {
+                session.command(update(AgentMode::Drive, candidate));
+                assert_eq!(session.s.mode, mode);
+                assert_eq!(session.s.private_target, target);
+                assert!(session.s.status_message.contains("Clear"));
+            }
+        }
+        session.command(LiveSessionCommand::ClearPrivateTarget);
+        assert!(session.s.private_target.is_none());
+        assert_eq!(session.s.mode, AgentMode::DryRun);
+        session.command(update(AgentMode::Drive, None));
+        assert_eq!(session.s.mode, AgentMode::Drive);
+    }
+
+    #[test]
+    fn explicit_click_and_type_share_raw_id_while_numbers_follow_spatial_order() {
+        let mut s = actor().s;
+        let editor = |id, y| UiElement {
+            runtime_id: vec![3, id],
+            name: format!("Field {id}"),
+            control_type: "Edit".into(),
+            bounds: [100, y, 180, y + 40],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        s.latest_ui_elements = vec![editor(1, 200), editor(2, 50)];
+        s.numbers =
+            NumbersIndex::build_in_virtual_desktop(&s.latest_ui_elements, 0, 0, 640, 480, 5);
+        s.numbers.window = Some(WindowIdentity {
+            hwnd: 8,
+            pid: 4,
+            creation_time_100ns: 1,
+        });
+        let previous = s.numbers.clone();
+        let resolve = |text: &str, snap: &LiveSessionSnapshot| {
+            resolve_instant_target(
+                match_instant(text, &InstantContext::default()),
+                parse_number_command(text),
+                None,
+                &previous,
+                snap,
+                5,
+            )
+        };
+        for (text, expected) in [
+            ("click #2", 2),
+            ("type #2 hello", 2),
+            ("click 2", 1),
+            ("2", 1),
+            ("please click two", 1),
+        ] {
+            let cmd = resolve(text, &s).unwrap().unwrap();
+            if text.starts_with("type") {
+                assert_eq!(
+                    cmd,
+                    ActionCommand::TypeElement {
+                        id: 2,
+                        text: "hello".into()
+                    }
+                );
+            }
+            assert_eq!(
+                target_element(&cmd, &s.latest_ui_elements)
+                    .unwrap()
+                    .runtime_id,
+                [3, expected]
+            );
+        }
+        s.latest_ui_elements[0].runtime_id[1] = 10;
+        assert!(resolve("click 2", &s).is_err());
+        s.latest_ui_elements[0].runtime_id[1] = 1;
+        s.numbers.window.as_mut().unwrap().creation_time_100ns += 1;
+        assert!(resolve("2", &s).is_err());
+    }
+
+    #[tokio::test]
+    async fn takeover_stops_planning_and_f8_before_dispatch() {
+        let mut session = actor();
+        session.s.mode = AgentMode::Drive;
+        let mut model = verified(ProviderRoute::LmStudio);
+        model.base_url = Some("http://127.0.0.1:0/v1".into());
+        session
+            .s
+            .settings
+            .cloud_consent_destinations
+            .push(destination(&model));
+        session.s.settings.active_model = model;
+        session.submit("Which document was open?", "Typed", 0.);
+        assert!(session.s.thinking_summary.is_some());
+        let old = session.turn_cancel_gen;
+        assert!(session.hooks.record_physical_input());
+        assert!(session.hooks.turn_cancel_gen() > old);
+        session.tick();
+        assert!(!session.s.busy && session.task.is_none());
+        session.submit("launch powershell", "Typed", 0.);
+        assert!(session.desktop.pending.is_some());
+        assert!(session.hooks.record_physical_input());
+        session.tick();
+        assert!(session.desktop.pending.is_none() && session.task.is_none() && !session.s.busy);
+        assert_eq!(session.s.turn_log[0].commands_executed, 0);
+    }
+
+    #[tokio::test]
+    async fn switch_back_survives_multiple_failed_candidates() {
+        let mut session = actor();
+        let original = verified(ProviderRoute::Ollama);
+        session.s.settings.active_model = original.clone();
+        for route in [
+            ProviderRoute::ClaudeCode,
+            ProviderRoute::GeminiCli,
+            ProviderRoute::OpenAi,
+        ] {
+            session.select(Some(route), None, None);
+            session.verified_candidate(
+                ModelLocality::Cloud,
+                None,
+                ProbeResult::Offline("failed".into()),
+            );
+            assert_eq!(session.s.previous_model, Some(original.clone()));
+            assert_eq!(session.last_verified_model, Some(original.clone()));
+        }
+        session.command(LiveSessionCommand::SwitchBack);
+        assert!(same_model(&session.s.active_model, &original));
+        assert!(!session.s.active_model.is_verified());
+    }
+
+    #[test]
+    fn unverified_subscription_cannot_promote_or_run_an_action_envelope() {
+        let mut session = actor();
+        session.s.settings.active_model = verified(ProviderRoute::ChatGptCodex);
+        session.s.mode = AgentMode::Drive;
+        deliver_response(&mut session, "<actions>launch notepad</actions>", None);
+        assert!(matches!(
+            session.s.active_model.verification,
+            Verification::ConnectedUnverifiedModel { .. }
+        ));
+        assert!(
+            !session.s.active_model.is_verified() && session.s.active_model.served_model.is_none()
+        );
+        assert!(session.plan.is_empty() && session.task.is_none());
+        assert_eq!(session.s.turn_log[0].commands_executed, 0);
+    }
+
+    #[test]
+    fn gemini_prefers_an_installed_model_over_all_curated_suggestions() {
+        let route = ProviderRoute::GeminiCli;
+        let d = Discovery {
+            routes: vec![route],
+            models: vec![DiscoveredModel {
+                route,
+                model_id: "gemini-3-flash-preview".into(),
+                locality: ModelLocality::Cloud,
+                owned_by: None,
+                remote_origin: None,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            d.preferred(&UserSettings::default()).unwrap().model_id,
+            "gemini-3-flash-preview"
+        );
+    }
+
+    #[test]
+    fn azure_session_keys_and_consent_cannot_move_to_another_deployment_or_endpoint() {
+        let route = ProviderRoute::AzureOpenAi;
+        let mut session = actor();
+        let mut config = verified(route);
+        config.base_url = Some("https://one.skystrike-test.invalid/openai/v1".into());
+        config.model_id = Some("deployment-a".into());
+        session.s.settings.azure_base_url = config.base_url.clone();
+        let scope = CredentialScope::new(
+            route,
+            config.base_url.as_deref(),
+            config.model_id.as_deref(),
+        )
+        .unwrap();
+        session.keys.insert(scope, "only-one".into());
+        session
+            .s
+            .settings
+            .cloud_consent_destinations
+            .push(destination(&config));
+        assert_eq!(
+            resolve_provider_api_key(&config, &session.keys).as_deref(),
+            Some("only-one")
+        );
+        for (host, id) in [("two", "deployment-a"), ("one", "deployment-b")] {
+            config.base_url = Some(format!("https://{host}.skystrike-test.invalid/openai/v1"));
+            config.model_id = Some(id.into());
+            assert!(resolve_provider_api_key(&config, &session.keys).is_none());
+            assert!(!session.s.allows(&config));
+        }
+    }
+
+    #[test]
+    fn launch_timeout_discards_the_tail_without_claiming_a_verified_step() {
+        let mut session = actor();
+        session.submit("say init", "Typed", 0.);
+        session.s.turn_log[0].action_summary.clear();
+        session.s.busy = true;
+        session.plan.push_back(ActionCommand::Type {
+            text: "do not send".into(),
+        });
+        session.desktop.transition = Some((
+            parse_action_line("launch notepad").unwrap(),
+            Instant::now() - Duration::from_secs(5),
+        ));
+        session.poll_transition();
+        assert!(session.plan.is_empty() && session.task.is_none() && !session.s.busy);
+        assert_eq!(session.s.turn_log[0].commands_executed, 0);
+        assert!(session.s.status_message.contains("Could not verify"));
     }
 }

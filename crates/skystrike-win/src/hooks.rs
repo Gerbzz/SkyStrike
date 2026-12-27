@@ -72,6 +72,8 @@ pub struct SafetyHookState {
     aborted: AtomicBool,
     user_takeover: AtomicBool,
     agent_driving: AtomicBool,
+    enter_down: AtomicBool,
+    submit_release: AtomicBool,
     ptt_held: AtomicBool,
     ptt_edge_seq: AtomicU64,
     ptt_events: Mutex<VecDeque<PttEvent>>,
@@ -300,6 +302,41 @@ impl SafetyHookState {
 
     pub fn record_physical_esc_up(&self) {
         self.esc_down.store(false, Ordering::SeqCst);
+    }
+
+    /// Arm before polling or planning. Only the release of an already held
+    /// submit key belongs to the command that just started.
+    pub fn begin_input_turn(&self, typed: bool) -> u64 {
+        let generation = self.turn_cancel_gen();
+        self.submit_release.store(
+            typed && self.enter_down.load(Ordering::SeqCst),
+            Ordering::SeqCst,
+        );
+        self.set_driving(true);
+        generation
+    }
+
+    fn physical_key(&self, vk: u32, down: bool) -> bool {
+        match vk {
+            0xa3 => {
+                self.handle_physical_ptt_key(InputOrigin::Physical, down);
+                return false;
+            }
+            0x77 if self.handle_physical_f8(InputOrigin::Physical, down) => return true,
+            0x1b if down => {
+                self.record_physical_esc(now_epoch_ms());
+            }
+            0x1b => self.record_physical_esc_up(),
+            0x0d => {
+                self.enter_down.store(down, Ordering::SeqCst);
+                if self.submit_release.swap(false, Ordering::SeqCst) && !down {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        self.record_physical_input();
+        false
     }
 
     pub fn set_driving(&self, driving: bool) {
@@ -566,7 +603,6 @@ mod win_hooks {
     use windows::Win32::System::Threading::{
         GetCurrentThread, GetCurrentThreadId, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
     };
-    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_ESCAPE, VK_F8, VK_RCONTROL};
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, GetMessageW, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
         LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
@@ -598,25 +634,8 @@ mod win_hooks {
                 let msg = wparam.0 as u32;
                 let down = matches!(msg, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let up = matches!(msg, WM_KEYUP | WM_SYSKEYUP);
-                if kb.vkCode == VK_F8.0 as u32 {
-                    if state.handle_physical_f8(origin, down) {
-                        return LRESULT(1);
-                    }
-                } else if kb.vkCode == VK_RCONTROL.0 as u32 {
-                    if down {
-                        state.handle_physical_ptt_key(origin, true);
-                    } else if up {
-                        state.handle_physical_ptt_key(origin, false);
-                    }
-                } else if kb.vkCode == VK_ESCAPE.0 as u32 {
-                    if down {
-                        state.record_physical_esc(now_epoch_ms());
-                    } else if up {
-                        state.record_physical_esc_up();
-                    }
-                }
-                if down || up {
-                    state.record_physical_input();
+                if (down || up) && state.physical_key(kb.vkCode, down) {
+                    return LRESULT(1);
                 }
             }
         }
@@ -902,5 +921,24 @@ mod tests {
             classify_input_origin(false, SKYSTRIKE_EXTRA_INFO),
             InputOrigin::Physical
         );
+    }
+
+    #[test]
+    fn only_submission_release_ptt_and_armed_f8_are_exempt() {
+        let state = SafetyHookState::new();
+        state.physical_key(0x0d, true);
+        let start = state.begin_input_turn(true);
+        state.physical_key(0x0d, false);
+        state.physical_key(0xa3, true);
+        state.physical_key(0xa3, false);
+        state.arm_approval().unwrap();
+        assert!(state.physical_key(0x77, true));
+        assert!(state.physical_key(0x77, false));
+        assert_eq!(state.turn_cancel_gen(), start);
+        state.physical_key(0x77, true);
+        assert!(state.take_physical_takeover());
+        state.physical_key(0x0d, true);
+        assert!(state.take_physical_takeover());
+        assert!(state.turn_cancel_gen() > start);
     }
 }

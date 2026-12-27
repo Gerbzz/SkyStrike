@@ -13,5 +13,5 @@ pub mod workflows;
 
 pub use types::{
     ActionCommand, AgentMode, CapturedFrame, CoordinateSpace, MediaAction, MouseButton,
-    SnapDirection, UiElement, WindowInfo,
+    SnapDirection, UiElement, WindowIdentity, WindowInfo,
 };

@@ -262,6 +262,11 @@ impl StreamingProviderClient {
                 on_delta,
             )
             .await?;
+        if result.completed_cleanly && result.served_model.is_none() {
+            return Err(ProviderError::Transport(
+                "Missing serving model identity".into(),
+            ));
+        }
         Ok(StreamCompletionResult {
             text: result.text,
             completed_cleanly: result.completed_cleanly,
@@ -334,7 +339,6 @@ impl StreamingProviderClient {
         if served_model
             .as_deref()
             .is_some_and(|id| !probe_model_matches(route, model, id))
-            || (completed_cleanly && served_model.is_none())
         {
             return Err(ProviderError::Transport(
                 "Missing or unexpected serving model identity".into(),
@@ -525,9 +529,10 @@ impl StreamingProviderClient {
                 {
                     return Ok(failed_probe(status, &raw));
                 }
-                let Some(id) = response_model(&val, anthropic)?
-                    .filter(|id| probe_model_matches(route, model, id))
-                else {
+                let Some(id) = response_model(&val, anthropic)? else {
+                    return Ok(identified::ModelVerificationState::verified(start, None));
+                };
+                if !probe_model_matches(route, model, id) {
                     return Ok(ModelUnavailable(
                         "Missing or unexpected serving model identity".into(),
                     ));
@@ -640,7 +645,7 @@ fn tag_locality(route: ProviderRoute, id: &str, entry: &Value) -> ModelLocality 
         return ModelLocality::Cloud;
     }
     if route != ProviderRoute::Ollama {
-        return ModelLocality::Local;
+        return ModelLocality::Unknown;
     }
     if cloud_tag(id) || entry["model"].as_str().is_some_and(cloud_tag) {
         return ModelLocality::Cloud;
@@ -868,10 +873,18 @@ pub(crate) fn probe_model_matches(route: ProviderRoute, requested: &str, returne
     if requested == returned {
         return true;
     }
+    // OpenAI-compatible local servers may use arbitrary, case-sensitive names.
+    // No provider alias or dated snapshot convention is implied by the protocol.
+    if matches!(route, LmStudio | Vllm) {
+        return false;
+    }
     if route == ClaudeCode && matches!(requested, "sonnet" | "opus" | "haiku" | "fable") {
         return returned
             .strip_prefix(&format!("claude-{requested}-"))
-            .is_some_and(|v| v.as_bytes().first().is_some_and(u8::is_ascii_digit));
+            .is_some_and(|v| {
+                v.split('-')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+            });
     }
     let (requested, returned) = if matches!(route, Google | GeminiCli) {
         (
@@ -1040,6 +1053,34 @@ fn clean_finish(val: &Value, anthropic: bool) -> Result<Option<bool>, ProviderEr
             "Provider reported a completion error".into(),
         ));
     }
+    for part in [
+        val,
+        choice,
+        &val["message"],
+        &val["delta"],
+        &choice["message"],
+        &choice["delta"],
+    ] {
+        if part.get("is_error").is_some_and(|v| v != false)
+            || part.get("success").is_some_and(|v| v != true)
+            || part.get("truncated").is_some_and(|v| v != false)
+            || !part["error"].is_null()
+            || part
+                .get("status")
+                .is_some_and(|v| !matches!(v.as_str(), Some("completed" | "success")))
+            || !part["incomplete_details"].is_null()
+            || ["finish_reason", "finishReason", "stop_reason"]
+                .iter()
+                .any(|k| {
+                    part.get(k).is_some_and(|v| {
+                        !v.is_null()
+                            && !matches!(v.as_str(), Some("stop" | "end_turn" | "stop_sequence"))
+                    })
+                })
+        {
+            return Ok(Some(false));
+        }
+    }
     // Only a single text answer is eligible for planning. Never stitch
     // together separate choices or execute text accompanying a tool request.
     if anthropic {
@@ -1085,7 +1126,7 @@ fn clean_finish(val: &Value, anthropic: bool) -> Result<Option<bool>, ProviderEr
         }
     }
     if anthropic {
-        let mut clean = None;
+        let mut terminal = None;
         for reason in [
             val.pointer("/delta/stop_reason"),
             val.get("stop_reason"),
@@ -1095,12 +1136,17 @@ fn clean_finish(val: &Value, anthropic: bool) -> Result<Option<bool>, ProviderEr
         .flatten()
         .filter(|r| !r.is_null())
         {
-            if reason != "end_turn" {
+            if !matches!(reason.as_str(), Some("end_turn" | "stop_sequence")) {
                 return Ok(Some(false));
             }
-            clean = Some(true);
+            if terminal
+                .replace(reason)
+                .is_some_and(|previous| previous != reason)
+            {
+                return Ok(Some(false));
+            }
         }
-        Ok(clean)
+        Ok(terminal.map(|_| true))
     } else {
         Ok(val
             .pointer("/choices/0/finish_reason")
@@ -1215,7 +1261,11 @@ impl EventStream {
         let finish = clean_finish(&val, anthropic)?.map(|clean| {
             clean
                 && if anthropic {
-                    matches!(val["type"].as_str(), Some("message_delta" | "message_stop"))
+                    val["type"] == "message_delta"
+                        && matches!(
+                            val["delta"]["stop_reason"].as_str(),
+                            Some("end_turn" | "stop_sequence")
+                        )
                 } else {
                     val["choices"][0]["finish_reason"] == "stop"
                 }
@@ -1290,7 +1340,7 @@ impl EventStream {
             }
         }
         if let Some(clean) = finish {
-            self.finished = Some(clean && self.finished.unwrap_or(true));
+            self.finished = Some(clean && self.finished.is_none());
         }
         Ok(())
     }
@@ -1301,13 +1351,13 @@ impl EventStream {
         on_delta: &mut impl FnMut(&str),
     ) -> Result<(String, bool, Option<String>), ProviderError> {
         // A final event may lack its newline. Bare EOF after deltas (without
-        // an explicit finish reason or Anthropic message_stop) is incomplete.
+        // an explicit finish reason and, for Messages, message_stop) is incomplete.
         if !self.line.is_empty() {
             self.push(b"\n", anthropic, on_delta)?;
         }
         self.dispatch(anthropic, on_delta)?;
-        let clean = self.finished != Some(false)
-            && ((anthropic && self.terminal) || self.finished == Some(true))
+        let clean = self.finished == Some(true)
+            && (!anthropic || (self.message_started && self.terminal))
             && !self.text.trim().is_empty();
         Ok((
             if clean { self.text } else { String::new() },
@@ -1435,7 +1485,7 @@ mod tests {
                 list.iter().map(|m| m.model_id.as_str()).collect::<Vec<_>>(),
                 ["a", "z"]
             );
-            assert_eq!(list[0].is_local, route.is_local());
+            assert_eq!(list[0].is_local, route == Ollama);
             assert_eq!(list[0].route, route);
             if route == Ollama {
                 assert!(req.starts_with("get /api/tags "));
@@ -1588,7 +1638,6 @@ mod tests {
         let client = StreamingProviderClient::new();
         for body in [
             json!({"model":"wrong","choices":[{"message":{"content":"OK"},"finish_reason":"stop"}]}),
-            json!({"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}]}),
             json!({"model":"my-model","choices":[{"message":{"content":"OK"}}]}),
             json!({"choices":[{"message":{"role":"user","content":"Reply with OK."}}]}),
             json!({"choices":[{"message":{"content":"OK","refusal":"no"}}]}),
@@ -1611,12 +1660,27 @@ mod tests {
             "gpt-5.4-mini-2026-03-17"
         ));
         assert!(!probe_model_matches(OpenAi, "gpt-5.4", "gpt-5.4-mini"));
+        assert!(!probe_model_matches(
+            ClaudeCode,
+            "sonnet",
+            "claude-sonnet-5-fallback"
+        ));
+        assert!(probe_model_matches(
+            ClaudeCode,
+            "sonnet",
+            "claude-sonnet-5-6"
+        ));
         assert!(probe_model_matches(
             Anthropic,
             "claude-haiku-4-5",
             "claude-haiku-4-5-20251001"
         ));
         assert!(probe_model_matches(Ollama, "model", "model:latest"));
+        for route in [LmStudio, Vllm] {
+            assert!(probe_model_matches(route, "alpha", "alpha"));
+            assert!(!probe_model_matches(route, "alpha", "alpha-2026-01-02"));
+            assert!(!probe_model_matches(route, "alpha", "openai/alpha"));
+        }
         assert!(probe_model_matches(
             Google,
             "gemini-3.6-flash",
@@ -1656,7 +1720,9 @@ mod tests {
                 } else {
                     json!({"model":"abc","choices":[]})
                 };
-                let stop = if clean && route == OpenAi {
+                let stop = if clean && route == Anthropic {
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n"
+                } else if clean && route == OpenAi {
                     "data: {\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n"
                 } else {
                     ""
@@ -1783,6 +1849,7 @@ mod tests {
             json!({"type":"content_block_start","content_block":{"type":"text","text":"Never "}}),
             json!({"type":"content_block_delta","delta":{"type":"text_delta","text":"click #1"}}),
             json!({"type":"message_delta","delta":{"stop_reason":"end_turn"}}),
+            json!({"type":"message_stop"}),
         ] {
             stream
                 .push(format!("data: {event}\n\n").as_bytes(), true, &mut |_| {})
@@ -2157,10 +2224,6 @@ mod tests {
                 r#"{"model":"fallback","choices":[{"message":{"content":"Click #7"},"finish_reason":"stop"}]}"#,
             ),
             (
-                "application/json",
-                r#"{"choices":[{"message":{"content":"Click #7"},"finish_reason":"stop"}]}"#,
-            ),
-            (
                 "text/event-stream",
                 "data: {\"model\":\"alpha\",\"choices\":[{\"delta\":{\"content\":\"Click #7\"}}]}\n\ndata: {\"model\":\"fallback\",\"choices\":[{\"finish_reason\":\"stop\"}]}\n\n",
             ),
@@ -2183,6 +2246,40 @@ mod tests {
             );
             req.await.unwrap();
         }
+        let body = r#"{"choices":[{"message":{"content":"Click #7"},"finish_reason":"stop"}]}"#;
+        let (base, req) = server(200, "application/json", body).await;
+        let result = client
+            .stream_sse_chat_completion_identified(
+                OpenAi,
+                Some(&base),
+                None,
+                "alpha",
+                "",
+                &[],
+                "test",
+                |_| {},
+            )
+            .await
+            .unwrap();
+        assert!(result.completed_cleanly && result.served_model.is_none());
+        req.await.unwrap();
+        let (base, req) = server(200, "application/json", body).await;
+        assert!(
+            client
+                .stream_sse_chat_completion(
+                    OpenAi,
+                    Some(&base),
+                    None,
+                    "alpha",
+                    "",
+                    &[],
+                    "test",
+                    |_| {}
+                )
+                .await
+                .is_err()
+        );
+        req.await.unwrap();
         let body = r#"{"model":"alpha-2026-01-02","choices":[{"message":{"content":"OK"},"finish_reason":"end_turn"}]}"#;
         let (base, req) = server(200, "application/json", body).await;
         let state = client
@@ -2200,6 +2297,7 @@ mod tests {
             json!({}),
             json!({"delta":{"stop_reason":"end_turn"}}),
             json!({"stop_reason":"stop_sequence"}),
+            json!({"stop_reason":"refusal"}),
             json!({"stop_reason":"max_tokens"}),
         ] {
             assert!(!clean_json_finish(&body, true).unwrap());
@@ -2212,5 +2310,110 @@ mod tests {
             "gpt-5.4",
             "anthropic/gpt-5.4"
         ));
+    }
+
+    #[tokio::test]
+    async fn positive_probe_without_identity_is_connected_only() {
+        let (base, req) = server(
+            200,
+            "application/json",
+            r#"{"choices":[{"message":{"content":"OK"},"finish_reason":"stop"}]}"#,
+        )
+        .await;
+        let status = StreamingProviderClient::new()
+            .verify_model_identity(ProviderRoute::OpenAi, Some(&base), Some("key"), "alpha")
+            .await;
+        assert!(matches!(
+            status,
+            identified::ModelVerificationState::ConnectedUnverifiedModel { .. }
+        ));
+        req.await.unwrap();
+    }
+
+    #[test]
+    fn terminal_events_cannot_override_missing_or_conflicting_reasons() {
+        let run = |anthropic, events: Vec<Value>| {
+            let mut stream = EventStream::default();
+            for event in events {
+                if stream
+                    .push(
+                        format!("data: {event}\n\n").as_bytes(),
+                        anthropic,
+                        &mut |_| {},
+                    )
+                    .is_err()
+                {
+                    return false;
+                }
+            }
+            stream
+                .complete(anthropic, &mut |_| {})
+                .is_ok_and(|(_, clean, _)| clean)
+        };
+        let start = json!({"type":"message_start","message":{"model":"alpha"}});
+        let text =
+            json!({"type":"content_block_delta","delta":{"text":"<actions>press enter</actions>"}});
+        let delta = |reason: &str| json!({"type":"message_delta","delta":{"stop_reason":reason}});
+        let end = json!({"type":"message_stop"});
+        for reason in ["end_turn", "stop_sequence"] {
+            assert!(run(
+                true,
+                vec![start.clone(), text.clone(), delta(reason), end.clone()]
+            ));
+        }
+        for tail in [
+            vec![end.clone()],
+            vec![delta("end_turn")],
+            vec![delta("max_tokens"), end.clone()],
+            vec![delta("end_turn"), delta("max_tokens"), end.clone()],
+            vec![
+                json!({"type":"message_delta","stop_reason":"stop_sequence","delta":{"stop_reason":"end_turn"}}),
+                end.clone(),
+            ],
+            vec![delta("max_tokens"), delta("end_turn"), end.clone()],
+        ] {
+            let mut events = vec![start.clone(), text.clone()];
+            events.extend(tail);
+            assert!(!run(true, events));
+        }
+        for bad in ["length", "max_tokens", "tool_calls"] {
+            let finish = |reason: &str| json!({"choices":[{"finish_reason":reason}]});
+            assert!(!run(
+                false,
+                vec![
+                    json!({"choices":[{"delta":{"content":"click"}}]}),
+                    finish("stop"),
+                    finish(bad)
+                ]
+            ));
+            assert!(
+                !clean_json_finish(
+                    &json!({"stop_reason":bad,"choices":[{"finish_reason":"stop"}]}),
+                    false
+                )
+                .unwrap()
+            );
+            assert!(
+                !clean_json_finish(&json!({"stop_reason":"end_turn","finish_reason":bad}), true)
+                    .unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_truncation_or_error_overrides_a_successful_json_finish() {
+        for anthropic in [false, true] {
+            let mut good = if anthropic {
+                json!({"stop_reason":"end_turn"})
+            } else {
+                json!({"choices":[{"finish_reason":"stop"}]})
+            };
+            assert!(clean_json_finish(&good, anthropic).unwrap());
+            for (key, value) in [("is_error", true), ("truncated", true), ("success", false)] {
+                good[key] = json!(value);
+                assert!(!clean_json_finish(&good, anthropic).unwrap());
+                good.as_object_mut().unwrap().remove(key);
+            }
+        }
     }
 }

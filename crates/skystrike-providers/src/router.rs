@@ -88,8 +88,8 @@ impl ProviderRoute {
             Self::Anthropic => "Anthropic",
             Self::DeepSeek => "DeepSeek",
             Self::Ollama => "Ollama",
-            Self::LmStudio => "LM Studio (Local)",
-            Self::Vllm => "vLLM (Local)",
+            Self::LmStudio => "LM Studio",
+            Self::Vllm => "vLLM",
             Self::AzureOpenAi => "Azure OpenAI",
             Self::ChatGptCodex => "ChatGPT Subscription (Codex)",
             Self::ClaudeCode => "Claude Subscription (Claude Code)",
@@ -119,6 +119,7 @@ impl ProviderRoute {
     pub const fn default_model(self) -> &'static str {
         match self {
             Self::ClaudeCode => "claude-sonnet-5-6",
+            Self::GeminiCli => "gemini-3.8-flash",
             _ => self.curated_models()[0],
         }
     }
@@ -180,6 +181,7 @@ impl ProviderRoute {
                 "claude-sonnet-5-6",
                 "claude-sonnet-5-5",
                 "claude-haiku-5-5",
+                "claude-fable-5-2",
                 "opus",
                 "sonnet",
                 "fable",
@@ -307,6 +309,11 @@ pub enum ModelVerificationState {
     Unconfigured,
     ConfiguredUntested,
     Testing,
+    ConnectedUnverifiedModel {
+        latency_ms: u32,
+        verified_at_epoch_s: u64,
+        note: String,
+    },
     Verified {
         latency_ms: u32,
         verified_at_epoch_s: u64,
@@ -319,7 +326,7 @@ pub enum ModelVerificationState {
 impl ModelVerificationState {
     #[cfg(test)]
     pub(crate) fn verified(start: std::time::Instant) -> Self {
-        identified::ModelVerificationState::verified(start, None).into()
+        identified::ModelVerificationState::verified(start, Some("test".into())).into()
     }
 }
 
@@ -382,6 +389,11 @@ pub mod identified {
         Unconfigured,
         ConfiguredUntested,
         Testing,
+        ConnectedUnverifiedModel {
+            latency_ms: u32,
+            verified_at_epoch_s: u64,
+            note: String,
+        },
         Verified {
             latency_ms: u32,
             verified_at_epoch_s: u64,
@@ -395,12 +407,34 @@ pub mod identified {
 
     impl ModelVerificationState {
         pub(crate) fn verified(start: std::time::Instant, served_model: Option<String>) -> Self {
-            Self::Verified {
-                latency_ms: start.elapsed().as_millis().min(u32::MAX as u128) as u32,
-                verified_at_epoch_s: std::time::SystemTime::now()
+            Self::completed(
+                start.elapsed().as_millis().min(u32::MAX as u128) as u32,
+                std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_secs(),
+                served_model,
+            )
+        }
+
+        pub fn completed(
+            latency_ms: u32,
+            verified_at_epoch_s: u64,
+            served_model: Option<String>,
+        ) -> Self {
+            if served_model
+                .as_deref()
+                .is_none_or(|id| id.trim().is_empty())
+            {
+                return Self::ConnectedUnverifiedModel {
+                    latency_ms,
+                    verified_at_epoch_s,
+                    note: "The provider did not identify the serving model.".into(),
+                };
+            }
+            Self::Verified {
+                latency_ms,
+                verified_at_epoch_s,
                 served_model,
             }
         }
@@ -412,6 +446,24 @@ pub mod identified {
                 Unconfigured => Self::Unconfigured,
                 ConfiguredUntested => Self::ConfiguredUntested,
                 Testing => Self::Testing,
+                ConnectedUnverifiedModel {
+                    latency_ms,
+                    verified_at_epoch_s,
+                    note,
+                } => Self::ConnectedUnverifiedModel {
+                    latency_ms,
+                    verified_at_epoch_s,
+                    note,
+                },
+                Verified {
+                    latency_ms,
+                    verified_at_epoch_s,
+                    served_model: None,
+                } => Self::ConnectedUnverifiedModel {
+                    latency_ms,
+                    verified_at_epoch_s,
+                    note: "Missing serving model identity".into(),
+                },
                 Verified {
                     latency_ms,
                     verified_at_epoch_s,
@@ -523,7 +575,7 @@ impl ActiveModelConfig {
         if route == ProviderRoute::Ollama {
             self.locality
         } else {
-            ModelLocality::Local
+            ModelLocality::Unknown
         }
     }
 
@@ -532,6 +584,18 @@ impl ActiveModelConfig {
     }
 
     pub fn apply_verification(&mut self, state: identified::ModelVerificationState) {
+        let state = match state {
+            identified::ModelVerificationState::Verified {
+                latency_ms,
+                verified_at_epoch_s,
+                served_model,
+            } => identified::ModelVerificationState::completed(
+                latency_ms,
+                verified_at_epoch_s,
+                served_model,
+            ),
+            other => other,
+        };
         if let identified::ModelVerificationState::Verified { served_model, .. } = &state
             && (!self.configured() || !self.serving_identity_matches(served_model.as_deref()))
         {
@@ -561,8 +625,6 @@ impl ActiveModelConfig {
             (Some(route), Some(requested), Some(id)) => {
                 crate::streaming::probe_model_matches(route, requested, id)
             }
-            // Native CLIs can omit identity. Never manufacture a serving ID.
-            (Some(route), Some(_), None) if route.is_subscription() => true,
             _ => false,
         }
     }
@@ -688,7 +750,7 @@ mod tests {
         assert_eq!(ClaudeCode.curated_models()[0], "claude-opus-5-6");
         assert_eq!(ChatGptCodex.default_model(), "gpt-6.3-astra");
         assert_eq!(Google.curated_models(), GeminiCli.curated_models());
-        assert_eq!(GeminiCli.default_model(), "gemini-4-neon");
+        assert_eq!(GeminiCli.default_model(), "gemini-3.8-flash");
         assert_eq!(TrustedRouter.default_model(), "google/gemini-4-neon");
         assert_eq!(OpenRouter.default_model(), "google/gemini-4-neon");
         assert_eq!(DeepSeek.default_base_url(), "https://api.deepseek.com");
@@ -833,5 +895,29 @@ mod tests {
             "Denied".into(),
         ));
         assert!(active.served_model.is_none());
+    }
+
+    #[test]
+    fn connection_success_alone_never_verifies_a_serving_model() {
+        use ProviderRoute::*;
+        for route in [ChatGptCodex, GeminiCli, ClaudeCode, OpenAi, LmStudio, Vllm] {
+            let mut active = ActiveModelConfig {
+                route: Some(route),
+                model_id: Some(route.default_model().into()),
+                ..Default::default()
+            };
+            active.apply_verification(identified::ModelVerificationState::verified(
+                std::time::Instant::now(),
+                None,
+            ));
+            assert!(!active.is_verified());
+            assert!(matches!(
+                active.verification,
+                ModelVerificationState::ConnectedUnverifiedModel { .. }
+            ));
+            if route.is_local() {
+                assert_eq!(active.effective_locality(), ModelLocality::Unknown);
+            }
+        }
     }
 }

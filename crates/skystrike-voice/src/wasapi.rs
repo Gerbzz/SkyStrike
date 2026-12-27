@@ -27,17 +27,22 @@ pub(crate) fn audio_com_scope() -> impl Drop {
 }
 
 // The COM objects live entirely on their worker. A stuck device driver must
-// not block HUD teardown. Leave margin within 250 ms for both audio workers.
-fn stop_audio_worker(stop: &AtomicBool, handle: &mut Option<std::thread::JoinHandle<()>>) {
+// not block HUD teardown. Both workers share the same absolute deadline.
+fn stop_audio_worker(
+    stop: &AtomicBool,
+    handle: &mut Option<std::thread::JoinHandle<()>>,
+    deadline: Instant,
+) {
     stop.store(true, Ordering::Release);
     if let Some(worker) = handle.take() {
-        let deadline = Instant::now() + Duration::from_millis(90);
         while !worker.is_finished() {
             if Instant::now() >= deadline {
                 tracing::warn!("Audio worker did not exit before the shutdown deadline");
                 return;
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(
+                Duration::from_millis(2).min(deadline.saturating_duration_since(Instant::now())),
+            );
         }
         let _ = worker.join();
     }
@@ -252,6 +257,18 @@ pub fn set_output_volume(percent: u8, cancelled: impl Fn() -> bool) -> Result<()
     if percent > 100 {
         return Err("Volume must be between 0 and 100".into());
     }
+    change_output(Some(percent), false, cancelled)
+}
+
+pub fn set_output_mute(muted: bool, cancelled: impl Fn() -> bool) -> Result<(), String> {
+    change_output(None, muted, cancelled)
+}
+
+fn change_output(
+    percent: Option<u8>,
+    muted: bool,
+    cancelled: impl Fn() -> bool,
+) -> Result<(), String> {
     if cancelled() {
         return Err("Volume change cancelled".into());
     }
@@ -278,13 +295,18 @@ pub fn set_output_volume(percent: u8, cancelled: impl Fn() -> bool) -> Result<()
             if cancelled() {
                 return Err("Volume change cancelled".into());
             }
-            volume
-                .SetMasterVolumeLevelScalar(f32::from(percent) / 100., std::ptr::null())
-                .map_err(|e| e.to_string())
+            match percent {
+                Some(value) => {
+                    volume.SetMasterVolumeLevelScalar(f32::from(value) / 100., std::ptr::null())
+                }
+                None => volume.SetMute(muted, std::ptr::null()),
+            }
+            .map_err(|e| e.to_string())
         }
     }
     #[cfg(not(windows))]
     {
+        let _ = (percent, muted);
         Err("Volume control requires Windows".into())
     }
 }
@@ -546,8 +568,16 @@ impl WasapiCaptureStream {
         }
     }
 
+    pub fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    pub fn stop_before(&mut self, deadline: Instant) {
+        stop_audio_worker(&self.stop, &mut self.handle, deadline);
+    }
+
     pub fn stop(&mut self) {
-        stop_audio_worker(&self.stop, &mut self.handle);
+        self.stop_before(Instant::now() + Duration::from_millis(90));
     }
 }
 
@@ -563,6 +593,8 @@ struct RenderQueueState {
     /// Resampled mono PCM16 samples ready at the Windows render mix sample rate.
     samples: VecDeque<i16>,
     generation: u64,
+    #[cfg(all(windows, test))]
+    reset_generation: u64,
     submitted: u64,
     completions: VecDeque<(u64, std::sync::mpsc::Sender<()>)>,
 }
@@ -603,7 +635,7 @@ impl RenderQueueState {
 /// TTS output, instant `"stop"` barge-in flush, and automatic [`PlaybackMatch`] acoustic sync.
 pub struct WasapiRenderStream {
     stop: Arc<AtomicBool>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    handle: Mutex<Option<std::thread::JoinHandle<()>>>,
     queue: Arc<Mutex<RenderQueueState>>,
     playback_match: Arc<Mutex<PlaybackMatch>>,
     mix_sample_rate: u32,
@@ -695,6 +727,10 @@ impl WasapiRenderStream {
                                     break;
                                 }
                                 active_generation = generation;
+                                #[cfg(test)]
+                                {
+                                    queue_worker.lock().unwrap().reset_generation = generation;
+                                }
                             }
                             let Ok(padding) = client.GetCurrentPadding() else { break };
                             let avail = buf_frames.saturating_sub(padding) as usize;
@@ -769,7 +805,7 @@ impl WasapiRenderStream {
 
             Ok(Self {
                 stop,
-                handle: Some(handle),
+                handle: Mutex::new(Some(handle)),
                 queue,
                 playback_match,
                 mix_sample_rate,
@@ -782,7 +818,7 @@ impl WasapiRenderStream {
         {
             Ok(Self {
                 stop,
-                handle: None,
+                handle: Mutex::new(None),
                 queue,
                 playback_match,
                 mix_sample_rate: 48_000,
@@ -796,7 +832,7 @@ impl WasapiRenderStream {
     pub fn open_headless(playback_match: Arc<Mutex<PlaybackMatch>>) -> Self {
         Self {
             stop: Arc::new(AtomicBool::new(false)),
-            handle: None,
+            handle: Mutex::new(None),
             queue: Arc::new(Mutex::new(RenderQueueState::default())),
             playback_match,
             mix_sample_rate: 48_000,
@@ -837,6 +873,8 @@ impl WasapiRenderStream {
         !self.stop.load(Ordering::Acquire)
             && self
                 .handle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
                 .as_ref()
                 .is_some_and(|worker| !worker.is_finished())
     }
@@ -897,8 +935,17 @@ impl WasapiRenderStream {
         self.queued_generation.load(Ordering::Acquire)
     }
 
+    pub fn signal_stop(&self) {
+        self.stop.store(true, Ordering::Release);
+    }
+
+    pub fn stop_before(&self, deadline: Instant) {
+        let mut worker = self.handle.lock().unwrap_or_else(|e| e.into_inner()).take();
+        stop_audio_worker(&self.stop, &mut worker, deadline);
+    }
+
     pub fn stop(&mut self) {
-        stop_audio_worker(&self.stop, &mut self.handle);
+        self.stop_before(Instant::now() + Duration::from_millis(90));
     }
 }
 
@@ -951,12 +998,31 @@ mod tests {
         let completed = enqueue(2_400);
         completed.recv_timeout(Duration::from_secs(3)).unwrap();
         let cancelled = enqueue(48_000);
+        let ready = Instant::now();
+        while render.queue.lock().unwrap().submitted == 0 {
+            assert!(ready.elapsed() < Duration::from_secs(2));
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(render.queued_samples() > 0);
+        let start = Instant::now();
         render.flush_immediate();
         assert_eq!(
-            cancelled.recv_timeout(Duration::from_secs(1)),
+            cancelled.recv_timeout(Duration::from_millis(200)),
             Err(std::sync::mpsc::RecvTimeoutError::Disconnected)
         );
+        while render.queue.lock().unwrap().reset_generation != render.generation() {
+            assert!(
+                start.elapsed() < Duration::from_millis(200),
+                "endpoint did not reset"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(start.elapsed() < Duration::from_millis(200));
+        eprintln!("Active WASAPI playback cancelled in {:?}", start.elapsed());
         enqueue(2_400).recv_timeout(Duration::from_secs(3)).unwrap();
+        let deadline = Instant::now() + Duration::from_millis(250);
+        render.stop_before(deadline);
+        assert!(Instant::now() < deadline);
     }
 
     #[test]
@@ -1028,5 +1094,38 @@ mod tests {
                     && !endpoint.name.starts_with("Speaker #")
             );
         }
+    }
+
+    #[test]
+    fn shared_audio_shutdown_signals_both_workers_and_joins_before_deadline() {
+        let finished = Arc::new(AtomicU64::new(0));
+        let worker = |stop: Arc<AtomicBool>| {
+            let finished = Arc::clone(&finished);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                finished.fetch_add(1, Ordering::Release);
+            })
+        };
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut capture = WasapiCaptureStream {
+            handle: Some(worker(stop.clone())),
+            stop,
+            mix_channels: 1,
+            mix_sample_rate: 48000,
+        };
+        let render = WasapiRenderStream::open_headless(Arc::new(Mutex::new(PlaybackMatch::new())));
+        *render.handle.lock().unwrap() = Some(worker(render.stop.clone()));
+        let start = Instant::now();
+        let deadline = start + Duration::from_millis(250);
+        capture.signal_stop();
+        render.signal_stop();
+        capture.stop_before(deadline);
+        render.stop_before(deadline);
+        assert!(capture.handle.is_none() && render.handle.lock().unwrap().is_none());
+        assert_eq!(finished.load(Ordering::Acquire), 2);
+        eprintln!("Both audio workers joined in {:?}", start.elapsed());
+        assert!(Instant::now() < deadline);
     }
 }

@@ -61,7 +61,10 @@ pub fn compute_uia_delta(
             if p_el.control_type == c_el.control_type && p_el.name == c_el.name {
                 prev_matched[p_pos] = true;
                 curr_matched[c_pos] = true;
-                if p_el.bounds != c_el.bounds || p_el.is_enabled != c_el.is_enabled {
+                if p_el.runtime_id != c_el.runtime_id
+                    || p_el.bounds != c_el.bounds
+                    || p_el.is_enabled != c_el.is_enabled
+                {
                     modified.push((*c_idx + 1, c_el));
                 }
             }
@@ -87,7 +90,10 @@ pub fn compute_uia_delta(
             prev_matched[p_pos] = true;
             curr_matched[c_pos] = true;
             let (_, p_el) = prev_vis[p_pos];
-            if p_el.bounds != c_el.bounds || p_el.is_enabled != c_el.is_enabled {
+            if p_el.runtime_id != c_el.runtime_id
+                || p_el.bounds != c_el.bounds
+                || p_el.is_enabled != c_el.is_enabled
+            {
                 modified.push((*c_idx + 1, c_el));
             }
         } else {
@@ -147,6 +153,7 @@ mod tests {
 
     fn el(control_type: &str, name: &str, bounds: [i32; 4], is_enabled: bool) -> UiElement {
         UiElement {
+            runtime_id: vec![42, -7, 1],
             name: name.to_string(),
             control_type: control_type.to_string(),
             bounds,

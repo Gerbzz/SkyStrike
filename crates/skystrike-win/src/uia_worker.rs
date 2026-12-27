@@ -58,6 +58,7 @@ const IGNORED_SHELL_CLASSES: &[&str] = &[
 /// Metadata for the last real non-SkyStrike foreground user application window.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ForegroundTarget {
+    pub creation_time_100ns: u64,
     pub hwnd: isize,
     pub pid: u32,
     pub title: String,
@@ -136,6 +137,28 @@ pub(crate) fn window_identity(hwnd: isize) -> Option<BoundPrivateWindow> {
             creation_time_100ns,
             process_name,
         })
+    }
+}
+
+impl BoundPrivateWindow {
+    pub fn identity(&self) -> skystrike_core::WindowIdentity {
+        skystrike_core::WindowIdentity {
+            hwnd: self.hwnd,
+            pid: self.pid,
+            creation_time_100ns: self.creation_time_100ns,
+        }
+    }
+}
+
+pub fn same_window(expected: skystrike_core::WindowIdentity) -> bool {
+    #[cfg(windows)]
+    {
+        window_identity(expected.hwnd).is_some_and(|w| w.identity() == expected)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = expected;
+        false
     }
 }
 
@@ -324,19 +347,14 @@ pub fn foreground_window_title() -> Option<String> {
 pub fn capture_foreground_window(exclude_pid: u32) -> Option<ForegroundTarget> {
     #[cfg(windows)]
     {
-        use windows::Win32::Foundation::{CloseHandle, RECT};
+        use windows::Win32::Foundation::RECT;
         use windows::Win32::Graphics::Dwm::{
             DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
-        };
-        use windows::Win32::System::Threading::{
-            OpenProcess, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION,
-            QueryFullProcessImageNameW,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
             GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
             GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
         };
-        use windows::core::PWSTR;
 
         unsafe {
             let hwnd = GetForegroundWindow();
@@ -391,23 +409,8 @@ pub fn capture_foreground_window(exclude_pid: u32) -> Option<ForegroundTarget> {
                 String::new()
             };
 
-            let mut process_name = String::new();
-            if let Ok(proc_h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
-                let mut pbuf = [0u16; 512];
-                let mut plen = pbuf.len() as u32;
-                if QueryFullProcessImageNameW(
-                    proc_h,
-                    PROCESS_NAME_WIN32,
-                    PWSTR(pbuf.as_mut_ptr()),
-                    &mut plen,
-                )
-                .is_ok()
-                {
-                    let full = String::from_utf16_lossy(&pbuf[..plen as usize]);
-                    process_name = full.rsplit(['\\', '/']).next().unwrap_or(&full).to_string();
-                }
-                let _ = CloseHandle(proc_h);
-            }
+            let identity = window_identity(hwnd_raw).filter(|w| w.pid == pid)?;
+            let process_name = identity.process_name;
 
             if !is_valid_foreground_candidate(
                 hwnd_raw,
@@ -424,6 +427,7 @@ pub fn capture_foreground_window(exclude_pid: u32) -> Option<ForegroundTarget> {
             }
 
             Some(ForegroundTarget {
+                creation_time_100ns: identity.creation_time_100ns,
                 hwnd: hwnd_raw,
                 pid,
                 title,
@@ -551,7 +555,11 @@ impl ForegroundWindowTracker {
         }
         let mut guard = self.last_target.lock().ok()?;
         if let Some(ref existing) = *guard
-            && !is_window_handle_valid(existing.hwnd)
+            && !same_window(skystrike_core::WindowIdentity {
+                hwnd: existing.hwnd,
+                pid: existing.pid,
+                creation_time_100ns: existing.creation_time_100ns,
+            })
         {
             *guard = None;
         }
@@ -567,7 +575,11 @@ impl ForegroundWindowTracker {
     pub fn last_live_target(&self) -> Option<ForegroundTarget> {
         let mut guard = self.last_target.lock().ok()?;
         if let Some(ref existing) = *guard
-            && !is_window_handle_valid(existing.hwnd)
+            && !same_window(skystrike_core::WindowIdentity {
+                hwnd: existing.hwnd,
+                pid: existing.pid,
+                creation_time_100ns: existing.creation_time_100ns,
+            })
         {
             *guard = None;
         }
@@ -640,6 +652,7 @@ pub fn to_compact_nodes(elements: &[UiElement]) -> Vec<UiaCompactNode> {
                 flags |= node_flags::EXPANDED;
             }
             UiaCompactNode {
+                runtime_id: el.runtime_id.clone(),
                 id: (idx + 1) as u16,
                 role: UiaRole::from_role_str(&el.control_type),
                 flags,
@@ -661,6 +674,7 @@ pub fn from_compact_nodes(nodes: &[UiaCompactNode]) -> Vec<UiElement> {
         .map(|n| {
             let is_password = (n.flags & node_flags::PASSWORD) != 0;
             UiElement {
+                runtime_id: n.runtime_id.clone(),
                 name: if is_password {
                     "[REDACTED]".into()
                 } else {
@@ -726,6 +740,14 @@ struct BackgroundRefreshHandle {
     winevent_handle: Option<std::thread::JoinHandle<()>>,
 }
 
+#[derive(Clone, Default, PartialEq, Eq)]
+enum CaptureScope {
+    #[default]
+    Foreground,
+    Private(BoundPrivateWindow),
+    Suspended,
+}
+
 /// Shared state for speculative WinEvent-driven UIA graph prefetching and non-blocking live
 /// background UIA snapshots.
 pub struct UiaPrefetchSupervisor {
@@ -733,7 +755,7 @@ pub struct UiaPrefetchSupervisor {
     arena: Arc<UiaShmArena>,
     dirty_events: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
-    private: Arc<Mutex<Option<BoundPrivateWindow>>>,
+    private: Arc<Mutex<CaptureScope>>,
     // Coalesce requests as one pair. Never attach a new id to an older target.
     pending_request: Arc<Mutex<(u64, Option<isize>)>>,
     wake_lock: Arc<(Mutex<u64>, Condvar)>,
@@ -872,8 +894,15 @@ impl UiaPrefetchSupervisor {
     /// explicit requests, even while another application owns the foreground.
     pub fn set_private_window(&self, binding: Option<BoundPrivateWindow>) {
         let target = binding.as_ref().map(|b| b.hwnd);
-        *self.private.lock().unwrap_or_else(|e| e.into_inner()) = binding;
+        *self.private.lock().unwrap_or_else(|e| e.into_inner()) =
+            binding.map_or(CaptureScope::Foreground, CaptureScope::Private);
         self.request_fresh_snapshot_for_nonblocking(target);
+    }
+
+    /// A private target without a live binding must never fall back to the foreground.
+    pub fn suspend_capture(&self) {
+        *self.private.lock().unwrap_or_else(|e| e.into_inner()) = CaptureScope::Suspended;
+        self.request_fresh_snapshot_for_nonblocking(None);
     }
 
     fn notify_background_worker(&self) {
@@ -962,7 +991,7 @@ impl UiaPrefetchSupervisor {
                     }
 
                     let binding = private.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let polled = if binding.is_none() {
+                    let polled = if binding == CaptureScope::Foreground {
                         tracker.poll()
                     } else {
                         None
@@ -984,7 +1013,9 @@ impl UiaPrefetchSupervisor {
                     if should_snap {
                         seen_req = cur_req;
                         let request_id = if explicit_req { cur_req } else { 0 };
-                        let target_hwnd = if let Some(bound) = &binding {
+                        let target_hwnd = if binding == CaptureScope::Suspended {
+                            None
+                        } else if let CaptureScope::Private(bound) = &binding {
                             is_bound_window_still_valid(bound).then_some(bound.hwnd)
                         } else if explicit_req && requested_hwnd.is_some() {
                             requested_hwnd
@@ -1008,6 +1039,10 @@ impl UiaPrefetchSupervisor {
                                 .and_then(|s| {
                                     if !running.load(Ordering::Acquire) {
                                         return Err("UIA refresh stopped".into());
+                                    }
+                                    let scope = private.lock().unwrap_or_else(|e| e.into_inner());
+                                    if *scope != binding {
+                                        return Err("UIA capture scope changed".into());
                                     }
                                     publish_capture(&bg_arena, &s)
                                 });
@@ -1543,6 +1578,44 @@ pub fn capture_uia_elements_for_hwnd(hwnd: isize) -> Result<Vec<UiElement>, WinE
     }
 }
 
+/// GetRuntimeId transfers ownership of a one-dimensional SAFEARRAY of signed ints.
+#[cfg(windows)]
+pub(crate) fn runtime_id(
+    el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> Option<Vec<i32>> {
+    use windows::Win32::System::{Com::SAFEARRAY, Ole::*};
+    struct OwnedArray(*mut SAFEARRAY);
+    impl Drop for OwnedArray {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = SafeArrayDestroy(self.0);
+            }
+        }
+    }
+    unsafe {
+        let ptr = el.GetRuntimeId().ok()?;
+        if ptr.is_null() {
+            return None;
+        }
+        let array = OwnedArray(ptr);
+        if SafeArrayGetDim(array.0) != 1 || SafeArrayGetElemsize(array.0) != 4 {
+            return None;
+        }
+        let lo = SafeArrayGetLBound(array.0, 1).ok()?;
+        let hi = SafeArrayGetUBound(array.0, 1).ok()?;
+        if !(0..256).contains(&hi.checked_sub(lo)?) {
+            return None;
+        }
+        (lo..=hi)
+            .map(|index| {
+                let mut value = 0i32;
+                SafeArrayGetElement(array.0, &index, (&raw mut value).cast()).ok()?;
+                Some(value)
+            })
+            .collect()
+    }
+}
+
 #[cfg(windows)]
 unsafe fn walk_cached_uia_element(
     el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
@@ -1588,16 +1661,19 @@ unsafe fn walk_cached_uia_element(
                 String::new()
             })
     };
+    let has_focus = unsafe { el.CachedHasKeyboardFocus() }.is_ok_and(|b| b.as_bool());
     if is_password
         || (!is_offscreen
             && bounds[2] > bounds[0]
             && bounds[3] > bounds[1]
-            && !name.trim().is_empty())
+            && (!name.trim().is_empty()
+                || (has_focus && matches!(ct.as_str(), "Document" | "Edit"))))
     {
-        if unsafe { el.CachedHasKeyboardFocus() }.is_ok_and(|b| b.as_bool()) {
+        if has_focus {
             focused.push(out.len());
         }
         out.push(UiElement {
+            runtime_id: runtime_id(el).unwrap_or_default(),
             name,
             control_type: ct,
             bounds,
@@ -1960,6 +2036,7 @@ mod tests {
         assert!(tracker.last_target().is_none());
 
         let notepad = ForegroundTarget {
+            creation_time_100ns: 1,
             hwnd: 0x2222,
             pid: 9001,
             title: "notes.txt - Notepad".into(),
@@ -1972,6 +2049,7 @@ mod tests {
 
         // Focusing SkyStrike itself (excluded PID) must not overwrite last_target.
         let self_win = ForegroundTarget {
+            creation_time_100ns: 1,
             hwnd: 0x9999,
             pid: 4242,
             title: "SkyStrike".into(),
@@ -2009,6 +2087,7 @@ mod tests {
         let sup = UiaPrefetchSupervisor::new(name).unwrap();
         let elements = vec![
             UiElement {
+                runtime_id: vec![42, -7, 1],
                 name: "Export".into(),
                 control_type: "Button".into(),
                 bounds: [10, 20, 120, 50],
@@ -2019,6 +2098,7 @@ mod tests {
                 is_expanded: None,
             },
             UiElement {
+                runtime_id: vec![42, -7, 1],
                 name: "hunter2".into(),
                 control_type: "Edit".into(),
                 bounds: [10, 60, 220, 90],
@@ -2056,6 +2136,7 @@ mod tests {
         sup.arena.publish_snapshot(77, first, 1234, &[]).unwrap();
         assert_eq!(sup.latest_live_snapshot(), (1, 77, first, 1234, vec![]));
         let node = UiaCompactNode {
+            runtime_id: vec![42, -7, 1],
             id: 1,
             role: UiaRole::Button,
             flags: node_flags::FOCUSED,
@@ -2107,6 +2188,7 @@ mod tests {
     #[test]
     fn lossy_compact_identity_cannot_authorize_a_control() {
         let mut el = UiElement {
+            runtime_id: vec![42, -7, 1],
             name: "a".repeat(97),
             control_type: "Button".into(),
             bounds: [10, 10, 20, 20],

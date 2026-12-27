@@ -273,11 +273,12 @@ pub fn discover_gemini_cli_models() -> Vec<String> {
         .chain(npm.as_deref())
         .map(|dir| dir.join("node_modules/@google/gemini-cli"))
         .find(|dir| dir.join("bundle").is_dir() || dir.join("dist").is_dir());
-    package.map_or_else(|| suggestions(GeminiCli), |p| gemini_package_ids(&p))
+    package.map_or_else(Vec::new, |p| gemini_package_ids(&p))
 }
 
 fn gemini_package_ids(package: &Path) -> Vec<String> {
-    let mut ids = suggestions(GeminiCli);
+    // The picker adds curated suggestions separately from the installed bundle.
+    let mut ids = Vec::new();
     for folder in [
         "bundle",
         "bundle/chunks",
@@ -512,6 +513,24 @@ fn failure(msg: &str) -> ProviderError {
     }
 }
 
+pub(crate) fn terminal_conflict(value: &Value) -> bool {
+    !value["error"].is_null()
+        || !value["incomplete_details"].is_null()
+        || value.get("is_error").is_some_and(|flag| flag != false)
+        || value.get("success").is_some_and(|flag| flag != true)
+        || value.get("truncated").is_some_and(|flag| flag != false)
+        || ["stop_reason", "finish_reason", "finishReason"]
+            .iter()
+            .any(|key| {
+                value.get(key).is_some_and(|reason| {
+                    !matches!(
+                        reason.as_str(),
+                        Some("end_turn" | "stop" | "STOP" | "stop_sequence")
+                    )
+                })
+            })
+}
+
 fn parse(
     route: ProviderRoute,
     model: &str,
@@ -521,22 +540,26 @@ fn parse(
     let value: Value = serde_json::from_slice(bytes)
         .map_err(|_| ProviderError::Transport("Invalid CLI JSON".into()))?;
     let claude = route == ClaudeCode;
-    if !value["error"].is_null()
-        || (claude
-            && (value["is_error"] != false
-                || value["subtype"].as_str().is_some_and(|s| s != "success")))
-    {
+    if !value["error"].is_null() || value.get("is_error").is_some_and(|flag| flag != false) {
         return Err(failure(&value.to_string()));
     }
-    if ["stop_reason", "finish_reason", "finishReason"]
-        .iter()
-        .any(|key| {
-            value.get(key).is_some_and(|reason| {
-                !matches!(
-                    reason.as_str(),
-                    Some("end_turn" | "stop" | "STOP" | "stop_sequence")
-                )
-            })
+    let positive = if claude {
+        value["is_error"] == false
+            && value["subtype"] == "success"
+            && value.get("type").is_none_or(|kind| kind == "result")
+    } else {
+        ["finish_reason", "finishReason", "stop_reason"]
+            .iter()
+            .any(|key| matches!(value[*key].as_str(), Some("stop" | "STOP")))
+            || matches!(value["status"].as_str(), Some("success" | "completed"))
+    };
+    if !positive
+        || value.get("subtype").is_some_and(|s| s != "success")
+        || [&value, &value["stats"]].into_iter().any(|part| {
+            terminal_conflict(part)
+                || part
+                    .get("status")
+                    .is_some_and(|s| !matches!(s.as_str(), Some("success" | "completed")))
         })
     {
         return Err(ProviderError::Transport(
@@ -570,7 +593,7 @@ fn parse(
             "Invalid model identity in CLI JSON".into(),
         ));
     }
-    let served = value["model"].as_str().or_else(|| {
+    let usage_model = (|| {
         let models = usage.as_object()?;
         // A failed attempt can appear next to the fallback that generated the
         // answer. Never treat a zero-output entry as evidence for the selection.
@@ -585,9 +608,11 @@ fn parse(
             .map(|(id, _)| id.as_str());
         let first = candidates.next()?;
         candidates.next().is_none().then_some(first)
-    });
+    })();
+    let served = value["model"].as_str().or(usage_model);
     if served.is_some_and(|s| !probe_model_matches(route, model, s))
-        || (served.is_none() && usage.as_object().is_some_and(|m| !m.is_empty()))
+        || usage_model.is_some_and(|s| !probe_model_matches(route, model, s))
+        || (usage_model.is_none() && usage.as_object().is_some_and(|m| !m.is_empty()))
     {
         return Err(ProviderError::Config(
             "Choose a model matching the serving identity.".into(),
@@ -816,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn gemini_refresh_reloads_split_bundles_and_preserves_suggestions() {
+    fn gemini_refresh_separates_bundled_models_from_suggestions() {
         let root = Scratch::new().unwrap();
         let bundle = root.0.join("bundle");
         fs::create_dir(&bundle).unwrap();
@@ -825,13 +850,12 @@ mod tests {
         fs::write(bundle.join("main.js"), "'gemini-5.2-pro'").unwrap();
         fs::write(bundle.join("main.js.map"), "'gemini-9-ignored'").unwrap();
         let ids = gemini_package_ids(&root.0);
-        assert_eq!(ids[0], "gemini-5.2-pro");
-        assert_eq!(ids.len(), GeminiCli.curated_models().len() + 1);
+        assert_eq!(ids, ["gemini-5.2-pro", "gemini-3.8-flash"]);
         fs::write(chunk, "'gemini-5.3-flash'").unwrap();
         let updated = gemini_package_ids(&root.0);
         assert_eq!(updated[0], "gemini-5.3-flash");
         assert_eq!(updated[1], "gemini-5.2-pro");
-        assert_eq!(updated[2], "gemini-4-neon");
+        assert!(!updated.iter().any(|id| id == "gemini-4-neon"));
         fs::create_dir(bundle.join("chunks")).unwrap();
         fs::write(
             bundle.join("chunks/ids.cjs"),
@@ -840,7 +864,7 @@ mod tests {
         .unwrap();
         let updated = gemini_package_ids(&root.0);
         assert_eq!(updated[0], "gemini-5.10-pro");
-        assert_eq!(updated.len(), GeminiCli.curated_models().len() + 3);
+        assert_eq!(updated.len(), 3);
     }
 
     #[tokio::test]
@@ -851,7 +875,7 @@ mod tests {
                 .discover_models_with_locality(route, None, None)
                 .await
                 .unwrap();
-            assert!(!models.is_empty());
+            assert!(!models.is_empty() || route == GeminiCli);
             assert!(
                 models
                     .iter()
@@ -869,7 +893,7 @@ mod tests {
         let reply = parse(
             ClaudeCode,
             "sonnet",
-            br#"{"result":"OK!","is_error":false,"modelUsage":{"claude-sonnet-5-6":{}}}"#,
+            br#"{"result":"OK!","is_error":false,"subtype":"success","modelUsage":{"claude-sonnet-5-6":{}}}"#,
             Instant::now(),
         )
         .unwrap();
@@ -883,7 +907,7 @@ mod tests {
             )
             .is_err()
         );
-        let gemini = br#"{"response":"OK","stats":{"models":{"gemini-4-neon":{}}}}"#;
+        let gemini = br#"{"response":"OK","finishReason":"STOP","stats":{"models":{"gemini-3.8-flash":{}}}}"#;
         assert!(parse(GeminiCli, "foo", gemini, Instant::now()).is_err());
         assert!(parse(GeminiCli, GeminiCli.default_model(), gemini, Instant::now()).is_ok());
         assert!(
@@ -984,7 +1008,7 @@ if(flags.includes('--print')){
   for (const f of ['--no-session-persistence','--restricted','--strict-mcp-config','--disable-slash-commands']) assert.ok(flags.includes(f));
   assert.equal(flag('--effort'),'high');
   assert.equal(flag('--tools'),'');
-  console.log(JSON.stringify({result:fs.readFileSync(0,'utf8'),is_error:false,modelUsage:{[model]:{}}}));
+  console.log(JSON.stringify({result:fs.readFileSync(0,'utf8'),is_error:false,subtype:"success",modelUsage:{[model]:{}}}));
 } else {
   assert.equal(flag('--approval-mode'),'plan');
   assert.equal(flag('--allowed-mcp-server-names'),'');
@@ -994,7 +1018,7 @@ if(flags.includes('--print')){
   assert.deepEqual(settings.tools.core,[]);
   assert.equal(settings.security.auth.enforcedType,'oauth-personal');
   assert.equal(flag('-p'),'');
-  console.log(JSON.stringify({response:fs.readFileSync(0,'utf8'),stats:{models:{[model]:{}}}}));
+  console.log(JSON.stringify({response:fs.readFileSync(0,'utf8'),finishReason:"STOP",stats:{models:{[model]:{}}}}));
 }
 "#).unwrap();
             let answer = run(
@@ -1028,5 +1052,43 @@ if(flags.includes('--print')){
                 .unwrap()
                 .ends_with("2.1.10/build/claude.exe")
         );
+    }
+
+    #[test]
+    fn subscription_terminals_must_be_positive_and_consistent() {
+        for (route, valid, missing) in [
+            (
+                ClaudeCode,
+                serde_json::json!({"is_error":false,"subtype":"success","result":"OK"}),
+                "subtype",
+            ),
+            (
+                GeminiCli,
+                serde_json::json!({"response":"OK","finishReason":"STOP"}),
+                "finishReason",
+            ),
+        ] {
+            let read = |bytes: &[u8]| parse(route, route.default_model(), bytes, Instant::now());
+            let bytes = serde_json::to_vec(&valid).unwrap();
+            let answer = read(&bytes).unwrap();
+            assert!(matches!(
+                Verification::verified(Instant::now(), answer.served_model),
+                Verification::ConnectedUnverifiedModel { .. }
+            ));
+            assert!(read(&bytes[..bytes.len() - 1]).is_err());
+            let mut absent = valid.clone();
+            absent.as_object_mut().unwrap().remove(missing);
+            assert!(read(absent.to_string().as_bytes()).is_err());
+            for (k, v) in [
+                ("is_error", Value::Bool(true)),
+                ("stop_reason", "max_tokens".into()),
+                ("status", "failed".into()),
+                ("finish_reason", "length".into()),
+            ] {
+                let mut bad = valid.clone();
+                bad[k] = v;
+                assert!(read(bad.to_string().as_bytes()).is_err());
+            }
+        }
     }
 }

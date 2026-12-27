@@ -33,7 +33,6 @@ struct InstantPatterns {
     tab_num: Regex,
     zoom: Regex,
     click: Regex,
-    click_el: Regex,
     press_chord: Regex,
     type_cmd: Regex,
     open_cmd: Regex,
@@ -69,7 +68,6 @@ fn patterns() -> &'static InstantPatterns {
             tab_num: rx(r"(?i)^(?:(?:go|switch)\s+to\s+)?tab\s+([1-9])$"),
             zoom: rx(r"(?i)^zoom\s+(in|out|reset)$|^acercar$|^alejar$|^heranzoomen$|^herauszoomen$"),
             click: rx(r"(?i)^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$"),
-            click_el: rx(r"(?i)^click\s+#?([1-9]\d?)$"),
             press_chord: rx(r"(?i)^(?:press|hit|hotkey)\s+([a-z0-9_+ -]{1,40})$"),
             type_cmd: rx(r#"(?i)^type\s+"?(.+?)"?$"#),
             open_cmd: rx(r"(?i)^(?:open|launch|switch\s+to|abrir|ouvrir|[oö]ffnen)\s+(?:the\s+|my\s+)?([a-z0-9 ._'&/-]{1,60})$"),
@@ -79,7 +77,7 @@ fn patterns() -> &'static InstantPatterns {
             undo: rx(r"(?i)^(?:undo(?:\s+(?:that|it|this))?|deshac(?:er|e)|annuler|r[uü]ckg[aä]ngig|元に戻す)$"),
             redo: rx(r"(?i)^(?:redo(?:\s+(?:that|it|this))?|rehacer|r[eé]tablir|wiederherstellen)$"),
             shortcut: rx(
-                r"(?i)^(?P<kind>find|find\s+(?:on|in)\s+(?:this\s+|the\s+)?page|go\s+back|back|go\s+forward|reload|refresh(?:\s+page)?|copy(?:\s+that)?|paste(?:\s+it)?|cut(?:\s+that)?|select\s+all|save(?:\s+file)?|mute|unmute)$",
+                r"(?i)^(?P<kind>find|find\s+text|search|find\s+(?:on|in)\s+(?:this\s+|the\s+)?page|go\s+back|back|go\s+forward|reload|refresh(?:\s+page)?|copy(?:\s+that)?|paste(?:\s+it)?|cut(?:\s+that)?|select\s+all|save(?:\s+file)?|mute|unmute)$",
             ),
         }
     })
@@ -147,6 +145,10 @@ fn strip_polite(input: &str, pats: &InstantPatterns) -> String {
         s = trim_command(&s[..m.start()]);
     }
     s.to_owned()
+}
+
+pub(crate) fn clean_command(input: &str) -> String {
+    strip_polite(input, patterns())
 }
 
 /// Use the exact same complete-utterance match for barge-in and instant Stop.
@@ -366,14 +368,6 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
             });
     }
 
-    let mut caps = pats.click_el.create_captures();
-    pats.click_el.captures(&clean, &mut caps);
-    if caps.is_match()
-        && let Ok(id) = clean[caps.get_group(1)?.range()].parse::<usize>()
-    {
-        return Some(ActionCommand::ClickElement { id });
-    }
-
     let mut caps = pats.click.create_captures();
     pats.click.captures(&clean, &mut caps);
     if caps.is_match() {
@@ -422,6 +416,14 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
     pats.shortcut.captures(&clean, &mut caps);
     if caps.is_match() {
         let lower = clean.to_ascii_lowercase();
+        if matches!(
+            lower.split_whitespace().collect::<Vec<_>>().as_slice(),
+            ["find"] | ["find", "text"] | ["search"]
+        ) {
+            return Some(ActionCommand::Press {
+                combo: "Ctrl+F".into(),
+            });
+        }
         if lower.starts_with("find") {
             return is_browser(ctx.active_app.as_deref()).then(|| ActionCommand::Press {
                 combo: "ctrl+f".into(),
@@ -468,7 +470,13 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
             });
         }
         if lower == "mute" || lower == "unmute" {
-            return Some(ActionCommand::ToggleMute);
+            return Some(ActionCommand::MediaKey {
+                action: if lower == "mute" {
+                    crate::MediaAction::Mute
+                } else {
+                    crate::MediaAction::Unmute
+                },
+            });
         }
     }
 
@@ -487,6 +495,15 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
                 .split_whitespace()
                 .any(|w| disallowed.contains(&w.to_ascii_lowercase().as_str()))
         {
+            if clean
+                .split_whitespace()
+                .next()?
+                .eq_ignore_ascii_case("switch")
+            {
+                return Some(ActionCommand::FocusWindow {
+                    title: target.into(),
+                });
+            }
             return match lower.as_str() {
                 "youtube" => Some(ActionCommand::OpenUrl {
                     url: "https://www.youtube.com".into(),
@@ -685,5 +702,44 @@ mod tests {
             match_instant("type {ENTER}", &ctx),
             Some(ActionCommand::Press { .. })
         ));
+    }
+
+    #[test]
+    fn find_is_a_desktop_shortcut_and_switch_and_mute_are_explicit() {
+        for app in [None, Some("notepad.exe"), Some("chrome.exe")] {
+            let ctx = InstantContext {
+                active_app: app.map(str::to_owned),
+                ..Default::default()
+            };
+            for phrase in ["find", "Find text.", "search"] {
+                assert_eq!(
+                    match_instant(phrase, &ctx),
+                    Some(ActionCommand::Press {
+                        combo: "Ctrl+F".into()
+                    })
+                );
+            }
+            assert_eq!(
+                match_instant("switch to Notepad", &ctx),
+                Some(ActionCommand::FocusWindow {
+                    title: "Notepad".into()
+                })
+            );
+            assert_eq!(
+                match_instant("open Notepad", &ctx),
+                Some(ActionCommand::LaunchApp {
+                    target: "Notepad".into()
+                })
+            );
+            for (phrase, action) in [
+                ("mute", crate::MediaAction::Mute),
+                ("unmute", crate::MediaAction::Unmute),
+            ] {
+                assert_eq!(
+                    match_instant(phrase, &ctx),
+                    Some(ActionCommand::MediaKey { action })
+                );
+            }
+        }
     }
 }

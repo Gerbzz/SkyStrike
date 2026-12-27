@@ -254,8 +254,21 @@ fn friendly_name(id: &str) -> String {
     parts.join(" ")
 }
 
+fn suggested(s: &LiveSessionSnapshot, pin: &PinnedModel) -> bool {
+    pin.route == ProviderRoute::GeminiCli
+        && pin.route.curated_models().contains(&pin.model_id.as_str())
+        && !s
+            .discovered_models
+            .iter()
+            .any(|m| m.route == pin.route && m.model_id == pin.model_id)
+}
+
 fn model_rows(s: &LiveSessionSnapshot, tab: BrainTab, query: &str) -> Vec<PinnedModel> {
-    let query = query.trim().to_lowercase();
+    let query = query
+        .trim()
+        .to_lowercase()
+        .replace("fable-5.2", "fable-5-2")
+        .replace("fable 5.2", "fable-5-2");
     let visible = |p: &PinnedModel| {
         s.configured_routes.contains(&p.route)
             && s.in_catalog(p)
@@ -309,7 +322,7 @@ fn model_rows(s: &LiveSessionSnapshot, tab: BrainTab, query: &str) -> Vec<Pinned
             found = true;
             add(model_pin(r, &m.model_id, s));
         }
-        if !found && r.is_subscription() {
+        if (!found && r.is_subscription()) || r == ProviderRoute::GeminiCli {
             for id in r.curated_models() {
                 add(model_pin(r, id, s));
             }
@@ -351,14 +364,19 @@ fn capture_state(s: &mut LiveSessionSnapshot, demo: DemoState) {
     use ProviderRoute::{ChatGptCodex, ClaudeCode, GeminiCli};
     s.configured_routes = vec![ChatGptCodex, ClaudeCode, GeminiCli];
     for route in [ChatGptCodex, ClaudeCode, GeminiCli] {
-        s.discovered_models
-            .extend(route.curated_models().iter().map(|id| DiscoveredModel {
-                route,
-                model_id: id.to_string(),
-                owned_by: None,
-                locality: ModelLocality::Cloud,
-                remote_origin: None,
-            }));
+        s.discovered_models.extend(
+            route
+                .curated_models()
+                .iter()
+                .filter(|id| route != GeminiCli || id.starts_with("gemini-3"))
+                .map(|id| DiscoveredModel {
+                    route,
+                    model_id: id.to_string(),
+                    owned_by: None,
+                    locality: ModelLocality::Cloud,
+                    remote_origin: None,
+                }),
+        );
     }
     if demo == DemoState::Onboarding {
         return;
@@ -1080,6 +1098,9 @@ impl SkyStrikeApp {
                         let mode = match self.mode {
                             AgentMode::Background => (AgentMode::Background, "Background"),
                             AgentMode::Guide => (AgentMode::Guide, "Guide"),
+                            _ if self.private_target.is_some() => {
+                                (AgentMode::Background, "Background")
+                            }
                             _ => (AgentMode::Drive, "Drive"),
                         };
                         for (mode, label) in [mode, (AgentMode::DryRun, "Dry-Run")] {
@@ -1101,9 +1122,7 @@ impl SkyStrikeApp {
                                 self.push_policy_to_session();
                             }
                         }
-                        if self.mode == AgentMode::Background
-                            && let Some(target) = &self.private_target
-                        {
+                        if let Some(target) = &self.private_target {
                             ui.add(egui::Label::new(format!("Private: {target}")).truncate())
                                 .on_hover_text(target);
                         }
@@ -1165,7 +1184,9 @@ impl SkyStrikeApp {
                     egui::lerp(empty_gap.max(0.)..=feed_gap, recede)
                 });
                 ui.vertical_centered(|ui| {
-                    let hint = if s.listening {
+                    let hint = if !s.voice_setup.is_ready() {
+                        "Enable local voice to speak, or type below"
+                    } else if s.listening {
                         "Click to pause listening"
                     } else if s.hook_error.is_some() {
                         "Click to talk"
@@ -1322,6 +1343,9 @@ impl SkyStrikeApp {
                         "Recording limit",
                         "Session failed",
                         "Choose a listening engine",
+                        "Private window unavailable",
+                        "Clear the private target",
+                        "Private target cleared",
                     ]
                     .iter()
                     .any(|prefix| s.status_message.starts_with(prefix))
@@ -1392,11 +1416,7 @@ impl SkyStrikeApp {
         self.provider_key_input.clear();
         self.focus_search = true;
     }
-    fn pick(&mut self, pin: PinnedModel, s: &LiveSessionSnapshot) {
-        let model = s.model_config(&pin);
-        let disclosed_destination = (self.switcher == Some(Switcher::Brain)
-            && model.effective_locality() == ModelLocality::Cloud)
-            .then(|| crate::session::destination(&model));
+    fn pick(&mut self, pin: PinnedModel, disclosed_destination: Option<String>) {
         self.session.send(LiveSessionCommand::PickModel {
             pin,
             disclosed_destination,
@@ -1423,6 +1443,14 @@ impl SkyStrikeApp {
             } else {
                 DISCLOSURE
             };
+            ui.add(
+                egui::Label::new(
+                    RichText::new(crate::session::destination(model))
+                        .font(font_semibold(13.))
+                        .color(p.text),
+                )
+                .wrap(),
+            );
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(note)
@@ -1436,7 +1464,8 @@ impl SkyStrikeApp {
             ui.horizontal_wrapped(|ui| {
                 let failed = matches!(
                     s.active_model.verification,
-                    Verification::AuthFailed(_)
+                    Verification::ConnectedUnverifiedModel { .. }
+                        | Verification::AuthFailed(_)
                         | Verification::ModelUnavailable(_)
                         | Verification::Offline(_)
                 );
@@ -2017,7 +2046,8 @@ impl SkyStrikeApp {
                 {
                     self.session
                         .send(LiveSessionCommand::AddCustomModel(pin.clone()));
-                    self.pick(pin, s);
+                    self.custom_id.clear();
+                    self.pick(pin, None);
                 }
             });
         }
@@ -2074,7 +2104,11 @@ impl SkyStrikeApp {
                                 .send(LiveSessionCommand::TestActiveModelConnection);
                         }
                     } else if wide || !supports {
-                        self.consent_button(ui, s);
+                        ui.label(
+                            RichText::new("Review sharing below")
+                                .font(font_body(12.))
+                                .color(p.warn_text),
+                        );
                     }
                     let (tiers, color) = verification_tiers(s, p);
                     if let Some(text) =
@@ -2085,11 +2119,34 @@ impl SkyStrikeApp {
                 }
             });
         });
-        ui.label(
-            RichText::new(DISCLOSURE)
-                .font(font_body(12.))
-                .color(p.text_secondary),
-        );
+        if s.allows(s.selection()) {
+            ui.label(
+                RichText::new(DISCLOSURE)
+                    .font(font_body(12.))
+                    .color(p.text_secondary),
+            );
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                let dest = crate::session::destination(s.selection());
+                let text = format!("{DISCLOSURE} {dest}");
+                if measure_text_width(ui, &text, font_body(12.)) + 180. < ui.available_width() {
+                    ui.label(
+                        RichText::new(text)
+                            .font(font_body(12.))
+                            .color(p.text_secondary),
+                    );
+                    self.consent_button(ui, s);
+                } else {
+                    ui.label(
+                        RichText::new(
+                            "Close the picker to review the destination and allow sharing.",
+                        )
+                        .font(font_body(12.))
+                        .color(p.text_secondary),
+                    );
+                }
+            });
+        }
     }
 
     fn add_provider(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
@@ -2133,6 +2190,7 @@ impl SkyStrikeApp {
                                     .hint_text("Azure HTTPS endpoint"),
                             );
                             if ui.button("Save endpoint").clicked() {
+                                self.provider_key_input.clear();
                                 self.session.send(LiveSessionCommand::SetAzureEndpoint(
                                     self.azure_input.clone(),
                                 ));
@@ -2143,7 +2201,7 @@ impl SkyStrikeApp {
                                 .font(font_body(12.))
                                 .color(p.text_secondary),
                         );
-                        self.inline_setup(ui, p, r);
+                        self.inline_setup(ui, p, r, s);
                     }
                     if let Some(message) = &s.provider_notice {
                         ui.label(message);
@@ -2196,7 +2254,42 @@ impl SkyStrikeApp {
             });
     }
 
-    fn inline_setup(&mut self, ui: &mut egui::Ui, p: &Palette, r: ProviderRoute) {
+    fn azure_target(&self, s: &LiveSessionSnapshot) -> Option<PinnedModel> {
+        let route = ProviderRoute::AzureOpenAi;
+        let deployment = if self.custom_id.trim().is_empty() {
+            if s.selection().route != Some(route) {
+                return None;
+            }
+            s.selection().model_id.as_deref()?
+        } else {
+            self.custom_id.trim()
+        };
+        let pin = model_pin(route, deployment, s);
+        crate::session::valid_azure(pin.base_url.as_deref()).then_some(pin)
+    }
+
+    fn azure_key_notice(&self, ui: &mut egui::Ui, s: &LiveSessionSnapshot) {
+        if let Some(pin) = self.azure_target(s) {
+            ui.add(
+                egui::Label::new(format!(
+                    "Key for {} · {}",
+                    pin.base_url.as_deref().unwrap_or_default(),
+                    pin.model_id
+                ))
+                .wrap(),
+            );
+        } else {
+            ui.label("Save your Azure endpoint and enter a deployment ID first.");
+        }
+    }
+
+    fn inline_setup(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        r: ProviderRoute,
+        s: &LiveSessionSnapshot,
+    ) {
         if r.is_subscription() {
             if quiet_pill_button(ui, p, &format!("Sign in to {}", provider_name(r)), false)
                 .clicked()
@@ -2208,7 +2301,14 @@ impl SkyStrikeApp {
                 });
             }
         } else if r.env_var_name().is_some() {
-            ui.horizontal(|ui| {
+            if r == ProviderRoute::AzureOpenAi {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.custom_id)
+                        .hint_text("Azure deployment ID"),
+                );
+                self.azure_key_notice(ui, s);
+            }
+            ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.provider_key_input)
                         .password(true)
@@ -2218,6 +2318,7 @@ impl SkyStrikeApp {
                 if ui.button("Use key").clicked() {
                     self.session.send(LiveSessionCommand::SaveProviderKey {
                         preferred_route: Some(r),
+                        azure_target: self.azure_target(s),
                         key: std::mem::take(&mut self.provider_key_input),
                     });
                 }
@@ -2319,10 +2420,32 @@ impl SkyStrikeApp {
         );
         let width = badge.left() - origin.x - 12.;
         let show_provider = !self.search.is_empty() || self.rail == BrainTab::Favorites;
-        let second = if show_provider {
+        let mut second = if show_provider {
             format!("{} · {}", pin.model_id, provider_name(pin.route))
         } else {
             pin.model_id.clone()
+        };
+        if suggested(s, pin) {
+            second = format!("Suggested · {second}");
+        }
+        // Only an entirely visible Cloud row can grant sharing on selection.
+        // Narrow, mixed and custom rows defer to the wrapped consent prompt.
+        let dest = crate::session::destination(&model);
+        let endpoint = if pin.route.is_local() || pin.route.requires_custom_base_url() {
+            dest.as_str()
+        } else {
+            dest.split_once(" · ").map_or(dest.as_str(), |(_, url)| url)
+        };
+        let detail = format!("{second} · {endpoint}");
+        let disclosed = if locality == ModelLocality::Cloud
+            && !s.allows(&model)
+            && ui.clip_rect().contains_rect(select)
+            && measure_text_width(ui, &detail, font_body(12.)) + 4. <= width
+        {
+            second = detail;
+            Some(dest)
+        } else {
+            None
         };
         fit_label(
             ui,
@@ -2361,7 +2484,7 @@ impl SkyStrikeApp {
             .on_hover_text(format!("{hint}\n{}", crate::session::destination(&model)))
             .clicked()
         {
-            self.pick(pin.clone(), s);
+            self.pick(pin.clone(), disclosed);
         }
     }
 
@@ -2371,7 +2494,11 @@ impl SkyStrikeApp {
                 .color(p.text_secondary)
                 .font(font_body(12.)),
         );
+        if self.key_route == Some(ProviderRoute::AzureOpenAi) {
+            self.azure_key_notice(ui, s);
+        }
         ui.horizontal_wrapped(|ui| {
+            let old_route = self.key_route;
             egui::ComboBox::from_id_salt("key-provider")
                 .selected_text(self.key_route.map_or("Detect provider", provider_name))
                 .show_ui(ui, |ui| {
@@ -2385,6 +2512,9 @@ impl SkyStrikeApp {
                         }
                     }
                 });
+            if old_route != self.key_route {
+                self.provider_key_input.clear();
+            }
             ui.add(
                 egui::TextEdit::singleline(&mut self.provider_key_input)
                     .password(true)
@@ -2395,6 +2525,7 @@ impl SkyStrikeApp {
                 self.session.send(LiveSessionCommand::SaveProviderKey {
                     key: std::mem::take(&mut self.provider_key_input),
                     preferred_route: self.key_route,
+                    azure_target: self.azure_target(s),
                 });
             }
         });
@@ -2406,11 +2537,17 @@ impl SkyStrikeApp {
                         .hint_text("Exact model or deployment ID"),
                 );
                 if ui.button("Use model").clicked() && !self.custom_id.trim().is_empty() {
-                    self.pick(model_pin(route, self.custom_id.trim(), s), s);
+                    let pin = model_pin(route, self.custom_id.trim(), s);
+                    self.session
+                        .send(LiveSessionCommand::AddCustomModel(pin.clone()));
+                    self.custom_id.clear();
+                    self.pick(pin, None);
                 }
                 if ui.button("Remove saved key").clicked() {
-                    self.session
-                        .send(LiveSessionCommand::ClearProviderKey { route });
+                    self.session.send(LiveSessionCommand::ClearProviderKey {
+                        route,
+                        azure_target: self.azure_target(s),
+                    });
                 }
             });
         }
@@ -2420,7 +2557,7 @@ impl SkyStrikeApp {
                 ProviderRoute::ClaudeCode,
                 ProviderRoute::GeminiCli,
             ] {
-                self.inline_setup(ui, p, route);
+                self.inline_setup(ui, p, route, s);
             }
         });
         ui.collapsing("Custom deployment endpoint", |ui| {
@@ -2429,6 +2566,7 @@ impl SkyStrikeApp {
                     egui::TextEdit::singleline(&mut self.azure_input).hint_text("HTTPS base URL"),
                 );
                 if ui.button("Use endpoint").clicked() {
+                    self.provider_key_input.clear();
                     self.session.send(LiveSessionCommand::SetAzureEndpoint(
                         self.azure_input.clone(),
                     ));
@@ -2531,7 +2669,15 @@ impl SkyStrikeApp {
 
     fn speaking_menu(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
         let mut muted = s.tts_muted;
-        if ui.checkbox(&mut muted, "Muted").changed() {
+        if ui
+            .scope(|ui| {
+                if ui.visuals().dark_mode && !muted {
+                    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1., p.weak_text);
+                }
+                ui.checkbox(&mut muted, "Muted").changed()
+            })
+            .inner
+        {
             self.session.send(LiveSessionCommand::SetTtsMuted(muted));
         }
         if s.available_voices.is_empty() {
@@ -2876,15 +3022,18 @@ impl SkyStrikeApp {
                     (AgentMode::Background, "Background (--private APP)"),
                     (AgentMode::DryRun, "Dry-Run (preview)"),
                 ] {
-                    let enabled = mode != AgentMode::Background || has_private_target;
+                    let enabled = (mode != AgentMode::Background || has_private_target)
+                        && (mode != AgentMode::Drive || !has_private_target);
                     let btn = ui
                         .add_enabled_ui(enabled, |ui| {
                             quiet_pill_button(ui, p, label, self.mode == mode)
                         })
                         .inner
-                        .on_disabled_hover_text(
-                            "Enter a target app name (e.g. notepad.exe) to enable Background mode",
-                        );
+                        .on_disabled_hover_text(if mode == AgentMode::Drive {
+                            "Clear the private target before enabling Drive"
+                        } else {
+                            "Enter a target app name (e.g. notepad.exe) to enable Background mode"
+                        });
                     if enabled && btn.clicked() {
                         self.mode = mode;
                         self.evaluate_dsl();
@@ -2940,12 +3089,10 @@ impl SkyStrikeApp {
                 if has_private_target && quiet_pill_button(ui, p, "Clear", false).clicked() {
                     self.private_target = None;
                     self.private_app_input.clear();
-                    if self.mode == AgentMode::Background {
-                        self.mode = AgentMode::DryRun;
-                        self.permission = PermissionMode::Auto;
-                        self.evaluate_dsl();
-                    }
-                    self.push_policy_to_session();
+                    self.mode = AgentMode::DryRun;
+                    self.permission = PermissionMode::Auto;
+                    self.evaluate_dsl();
+                    self.session.send(LiveSessionCommand::ClearPrivateTarget);
                 }
             });
             if !has_private_target {
@@ -3705,6 +3852,10 @@ fn verification_tiers(s: &LiveSessionSnapshot, p: &Palette) -> (VerificationTier
                 p.ok_dot,
             )
         }
+        Verification::ConnectedUnverifiedModel { .. } => (
+            VerificationTiers::single("Connected · model unverified"),
+            p.warn_text,
+        ),
         Verification::ConfiguredUntested => (
             VerificationTiers {
                 full: "Configured · Not tested".into(),
@@ -4190,6 +4341,8 @@ mod tests {
                                     "Refresh",
                                     DISCLOSURE,
                                 ]);
+                            } else if demo == DemoState::Onboarding {
+                                expected.push("Enable local voice to speak, or type below");
                             } else {
                                 expected.push("Click or hold Right Ctrl to talk");
                             }
@@ -4491,5 +4644,32 @@ mod tests {
         });
         out.textures_delta.clear();
         assert!(active);
+    }
+
+    #[test]
+    fn fable_search_and_unbundled_gemini_labels_match_catalog_evidence() {
+        let mut s = LiveSessionSnapshot::new(default_models_root(), None, None, false);
+        capture_state(&mut s, DemoState::Switcher);
+        for q in ["fable 5.2", "fable-5.2", "claude-fable-5-2"] {
+            assert!(
+                model_rows(&s, BrainTab::Favorites, q)
+                    .iter()
+                    .any(|p| p.model_id == "claude-fable-5-2")
+            );
+        }
+        for id in [
+            "gemini-4-neon",
+            "gemini-4-carbon",
+            "gemini-4-hydrogen",
+            "gemini-helium",
+        ] {
+            let pin = model_pin(ProviderRoute::GeminiCli, id, &s);
+            assert!(model_rows(&s, BrainTab::Provider(pin.route), "").contains(&pin));
+            assert!(suggested(&s, &pin));
+        }
+        assert!(!suggested(
+            &s,
+            &model_pin(ProviderRoute::GeminiCli, "gemini-3.8-flash", &s)
+        ));
     }
 }

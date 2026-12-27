@@ -101,6 +101,8 @@ pub enum UiaOpKind {
 /// Compact binary UIA node representation for Stream 2 (`postcard`) and SHM arenas.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiaCompactNode {
+    #[serde(default)]
+    pub runtime_id: Vec<i32>,
     pub id: u16,
     pub role: UiaRole,
     pub flags: u8,
@@ -175,7 +177,10 @@ pub fn build_uia_delta_packet(
             if p_node.role == c_node.role && p_node.name == c_node.name {
                 prev_matched[p_pos] = true;
                 curr_matched[c_pos] = true;
-                if p_node.bounds != c_node.bounds || p_node.flags != c_node.flags {
+                if p_node.runtime_id != c_node.runtime_id
+                    || p_node.bounds != c_node.bounds
+                    || p_node.flags != c_node.flags
+                {
                     ops.push(UiaNodeDelta {
                         op: UiaOpKind::Mod,
                         node: c_node.clone(),
@@ -204,7 +209,8 @@ pub fn build_uia_delta_packet(
             prev_matched[p_pos] = true;
             curr_matched[c_pos] = true;
             let p_node = &prev[p_pos];
-            if p_node.bounds != c_node.bounds
+            if p_node.runtime_id != c_node.runtime_id
+                || p_node.bounds != c_node.bounds
                 || p_node.flags != c_node.flags
                 || p_node.id != c_node.id
             {
@@ -271,6 +277,7 @@ mod tests {
 
     fn node(id: u16, role: UiaRole, name: &str, bounds: [i16; 4]) -> UiaCompactNode {
         UiaCompactNode {
+            runtime_id: vec![42, -7, 1],
             id,
             role,
             flags: node_flags::ENABLED,
@@ -324,5 +331,21 @@ mod tests {
         assert!(packet.full_sync);
         assert_eq!(packet.ops.len(), 4);
         assert!(packet.ops.iter().all(|op| op.op == UiaOpKind::Add));
+    }
+
+    #[test]
+    fn replacement_at_identical_bounds_sends_signed_runtime_id_delta() {
+        let previous = [
+            node(1, UiaRole::Button, "Send", [0, 0, 40, 30]),
+            node(2, UiaRole::Button, "Cancel", [50, 0, 90, 30]),
+        ];
+        let mut current = previous.clone();
+        current[0].runtime_id = vec![42, -8, i32::MIN, i32::MAX];
+        let delta = build_uia_delta_packet(&previous, &current, 2, 123);
+        assert!(!delta.full_sync);
+        let decoded = decode_uia_delta(&encode_uia_delta(&delta).unwrap()).unwrap();
+        assert_eq!(decoded.ops.len(), 1);
+        assert_eq!(decoded.ops[0].op, UiaOpKind::Mod);
+        assert_eq!(decoded.ops[0].node, current[0]);
     }
 }

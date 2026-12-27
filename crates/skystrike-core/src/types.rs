@@ -50,6 +50,8 @@ pub enum MediaAction {
     Stop,
     Next,
     Prev,
+    Mute,
+    Unmute,
 }
 
 /// Window snap direction.
@@ -73,6 +75,9 @@ pub enum MouseButton {
 /// Normalized UI Automation element extracted from the active window.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UiElement {
+    /// UIA identity within the lifetime of its owning window. Empty means unverifiable.
+    #[serde(default)]
+    pub runtime_id: Vec<i32>,
     pub name: String,
     pub control_type: String,
     /// `[left, top, right, bottom]` in physical screen pixels.
@@ -95,6 +100,14 @@ impl UiElement {
             (i64::from(self.bounds[1]) + i64::from(self.bounds[3])).div_euclid(2) as i32,
         )
     }
+}
+
+/// An HWND and PID alone can both be reused after the process exits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowIdentity {
+    pub hwnd: isize,
+    pub pid: u32,
+    pub creation_time_100ns: u64,
 }
 
 /// Visible top-level desktop window metadata.

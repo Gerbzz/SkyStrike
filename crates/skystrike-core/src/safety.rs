@@ -6,7 +6,7 @@ use regex_automata::meta::Regex;
 use serde::{Deserialize, Serialize};
 
 use crate::numbers::resolve_numbered_target;
-use crate::types::{ActionCommand, AgentMode, UiElement};
+use crate::types::{ActionCommand, AgentMode, UiElement, WindowIdentity};
 
 /// The existing desktop command type is also the action held for review.
 pub type Action = ActionCommand;
@@ -67,6 +67,8 @@ fn deny_patterns() -> &'static DenyPatterns {
 pub struct PendingConfirmation {
     pub id: u64,
     pub action: Action,
+    pub window: Option<WindowIdentity>,
+    pub target: Option<UiElement>,
     pub target_summary: String,
     pub reason: String,
     pub created_epoch_ms: u64,
@@ -75,7 +77,7 @@ pub struct PendingConfirmation {
 /// Keep one gate per session so F8 edges cannot be reused across turns.
 #[derive(Debug, Default)]
 pub struct SafetyGate {
-    pending: Option<(PendingConfirmation, Option<UiElement>)>,
+    pending: Option<PendingConfirmation>,
     next_id: u64,
     last_f8: u64,
     stopped: bool,
@@ -100,7 +102,7 @@ impl SafetyGate {
         reason: String,
         current_f8_seq: u64,
     ) -> Option<&PendingConfirmation> {
-        self.arm(action, target_summary, reason, current_f8_seq, None)
+        self.arm(action, target_summary, reason, current_f8_seq, None, None)
     }
 
     /// Bind a UIA action to the control shown to the user. Re-read the same
@@ -112,7 +114,7 @@ impl SafetyGate {
         reason: String,
         current_f8_seq: u64,
     ) -> Option<&PendingConfirmation> {
-        self.arm_pending_with_context(action, elements, None, reason, current_f8_seq)
+        self.arm_pending_with_context(action, elements, None, None, reason, current_f8_seq)
     }
 
     /// Bind keyboard approval to the exact focused control at prompt time.
@@ -121,20 +123,32 @@ impl SafetyGate {
         action: Action,
         elements: &[UiElement],
         focused_element: Option<&UiElement>,
+        window: Option<WindowIdentity>,
         reason: String,
         current_f8_seq: u64,
     ) -> Option<&PendingConfirmation> {
-        let element = if matches!(action, Action::Press { .. } | Action::Type { .. }) {
+        let element = if matches!(
+            action,
+            Action::Press { .. } | Action::Type { .. } | Action::WindowSnap { .. }
+        ) {
             verified_focus(focused_element?, elements)?
         } else {
             action_element(&action, elements).ok()??
         };
+        if element.runtime_id.is_empty() {
+            return None;
+        }
         self.arm(
             action,
-            element.name.clone(),
+            if element.name.trim().is_empty() {
+                format!("Focused {}", element.control_type)
+            } else {
+                element.name.clone()
+            },
             reason,
             current_f8_seq,
             Some(element.clone()),
+            window,
         )
     }
 
@@ -145,6 +159,7 @@ impl SafetyGate {
         reason: String,
         current_f8_seq: u64,
         target: Option<UiElement>,
+        window: Option<WindowIdentity>,
     ) -> Option<&PendingConfirmation> {
         if self.stopped || self.pending.is_some() {
             return None;
@@ -153,6 +168,8 @@ impl SafetyGate {
         self.next_id = self.next_id.checked_add(1)?;
         let pending = PendingConfirmation {
             id: self.next_id,
+            target,
+            window,
             action,
             target_summary,
             reason,
@@ -161,8 +178,8 @@ impl SafetyGate {
                 .unwrap_or_default()
                 .as_millis() as u64,
         };
-        self.pending = Some((pending, target));
-        self.pending.as_ref().map(|(p, _)| p)
+        self.pending = Some(pending);
+        self.pending.as_ref()
     }
 
     /// Execute only the returned action, after rechecking the window and target.
@@ -176,7 +193,7 @@ impl SafetyGate {
         f8_press_seq: u64,
         elements: &[UiElement],
     ) -> Option<PendingConfirmation> {
-        self.approve_pending_with_f8_and_context(f8_press_seq, elements, None)
+        self.approve_pending_with_f8_and_context(f8_press_seq, elements, None, None)
     }
 
     pub fn approve_pending_with_f8_and_context(
@@ -184,19 +201,26 @@ impl SafetyGate {
         f8_press_seq: u64,
         elements: &[UiElement],
         focused_element: Option<&UiElement>,
+        window: Option<WindowIdentity>,
     ) -> Option<PendingConfirmation> {
         if f8_press_seq <= self.last_f8 {
             return None;
         }
         self.last_f8 = f8_press_seq;
-        let (pending, target) = self.pending.take()?;
-        if let Some(original) = target {
-            let current = if matches!(pending.action, Action::Press { .. } | Action::Type { .. }) {
+        let pending = self.pending.take()?;
+        if pending.window != window {
+            return None;
+        }
+        if let Some(original) = &pending.target {
+            let current = if matches!(
+                pending.action,
+                Action::Press { .. } | Action::Type { .. } | Action::WindowSnap { .. }
+            ) {
                 verified_focus(focused_element?, elements)?
             } else {
                 action_element(&pending.action, elements).ok()??
             };
-            if current != &original {
+            if current != original {
                 return None;
             }
         }
@@ -274,6 +298,18 @@ impl SafetyGate {
         elements: &[UiElement],
         focused_element: Option<&UiElement>,
     ) -> SafetyDecision {
+        self.evaluate_in_app(mode, permission, cmd, elements, focused_element, None)
+    }
+
+    pub fn evaluate_in_app(
+        &self,
+        mode: AgentMode,
+        permission: PermissionMode,
+        cmd: &ActionCommand,
+        elements: &[UiElement],
+        focused_element: Option<&UiElement>,
+        process: Option<&str>,
+    ) -> SafetyDecision {
         if self.stopped {
             return SafetyDecision::Block {
                 reason: "Emergency stop".into(),
@@ -314,32 +350,35 @@ impl SafetyGate {
 
         match action_element(cmd, elements) {
             Err(reason) => return SafetyDecision::Block { reason },
+            Ok(Some(el)) if el.runtime_id.is_empty() && mode != AgentMode::DryRun => {
+                return SafetyDecision::Block {
+                    reason: "Unverifiable UIA control identity".into(),
+                };
+            }
             Ok(Some(el)) if is_irreversible_control(&el.name) => {
                 return irreversible_decision(&el.name);
             }
             _ => {}
         }
 
-        if matches!(
-            cmd,
-            ActionCommand::Type { .. } | ActionCommand::Press { .. }
-        ) && let Some(focus) = focused_element
+        if mode != AgentMode::DryRun
+            && matches!(
+                cmd,
+                Action::Type { .. } | Action::Press { .. } | Action::WindowSnap { .. }
+            )
         {
-            if verified_focus(focus, elements).is_none() {
+            let Some(focus) = focused_element.and_then(|el| verified_focus(el, elements)) else {
                 return SafetyDecision::Block {
                     reason: "Missing, unsafe or ambiguous keyboard focus".into(),
                 };
-            }
-            if let ActionCommand::Press { combo } = cmd
-                && combo.split('+').any(|part| {
-                    matches!(
-                        crate::parser::canonical_key_name(part).as_str(),
-                        "enter" | "space" | "del"
-                    )
-                })
-                && is_irreversible_control(&focus.name)
+            };
+            if let Action::Press { combo } = cmd
+                && let Some(reason) = sensitive_shortcut(combo, focus, process)
             {
-                return irreversible_decision(&focus.name);
+                return SafetyDecision::RequireConfirm {
+                    tier: RiskTier::Tier3Critical,
+                    reason,
+                };
             }
         }
 
@@ -371,14 +410,64 @@ impl SafetyGate {
     }
 }
 
-fn verified_focus<'a>(focus: &'a UiElement, elements: &[UiElement]) -> Option<&'a UiElement> {
+pub fn verified_focus<'a>(focus: &'a UiElement, elements: &[UiElement]) -> Option<&'a UiElement> {
     (focus.is_enabled
         && !focus.is_password
-        && !focus.name.trim().is_empty()
+        && (!focus.name.trim().is_empty()
+            || matches!(focus.control_type.as_str(), "Edit" | "Document"))
         && focus.bounds[0] < focus.bounds[2]
         && focus.bounds[1] < focus.bounds[3]
-        && (elements.is_empty() || elements.iter().filter(|el| *el == focus).count() == 1))
+        && !focus.runtime_id.is_empty()
+        && elements.contains(focus)
+        && elements
+            .iter()
+            .filter(|el| el.runtime_id == focus.runtime_id)
+            .count()
+            == 1)
         .then_some(focus)
+}
+
+/// Unmodified Enter/Delete are plain editing only in a known scratch editor.
+fn sensitive_shortcut(combo: &str, focus: &UiElement, process: Option<&str>) -> Option<String> {
+    let keys: Vec<_> = combo
+        .split('+')
+        .map(crate::parser::canonical_key_name)
+        .collect();
+    let has = |k: &str| keys.iter().any(|v| v == k);
+    let label = focus.name.to_ascii_lowercase();
+    let sensitive = is_irreversible_control(&label);
+    let scratch = process.is_some_and(|p| {
+        p.eq_ignore_ascii_case("notepad.exe") || p.eq_ignore_ascii_case("notepad")
+    }) && matches!(focus.control_type.as_str(), "Edit" | "Document")
+        && !sensitive
+        && ![
+            "message",
+            "compose",
+            "chat",
+            "recipient",
+            "search",
+            "find",
+            "email",
+        ]
+        .iter()
+        .any(|k| label.contains(k));
+    let reason = if has("alt") && has("f4") {
+        "Close active window"
+    } else if has("shift") && has("del") {
+        "Permanent deletion"
+    } else if has("del") && (!scratch || keys.len() != 1) {
+        "Possible item deletion"
+    } else if has("enter") && (!scratch || keys.len() != 1) {
+        "Possible submission or activation"
+    } else if has("space") && sensitive {
+        "Sensitive activation"
+    } else {
+        return None;
+    };
+    Some(format!(
+        "{reason} ({combo}) · {} “{}”",
+        focus.control_type, focus.name
+    ))
 }
 
 fn irreversible_decision(name: &str) -> SafetyDecision {
@@ -420,6 +509,20 @@ fn action_element<'a>(
                 return Err("Ambiguous UI target. Choose a numbered control.".into());
             }
             index + 1
+        }
+        Action::Click { x, y, .. }
+        | Action::DoubleClick { x, y }
+        | Action::RightClick { x, y }
+        | Action::Drag { x1: x, y1: y, .. } => {
+            let mut matches = elements.iter().filter(|e| {
+                let [l, t, r, b] = e.bounds;
+                (l..r).contains(x) && (t..b).contains(y) && is_irreversible_control(&e.name)
+            });
+            let first = matches.next();
+            if matches.next().is_some() {
+                return Err("Ambiguous sensitive click target".into());
+            }
+            return Ok(first);
         }
         _ => return Ok(None),
     };
@@ -728,6 +831,7 @@ mod tests {
 
     fn button(name: &str, y: i32) -> UiElement {
         UiElement {
+            runtime_id: vec![42, -7, y],
             name: name.into(),
             control_type: "Button".into(),
             bounds: [50, y, 100, y + 30],
@@ -945,7 +1049,22 @@ mod tests {
                 .is_none()
         );
         gate.clear_emergency_stop_for_next_turn();
-        assert_eq!(gate.evaluate(AgentMode::Drive, &cmd), SafetyDecision::Allow);
+        // Resetting the emergency latch does not waive live focus verification.
+        assert!(matches!(
+            gate.evaluate(AgentMode::Drive, &cmd),
+            SafetyDecision::Block { .. }
+        ));
+        let focus = button("Tab", 1);
+        assert_eq!(
+            gate.evaluate_with_context(
+                AgentMode::Drive,
+                PermissionMode::Auto,
+                &cmd,
+                std::slice::from_ref(&focus),
+                Some(&focus)
+            ),
+            SafetyDecision::Allow
+        );
         assert_eq!(gate.approve_pending_with_f8(2), None);
     }
 
@@ -973,12 +1092,14 @@ mod tests {
         }
 
         assert!(matches!(
-            gate.evaluate_with_permission(
+            gate.evaluate_with_context(
                 AgentMode::Drive,
                 PermissionMode::Auto,
                 &ActionCommand::Type {
                     text: "cmd /c del /f C:\\important.txt".into()
-                }
+                },
+                &[button("Editor", 10)],
+                Some(&button("Editor", 10))
             ),
             SafetyDecision::RequireConfirm {
                 tier: RiskTier::Tier3Critical,
@@ -993,6 +1114,7 @@ mod tests {
         prefetch.advance_generation(4);
         let elements = vec![
             UiElement {
+                runtime_id: vec![42, -7, 1],
                 name: "Export".into(),
                 control_type: "Button".into(),
                 bounds: [10, 10, 80, 40],
@@ -1003,6 +1125,7 @@ mod tests {
                 is_expanded: None,
             },
             UiElement {
+                runtime_id: vec![42, -7, 1],
                 name: "Delete Account".into(),
                 control_type: "Button".into(),
                 bounds: [90, 10, 200, 40],
@@ -1063,22 +1186,22 @@ mod tests {
                             AgentMode::Drive,
                             PermissionMode::Auto,
                             &cmd,
-                            &[],
+                            std::slice::from_ref(&focused),
                             Some(&focused)
                         ),
                         SafetyDecision::RequireConfirm { .. }
                     ),
                     "{name} {combo}"
                 );
-                assert_eq!(
+                assert!(matches!(
                     SafetyGate.evaluate_with_elements(
                         AgentMode::Drive,
                         PermissionMode::Auto,
                         &cmd,
                         &[]
                     ),
-                    SafetyDecision::Allow
-                );
+                    SafetyDecision::Block { .. }
+                ));
             }
         }
         assert!(matches!(
@@ -1116,6 +1239,7 @@ mod tests {
                     action.clone(),
                     &elements,
                     Some(&focus),
+                    None,
                     "Pay".into(),
                     0
                 )
@@ -1136,13 +1260,14 @@ mod tests {
         ));
         for combo in ["{menu}+{F4}", "alt+F04", "{Shift}+{Delete}", "command+R"] {
             assert!(matches!(
-                gate.evaluate_with_elements(
+                gate.evaluate_with_context(
                     AgentMode::Drive,
                     PermissionMode::Auto,
                     &Action::Press {
                         combo: combo.into()
                     },
-                    &[]
+                    std::slice::from_ref(&focus),
+                    Some(&focus)
                 ),
                 SafetyDecision::RequireConfirm { .. }
             ));
@@ -1161,22 +1286,185 @@ mod tests {
                 AgentMode::Drive,
                 PermissionMode::Auto,
                 &cmd,
-                &[],
+                std::slice::from_ref(&focus),
                 Some(&focus)
             ),
             SafetyDecision::RequireConfirm { .. }
         ));
-        gate.arm_pending_with_context(cmd.clone(), &[], Some(&focus), "Submit".into(), 10)
-            .unwrap();
+        gate.arm_pending_with_context(
+            cmd.clone(),
+            std::slice::from_ref(&focus),
+            Some(&focus),
+            None,
+            "Submit".into(),
+            10,
+        )
+        .unwrap();
         assert!(
-            gate.approve_pending_with_f8_and_context(11, &[], Some(&button("Authorize", 40)))
-                .is_none()
+            gate.approve_pending_with_f8_and_context(
+                11,
+                &[button("Authorize", 40)],
+                Some(&button("Authorize", 40)),
+                None
+            )
+            .is_none()
         );
-        gate.arm_pending_with_context(cmd, &[], Some(&focus), "Submit".into(), 11)
-            .unwrap();
+        gate.arm_pending_with_context(
+            cmd,
+            std::slice::from_ref(&focus),
+            Some(&focus),
+            None,
+            "Submit".into(),
+            11,
+        )
+        .unwrap();
         assert!(
-            gate.approve_pending_with_f8_and_context(12, &[], Some(&focus))
-                .is_some()
+            gate.approve_pending_with_f8_and_context(
+                12,
+                std::slice::from_ref(&focus),
+                Some(&focus),
+                None
+            )
+            .is_some()
         );
+    }
+
+    #[test]
+    fn approval_cannot_follow_a_replaced_control_or_reused_window() {
+        let mut gate = SafetyGate::default();
+        let window = WindowIdentity {
+            hwnd: 8,
+            pid: 9,
+            creation_time_100ns: 10,
+        };
+        let original = button("Send", 1);
+        let mut replacement = original.clone();
+        replacement.runtime_id.push(13);
+        for (seq, (live, owner)) in [
+            (replacement, Some(window)),
+            (
+                original.clone(),
+                Some(WindowIdentity {
+                    creation_time_100ns: 11,
+                    ..window
+                }),
+            ),
+            (original.clone(), None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let seq = seq as u64;
+            gate.arm_pending_with_context(
+                Action::ClickElement { id: 1 },
+                std::slice::from_ref(&original),
+                None,
+                Some(window),
+                "Review".into(),
+                seq,
+            )
+            .unwrap();
+            assert!(
+                gate.approve_pending_with_f8_and_context(seq + 1, &[live], None, owner)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn auto_reviews_submit_and_item_deletion_but_allows_plain_notepad_editing() {
+        for (role, name, app, combo, review) in [
+            ("Edit", "Message", "outlook.exe", "Ctrl+Enter", true),
+            ("Document", "Compose", "chat.exe", "Enter", true),
+            ("Button", "OK", "other.exe", "Enter", true),
+            ("ListItem", "budget.xlsx", "explorer.exe", "Delete", true),
+            ("TreeItem", "January", "explorer.exe", "Del", true),
+            ("Edit", "Body", "unknown.exe", "Enter", true),
+            (
+                "Document",
+                "Text editor",
+                "notepad.exe",
+                "Shift+Delete",
+                true,
+            ),
+            ("Edit", "Text editor", "notepad.exe", "Alt+F4", true),
+            ("Document", "Text editor", "notepad.exe", "Delete", false),
+            ("Edit", "Text editor", "Notepad.exe", "Enter", false),
+        ] {
+            let focus = UiElement {
+                control_type: role.into(),
+                ..button(name, 1)
+            };
+            let r = SafetyGate.evaluate_in_app(
+                AgentMode::Drive,
+                PermissionMode::Auto,
+                &Action::Press {
+                    combo: combo.into(),
+                },
+                std::slice::from_ref(&focus),
+                Some(&focus),
+                Some(app),
+            );
+            assert_eq!(
+                matches!(r, SafetyDecision::RequireConfirm { .. }),
+                review,
+                "{app} {name} {combo}: {r:?}"
+            );
+            assert!(!matches!(r, SafetyDecision::Block { .. }));
+        }
+    }
+
+    #[test]
+    fn every_keyboard_command_needs_unique_identifiable_focus() {
+        let focus = button("Notes", 1);
+        for cmd in [
+            Action::Press {
+                combo: "Ctrl+V".into(),
+            },
+            Action::Type {
+                text: "hello".into(),
+            },
+        ] {
+            for mode in [AgentMode::Drive, AgentMode::Background] {
+                for (els, focused) in [
+                    (vec![focus.clone()], None),
+                    (vec![], Some(&focus)),
+                    (vec![focus.clone(), focus.clone()], Some(&focus)),
+                ] {
+                    assert!(matches!(
+                        SafetyGate.evaluate_with_context(
+                            mode,
+                            PermissionMode::Auto,
+                            &cmd,
+                            &els,
+                            focused
+                        ),
+                        SafetyDecision::Block { .. }
+                    ));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unnamed_document_with_unique_runtime_focus_can_open_notepad_find() {
+        let mut editor = button("", 10);
+        editor.control_type = "Document".into();
+        let find = Action::Press {
+            combo: "Ctrl+F".into(),
+        };
+        let decide = |el: &UiElement| {
+            SafetyGate.evaluate_in_app(
+                AgentMode::Drive,
+                PermissionMode::Auto,
+                &find,
+                std::slice::from_ref(el),
+                Some(el),
+                Some("notepad.exe"),
+            )
+        };
+        assert!(matches!(decide(&editor), SafetyDecision::Allow));
+        editor.runtime_id.clear();
+        assert!(matches!(decide(&editor), SafetyDecision::Block { .. }));
     }
 }

@@ -408,10 +408,35 @@ fn parse_identified_turn(
         if !event["error"].is_null() {
             return Err(codex_failure(line));
         }
+        let terminal = event["type"] == "turn.completed";
+        let mut has_status = false;
+        for (index, part) in [&event, &event["turn"], &event["response"], &event["item"]]
+            .into_iter()
+            .enumerate()
+        {
+            if crate::cli_agents::terminal_conflict(part) {
+                return Err(invalid());
+            }
+            if let Some(status) = part.get("status") {
+                if status == "completed" {
+                    // An individual item's success cannot attest to the whole turn.
+                    has_status |= index < 3;
+                } else if terminal
+                    || event["type"] == "item.completed"
+                    || !matches!(status.as_str(), Some("started" | "in_progress"))
+                {
+                    return Err(invalid());
+                }
+            }
+        }
+        if terminal && !has_status {
+            return Err(invalid());
+        }
         for value in [
             event.get("model"),
             event.pointer("/turn/model"),
             event.pointer("/response/model"),
+            event.pointer("/item/model"),
         ]
         .into_iter()
         .flatten()
@@ -469,11 +494,7 @@ fn parse_identified_turn(
                     }
                 }
             }
-            Some("turn.completed")
-                if started && !complete && event.get("status").is_none_or(|s| s == "completed") =>
-            {
-                complete = true
-            }
+            Some("turn.completed") if started && !complete => complete = true,
             Some("turn.failed" | "error") => return Err(codex_failure(line)),
             _ => return Err(invalid()),
         }
@@ -493,7 +514,11 @@ pub async fn run_hardened_codex_turn(
 ) -> Result<String, ProviderError> {
     run_hardened_codex_turn_identified(binary_path, model, prompt)
         .await
-        .map(|result| result.text)
+        .and_then(|result| {
+            result.served_model.map(|_| result.text).ok_or_else(|| {
+                ProviderError::Transport("Codex did not identify the serving model".into())
+            })
+        })
 }
 
 /// Preserve any identity the CLI actually reports. A missing CLI model is
@@ -635,7 +660,18 @@ mod tests {
             "{\"type\":\"item.completed\",\"item\":{\"type\":\"agent_message\",\"text\":\" OK \"}}\n"
         );
         assert!(parse_exec_output(events.as_bytes()).is_err());
-        let complete = format!("{events}{{\"type\":\"turn.completed\"}}\n");
+        let complete =
+            format!("{events}{{\"type\":\"turn.completed\",\"status\":\"completed\"}}\n");
+        for bad in [
+            r#"{"type":"turn.completed"}"#,
+            r#"{"type":"turn.completed","item":{"status":"completed"}}"#,
+            r#"{"type":"turn.completed","status":"completed","response":{"status":"failed"}}"#,
+            r#"{"type":"turn.completed","status":"completed","is_error":true}"#,
+            r#"{"type":"turn.completed","status":"completed","finish_reason":"max_tokens"}"#,
+            r#"{"type":"turn.completed","status":"completed""#,
+        ] {
+            assert!(parse_exec_output(format!("{events}{bad}").as_bytes()).is_err());
+        }
         assert_eq!(parse_exec_output(complete.as_bytes()).unwrap(), "OK");
         assert_eq!(
             parse_identified_turn(complete.as_bytes(), "gpt-5.4")

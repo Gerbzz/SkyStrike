@@ -1,7 +1,9 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use skystrike_core::{ActionCommand, MediaAction, MouseButton, SnapDirection, UiElement, safety};
+use skystrike_core::{
+    ActionCommand, MediaAction, MouseButton, SnapDirection, UiElement, WindowIdentity, safety,
+};
 
 use crate::WinError;
 use crate::hooks::{SKYSTRIKE_EXTRA_INFO, SafetyHookState};
@@ -363,7 +365,7 @@ fn foreground_focus_class_name() -> String {
 enum ControlOperation {
     Invoke,
     SetValue(String),
-    VerifyPoint,
+    VerifyPoint(i32, i32),
     VerifyFocus,
 }
 
@@ -372,7 +374,9 @@ enum ControlOperation {
 pub struct WinInputInjector {
     safety: Arc<SafetyHookState>,
     generation: u64,
+    window: Option<WindowIdentity>,
     private_window: Option<BoundPrivateWindow>,
+    approved_point: Option<UiElement>,
     named_window: Option<BoundPrivateWindow>,
     focused_element: Option<UiElement>,
 }
@@ -387,13 +391,26 @@ impl WinInputInjector {
         Self {
             safety,
             generation,
+            window: None,
+            approved_point: None,
             private_window: None,
             named_window: None,
             focused_element: None,
         }
     }
 
+    pub fn with_window(mut self, window: WindowIdentity) -> Self {
+        self.window = Some(window);
+        self
+    }
+
+    pub fn with_approved_point(mut self, element: UiElement) -> Self {
+        self.approved_point = Some(element);
+        self
+    }
+
     pub fn with_private_window(mut self, window: BoundPrivateWindow) -> Self {
+        self.window = Some(window.identity());
         self.private_window = Some(window);
         self
     }
@@ -427,6 +444,12 @@ impl WinInputInjector {
         }
         if self.safety.is_user_takeover() || self.generation != self.safety.turn_cancel_gen() {
             return Err("Turn cancelled or physical user takeover".into());
+        }
+        if self
+            .window
+            .is_some_and(|w| !crate::uia_worker::same_window(w))
+        {
+            return Err("Window identity changed or disappeared".into());
         }
         if let Some(target) = &self.private_window
             && !is_bound_window_still_valid(target)
@@ -523,7 +546,7 @@ impl WinInputInjector {
         if !background_mode {
             match cmd {
                 ActionCommand::LaunchApp { target } => {
-                    return launch_safe_app(target).map_err(WinError::Os);
+                    return self.launch(target).map(|_| ()).map_err(WinError::Os);
                 }
                 ActionCommand::OpenUrl { url } => return open_safe_url(url).map_err(WinError::Os),
                 ActionCommand::FocusWindow { title } => {
@@ -541,6 +564,11 @@ impl WinInputInjector {
                         MediaAction::Stop => 0xB2,
                         MediaAction::Next => 0xB0,
                         MediaAction::Prev => 0xB1,
+                        MediaAction::Mute | MediaAction::Unmute => {
+                            return Err(WinError::Os(
+                                "Explicit mute requires the audio endpoint".into(),
+                            ));
+                        }
                     };
                     return self.send_vk_combo(&[vk], None).map_err(WinError::Os);
                 }
@@ -576,6 +604,36 @@ impl WinInputInjector {
                 ));
             }
         }
+        if self.window.is_none_or(|w| w.hwnd != hwnd) {
+            return Err(WinError::Aborted(
+                "Missing or mismatched window identity".into(),
+            ));
+        }
+        let focus = || {
+            self.focused_element
+                .as_ref()
+                .and_then(|el| safety::verified_focus(el, ui_elements))
+                .ok_or_else(|| {
+                    WinError::Os("A uniquely verified keyboard focus is required".into())
+                })
+        };
+        if let Some(el) = &self.approved_point {
+            let (ActionCommand::Click { x, y, .. }
+            | ActionCommand::DoubleClick { x, y }
+            | ActionCommand::RightClick { x, y }
+            | ActionCommand::Drag { x1: x, y1: y, .. }) = cmd
+            else {
+                return Err(WinError::Aborted("Unexpected click approval".into()));
+            };
+            if background_mode {
+                return Err(WinError::PrivacyBlocked(
+                    "Use a numbered control for sensitive private clicks".into(),
+                ));
+            }
+            self.dispatch_uia(hwnd, el, ControlOperation::VerifyPoint(*x, *y))
+                .await
+                .map_err(WinError::Os)?;
+        }
         let result = match cmd {
             ActionCommand::InvokeElement { name } => {
                 let el = resolve_element_by_name(ui_elements, name).map_err(WinError::Os)?;
@@ -586,9 +644,13 @@ impl WinInputInjector {
                 if background_mode {
                     self.dispatch_uia(hwnd, el, ControlOperation::Invoke).await
                 } else {
-                    self.dispatch_uia(hwnd, el, ControlOperation::VerifyPoint)
-                        .await
-                        .map_err(WinError::Os)?;
+                    self.dispatch_uia(
+                        hwnd,
+                        el,
+                        ControlOperation::VerifyPoint(el.center().0, el.center().1),
+                    )
+                    .await
+                    .map_err(WinError::Os)?;
                     let (x, y) = el.center();
                     self.borrow_and_click(hwnd, x, y, MouseButton::Left, 1)
                 }
@@ -600,13 +662,17 @@ impl WinInputInjector {
                     self.dispatch_uia(hwnd, el, ControlOperation::SetValue(text.clone()))
                         .await
                 } else {
-                    self.dispatch_uia(hwnd, el, ControlOperation::VerifyPoint)
-                        .await
-                        .map_err(WinError::Os)?;
+                    self.dispatch_uia(
+                        hwnd,
+                        el,
+                        ControlOperation::VerifyPoint(el.center().0, el.center().1),
+                    )
+                    .await
+                    .map_err(WinError::Os)?;
                     let (x, y) = el.center();
                     self.borrow_and_click(hwnd, x, y, MouseButton::Left, 1)
                         .map_err(WinError::Os)?;
-                    self.type_adaptive(hwnd, text, Some(el)).await
+                    self.type_adaptive(hwnd, text, el).await
                 }
             }
             ActionCommand::Click {
@@ -629,7 +695,10 @@ impl WinInputInjector {
                 Ok(())
             }
             ActionCommand::Type { text } if background_mode => {
-                post_background_text(self, hwnd, text)
+                let el = focus()?;
+                validate_text_target(el).map_err(WinError::Os)?;
+                self.dispatch_uia(hwnd, el, ControlOperation::SetValue(text.clone()))
+                    .await
             }
             _ if background_mode => {
                 return Err(WinError::PrivacyBlocked(
@@ -649,23 +718,21 @@ impl WinInputInjector {
                 self.borrow_and_click(hwnd, *x, *y, MouseButton::Right, 1)
             }
             ActionCommand::Type { text } => {
-                self.type_adaptive(hwnd, text, self.focused_element.as_ref())
-                    .await
+                let el = focus()?;
+                validate_text_target(el).map_err(WinError::Os)?;
+                self.type_adaptive(hwnd, text, el).await
             }
             ActionCommand::Press { combo } => {
                 let keys = parse_key_combo(combo).map_err(WinError::Os)?;
-                if let Some(focus) = &self.focused_element {
-                    self.dispatch_uia(hwnd, focus, ControlOperation::VerifyFocus)
-                        .await
-                        .map_err(WinError::Os)?;
-                } else if keys.iter().any(|vk| matches!(*vk, 0x0d | 0x20 | 0x2e)) {
-                    return Err(WinError::Os(
-                        "Activation requires a verified focused control".into(),
-                    ));
-                }
+                self.dispatch_uia(hwnd, focus()?, ControlOperation::VerifyFocus)
+                    .await
+                    .map_err(WinError::Os)?;
                 self.send_vk_combo(&keys, Some(hwnd))
             }
             ActionCommand::WindowSnap { direction } => {
+                self.dispatch_uia(hwnd, focus()?, ControlOperation::VerifyFocus)
+                    .await
+                    .map_err(WinError::Os)?;
                 let vk = match direction {
                     SnapDirection::Left => 0x25,
                     SnapDirection::Right => 0x27,
@@ -1028,7 +1095,7 @@ impl WinInputInjector {
         &self,
         hwnd: isize,
         text: &str,
-        approved: Option<&UiElement>,
+        approved: &UiElement,
     ) -> Result<(), String> {
         #[cfg(windows)]
         {
@@ -1063,14 +1130,9 @@ impl WinInputInjector {
                         });
                     }
                 }
-                // Native Edit/RichEdit controls have a distinct HWND. Web
-                // controls may share a single HWND and need UIA every batch.
-                if let Some(element) = approved
-                    && (index == 0 || !slow)
-                {
-                    self.dispatch_uia(hwnd, element, ControlOperation::VerifyFocus)
-                        .await?;
-                }
+                // A reused child HWND does not prove the focused UIA element is unchanged.
+                self.dispatch_uia(hwnd, approved, ControlOperation::VerifyFocus)
+                    .await?;
                 if focused_hwnd(hwnd)? != focus {
                     return Err("Focused control changed during typing".into());
                 }
@@ -1294,11 +1356,20 @@ fn typing_batches(text: &str, max_units: usize) -> Result<Vec<&str>, String> {
 }
 
 #[cfg(windows)]
-fn exact_control(approved: &UiElement, name: &str, role: &str, bounds: [i32; 4]) -> bool {
+fn exact_control(
+    approved: &UiElement,
+    runtime_id: &[i32],
+    name: &str,
+    role: &str,
+    bounds: [i32; 4],
+) -> bool {
     let role = skyproto::uia_codec::UiaRole::from_role_str(role);
-    approved.is_enabled
+    !runtime_id.is_empty()
+        && runtime_id == approved.runtime_id
+        && approved.is_enabled
         && !approved.is_password
-        && !approved.name.trim().is_empty()
+        && (!approved.name.trim().is_empty()
+            || matches!(approved.control_type.as_str(), "Edit" | "Document"))
         && approved.name == name
         && approved.bounds[2] > approved.bounds[0]
         && approved.bounds[3] > approved.bounds[1]
@@ -1365,6 +1436,7 @@ fn dispatch_exact_control(
             let rect = el.CurrentBoundingRectangle().map_err(error)?;
             Ok(exact_control(
                 approved,
+                &crate::uia_worker::runtime_id(el).unwrap_or_default(),
                 &name,
                 role,
                 [rect.left, rect.top, rect.right, rect.bottom],
@@ -1403,13 +1475,14 @@ fn dispatch_exact_control(
             }
             ControlOperation::VerifyFocus => {
                 let focus = uia.GetFocusedElement().map_err(error)?;
-                if !uia.CompareElements(&el, &focus).map_err(error)?.as_bool() {
+                if !uia.CompareElements(&el, &focus).map_err(error)?.as_bool()
+                    || !el.CurrentHasKeyboardFocus().map_err(error)?.as_bool()
+                {
                     return Err("Approved control did not receive focus".into());
                 }
                 recheck()
             }
-            ControlOperation::VerifyPoint => {
-                let (x, y) = approved.center();
+            ControlOperation::VerifyPoint(x, y) => {
                 let mut hit = uia
                     .ElementFromPoint(windows::Win32::Foundation::POINT { x, y })
                     .map_err(error)?;
@@ -1710,27 +1783,137 @@ fn open_safe_url(url: &str) -> Result<(), String> {
     }
 }
 
-fn launch_safe_app(target: &str) -> Result<(), String> {
-    let clean = validate_launch_target(target)?;
-    #[cfg(windows)]
-    {
-        use windows::Win32::UI::Shell::ShellExecuteW;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-        use windows::core::{HSTRING, w};
+/// Evidence collected at the shell boundary. An existing process can redirect a
+/// shell activation to another window, so a title change alone never suffices.
+#[derive(Debug)]
+pub struct LaunchReceipt {
+    before: Vec<(isize, u32)>,
+    started_100ns: u64,
+    spawned_pid: Option<u32>,
+}
 
-        let htarget = HSTRING::from(&clean);
-        let hinst = unsafe { ShellExecuteW(None, w!("open"), &htarget, None, None, SW_SHOWNORMAL) };
-        if (hinst.0 as isize) <= 32 {
-            return Err(format!(
-                "ShellExecuteW launch '{clean}' failed ({:?})",
-                hinst.0
-            ));
-        }
-        Ok(())
+impl LaunchReceipt {
+    fn is_new(&self, target: WindowIdentity) -> bool {
+        target.hwnd != 0
+            && target.pid != 0
+            && target.creation_time_100ns >= self.started_100ns
+            && self.spawned_pid.is_none_or(|pid| pid == target.pid)
+            && !self
+                .before
+                .iter()
+                .any(|&(h, p)| h == target.hwnd || p == target.pid)
     }
-    #[cfg(not(windows))]
-    {
-        Err(format!("LaunchApp('{clean}') requires Windows"))
+
+    pub fn attributes(&self, target: WindowIdentity, process_name: &str) -> bool {
+        if !self.is_new(target) {
+            return false;
+        }
+        #[cfg(windows)]
+        {
+            let Ok(windows) = top_level_windows() else {
+                return false;
+            };
+            let mut candidates = windows.into_iter().filter_map(|(hwnd, _)| {
+                use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindowVisible};
+                if !unsafe { IsWindowVisible(HWND(hwnd as _)) }.as_bool() {
+                    return None;
+                }
+                let w = crate::uia_worker::window_identity(hwnd)?;
+                (w.process_name.eq_ignore_ascii_case(process_name) && self.is_new(w.identity()))
+                    .then_some(w.identity())
+            });
+            candidates.next() == Some(target) && candidates.next().is_none()
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = process_name;
+            false
+        }
+    }
+}
+
+#[cfg(windows)]
+fn top_level_windows() -> Result<Vec<(isize, u32)>, String> {
+    use windows::{
+        Win32::{
+            Foundation::{HWND, LPARAM},
+            UI::WindowsAndMessaging::{EnumWindows, GetWindowThreadProcessId},
+        },
+        core::BOOL,
+    };
+    unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> BOOL {
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            (*(data.0 as *mut Vec<(isize, u32)>)).push((hwnd.0 as isize, pid));
+        }
+        BOOL(1)
+    }
+    let mut windows = Vec::new();
+    unsafe { EnumWindows(Some(collect), LPARAM((&raw mut windows) as isize)) }
+        .map_err(|e| e.to_string())?;
+    Ok(windows)
+}
+
+impl WinInputInjector {
+    pub fn launch(&self, target: &str) -> Result<LaunchReceipt, String> {
+        let clean = validate_launch_target(target)?;
+        if self.private_window.is_some() {
+            return Err("Launch unavailable for private targets".into());
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::{
+                Foundation::CloseHandle,
+                System::Threading::GetProcessId,
+                UI::{
+                    Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+                    WindowsAndMessaging::SW_SHOWNORMAL,
+                },
+            };
+            use windows::core::{HSTRING, PCWSTR, w};
+            let file = HSTRING::from(&clean);
+            let mut info = SHELLEXECUTEINFOW {
+                cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+                fMask: SEE_MASK_NOCLOSEPROCESS,
+                lpVerb: w!("open"),
+                lpFile: PCWSTR(file.as_ptr()),
+                nShow: SW_SHOWNORMAL.0,
+                ..Default::default()
+            };
+            let before = top_level_windows()?;
+            self.ensure_safe()?;
+            // FILETIME is in 100 ns units from 1601-01-01 UTC.
+            let started_100ns = 116_444_736_000_000_000
+                + (std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|e| e.to_string())?
+                    .as_nanos()
+                    / 100) as u64;
+            unsafe { ShellExecuteExW(&mut info) }.map_err(|e| e.to_string())?;
+            let spawned_pid = if info.hProcess.is_invalid() {
+                None
+            } else {
+                let pid = unsafe { GetProcessId(info.hProcess) };
+                unsafe {
+                    let _ = CloseHandle(info.hProcess);
+                }
+                if pid == 0 {
+                    return Err("Cannot identify the launched process".into());
+                }
+                Some(pid)
+            };
+            self.ensure_safe()?;
+            Ok(LaunchReceipt {
+                before,
+                started_100ns,
+                spawned_pid,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            Err(format!("LaunchApp('{clean}') requires Windows"))
+        }
     }
 }
 
@@ -1913,32 +2096,6 @@ fn post_background_click(
     }
 }
 
-fn post_background_text(
-    injector: &WinInputInjector,
-    hwnd_raw: isize,
-    text: &str,
-) -> Result<(), String> {
-    validate_private_target_hwnd(Some(hwnd_raw)).map_err(|e| e.to_string())?;
-    #[cfg(windows)]
-    {
-        use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-        use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_CHAR};
-
-        let hwnd = HWND(hwnd_raw as *mut std::ffi::c_void);
-        for unit in text.encode_utf16() {
-            injector.ensure_safe()?;
-            unsafe { PostMessageW(Some(hwnd), WM_CHAR, WPARAM(unit as usize), LPARAM(0)) }
-                .map_err(|e| format!("PostMessageW(WM_CHAR) failed: {e}"))?;
-        }
-        Ok(())
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (injector, hwnd_raw, text);
-        Err("Background WM_CHAR requires Windows".into())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1999,6 +2156,7 @@ mod tests {
 
         let elems = vec![
             UiElement {
+                runtime_id: vec![42, -7, 1],
                 name: "Submit Order".into(),
                 control_type: "Button".into(),
                 bounds: [10, 20, 110, 60],
@@ -2009,6 +2167,7 @@ mod tests {
                 is_expanded: None,
             },
             UiElement {
+                runtime_id: vec![42, -7, 1],
                 name: "Cancel".into(),
                 control_type: "Button".into(),
                 bounds: [120, 20, 200, 60],
@@ -2113,6 +2272,7 @@ mod tests {
         // Honest ExpectText / ExpectGone checks against UIA elements.
         let elems = vec![
             UiElement {
+                runtime_id: vec![42, -7, 1],
                 name: "Save Changes".into(),
                 control_type: "Button".into(),
                 bounds: [0, 0, 100, 30],
@@ -2123,6 +2283,7 @@ mod tests {
                 is_expanded: None,
             },
             UiElement {
+                runtime_id: vec![42, -7, 1],
                 name: "super-secret".into(),
                 control_type: "Edit".into(),
                 bounds: [0, 40, 100, 70],
@@ -2206,6 +2367,7 @@ mod tests {
     #[test]
     fn same_label_cannot_redirect_approved_control() {
         let el = UiElement {
+            runtime_id: vec![42, -7, 1],
             name: "Delete".into(),
             control_type: "Button".into(),
             bounds: [10, 20, 40, 50],
@@ -2215,10 +2377,42 @@ mod tests {
             is_checked: None,
             is_expanded: None,
         };
-        assert!(exact_control(&el, "Delete", "Button", [11, 20, 40, 50]));
-        assert!(!exact_control(&el, "Delete", "Button", [10, 40, 40, 70]));
-        assert!(!exact_control(&el, "Delete", "SplitButton", el.bounds));
-        assert!(!exact_control(&el, "Remove", "Button", el.bounds));
+        assert!(exact_control(
+            &el,
+            &el.runtime_id,
+            "Delete",
+            "Button",
+            [11, 20, 40, 50]
+        ));
+        assert!(!exact_control(
+            &el,
+            &el.runtime_id,
+            "Delete",
+            "Button",
+            [10, 40, 40, 70]
+        ));
+        assert!(!exact_control(
+            &el,
+            &el.runtime_id,
+            "Delete",
+            "SplitButton",
+            el.bounds
+        ));
+        assert!(!exact_control(
+            &el,
+            &el.runtime_id,
+            "Remove",
+            "Button",
+            el.bounds
+        ));
+        assert!(!exact_control(
+            &el,
+            &[42, -7, 2],
+            "Delete",
+            "Button",
+            el.bounds
+        ));
+        assert!(!exact_control(&el, &[], "Delete", "Button", el.bounds));
         assert!(validate_text_target(&el).is_err());
         let mut field = el.clone();
         field.control_type = "Edit".into();
@@ -2410,5 +2604,195 @@ mod tests {
         assert_eq!(unique_visible_window("Notes", &[a]).unwrap(), a);
         assert!(unique_visible_window("Notes", &[a, b]).is_err());
         assert!(unique_visible_window("Notes", &[]).is_err());
+    }
+
+    #[test]
+    fn launch_rejects_preexisting_reused_and_unrelated_instances() {
+        let receipt = LaunchReceipt {
+            before: vec![(40, 12), (41, 21)],
+            started_100ns: 500,
+            spawned_pid: Some(22),
+        };
+        let new = WindowIdentity {
+            hwnd: 42,
+            pid: 22,
+            creation_time_100ns: 510,
+        };
+        assert!(receipt.is_new(new));
+        for wrong in [
+            WindowIdentity { hwnd: 40, ..new },
+            WindowIdentity { pid: 21, ..new },
+            WindowIdentity { pid: 99, ..new },
+            WindowIdentity {
+                creation_time_100ns: 499,
+                ..new
+            },
+        ] {
+            assert!(!receipt.is_new(wrong));
+        }
+        let delegated = LaunchReceipt {
+            spawned_pid: None,
+            ..receipt
+        };
+        assert!(!delegated.is_new(WindowIdentity { pid: 12, ..new }));
+        assert!(!delegated.is_new(WindowIdentity {
+            creation_time_100ns: 1,
+            ..new
+        }));
+    }
+
+    /// Only use UIA on children of this nonactivating fixture. Never send system input.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a Windows desktop with UI Automation"]
+    fn active_uia_dispatch_honors_physical_takeover_in_under_200ms() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+            WS_CHILD, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP, WS_VISIBLE,
+        };
+        use windows::core::w;
+        let window = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                w!("SkyStrike dispatch fixture"),
+                WS_POPUP | WS_VISIBLE,
+                10,
+                10,
+                180,
+                110,
+                None,
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("BUTTON"),
+                w!("Fixture action"),
+                WS_CHILD | WS_VISIBLE,
+                4,
+                4,
+                160,
+                40,
+                Some(window),
+                None,
+                None,
+                None,
+            )
+        }
+        .unwrap();
+        let field = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!("Fixture label"),
+                WS_CHILD | WS_VISIBLE,
+                4,
+                48,
+                160,
+                20,
+                Some(window),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            CreateWindowExW(
+                Default::default(),
+                w!("EDIT"),
+                w!(""),
+                WS_CHILD | WS_VISIBLE | windows::Win32::UI::WindowsAndMessaging::WS_TABSTOP,
+                4,
+                70,
+                160,
+                28,
+                Some(window),
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let hwnd = window.0 as isize;
+        let dispatch = std::thread::spawn(move || {
+            let identity = crate::uia_worker::window_identity(hwnd).unwrap().identity();
+            let hooks = SafetyHookState::new();
+            hooks.set_driving(true);
+            let injector = WinInputInjector::new(hooks.clone()).with_window(identity);
+            let elements = crate::uia_worker::capture_uia_elements_for_hwnd(hwnd).unwrap();
+            let edit = elements
+                .iter()
+                .find(|el| el.control_type == "Edit")
+                .expect("fixture Edit");
+            let guard = || injector.ensure_safe();
+            assert!(
+                dispatch_exact_control(hwnd, edit, ControlOperation::VerifyFocus, guard).is_err()
+            );
+            dispatch_exact_control(
+                hwnd,
+                edit,
+                ControlOperation::SetValue("verified".into()),
+                guard,
+            )
+            .unwrap();
+            let mut stale = edit.clone();
+            stale.runtime_id[0] ^= 1;
+            assert!(
+                dispatch_exact_control(
+                    hwnd,
+                    &stale,
+                    ControlOperation::SetValue("wrong".into()),
+                    guard
+                )
+                .is_err()
+            );
+            let el = elements
+                .into_iter()
+                .find(|el| el.name == "Fixture action")
+                .expect("fixture button");
+            assert!(!el.runtime_id.is_empty());
+            dispatch_exact_control(hwnd, &el, ControlOperation::Invoke, || {
+                injector.ensure_safe()
+            })
+            .unwrap();
+            let started = std::cell::Cell::new(None);
+            let entered = std::cell::Cell::new(false);
+            let error = dispatch_exact_control(hwnd, &el, ControlOperation::Invoke, || {
+                // After the provider has fetched its matches, just before delivery.
+                if entered.replace(true) {
+                    started.set(Some(Instant::now()));
+                    hooks.record_physical_input();
+                }
+                injector.ensure_safe()
+            })
+            .unwrap_err();
+            let elapsed = started.get().unwrap().elapsed();
+            assert!(error.contains("takeover"), "{error}");
+            eprintln!("Active UIA dispatch cancelled in {elapsed:?}");
+            assert!(elapsed < Duration::from_millis(200));
+        });
+        let mut msg = MSG::default();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !dispatch.is_finished() && Instant::now() < deadline {
+            unsafe {
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut text = [0u16; 32];
+        let length = unsafe {
+            let length = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(field, &mut text);
+            DestroyWindow(window).unwrap();
+            length as usize
+        };
+        assert!(dispatch.is_finished(), "UIA fixture timed out");
+        dispatch.join().unwrap();
+        assert_eq!(String::from_utf16_lossy(&text[..length]), "verified");
     }
 }
