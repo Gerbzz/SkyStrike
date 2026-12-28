@@ -114,7 +114,9 @@ pub mod types;
 pub mod uia_diff;
 pub mod workflows;
 
-pub use parser::SYSTEM_AUTOMATION_PROMPT;
+pub use parser::{
+    SYSTEM_AUTOMATION_PROMPT, VISUAL_VERIFIER_PROMPT, VerifierVerdict, parse_verifier_verdict,
+};
 pub use types::{
     ActionCommand, AgentMode, CapturedFrame, CoordinateSpace, MediaAction, MouseButton,
     SnapDirection, UiElement, WindowIdentity, WindowInfo,

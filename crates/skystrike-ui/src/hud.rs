@@ -2054,8 +2054,17 @@ impl SkyStrikeApp {
                                 format!("Listening · {}", s.last_transcript.trim())
                             },
                         )
+                    } else if let Some(verifying) = &s.verifying_summary {
+                        (p.sky_accent, verifying.clone())
                     } else if let Some(thinking) = &s.thinking_summary {
-                        (p.accent, thinking.clone())
+                        let label = if !s.active_plan_steps.is_empty() {
+                            let done = s.active_plan_steps.iter().filter(|st| st.completed).count();
+                            let total = s.active_plan_steps.len();
+                            format!("Step {}/{total} · {thinking}", (done + 1).min(total))
+                        } else {
+                            thinking.clone()
+                        };
+                        (p.accent, label)
                     } else if s.speaking {
                         (p.sky_accent, "Speaking...".to_string())
                     } else {

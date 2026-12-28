@@ -27,10 +27,10 @@ use crate::{
     streaming::probe_model_matches,
 };
 
-const ACP_TURN_TIMEOUT: Duration = Duration::from_secs(90);
+const ACP_TURN_TIMEOUT: Duration = Duration::from_secs(45);
 const ACP_VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
-const ACP_PREWARM_TIMEOUT: Duration = Duration::from_secs(20);
-const ACP_STAGE_TIMEOUT: Duration = Duration::from_secs(10);
+const ACP_PREWARM_TIMEOUT: Duration = Duration::from_secs(12);
+const ACP_STAGE_TIMEOUT: Duration = Duration::from_secs(6);
 const ACP_POST_TURN_STAGE_DEBOUNCE: Duration = Duration::from_millis(800);
 const ACP_CONFIG_CONFIRM_WAIT: Duration = Duration::from_millis(150);
 const MODEL_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -1566,23 +1566,12 @@ where
 
     let turn_epoch = TURN_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
 
-    // Abort any in-flight prewarm for a DIFFERENT binary so this turn never waits on it;
-    // for the SAME binary, hint our target model so in-flight pre-staging aligns with us.
+    // Abort any in-flight idle prewarm immediately so a real user turn NEVER waits behind a
+    // slow background spawn/stage lock.
     let stale_prewarm = {
         let mut state = prewarm_state().lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(active) = state.in_flight.as_mut()
-            && !active.join.is_finished()
-        {
-            if active.binary == binary {
-                active.desired_model = Some(model.to_owned());
-                None
-            } else {
-                state.generation = state.generation.wrapping_add(1);
-                state.in_flight.take().map(|f| f.join)
-            }
-        } else {
-            None
-        }
+        state.generation = state.generation.wrapping_add(1);
+        state.in_flight.take().map(|f| f.join)
     };
     if let Some(join) = stale_prewarm {
         join.abort();

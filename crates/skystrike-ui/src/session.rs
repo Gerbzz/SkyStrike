@@ -15,7 +15,7 @@ use crate::{
 use skyproto::webrtc::run_webrtc_loopback_selftest;
 use skystrike_core::{
     ActionCommand, AgentMode, CoordinateSpace, MediaAction, MouseButton, SYSTEM_AUTOMATION_PROMPT,
-    SnapDirection, UiElement, WindowIdentity,
+    SnapDirection, UiElement, VISUAL_VERIFIER_PROMPT, VerifierVerdict, WindowIdentity,
     instant::{
         InstantContext, is_cursor_click, is_fast_shortcut_safe, is_stop_command, match_instant,
         split_leading_live_clause,
@@ -26,7 +26,7 @@ use skystrike_core::{
     },
     parser::{
         IncrementalActionParser, PlannerResponse, parse_action_line, parse_planner_response,
-        parse_planner_response_in_space,
+        parse_planner_response_in_space, parse_verifier_verdict,
     },
     safety::{self, ActionTargets, PermissionMode, SafetyDecision, SafetyGate},
 };
@@ -75,14 +75,16 @@ use skystrike_voice::{
 use skystrike_win::{
     WinError,
     capture::{
-        DesktopVisionCapture, PatchDigest, capture_click_drift_patch, capture_desktop_vision,
-        capture_desktop_vision_for_window, capture_settle_baseline_hash, capture_target_patch,
+        CaptureRect, DesktopVisionCapture, PatchDigest, VisionFingerprint,
+        capture_click_drift_patch, capture_desktop_vision, capture_desktop_vision_with_fingerprint,
+        capture_settle_baseline_hash, capture_target_patch, capture_zoom_crop,
         map_frame_px_to_monitor_rect, map_norm1000_to_monitor_rect, wait_for_visual_settle,
     },
     hooks::{AbortReason, PttEvent, SafetyHookState, current_cursor_pos, now_epoch_ms},
     input::{
         LaunchReceipt, LaunchResolution, WinInputInjector, click_with_mouse_borrow,
-        resolve_element_by_name, resolve_focus_window, resolve_named_window,
+        enumerate_monitors_and_windows, primary_or_cursor_monitor_rect, resolve_element_by_name,
+        resolve_focus_window, resolve_monitor_rect_for_request, resolve_named_window,
     },
     uia_worker::{
         BoundPrivateWindow, ForegroundTarget, ForegroundWindowTracker, UiaPrefetchSupervisor,
@@ -97,7 +99,8 @@ const NO_WINDOW: &str =
     "I can't see that window yet — click the window you want me to control first";
 const MAX_TURN_LOG: usize = 32;
 const MAX_VU_HISTORY: usize = 28;
-const MAX_AGENT_ROUNDS: u8 = 24;
+const MAX_AGENT_ROUNDS: u8 = 48;
+const MAX_VERIFY_RETRIES: u8 = 4;
 const MAX_TASK_QUEUE: usize = 16;
 const SMART_ENDPOINT_SILENCE_MS: u32 = 600;
 const DRIFT: &str = "The target changed. I stopped before sending input.";
@@ -706,6 +709,13 @@ impl Confirmation {
     }
 }
 
+/// One tracked milestone in a bigger multi-step SkyStrike task plan (`plan "..."` / `step_done N`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlanStepProgress {
+    pub label: String,
+    pub completed: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct LiveSessionSnapshot {
     pub settings: UserSettings,
@@ -766,6 +776,8 @@ pub struct LiveSessionSnapshot {
     pub stream_preview: String,
     pub busy: bool,
     pub queued_tasks: Vec<String>,
+    pub active_plan_steps: Vec<PlanStepProgress>,
+    pub verifying_summary: Option<String>,
     pub safe_check: bool,
     pub check_result: Option<String>,
     pub sample_played: bool,
@@ -921,6 +933,8 @@ impl LiveSessionSnapshot {
             stream_preview: String::new(),
             busy: false,
             queued_tasks: Vec::new(),
+            active_plan_steps: Vec::new(),
+            verifying_summary: None,
             safe_check: false,
             check_result: None,
             sample_played: false,
@@ -1054,17 +1068,12 @@ impl VisionGeometry {
         }
     }
 
-    fn from_virtual_desktop() -> Self {
-        let (ox, oy, w, h) = crate::overlay::virtual_desktop_bounds();
-        let w = w.max(1);
-        let h = h.max(1);
+    fn from_primary_or_cursor_monitor() -> Self {
+        let r = primary_or_cursor_monitor_rect();
+        let w = (i64::from(r[2]) - i64::from(r[0])).max(1) as u32;
+        let h = (i64::from(r[3]) - i64::from(r[1])).max(1) as u32;
         Self {
-            monitor_rect: [
-                ox,
-                oy,
-                ox.saturating_add(w as i32),
-                oy.saturating_add(h as i32),
-            ],
+            monitor_rect: r,
             frame_w: w,
             frame_h: h,
         }
@@ -1609,9 +1618,10 @@ enum Event {
     Discovered(u64, Discovery),
     Verified(u64, ModelLocality, Option<String>, ProbeResult),
     DestinationChanged(u64, ModelLocality, Option<String>),
-    VisionCaptured(u64, VisionGeometry),
+    VisionCaptured(u64, VisionGeometry, Option<Box<VisionFingerprint>>, bool),
     Delta(u64, String),
     Planned(u64, Result<StreamCompletionResult, String>),
+    WorkVerified(u64, Result<String, String>),
     Executed(u64, Result<Option<LaunchReceipt>, WinError>),
     SetupProgress(u64, VoiceSetupState, u64),
     Loaded(u64, Result<Box<Loaded>, String>),
@@ -1867,6 +1877,9 @@ fn independent(cmd: &ActionCommand) -> bool {
             | DrawBox { .. }
             | PointAt { .. }
             | Look { .. }
+            | SetPlan { .. }
+            | CompletePlanStep { .. }
+            | SwitchMonitor { .. }
             | Zoom { .. }
     )
 }
@@ -2115,6 +2128,17 @@ struct Session {
     round_mutated: bool,
     round_had_canvas_mutation: bool,
     round_saw_done: bool,
+    round_saw_ask_user: bool,
+    turn_ever_mutated: bool,
+    work_verified_ok: bool,
+    verify_attempts: u8,
+    pending_done_summary: Option<String>,
+    last_verifier_feedback: Option<String>,
+    capture_monitor_override: Option<[i32; 4]>,
+    pending_zoom_crop: Option<CaptureRect>,
+    turn_baseline_fp: Option<VisionFingerprint>,
+    prev_round_fp: Option<VisionFingerprint>,
+    no_change_streak: u8,
     round_steps: Vec<String>,
     last_vision: Option<VisionGeometry>,
     stream_parser: Option<IncrementalActionParser>,
@@ -2186,6 +2210,17 @@ impl Session {
             round_mutated: false,
             round_had_canvas_mutation: false,
             round_saw_done: false,
+            round_saw_ask_user: false,
+            turn_ever_mutated: false,
+            work_verified_ok: false,
+            verify_attempts: 0,
+            pending_done_summary: None,
+            last_verifier_feedback: None,
+            capture_monitor_override: None,
+            pending_zoom_crop: None,
+            turn_baseline_fp: None,
+            prev_round_fp: None,
+            no_change_streak: 0,
             round_steps: Vec::new(),
             last_vision: None,
             stream_parser: None,
@@ -2401,7 +2436,7 @@ impl Session {
                 let (w, h) = self
                     .live_bridge_vision
                     .or(self.last_vision)
-                    .unwrap_or_else(VisionGeometry::from_virtual_desktop)
+                    .unwrap_or_else(VisionGeometry::from_primary_or_cursor_monitor)
                     .monitor_size();
                 self.live_bridge_parser = Some(IncrementalActionParser::new(
                     CoordinateSpace::Norm1000,
@@ -2429,7 +2464,7 @@ impl Session {
                     let (w, h) = self
                         .live_bridge_vision
                         .or(self.last_vision)
-                        .unwrap_or_else(VisionGeometry::from_virtual_desktop)
+                        .unwrap_or_else(VisionGeometry::from_primary_or_cursor_monitor)
                         .monitor_size();
                     self.live_bridge_parser = Some(IncrementalActionParser::new(
                         CoordinateSpace::Norm1000,
@@ -3782,8 +3817,21 @@ impl Session {
                 };
                 self.finish(message.into(), false);
             }
-            Event::VisionCaptured(id, geom) if id == self.turn => {
+            Event::VisionCaptured(id, geom, fp, is_zoom_crop) if id == self.turn => {
                 self.last_vision = Some(geom);
+                if !is_zoom_crop && let Some(curr_fp) = fp.map(|b| *b) {
+                    if self.turn_baseline_fp.is_none() {
+                        self.turn_baseline_fp = Some(curr_fp.clone());
+                    } else if let Some(prev) = &self.prev_round_fp {
+                        let step_diff = prev.diff(&curr_fp);
+                        if self.round > 1 && step_diff.diff_pct < 0.05 {
+                            self.no_change_streak = self.no_change_streak.saturating_add(1);
+                        } else {
+                            self.no_change_streak = 0;
+                        }
+                    }
+                    self.prev_round_fp = Some(curr_fp);
+                }
                 let (mon_w, mon_h) = geom.monitor_size();
                 self.stream_parser = Some(IncrementalActionParser::new(
                     CoordinateSpace::Norm1000,
@@ -3805,11 +3853,12 @@ impl Session {
                 if self.s.active_model.route != Some(ProviderRoute::GeminiCli)
                     && self.s.mode != AgentMode::DryRun
                     && !self.streamed_actions_locked
+                    && (!self.live || self.last_vision.is_some())
                 {
                     if self.stream_parser.is_none() {
                         let (mon_w, mon_h) = self
                             .last_vision
-                            .unwrap_or_else(VisionGeometry::from_virtual_desktop)
+                            .unwrap_or_else(VisionGeometry::from_primary_or_cursor_monitor)
                             .monitor_size();
                         self.stream_parser = Some(IncrementalActionParser::new(
                             CoordinateSpace::Norm1000,
@@ -4042,6 +4091,7 @@ impl Session {
                         // Any executed action (including hover `Move` over unlabeled icons)
                         // marks the round mutated so Round 2+ captures a fresh screenshot.
                         self.round_mutated = true;
+                        self.turn_ever_mutated = true;
                         if matches!(
                             cmd,
                             ActionCommand::Drag { .. } | ActionCommand::Stroke { .. }
@@ -4158,6 +4208,109 @@ impl Session {
                         self.finish(format!("Could not send input: {e}"), false)
                     }
                     Err(e) => self.finish(format!("Could not send input: {e}"), false),
+                }
+            }
+            Event::WorkVerified(id, result)
+                if id == self.turn && self.s.verifying_summary.is_some() =>
+            {
+                self.task = None;
+                self.s.verifying_summary = None;
+                if self.hooks.is_aborted()
+                    || self.hooks.physical_takeover_detected()
+                    || self.hooks.turn_cancel_gen() != self.turn_cancel_gen
+                {
+                    self.tick();
+                    return;
+                }
+                match result {
+                    Ok(raw) => match parse_verifier_verdict(&raw) {
+                        VerifierVerdict::Pass(summary) => {
+                            self.work_verified_ok = true;
+                            for step in &mut self.s.active_plan_steps {
+                                step.completed = true;
+                            }
+                            self.spoken_reply_override = Some(summary.clone());
+                            self.append(format!("Verified · {summary}"));
+                            self.finish(String::new(), true);
+                        }
+                        VerifierVerdict::Fail(critique) => {
+                            self.verify_attempts = self.verify_attempts.saturating_add(1);
+                            self.last_verifier_feedback = Some(critique.clone());
+                            if self.verify_attempts < MAX_VERIFY_RETRIES
+                                && self.round < MAX_AGENT_ROUNDS
+                            {
+                                self.round_steps.push(format!(
+                                    "VERIFIER REJECTED WORK ({}/{}): {critique}",
+                                    self.verify_attempts, MAX_VERIFY_RETRIES
+                                ));
+                                self.s.status_message = format!(
+                                    "Fixing ({}/{}): {}",
+                                    self.verify_attempts,
+                                    MAX_VERIFY_RETRIES,
+                                    truncate_preview(&critique, 64)
+                                );
+                                self.sync_caption_banner();
+                                self.round += 1;
+                                self.round_mutated = false;
+                                self.round_had_canvas_mutation = false;
+                                self.round_saw_done = false;
+                                self.round_saw_ask_user = false;
+                                self.replies.clear();
+                                self.pending_done_summary = None;
+                                self.desktop.poll(&mut self.s);
+                                self.rebind_drive_origin_from_target(false);
+                                self.original_elements = self.s.latest_ui_elements.clone();
+                                let request = self.turn_request.clone();
+                                self.plan_with_model(&request);
+                            } else {
+                                self.work_verified_ok = true;
+                                let honest = format!("Incomplete after verification: {critique}");
+                                self.spoken_reply_override = Some(honest.clone());
+                                self.finish(honest, true);
+                            }
+                        }
+                        VerifierVerdict::Inconclusive(raw_note) => {
+                            self.verify_attempts = self.verify_attempts.saturating_add(1);
+                            if self.verify_attempts == 1 && self.round < MAX_AGENT_ROUNDS {
+                                let critique = format!(
+                                    "Verifier could not confirm completion ({}). Inspect the screenshot and finish any remaining part of the goal.",
+                                    truncate_preview(&raw_note, 96)
+                                );
+                                self.last_verifier_feedback = Some(critique.clone());
+                                self.round_steps
+                                    .push(format!("VERIFIER RECHECK: {critique}"));
+                                self.round += 1;
+                                self.round_mutated = false;
+                                self.round_had_canvas_mutation = false;
+                                self.round_saw_done = false;
+                                self.replies.clear();
+                                self.pending_done_summary = None;
+                                self.desktop.poll(&mut self.s);
+                                self.rebind_drive_origin_from_target(false);
+                                self.original_elements = self.s.latest_ui_elements.clone();
+                                let request = self.turn_request.clone();
+                                self.plan_with_model(&request);
+                            } else {
+                                self.work_verified_ok = true;
+                                let fallback = self
+                                    .pending_done_summary
+                                    .take()
+                                    .unwrap_or_else(|| "Finished.".into());
+                                self.spoken_reply_override = Some(fallback);
+                                self.finish(String::new(), true);
+                            }
+                        }
+                    },
+                    Err(_) => {
+                        // Never hang the session if the verifier encounters a transient error.
+                        self.work_verified_ok = true;
+                        let fallback = self
+                            .pending_done_summary
+                            .take()
+                            .unwrap_or_else(|| "Finished (verification unavailable).".into());
+                        self.spoken_reply_override = Some(fallback);
+                        self.finish(String::new(), true);
+                    }
                 }
             }
             Event::Executed(id, _)
@@ -4697,6 +4850,19 @@ impl Session {
         self.round_mutated = false;
         self.round_had_canvas_mutation = false;
         self.round_saw_done = false;
+        self.round_saw_ask_user = false;
+        self.turn_ever_mutated = false;
+        self.work_verified_ok = false;
+        self.verify_attempts = 0;
+        self.pending_done_summary = None;
+        self.last_verifier_feedback = None;
+        self.capture_monitor_override = None;
+        self.pending_zoom_crop = None;
+        self.turn_baseline_fp = None;
+        self.prev_round_fp = None;
+        self.no_change_streak = 0;
+        self.s.active_plan_steps.clear();
+        self.s.verifying_summary = None;
         self.round_steps.clear();
         self.last_vision = None;
         self.reset_stream_state();
@@ -5494,6 +5660,19 @@ impl Session {
         self.round_mutated = false;
         self.round_had_canvas_mutation = false;
         self.round_saw_done = false;
+        self.round_saw_ask_user = false;
+        self.turn_ever_mutated = false;
+        self.work_verified_ok = false;
+        self.verify_attempts = 0;
+        self.pending_done_summary = None;
+        self.last_verifier_feedback = None;
+        self.capture_monitor_override = None;
+        self.pending_zoom_crop = None;
+        self.turn_baseline_fp = None;
+        self.prev_round_fp = None;
+        self.no_change_streak = 0;
+        self.s.active_plan_steps.clear();
+        self.s.verifying_summary = None;
         self.round_steps.clear();
         self.last_vision = None;
         self.reset_stream_state();
@@ -5831,7 +6010,18 @@ impl Session {
         let capture_live_vision =
             self.live && self.s.mode != AgentMode::Background && self.s.private_target.is_none();
         let target_hwnd = self.origin.map(|w| w.hwnd);
-        let pre_captured = if round <= 1 && capture_live_vision {
+        let monitor_override = self.capture_monitor_override;
+        let zoom_crop = self.pending_zoom_crop.take();
+        let baseline_fp = self.turn_baseline_fp.clone();
+        let prev_fp = self.prev_round_fp.clone();
+        let no_change_streak = self.no_change_streak;
+        let plan_summary = format_plan_steps_summary(&self.s.active_plan_steps);
+        let verifier_feedback = self.last_verifier_feedback.clone();
+        let pre_captured = if round <= 1
+            && capture_live_vision
+            && monitor_override.is_none()
+            && zoom_crop.is_none()
+        {
             self.audio
                 .pre_captured_vision
                 .take()
@@ -5864,20 +6054,78 @@ impl Session {
                     let _ = tx.send(Event::DestinationChanged(id, locality, model.remote_origin));
                     return;
                 }
-                let captured = if let Some(cap) = pre_captured {
-                    Some(cap)
-                } else if capture_live_vision {
+                let own_pid = std::process::id();
+                let req_for_mon = request_text.clone();
+                let (desktop_context, captured, curr_fp, is_zoom_crop) = if capture_live_vision {
                     tokio::task::spawn_blocking(move || {
-                        capture_desktop_vision_for_window(target_hwnd, 1024, 72).ok()
+                        let (monitors, windows) =
+                            enumerate_monitors_and_windows(own_pid, target_hwnd);
+                        let resolved = if let Some(ov_rect) = monitor_override {
+                            let idx = monitors
+                                .iter()
+                                .find(|m| m.rect == ov_rect)
+                                .map_or(1, |m| m.index);
+                            (idx, ov_rect)
+                        } else if let Some((idx, rect, _)) = resolve_monitor_rect_for_request(
+                            &req_for_mon,
+                            &monitors,
+                            &windows,
+                            target_hwnd,
+                        ) {
+                            (idx, rect)
+                        } else {
+                            (1, primary_or_cursor_monitor_rect())
+                        };
+                        let ctx_str =
+                            format_monitors_and_windows_context(&monitors, &windows, resolved.0);
+                        if let Some(crop) = zoom_crop
+                            && let Ok(frame) = capture_zoom_crop(
+                                resolved.1,
+                                crop.x,
+                                crop.y,
+                                crop.width,
+                                crop.height,
+                                82,
+                            )
+                        {
+                            let zoom_rect = [
+                                crop.x,
+                                crop.y,
+                                crop.x.saturating_add(crop.width as i32),
+                                crop.y.saturating_add(crop.height as i32),
+                            ];
+                            return (
+                                ctx_str,
+                                Some(DesktopVisionCapture {
+                                    frame,
+                                    monitor_rect: zoom_rect,
+                                }),
+                                None,
+                                true,
+                            );
+                        }
+                        if let Some(cap) = pre_captured
+                            && cap.monitor_rect == resolved.1
+                        {
+                            return (ctx_str, Some(cap), None, false);
+                        }
+                        match capture_desktop_vision_with_fingerprint(resolved.1, 1280, 76) {
+                            Ok((cap, fp)) => (ctx_str, Some(cap), fp, false),
+                            Err(_) => (ctx_str, None, None, false),
+                        }
                     })
                     .await
-                    .ok()
-                    .flatten()
+                    .unwrap_or_else(|_| (String::new(), None, None, false))
                 } else {
-                    None
+                    (String::new(), None, None, false)
                 };
                 if let Some(cap) = &captured {
-                    let _ = tx.send(Event::VisionCaptured(id, VisionGeometry::from_capture(cap)));
+                    let _ = tx.send(Event::VisionCaptured(
+                        id,
+                        VisionGeometry::from_capture(cap),
+                        curr_fp.clone().map(Box::new),
+                        is_zoom_crop,
+                    ));
                 }
                 let vision = captured
                     .as_ref()
@@ -5885,9 +6133,55 @@ impl Session {
                     .filter(VisionAttachment::is_valid);
                 let monitor_rect = captured.as_ref().map(|cap| cap.monitor_rect);
                 let ui_controls = format_compact_ui_controls(&elements, monitor_rect);
+                let mut diff_notes = String::new();
+                if round > 1
+                    && !is_zoom_crop
+                    && let Some(ref curr) = curr_fp
+                {
+                    let step_diff = prev_fp.as_ref().map(|p| p.diff(curr));
+                    let total_diff = baseline_fp.as_ref().map(|b| b.diff(curr));
+                    if let Some(sd) = step_diff {
+                        if sd.diff_pct < 0.05 {
+                            diff_notes.push_str(&format!(
+                                "\nOBJECTIVE SCREEN CHECK: 0.00% pixels changed after your last action (streak {}). Your last click/stroke/key had NO visible effect—diagnose why (wrong monitor/window/tool/focus/coords), zoom in, or switch strategy!",
+                                no_change_streak.saturating_add(1)
+                            ));
+                        } else if let Some(b) = sd.changed_bbox_norm {
+                            diff_notes.push_str(&format!(
+                                "\nObjective screen diff: last step changed {:.2}% in 0..=1000 bbox [{},{},{},{}]",
+                                sd.diff_pct, b[0], b[1], b[2], b[3]
+                            ));
+                        }
+                    }
+                    if let Some(td) = total_diff {
+                        if let Some(b) = td.changed_bbox_norm {
+                            diff_notes.push_str(&format!(
+                                "\nTotal screen diff vs start of turn: {:.2}% in 0..=1000 bbox [{},{},{},{}]",
+                                td.diff_pct, b[0], b[1], b[2], b[3]
+                            ));
+                        } else {
+                            diff_notes.push_str(
+                                "\nTotal screen diff vs start of turn: 0.00% (screen matches initial baseline).",
+                            );
+                        }
+                    }
+                }
+                if let Some(ref feedback) = verifier_feedback {
+                    diff_notes.push_str(&format!(
+                        "\nINDEPENDENT VISUAL CRITIC REJECTED PRIOR RESULT — FIX THESE EXACT DEFECTS NOW: {feedback}"
+                    ));
+                }
+                if let Some(ref plan_str) = plan_summary {
+                    diff_notes.push_str(&format!("\n{plan_str}"));
+                }
+                if is_zoom_crop {
+                    diff_notes.push_str(
+                        "\nZOOMED 1:1 CROP ACTIVE: 0..=1000 coordinates in this screenshot map directly inside the zoomed region!",
+                    );
+                }
                 let monitor_line = captured.as_ref().map(|cap| {
                     let (mw, mh) = cap.monitor_size();
-                    format!(
+                    let base = format!(
                         "Monitor rect: [{}, {}, {}, {}] ({mw}x{mh}), screenshot: {}x{}",
                         cap.monitor_rect[0],
                         cap.monitor_rect[1],
@@ -5895,7 +6189,12 @@ impl Session {
                         cap.monitor_rect[3],
                         cap.frame.width,
                         cap.frame.height
-                    )
+                    );
+                    if desktop_context.is_empty() && diff_notes.is_empty() {
+                        base
+                    } else {
+                        format!("{base}{desktop_context}{diff_notes}")
+                    }
                 });
                 let mut prompt = format!("User request: {request_text}");
                 if round > 1 && !prior_steps.is_empty() {
@@ -6032,6 +6331,169 @@ impl Session {
         );
     }
 
+    fn verify_work_with_critic(&mut self, claimed_summary: String) {
+        let mut model = self.s.active_model.clone();
+        let Some(route) = model.route else {
+            self.work_verified_ok = true;
+            self.finish(claimed_summary, true);
+            return;
+        };
+        if !self.s.allows(&model) {
+            self.work_verified_ok = true;
+            self.finish(claimed_summary, true);
+            return;
+        }
+        let name = model.model_id.clone().unwrap_or_default();
+        let key = resolve_provider_api_key(&model, &self.keys);
+        if route == ProviderRoute::AzureOpenAi && key.is_none() {
+            self.work_verified_ok = true;
+            self.finish(claimed_summary, true);
+            return;
+        }
+        let status = format!(
+            "Verifying work ({}/{MAX_VERIFY_RETRIES})…",
+            self.verify_attempts.saturating_add(1)
+        );
+        self.s.verifying_summary = Some(status.clone());
+        self.s.status_message = status.clone();
+        self.set_buddy_mode(BuddyMode::Thinking, Some("Verifying...".into()));
+        self.sync_caption_banner();
+
+        let request_text = self.turn_request.clone();
+        let plan_summary = format_plan_steps_summary(&self.s.active_plan_steps);
+        let baseline_fp = self.turn_baseline_fp.clone();
+        let monitor_override = self.capture_monitor_override;
+        let target_hwnd = self.origin.map(|w| w.hwnd);
+        let last_rect = self.last_vision.map(|v| v.monitor_rect);
+        let id = self.turn;
+        let tx = self.events.clone();
+
+        self.task = Some(
+            tokio::spawn(async move {
+                let own_pid = std::process::id();
+                let (desktop_ctx, captured, curr_fp) = tokio::task::spawn_blocking(move || {
+                    let (monitors, windows) = enumerate_monitors_and_windows(own_pid, target_hwnd);
+                    let rect = monitor_override
+                        .or(last_rect)
+                        .unwrap_or_else(primary_or_cursor_monitor_rect);
+                    let mon_idx = monitors
+                        .iter()
+                        .find(|m| m.rect == rect)
+                        .map_or(1, |m| m.index);
+                    let ctx = format_monitors_and_windows_context(&monitors, &windows, mon_idx);
+                    match capture_desktop_vision_with_fingerprint(rect, 1280, 78) {
+                        Ok((cap, fp)) => (ctx, Some(cap), fp),
+                        Err(_) => (ctx, None, None),
+                    }
+                })
+                .await
+                .unwrap_or_else(|_| (String::new(), None, None));
+
+                let vision = captured
+                    .as_ref()
+                    .map(|cap| VisionAttachment::from_captured(&cap.frame))
+                    .filter(VisionAttachment::is_valid);
+
+                let diff_line = match (&baseline_fp, &curr_fp) {
+                    (Some(base), Some(curr)) => {
+                        let d = base.diff(curr);
+                        if let Some(b) = d.changed_bbox_norm {
+                            format!(
+                                "Objective pixel diff vs start of turn: {:.2}% changed in 0..=1000 bbox [{},{},{},{}]",
+                                d.diff_pct, b[0], b[1], b[2], b[3]
+                            )
+                        } else {
+                            "Objective pixel diff vs start of turn: 0.00% (screen identical to baseline)".into()
+                        }
+                    }
+                    _ => "Objective pixel diff: unavailable".into(),
+                };
+
+                let mut body = format!(
+                    "Original User Goal: {request_text}\nWorker Claim: {claimed_summary}\n{diff_line}"
+                );
+                if let Some(p) = plan_summary {
+                    body.push('\n');
+                    body.push_str(&p);
+                }
+                if !desktop_ctx.is_empty() {
+                    body.push_str(&desktop_ctx);
+                }
+
+                let full_critic_prompt = format!("{VISUAL_VERIFIER_PROMPT}\n\n{body}");
+                let result = if route.is_subscription() {
+                    if let Some(bin) = subscription_binary(route) {
+                        match route {
+                            ProviderRoute::AntigravityCli => {
+                                // Strictly fresh clean ACP session (`reuse_active_session = false`)
+                                // so the independent critic has ZERO worker confirmation bias!
+                                run_hardened_antigravity_turn_streaming_with_fallback(
+                                    &bin,
+                                    &name,
+                                    &full_critic_prompt,
+                                    &full_critic_prompt,
+                                    vision.as_ref(),
+                                    false,
+                                    |_| {},
+                                )
+                                .await
+                            }
+                            ProviderRoute::ClaudeCode => {
+                                run_hardened_claude_turn_with_vision(
+                                    &bin,
+                                    &name,
+                                    Some(model.reasoning_effort),
+                                    &full_critic_prompt,
+                                    vision.as_ref(),
+                                )
+                                .await
+                            }
+                            ProviderRoute::GeminiCli => {
+                                run_hardened_gemini_turn(&bin, &name, &full_critic_prompt).await
+                            }
+                            _ => {
+                                run_hardened_codex_turn_with_vision(
+                                    &bin,
+                                    &name,
+                                    &full_critic_prompt,
+                                    Some(model.reasoning_effort),
+                                    vision.as_ref(),
+                                )
+                                .await
+                            }
+                        }
+                        .map(|r| r.text)
+                        .map_err(|e| redact_provider_text(&e.to_string()))
+                    } else {
+                        Err("CLI unavailable".into())
+                    }
+                } else {
+                    let client = StreamingProviderClient::new()
+                        .with_reasoning_effort(model.reasoning_effort);
+                    let _ = client.refresh_locality(&mut model, key.as_deref()).await;
+                    client
+                        .stream_sse_chat_completion_with_vision(
+                            route,
+                            model.base_url.as_deref(),
+                            key.as_deref(),
+                            &name,
+                            VISUAL_VERIFIER_PROMPT,
+                            &[],
+                            &body,
+                            vision.as_ref(),
+                            |_| {},
+                        )
+                        .await
+                        .map(|r| r.text)
+                        .map_err(|e| redact_provider_text(&e.to_string()))
+                };
+
+                let _ = tx.send(Event::WorkVerified(id, result));
+            })
+            .abort_handle(),
+        );
+    }
+
     fn append(&mut self, summary: String) {
         let row = &mut self.s.turn_log[0];
         if row
@@ -6056,6 +6518,7 @@ impl Session {
         self.plan.clear();
         self.s.busy = false;
         self.s.thinking_summary = None;
+        self.s.verifying_summary = None;
         self.s.stream_preview.clear();
         self.stream_parser = None;
         self.streamed_action_count = 0;
@@ -6156,8 +6619,9 @@ impl Session {
     fn apply_overlay_command(&mut self, idx: usize, cmd: &ActionCommand) {
         let vision = self
             .last_vision
-            .unwrap_or_else(VisionGeometry::from_virtual_desktop);
+            .unwrap_or_else(VisionGeometry::from_primary_or_cursor_monitor);
         let (mon_w, mon_h) = vision.monitor_size();
+        let mr = vision.monitor_rect;
         match cmd {
             ActionCommand::DrawArrow {
                 x,
@@ -6170,7 +6634,7 @@ impl Session {
                 let (sx, sy) = vision.map_overlay_point(*x, *y, *space);
                 let (tx, ty) = match (from_x, from_y) {
                     (Some(fx), Some(fy)) => vision.map_overlay_point(*fx, *fy, *space),
-                    _ => compute_arrow_tail(sx, sy, vision.monitor_rect),
+                    _ => compute_arrow_tail(sx, sy, mr),
                 };
                 let caption = label.as_deref().unwrap_or("You mean this?");
                 self.fly_buddy_to(tx as f32, ty as f32, label.clone());
@@ -6195,23 +6659,24 @@ impl Session {
             } => {
                 let (cx, cy) = vision.map_overlay_point(*x, *y, *space);
                 let (pw, ph) = space.to_pixel_size(*width, *height, mon_w, mon_h);
-                let rx = (pw / 2).max(16) as f32;
-                let ry = (ph / 2).max(16) as f32;
-                let bx = (cx as f32 + rx + 24.0).clamp(
-                    vision.monitor_rect[0] as f32 + 24.0,
-                    (vision.monitor_rect[2] as f32 - 24.0)
-                        .max(vision.monitor_rect[0] as f32 + 24.0),
+                let (clx, cly, clw, clh) = clamp_box_inside_monitor(cx, cy, pw, ph, mr);
+                let rx = (clw * 0.5).max(16.0);
+                let ry = (clh * 0.5).max(16.0);
+                let fcx = clx + rx;
+                let fcy = cly + ry;
+                let bx = (fcx + rx + 24.0).clamp(
+                    mr[0] as f32 + 24.0,
+                    (mr[2] as f32 - 24.0).max(mr[0] as f32 + 24.0),
                 );
-                let by = (cy as f32 - ry * 0.5).clamp(
-                    vision.monitor_rect[1] as f32 + 24.0,
-                    (vision.monitor_rect[3] as f32 - 24.0)
-                        .max(vision.monitor_rect[1] as f32 + 24.0),
+                let by = (fcy - ry * 0.5).clamp(
+                    mr[1] as f32 + 24.0,
+                    (mr[3] as f32 - 24.0).max(mr[1] as f32 + 24.0),
                 );
                 self.fly_buddy_to(bx, by, label.clone());
                 let mut ann = OverlayAnnotation::strike_ellipse(
                     format!("turn-circle-{idx}"),
-                    cx as f32,
-                    cy as f32,
+                    fcx,
+                    fcy,
                     rx,
                     ry,
                 );
@@ -6229,28 +6694,23 @@ impl Session {
                 label,
                 space,
             } => {
-                let (bx, by) = vision.map_overlay_point(*x, *y, *space);
+                // Treat (x, y) as CENTER matching `circle` and `Visible controls (cx,cy,w,h)`,
+                // and strictly clamp inside `vision.monitor_rect` so highlights NEVER spill
+                // across monitors.
+                let (cx, cy) = vision.map_overlay_point(*x, *y, *space);
                 let (pw, ph) = space.to_pixel_size(*width, *height, mon_w, mon_h);
-                let w = pw.max(16) as f32;
-                let h = ph.max(16) as f32;
-                let buddy_x = (bx as f32 + w + 16.0).clamp(
-                    vision.monitor_rect[0] as f32 + 24.0,
-                    (vision.monitor_rect[2] as f32 - 24.0)
-                        .max(vision.monitor_rect[0] as f32 + 24.0),
+                let (bx, by, w, h) = clamp_box_inside_monitor(cx, cy, pw, ph, mr);
+                let buddy_x = (bx + w + 16.0).clamp(
+                    mr[0] as f32 + 24.0,
+                    (mr[2] as f32 - 24.0).max(mr[0] as f32 + 24.0),
                 );
-                let buddy_y = (by as f32).clamp(
-                    vision.monitor_rect[1] as f32 + 24.0,
-                    (vision.monitor_rect[3] as f32 - 24.0)
-                        .max(vision.monitor_rect[1] as f32 + 24.0),
+                let buddy_y = by.clamp(
+                    mr[1] as f32 + 24.0,
+                    (mr[3] as f32 - 24.0).max(mr[1] as f32 + 24.0),
                 );
                 self.fly_buddy_to(buddy_x, buddy_y, label.clone());
-                let mut ann = OverlayAnnotation::strike_box(
-                    format!("turn-box-{idx}"),
-                    bx as f32,
-                    by as f32,
-                    w,
-                    h,
-                );
+                let mut ann =
+                    OverlayAnnotation::strike_box(format!("turn-box-{idx}"), bx, by, w, h);
                 if let Some(lbl) = label.as_deref() {
                     ann = ann.with_label(lbl);
                 }
@@ -6309,8 +6769,9 @@ impl Session {
             let allow_desktop_click = allows_desktop_click(self.live, self.s.mode, &cmd, false);
             let skip_canvas_uia_refresh = self.live
                 && self.s.mode == AgentMode::Drive
-                && self.s.turn_log[0].commands_executed > 0
-                && matches!(cmd, Drag { .. } | Stroke { .. });
+                && ((self.s.turn_log[0].commands_executed > 0
+                    && matches!(cmd, Drag { .. } | Stroke { .. }))
+                    || (!self.model_turn && is_instant_zero_uia_shortcut(&cmd)));
             let needs_target = private || !independent(&cmd);
             if fresh.is_none()
                 && !skip_canvas_uia_refresh
@@ -6372,28 +6833,85 @@ impl Session {
             if let Some(reply) = extract_spoken_reply(&cmd) {
                 if matches!(cmd, AskUser { .. }) {
                     self.round_saw_done = true;
+                    self.round_saw_ask_user = true;
                 } else if matches!(cmd, Done { .. }) {
+                    let unchecked_plan = self.s.active_plan_steps.iter().any(|s| !s.completed);
                     if self.model_turn
                         && self.live
                         && matches!(self.s.mode, AgentMode::Drive | AgentMode::Background)
-                        && should_defer_premature_done(
+                        && (should_defer_premature_done(
                             &self.turn_request,
                             self.round,
                             self.round_mutated,
                             self.round_had_canvas_mutation,
-                        )
+                        ) || (unchecked_plan && self.round < MAX_AGENT_ROUNDS))
                     {
-                        self.round_steps.push(
+                        self.round_steps.push(if unchecked_plan {
+                            "Premature done deferred — planned checklist still has incomplete steps"
+                                .into()
+                        } else {
                             "Premature done deferred — capturing fresh screenshot to verify goal"
-                                .into(),
-                        );
+                                .into()
+                        });
+                        self.round_mutated = true;
                         self.plan.pop_front();
                         continue;
                     }
                     self.round_saw_done = true;
+                    self.pending_done_summary = Some(reply.to_owned());
                 }
                 // Never publish a model's success claim before every action succeeds.
                 self.replies.push(reply.into());
+                self.plan.pop_front();
+                continue;
+            }
+            if let SetPlan { steps } = &cmd {
+                self.s.active_plan_steps = steps
+                    .iter()
+                    .map(|label| PlanStepProgress {
+                        label: label.clone(),
+                        completed: false,
+                    })
+                    .collect();
+                self.sync_caption_banner();
+                self.round_steps
+                    .push(format!("Planned {} steps", steps.len()));
+                self.plan.pop_front();
+                continue;
+            }
+            if let CompletePlanStep { step } = &cmd {
+                if let Some(item) = step
+                    .checked_sub(1)
+                    .and_then(|idx| self.s.active_plan_steps.get_mut(idx))
+                {
+                    item.completed = true;
+                    self.round_steps
+                        .push(format!("Completed step {step}: {}", item.label));
+                    self.sync_caption_banner();
+                }
+                self.plan.pop_front();
+                continue;
+            }
+            if let SwitchMonitor { index } = &cmd {
+                let (monitors, _) =
+                    enumerate_monitors_and_windows(std::process::id(), self.origin.map(|w| w.hwnd));
+                if let Some(mon) = monitors.iter().find(|m| m.index == *index) {
+                    self.capture_monitor_override = Some(mon.rect);
+                    self.turn_baseline_fp = None;
+                    self.prev_round_fp = None;
+                    let cx = ((i64::from(mon.rect[0]) + i64::from(mon.rect[2])) / 2) as f32;
+                    let cy = ((i64::from(mon.rect[1]) + i64::from(mon.rect[3])) / 2) as f32;
+                    self.fly_buddy_to(cx, cy, Some(format!("Monitor {index}")));
+                    self.round_mutated = true;
+                    let summary = format!("Switched vision to Monitor {index}");
+                    self.round_steps.push(summary.clone());
+                    self.append(summary);
+                } else {
+                    self.round_steps.push(format!(
+                        "Monitor {index} not found ({} display(s) connected)",
+                        monitors.len()
+                    ));
+                }
                 self.plan.pop_front();
                 continue;
             }
@@ -6412,7 +6930,38 @@ impl Session {
                 self.plan.pop_front();
                 continue;
             }
-            if matches!(cmd, Look { .. } | Zoom { .. }) {
+            if let Zoom { x, y, w, h } = &cmd {
+                let vision = self
+                    .last_vision
+                    .unwrap_or_else(VisionGeometry::from_primary_or_cursor_monitor);
+                let (sx, sy) = vision.map_frame_px_to_screen(*x, *y);
+                let (mon_w, mon_h) = vision.monitor_size();
+                let scale_x = f64::from(mon_w) / f64::from(vision.frame_w.max(1));
+                let scale_y = f64::from(mon_h) / f64::from(vision.frame_h.max(1));
+                let crop_w = ((f64::from(*w) * scale_x).round() as u32).clamp(240, mon_w);
+                let crop_h = ((f64::from(*h) * scale_y).round() as u32).clamp(180, mon_h);
+                let left = (sx - (crop_w / 2) as i32).clamp(
+                    vision.monitor_rect[0],
+                    vision.monitor_rect[2].saturating_sub(crop_w as i32),
+                );
+                let top = (sy - (crop_h / 2) as i32).clamp(
+                    vision.monitor_rect[1],
+                    vision.monitor_rect[3].saturating_sub(crop_h as i32),
+                );
+                self.pending_zoom_crop = Some(CaptureRect {
+                    x: left,
+                    y: top,
+                    width: crop_w,
+                    height: crop_h,
+                });
+                self.round_mutated = true;
+                let summary = humanize_command(&cmd);
+                self.round_steps.push(summary.clone());
+                self.append(summary);
+                self.plan.pop_front();
+                continue;
+            }
+            if matches!(cmd, Look { .. }) {
                 self.round_mutated = true;
                 let summary = humanize_command(&cmd);
                 self.round_steps.push(summary.clone());
@@ -6536,6 +7085,29 @@ impl Session {
             self.original_elements = self.s.latest_ui_elements.clone();
             let request = self.turn_request.clone();
             self.plan_with_model(&request);
+            return;
+        }
+        if self.model_turn
+            && self.live
+            && self.turn_ever_mutated
+            && !self.work_verified_ok
+            && !self.round_saw_ask_user
+            && self.verify_attempts < MAX_VERIFY_RETRIES
+            && self.round < MAX_AGENT_ROUNDS
+            && matches!(self.s.mode, AgentMode::Drive | AgentMode::Background)
+            && !self.hooks.is_aborted()
+            && !self.hooks.physical_takeover_detected()
+            && self.hooks.turn_cancel_gen() == self.turn_cancel_gen
+        {
+            let claimed = self
+                .pending_done_summary
+                .clone()
+                .or_else(|| {
+                    let joined = self.replies.join(" ");
+                    (!joined.trim().is_empty()).then_some(joined)
+                })
+                .unwrap_or_else(|| "Completed requested actions".into());
+            self.verify_work_with_critic(claimed);
             return;
         }
         let replies = std::mem::take(&mut self.replies);
@@ -7449,20 +8021,36 @@ pub(crate) fn desired_caption_banner(
     }
 
     if snap.busy {
-        let (header, text) = if let Some(thinking) = snap
+        let plan_tag = format_plan_progress_badge(&snap.active_plan_steps);
+        let (header, text) = if let Some(verifying) = snap
+            .verifying_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let detail = match &plan_tag {
+                Some(p) => format!("{p} · {verifying}"),
+                None => verifying.to_owned(),
+            };
+            ("Verifying", detail)
+        } else if let Some(thinking) = snap
             .thinking_summary
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            let detail = if !transcript.is_empty() {
+            let detail = if let Some(p) = &plan_tag {
+                format!("{p} · {thinking}")
+            } else if !transcript.is_empty() {
                 format!("“{}” · {thinking}", truncate_preview(transcript, 44))
             } else {
                 thinking.to_owned()
             };
             ("Thinking", detail)
         } else if let Some(action) = latest_action {
-            let detail = if !transcript.is_empty() {
+            let detail = if let Some(p) = &plan_tag {
+                format!("{p} · {action}")
+            } else if !transcript.is_empty() {
                 format!("“{}” · {action}", truncate_preview(transcript, 40))
             } else {
                 action.to_owned()
@@ -7587,8 +8175,8 @@ pub(crate) fn format_compact_ui_controls(
     elements: &[UiElement],
     monitor_rect: Option<[i32; 4]>,
 ) -> String {
-    let [ml, mt, mr, mb] =
-        monitor_rect.unwrap_or_else(|| VisionGeometry::from_virtual_desktop().monitor_rect);
+    let [ml, mt, mr, mb] = monitor_rect
+        .unwrap_or_else(|| VisionGeometry::from_primary_or_cursor_monitor().monitor_rect);
     let mw = (i64::from(mr) - i64::from(ml)).max(1) as f64;
     let mh = (i64::from(mb) - i64::from(mt)).max(1) as f64;
     let mut lines = Vec::new();
@@ -7634,6 +8222,45 @@ fn target_element<'a>(cmd: &ActionCommand, elements: &'a [UiElement]) -> Option<
         _ => None,
     }
 }
+fn is_instant_zero_uia_shortcut(cmd: &ActionCommand) -> bool {
+    match cmd {
+        ActionCommand::Scroll {
+            x: None, y: None, ..
+        } => true,
+        ActionCommand::Press { combo } => matches!(
+            combo.to_ascii_lowercase().as_str(),
+            "pageup"
+                | "pagedown"
+                | "home"
+                | "end"
+                | "ctrl+t"
+                | "ctrl+tab"
+                | "ctrl+shift+tab"
+                | "ctrl+r"
+                | "ctrl+shift+r"
+                | "alt+left"
+                | "alt+right"
+                | "ctrl+equal"
+                | "ctrl+="
+                | "ctrl+minus"
+                | "ctrl+-"
+                | "ctrl+0"
+                | "ctrl+f"
+                | "ctrl+l"
+                | "ctrl+n"
+                | "ctrl+h"
+                | "ctrl+j"
+                | "ctrl+d"
+                | "f11"
+                | "volume_up"
+                | "volume_down"
+                | "volume_mute"
+                | "alt+tab"
+        ),
+        _ => false,
+    }
+}
+
 fn allows_desktop_click(live: bool, mode: AgentMode, cmd: &ActionCommand, approved: bool) -> bool {
     live && !approved
         && mode != AgentMode::Background
@@ -7982,6 +8609,9 @@ pub fn humanize_command(cmd: &ActionCommand) -> String {
         ActionCommand::Wait { ms } => format!("Waited {ms} ms"),
         ActionCommand::Zoom { .. } => "Zoomed screen region".into(),
         ActionCommand::Look { .. } => "Inspected screen".into(),
+        ActionCommand::SetPlan { steps } => format!("Planned {} steps", steps.len()),
+        ActionCommand::CompletePlanStep { step } => format!("Completed step #{step}"),
+        ActionCommand::SwitchMonitor { index } => format!("Switched to Monitor {index}"),
         ActionCommand::Say { text } => text.clone(),
         ActionCommand::DrawArrow { label, .. } => match label {
             Some(text) => format!("Pointed at \"{text}\""),
@@ -8125,13 +8755,109 @@ fn translate_vision_command(cmd: ActionCommand, cap: VisionGeometry) -> ActionCo
     }
 }
 
+/// Clamps a centered overlay rectangle `(cx, cy, pw, ph)` strictly inside `monitor_rect`
+/// so highlights on Monitor 1 can NEVER offset or spill onto Monitor 2.
+pub(crate) fn clamp_box_inside_monitor(
+    cx: i32,
+    cy: i32,
+    pw: u32,
+    ph: u32,
+    monitor_rect: [i32; 4],
+) -> (f32, f32, f32, f32) {
+    let ml = monitor_rect[0] as f32;
+    let mt = monitor_rect[1] as f32;
+    let mr = monitor_rect[2] as f32;
+    let mb = monitor_rect[3] as f32;
+    let mon_w = (mr - ml).max(16.0);
+    let mon_h = (mb - mt).max(16.0);
+    let w = (pw.max(16) as f32).min(mon_w);
+    let h = (ph.max(16) as f32).min(mon_h);
+    let left = (cx as f32 - w * 0.5).clamp(ml, (mr - w).max(ml));
+    let top = (cy as f32 - h * 0.5).clamp(mt, (mb - h).max(mt));
+    (left, top, w, h)
+}
+
+fn format_plan_steps_summary(steps: &[PlanStepProgress]) -> Option<String> {
+    if steps.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = steps
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let mark = if s.completed { "x" } else { " " };
+            format!("[{mark}] {}. {}", i + 1, s.label)
+        })
+        .collect();
+    Some(format!("Active task plan: {}", items.join(" | ")))
+}
+
+fn format_plan_progress_badge(steps: &[PlanStepProgress]) -> Option<String> {
+    if steps.is_empty() {
+        return None;
+    }
+    let done = steps.iter().filter(|s| s.completed).count();
+    let total = steps.len();
+    let next_label = steps
+        .iter()
+        .find(|s| !s.completed)
+        .map(|s| truncate_preview(&s.label, 34));
+    match next_label {
+        Some(lbl) => Some(format!("Step {}/{total} · {lbl}", (done + 1).min(total))),
+        None => Some(format!("Plan {total}/{total} done")),
+    }
+}
+
+fn format_monitors_and_windows_context(
+    monitors: &[skystrike_win::input::MonitorDescriptor],
+    windows: &[skystrike_win::input::DesktopWindowEntry],
+    active_monitor_idx: u8,
+) -> String {
+    if monitors.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let disp_list: Vec<String> = monitors
+        .iter()
+        .map(|m| {
+            let active_tag = if m.index == active_monitor_idx {
+                " [SCREENSHOT]"
+            } else {
+                ""
+            };
+            format!(
+                "Monitor {} [{},{},{},{}] ({}){active_tag}",
+                m.index, m.rect[0], m.rect[1], m.rect[2], m.rect[3], m.summary
+            )
+        })
+        .collect();
+    out.push_str(&format!("\nDisplays: {}", disp_list.join(" | ")));
+    if !windows.is_empty() {
+        out.push_str("\nOpen windows across all monitors:");
+        for w in windows.iter().take(12) {
+            let active_tag = if w.is_active { " [active]" } else { "" };
+            let proc_tag = if w.process_name.is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", w.process_name)
+            };
+            out.push_str(&format!(
+                "\n- [Monitor {}] \"{}\"{proc_tag}{active_tag}",
+                w.monitor_index,
+                truncate_preview(&w.title, 64)
+            ));
+        }
+    }
+    out
+}
+
 fn annotation_for_command(
     idx: usize,
     cmd: &ActionCommand,
     ui_elements: &[UiElement],
     vision: Option<VisionGeometry>,
 ) -> Option<OverlayAnnotation> {
-    let vision = vision.unwrap_or_else(VisionGeometry::from_virtual_desktop);
+    let vision = vision.unwrap_or_else(VisionGeometry::from_primary_or_cursor_monitor);
     let (mon_w, mon_h) = vision.monitor_size();
     match cmd {
         ActionCommand::Click { x, y, .. }
@@ -8224,15 +8950,10 @@ fn annotation_for_command(
             label,
             space,
         } => {
-            let (bx, by) = vision.map_overlay_point(*x, *y, *space);
+            let (cx, cy) = vision.map_overlay_point(*x, *y, *space);
             let (pw, ph) = space.to_pixel_size(*width, *height, mon_w, mon_h);
-            let mut ann = OverlayAnnotation::strike_box(
-                format!("turn-box-{idx}"),
-                bx as f32,
-                by as f32,
-                pw.max(16) as f32,
-                ph.max(16) as f32,
-            );
+            let (bx, by, w, h) = clamp_box_inside_monitor(cx, cy, pw, ph, vision.monitor_rect);
+            let mut ann = OverlayAnnotation::strike_box(format!("turn-box-{idx}"), bx, by, w, h);
             if let Some(lbl) = label.as_deref() {
                 ann = ann.with_label(lbl);
             }
@@ -11913,6 +12634,8 @@ mod tests {
                 frame_w: 1280,
                 frame_h: 720,
             },
+            None,
+            false,
         ));
         assert!(session.stream_parser.is_some());
 
@@ -12506,7 +13229,7 @@ mod tests {
 
     #[test]
     fn round_2_antigravity_prompt_sends_compact_delta_without_system_prompt_or_history() {
-        assert_eq!(MAX_AGENT_ROUNDS, 24);
+        assert_eq!(MAX_AGENT_ROUNDS, 48);
         let history = vec![
             ChatMessage {
                 role: "user".into(),
@@ -12549,7 +13272,7 @@ mod tests {
         assert!(!r2.contains("prior user turn"));
         assert!(!r2.contains("prior assistant turn"));
         assert!(r2.starts_with(
-            "Completed steps so far (round 2/24): Moved cursor to (40, 200) -> Waited 300 ms"
+            "Completed steps so far (round 2/48): Moved cursor to (40, 200) -> Waited 300 ms"
         ));
         assert!(r2.contains("Goal: find the gaming server"));
         assert!(r2.contains(monitor));
@@ -12567,7 +13290,18 @@ mod tests {
         );
         assert!(fallback.starts_with(SYSTEM_AUTOMATION_PROMPT));
         assert!(fallback.contains("User request: find the gaming server"));
-        assert!(fallback.contains("Completed steps so far (round 2/24):"));
+        assert!(fallback.contains("Completed steps so far (round 2/48):"));
+
+        // Overlay highlights on Monitor 1 MUST stay strictly inside Monitor 1 even near the right edge!
+        let (bx, by, bw, bh) = clamp_box_inside_monitor(2480, 720, 400, 300, [0, 0, 2560, 1440]);
+        assert!(
+            bx >= 0.0 && bx + bw <= 2560.0,
+            "spilled horizontally: {bx}+{bw}"
+        );
+        assert!(
+            by >= 0.0 && by + bh <= 1440.0,
+            "spilled vertically: {by}+{bh}"
+        );
     }
 
     #[test]

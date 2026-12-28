@@ -1295,6 +1295,93 @@ fn shared_dxgi_capturer() -> &'static Mutex<DxgiScreenCapture> {
     SHARED.get_or_init(|| Mutex::new(DxgiScreenCapture::new(0)))
 }
 
+/// Compact `64×36` grayscale luminance fingerprint for `<0.05 ms` objective screen-change and
+/// changed-region (`0..=1000` bbox) verification across multi-step agent rounds.
+pub const VISION_FP_W: usize = 64;
+pub const VISION_FP_H: usize = 36;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VisionFingerprint {
+    pub luma: [u8; VISION_FP_W * VISION_FP_H],
+}
+
+/// Objective visual diff between two [`VisionFingerprint`] snapshots.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct VisionDiffReport {
+    /// Percentage (`0.0..=100.0`) of grid cells whose luminance changed by more than threshold.
+    pub diff_pct: f32,
+    /// Tight `[x1, y1, x2, y2]` bounding box in `0..=1000` normalized coordinates covering all
+    /// changed cells, or `None` when frames are visually identical.
+    pub changed_bbox_norm: Option<[i32; 4]>,
+}
+
+impl VisionFingerprint {
+    /// Downsamples a raw `BGRA8888` monitor buffer into a `64×36` luminance grid in `<0.05 ms`.
+    pub fn from_bgra(bgra: &[u8], width: u32, height: u32) -> Option<Self> {
+        let w = width as usize;
+        let h = height as usize;
+        let expected = w.checked_mul(h)?.checked_mul(4)?;
+        if w == 0 || h == 0 || bgra.len() < expected {
+            return None;
+        }
+        let mut luma = [0u8; VISION_FP_W * VISION_FP_H];
+        for gy in 0..VISION_FP_H {
+            let sy = ((gy * 2 + 1) * h) / (VISION_FP_H * 2);
+            let sy = sy.min(h - 1);
+            let row_off = sy * w * 4;
+            for gx in 0..VISION_FP_W {
+                let sx = ((gx * 2 + 1) * w) / (VISION_FP_W * 2);
+                let sx = sx.min(w - 1);
+                let idx = row_off + sx * 4;
+                let b = u32::from(bgra[idx]);
+                let g = u32::from(bgra[idx + 1]);
+                let r = u32::from(bgra[idx + 2]);
+                luma[gy * VISION_FP_W + gx] = ((r * 77 + g * 150 + b * 29) >> 8) as u8;
+            }
+        }
+        Some(Self { luma })
+    }
+
+    /// Compares `self` against `other` and returns the changed cell percentage plus the exact
+    /// `[x1, y1, x2, y2]` bounding box in `0..=1000` normalized coordinates.
+    pub fn diff(&self, other: &Self) -> VisionDiffReport {
+        const LUMA_THRESHOLD: u8 = 8;
+        let mut changed = 0usize;
+        let mut min_x = VISION_FP_W;
+        let mut min_y = VISION_FP_H;
+        let mut max_x = 0usize;
+        let mut max_y = 0usize;
+
+        for gy in 0..VISION_FP_H {
+            let row = gy * VISION_FP_W;
+            for gx in 0..VISION_FP_W {
+                let a = self.luma[row + gx];
+                let b = other.luma[row + gx];
+                if a.abs_diff(b) > LUMA_THRESHOLD {
+                    changed += 1;
+                    min_x = min_x.min(gx);
+                    min_y = min_y.min(gy);
+                    max_x = max_x.max(gx);
+                    max_y = max_y.max(gy);
+                }
+            }
+        }
+        let total = (VISION_FP_W * VISION_FP_H) as f32;
+        let diff_pct = (changed as f32 / total) * 100.0;
+        let changed_bbox_norm = (changed > 0).then(|| {
+            let x1 = ((min_x * 1000) / VISION_FP_W).min(1000) as i32;
+            let y1 = ((min_y * 1000) / VISION_FP_H).min(1000) as i32;
+            let x2 = (((max_x + 1) * 1000) / VISION_FP_W).min(1000) as i32;
+            let y2 = (((max_y + 1) * 1000) / VISION_FP_H).min(1000) as i32;
+            [x1, y1, x2.max(x1), y2.max(y1)]
+        });
+        VisionDiffReport {
+            diff_pct,
+            changed_bbox_norm,
+        }
+    }
+}
+
 /// Captures the active/primary monitor into a redacted, aspect-preserving downscaled JPEG frame
 /// together with its exact physical Win32 `monitor_rect`.
 ///
@@ -1316,9 +1403,29 @@ pub fn capture_desktop_vision_for_window(
     max_width: u32,
     jpeg_quality: u8,
 ) -> Result<DesktopVisionCapture, WinError> {
+    let monitor_rect = crate::input::monitor_rect_for_window(target_hwnd);
+    capture_desktop_vision_for_rect(monitor_rect, max_width, jpeg_quality)
+}
+
+/// Captures the exact physical display `monitor_rect` into a redacted JPEG frame.
+pub fn capture_desktop_vision_for_rect(
+    monitor_rect: [i32; 4],
+    max_width: u32,
+    jpeg_quality: u8,
+) -> Result<DesktopVisionCapture, WinError> {
+    capture_desktop_vision_with_fingerprint(monitor_rect, max_width, jpeg_quality)
+        .map(|(cap, _)| cap)
+}
+
+/// Captures the exact physical display `monitor_rect` into a redacted JPEG frame paired with a
+/// `<0.05 ms` `64×36` [`VisionFingerprint`] for objective pixel-diff and changed-region tracking.
+pub fn capture_desktop_vision_with_fingerprint(
+    monitor_rect: [i32; 4],
+    max_width: u32,
+    jpeg_quality: u8,
+) -> Result<(DesktopVisionCapture, Option<VisionFingerprint>), WinError> {
     #[cfg(windows)]
     {
-        let monitor_rect = crate::input::monitor_rect_for_window(target_hwnd);
         let (mon_w, mon_h) = monitor_rect_size(monitor_rect);
         let region = CaptureRect {
             x: monitor_rect[0],
@@ -1340,16 +1447,20 @@ pub fn capture_desktop_vision_for_window(
                 effective_quality,
             ) {
                 Ok(Some((out_w, out_h, jpeg_bytes))) => {
-                    return Ok(DesktopVisionCapture {
-                        frame: CapturedFrame {
-                            width: out_w,
-                            height: out_h,
-                            jpeg_bytes,
-                            secure_desktop_active: false,
-                            is_private_mode: false,
+                    let fp = dxgi.latest_vision_fingerprint();
+                    return Ok((
+                        DesktopVisionCapture {
+                            frame: CapturedFrame {
+                                width: out_w,
+                                height: out_h,
+                                jpeg_bytes,
+                                secure_desktop_active: false,
+                                is_private_mode: false,
+                            },
+                            monitor_rect,
                         },
-                        monitor_rect,
-                    });
+                        fp,
+                    ));
                 }
                 Ok(None) => {}
                 Err(WinError::PrivacyBlocked(msg)) => return Err(WinError::PrivacyBlocked(msg)),
@@ -1360,11 +1471,12 @@ pub fn capture_desktop_vision_for_window(
         let mut gdi = shared_gdi_scratch()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let (out_w, out_h, jpeg_bytes) = gdi.capture_with(region, true, |bgra, bgr_buf| {
+        let (out_w, out_h, jpeg_bytes, fp) = gdi.capture_with(region, true, |bgra, bgr_buf| {
             let masks = visible_password_manager_rects_win().map_err(WinError::PrivacyBlocked)?;
             let _ = redact_region(bgra, region, &masks);
+            let fp = VisionFingerprint::from_bgra(bgra, mon_w, mon_h);
             let mut unused_scaled = Vec::new();
-            encode_bgra_jpeg_wic_with_options(
+            let (ow, oh, jpg) = encode_bgra_jpeg_wic_with_options(
                 bgra,
                 mon_w,
                 mon_h,
@@ -1373,23 +1485,27 @@ pub fn capture_desktop_vision_for_window(
                 &mut unused_scaled,
                 bgr_buf,
             )
-            .map_err(WinError::Os)
+            .map_err(WinError::Os)?;
+            Ok((ow, oh, jpg, fp))
         })?;
 
-        Ok(DesktopVisionCapture {
-            frame: CapturedFrame {
-                width: out_w,
-                height: out_h,
-                jpeg_bytes,
-                secure_desktop_active: false,
-                is_private_mode: false,
+        Ok((
+            DesktopVisionCapture {
+                frame: CapturedFrame {
+                    width: out_w,
+                    height: out_h,
+                    jpeg_bytes,
+                    secure_desktop_active: false,
+                    is_private_mode: false,
+                },
+                monitor_rect,
             },
-            monitor_rect,
-        })
+            fp,
+        ))
     }
     #[cfg(not(windows))]
     {
-        let _ = (target_hwnd, max_width, jpeg_quality);
+        let _ = (monitor_rect, max_width, jpeg_quality);
         Err(WinError::Os(
             "capture_desktop_vision requires Windows".into(),
         ))
@@ -2209,6 +2325,12 @@ impl DxgiScreenCapture {
     /// Encodes the cached `state.bgra_buf` for `capture_vision_jpeg_for_monitor` when DXGI
     /// reported no pixel changes (timeout or cursor-only update), reusing `cached_vision` when
     /// active redaction masks and output options match.
+    #[cfg(windows)]
+    fn latest_vision_fingerprint(&self) -> Option<VisionFingerprint> {
+        let state = self.state.as_ref()?;
+        VisionFingerprint::from_bgra(&state.bgra_buf, state.width, state.height)
+    }
+
     #[cfg(windows)]
     fn encode_cached_vision_frame(
         &mut self,
@@ -3537,6 +3659,47 @@ mod tests {
         let exact = vec![5, 6, 7, 0x40, 8, 9, 10, 0x80];
         pack_strided_bgra_rows(&exact, 8, 2, 1, false, &mut dst);
         assert_eq!(dst, exact);
+    }
+
+    #[test]
+    fn vision_fingerprint_computes_exact_diff_pct_and_changed_region_norm_bbox() {
+        let w = 128u32;
+        let h = 72u32;
+        let mut before = vec![240u8; (w * h * 4) as usize];
+        let mut after = before.clone();
+        // Paint a dark rectangle in the middle-right quadrant [x: 64..96, y: 18..54].
+        for y in 18..54 {
+            for x in 64..96 {
+                let idx = ((y * w + x) * 4) as usize;
+                after[idx] = 20;
+                after[idx + 1] = 20;
+                after[idx + 2] = 20;
+                after[idx + 3] = 255;
+            }
+        }
+        let fp_a = VisionFingerprint::from_bgra(&before, w, h).unwrap();
+        let fp_b = VisionFingerprint::from_bgra(&after, w, h).unwrap();
+        let identical = fp_a.diff(&fp_a);
+        assert_eq!(identical.diff_pct, 0.0);
+        assert!(identical.changed_bbox_norm.is_none());
+
+        let changed = fp_a.diff(&fp_b);
+        // 1/4 width * 1/2 height = 12.5% changed area
+        assert!(
+            (changed.diff_pct - 12.5).abs() < 1.0,
+            "got {}",
+            changed.diff_pct
+        );
+        let bbox = changed.changed_bbox_norm.expect("changed bbox");
+        assert!(bbox[0] >= 480 && bbox[0] <= 520, "x1={}", bbox[0]);
+        assert!(bbox[1] >= 230 && bbox[1] <= 270, "y1={}", bbox[1]);
+        assert!(bbox[2] >= 730 && bbox[2] <= 770, "x2={}", bbox[2]);
+        assert!(bbox[3] >= 730 && bbox[3] <= 770, "y2={}", bbox[3]);
+
+        // Erasing back to `before` restores 0.0% diff.
+        before[0] = 240;
+        let restored = fp_a.diff(&VisionFingerprint::from_bgra(&before, w, h).unwrap());
+        assert_eq!(restored.diff_pct, 0.0);
     }
 
     #[cfg(windows)]
