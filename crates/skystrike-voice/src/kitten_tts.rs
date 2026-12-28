@@ -5,6 +5,7 @@
 //! `KittenML/kitten-tts-2-nano` English package (`kitten_tts_2_nano_en.onnx`, `voices_en.npz`,
 //! `vocab.json`, `cmu_misaki_us.json`), verified with pinned SHA-256 digests.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -14,7 +15,7 @@ use std::time::Instant;
 
 use flate2::read::DeflateDecoder;
 use ort::session::Session;
-use ort::value::Tensor;
+use ort::value::TensorRef;
 use sha2::{Digest, Sha256};
 use skyproto::transport::HttpKeepAlivePool;
 
@@ -325,6 +326,15 @@ impl VoicePack {
     }
 }
 
+/// Returns the tuned ONNX Runtime intra-op CPU thread count (`4..=8`) for low-latency
+/// KittenTTS-2 Nano synthesis without saturating gaming or live audio threads.
+pub fn recommended_intra_threads() -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .clamp(4, 8)
+}
+
 /// Loaded KittenTTS-2 Nano ONNX inference engine (CPU-only, zero GPU contention).
 pub struct KittenTtsEngine {
     session: Session,
@@ -332,11 +342,12 @@ pub struct KittenTtsEngine {
     vocab: HashMap<char, i64>,
     cmu: HashMap<String, String>,
     model_dir: PathBuf,
+    tokens_buf: Vec<i64>,
 }
 
 impl KittenTtsEngine {
     /// Loads `kitten_tts_2_nano_en.onnx`, `voices_en.npz`, `vocab.json`, and `cmu_misaki_us.json`
-    /// from `models_root/kitten-tts-2-nano` using CPUExecutionProvider (`4` intra-op threads).
+    /// from `models_root/kitten-tts-2-nano` using CPUExecutionProvider (`4..=8` intra-op threads).
     pub fn load_from_root(models_root: &Path) -> Result<Self, VoiceError> {
         let dir = kitten_model_dir(models_root);
         if !is_installed_in(models_root) {
@@ -361,10 +372,15 @@ impl KittenTtsEngine {
         let voices = parse_voices_npz(&npz_bytes)?;
 
         let model_path = dir.join("kitten_tts_2_nano_en.onnx");
+        let intra_threads = recommended_intra_threads();
         let mut builder = Session::builder()
             .map_err(|e| VoiceError::Bridge(format!("Cannot create KittenTTS ORT builder: {e}")))?
-            .with_intra_threads(4)
-            .map_err(|e| VoiceError::Bridge(format!("Cannot configure KittenTTS threads: {e}")))?;
+            .with_intra_threads(intra_threads)
+            .map_err(|e| VoiceError::Bridge(format!("Cannot configure KittenTTS threads: {e}")))?
+            .with_inter_threads(1)
+            .map_err(|e| {
+                VoiceError::Bridge(format!("Cannot configure KittenTTS inter-threads: {e}"))
+            })?;
         let session = builder.commit_from_file(&model_path).map_err(|e| {
             VoiceError::Bridge(format!(
                 "Cannot initialize KittenTTS ONNX session from {}: {e}",
@@ -378,6 +394,7 @@ impl KittenTtsEngine {
             vocab,
             cmu,
             model_dir: dir,
+            tokens_buf: Vec::with_capacity(MAX_STYLE_ROWS),
         })
     }
 
@@ -389,12 +406,17 @@ impl KittenTtsEngine {
         speed: f32,
     ) -> Result<(Vec<i16>, KittenSynthMetrics), VoiceError> {
         let started = Instant::now();
-        let key = voice_key.to_ascii_lowercase();
-        if !self.voices.contains_key(&key) {
-            return Err(VoiceError::AudioDevice(format!(
-                "Unknown KittenTTS voice '{voice_key}'"
-            )));
-        }
+        let key: Cow<'_, str> = if self.voices.contains_key(voice_key) {
+            Cow::Borrowed(voice_key)
+        } else {
+            let lower = voice_key.to_ascii_lowercase();
+            if !self.voices.contains_key(&lower) {
+                return Err(VoiceError::AudioDevice(format!(
+                    "Unknown KittenTTS voice '{voice_key}'"
+                )));
+            }
+            Cow::Owned(lower)
+        };
         let speed = speed.clamp(0.65, 1.5);
         let chunks = phonemize_and_chunk(text, &self.cmu, &self.vocab);
         if chunks.is_empty() {
@@ -408,20 +430,12 @@ impl KittenTtsEngine {
             ));
         }
 
-        let mut all_f32: Vec<f32> = Vec::new();
+        let mut pcm16: Vec<i16> = Vec::new();
         let chunk_count = chunks.len();
         for (idx, token_ids) in chunks.into_iter().enumerate() {
-            let chunk_audio = self.run_chunk(&key, token_ids, speed, idx == 0)?;
-            if !all_f32.is_empty() && !chunk_audio.is_empty() {
-                all_f32.resize(all_f32.len() + INTER_CHUNK_GAP_SAMPLES, 0.0);
-            }
-            all_f32.extend_from_slice(&chunk_audio);
+            self.run_chunk_into_pcm16(&key, &token_ids, speed, idx == 0, &mut pcm16)?;
         }
 
-        let pcm16: Vec<i16> = all_f32
-            .into_iter()
-            .map(|s| (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
-            .collect();
         let audio_ms = (pcm16.len() as f64 / f64::from(KITTEN_SAMPLE_RATE_HZ)) * 1000.0;
         let synth_ms = started.elapsed().as_secs_f64() * 1000.0;
         Ok((
@@ -434,34 +448,36 @@ impl KittenTtsEngine {
         ))
     }
 
-    fn run_chunk(
+    fn run_chunk_into_pcm16(
         &mut self,
         voice_key: &str,
-        mut phoneme_ids: Vec<i64>,
+        phoneme_ids: &[i64],
         speed: f32,
         keep_start: bool,
-    ) -> Result<Vec<f32>, VoiceError> {
-        if phoneme_ids.len() > MAX_STYLE_ROWS - 3 {
-            phoneme_ids.truncate(MAX_STYLE_ROWS - 3);
-        }
-        let mut tokens = Vec::with_capacity(phoneme_ids.len() + 3);
-        tokens.push(0);
-        tokens.extend_from_slice(&phoneme_ids);
-        tokens.push(END_TOKEN_ID);
-        tokens.push(0);
+        out: &mut Vec<i16>,
+    ) -> Result<(), VoiceError> {
+        let usable = &phoneme_ids[..phoneme_ids.len().min(MAX_STYLE_ROWS - 3)];
+        self.tokens_buf.clear();
+        self.tokens_buf.push(0);
+        self.tokens_buf.extend_from_slice(usable);
+        self.tokens_buf.push(END_TOKEN_ID);
+        self.tokens_buf.push(0);
 
-        let style_vec = self
+        let style_slice = self
             .voices
             .get(voice_key)
             .ok_or_else(|| VoiceError::AudioDevice(format!("Missing voice pack '{voice_key}'")))?
-            .style_for_token_len(tokens.len())
-            .to_vec();
+            .style_for_token_len(self.tokens_buf.len());
+        let speed_arr = [speed];
 
-        let ids_tensor = Tensor::from_array(([1usize, tokens.len()], tokens))
-            .map_err(|e| VoiceError::Bridge(format!("KittenTTS input_ids tensor error: {e}")))?;
-        let style_tensor = Tensor::from_array(([1usize, STYLE_DIM], style_vec))
+        let ids_tensor = TensorRef::from_array_view((
+            [1usize, self.tokens_buf.len()],
+            self.tokens_buf.as_slice(),
+        ))
+        .map_err(|e| VoiceError::Bridge(format!("KittenTTS input_ids tensor error: {e}")))?;
+        let style_tensor = TensorRef::from_array_view(([1usize, STYLE_DIM], style_slice))
             .map_err(|e| VoiceError::Bridge(format!("KittenTTS style tensor error: {e}")))?;
-        let speed_tensor = Tensor::from_array(([1usize], vec![speed]))
+        let speed_tensor = TensorRef::from_array_view(([1usize], speed_arr.as_slice()))
             .map_err(|e| VoiceError::Bridge(format!("KittenTTS speed tensor error: {e}")))?;
 
         let outputs = self
@@ -477,53 +493,127 @@ impl KittenTtsEngine {
             .try_extract_tensor::<f32>()
             .map_err(|e| VoiceError::Bridge(format!("KittenTTS waveform output error: {e}")))?;
 
-        let durations: Vec<i64> = if outputs.len() > 1 {
+        let duration_bounds = if outputs.len() > 1 {
             if let Ok((_, d_i64)) = outputs[1].try_extract_tensor::<i64>() {
-                d_i64.to_vec()
+                summarize_durations_i64(d_i64)
             } else if let Ok((_, d_f32)) = outputs[1].try_extract_tensor::<f32>() {
-                d_f32.iter().map(|&v| v.round() as i64).collect()
+                summarize_durations_f32(d_f32)
             } else {
-                Vec::new()
+                None
             }
         } else {
-            Vec::new()
+            None
         };
 
-        Ok(postprocess_chunk(wav_slice, &durations, keep_start))
+        postprocess_chunk_into_pcm16(wav_slice, duration_bounds, keep_start, out);
+        Ok(())
     }
 }
 
-fn postprocess_chunk(raw: &[f32], durations: &[i64], keep_start: bool) -> Vec<f32> {
-    if raw.is_empty() {
-        return Vec::new();
+fn summarize_durations_i64(durations: &[i64]) -> Option<(i64, i64, i64)> {
+    if durations.len() < 2 {
+        return None;
+    }
+    let total = durations.iter().copied().sum::<i64>().max(1);
+    Some((durations[0], durations[durations.len() - 1], total))
+}
+
+fn summarize_durations_f32(durations: &[f32]) -> Option<(i64, i64, i64)> {
+    if durations.len() < 2 {
+        return None;
+    }
+    let first = durations[0].round() as i64;
+    let last = durations[durations.len() - 1].round() as i64;
+    let total = durations
+        .iter()
+        .map(|&v| v.round() as i64)
+        .sum::<i64>()
+        .max(1);
+    Some((first, last, total))
+}
+
+fn trim_bounds(
+    raw_len: usize,
+    duration_bounds: Option<(i64, i64, i64)>,
+    keep_start: bool,
+) -> (usize, usize) {
+    if raw_len == 0 {
+        return (0, 0);
     }
     let mut start = 0usize;
-    let mut end = raw.len();
-    if durations.len() >= 2 {
-        let total: i64 = durations.iter().copied().sum::<i64>().max(1);
-        let spf = ((raw.len() as f64 / total as f64).round() as usize).max(1);
+    let mut end = raw_len;
+    if let Some((first_dur, last_dur, total)) = duration_bounds {
+        let spf = ((raw_len as f64 / total as f64).round() as usize).max(1);
         let lead = if keep_start {
             0
         } else {
-            (durations[0] - 1).max(0) as usize * spf
+            (first_dur - 1).max(0) as usize * spf
         };
-        let trail = (durations[durations.len() - 1] - 1).max(0) as usize * spf;
-        if lead + trail + spf < raw.len() {
+        let trail = (last_dur - 1).max(0) as usize * spf;
+        if lead + trail + spf < raw_len {
             start = lead;
-            end = raw.len() - trail;
+            end = raw_len - trail;
         }
     }
-    let mut out: Vec<f32> = raw[start..end]
-        .iter()
-        .map(|&s| {
-            if s.is_finite() {
-                s.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            }
-        })
-        .collect();
+    (start, end)
+}
 
+#[inline]
+fn clamp_finite(sample: f32) -> f32 {
+    if sample.is_finite() {
+        sample.clamp(-1.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn postprocess_chunk_into_pcm16(
+    raw: &[f32],
+    duration_bounds: Option<(i64, i64, i64)>,
+    keep_start: bool,
+    out: &mut Vec<i16>,
+) {
+    let (start, end) = trim_bounds(raw.len(), duration_bounds, keep_start);
+    let slice = &raw[start..end];
+    if slice.is_empty() {
+        return;
+    }
+    let gap = if out.is_empty() {
+        0
+    } else {
+        INTER_CHUNK_GAP_SAMPLES
+    };
+    let len = slice.len();
+    out.reserve(gap + len);
+    if gap > 0 {
+        out.resize(out.len() + gap, 0);
+    }
+
+    let fade = FADE_SAMPLES.min(len / 8);
+    if fade > 1 {
+        let inv_denom = 1.0 / (fade - 1) as f32;
+        for (i, &s) in slice[..fade].iter().enumerate() {
+            let gained = clamp_finite(s) * (i as f32 * inv_denom);
+            out.push((gained * 32_767.0).round() as i16);
+        }
+        for &s in &slice[fade..len - fade] {
+            out.push((clamp_finite(s) * 32_767.0).round() as i16);
+        }
+        for (offset, &s) in slice[len - fade..].iter().enumerate() {
+            let gained = clamp_finite(s) * ((fade - 1 - offset) as f32 * inv_denom);
+            out.push((gained * 32_767.0).round() as i16);
+        }
+    } else {
+        for &s in slice {
+            out.push((clamp_finite(s) * 32_767.0).round() as i16);
+        }
+    }
+}
+
+#[cfg(test)]
+fn postprocess_chunk(raw: &[f32], durations: &[i64], keep_start: bool) -> Vec<f32> {
+    let (start, end) = trim_bounds(raw.len(), summarize_durations_i64(durations), keep_start);
+    let mut out: Vec<f32> = raw[start..end].iter().map(|&s| clamp_finite(s)).collect();
     let fade = FADE_SAMPLES.min(out.len() / 8);
     if fade > 1 {
         let denom = (fade - 1) as f32;
@@ -574,13 +664,24 @@ pub fn prewarm_background(models_root: PathBuf) {
         });
 }
 
+fn resolve_voice_key(voice_id: &str) -> &'static str {
+    parse_kitten_voice_key(voice_id)
+        .or_else(|| {
+            KITTEN_EN_VOICES
+                .iter()
+                .find(|v| v.key.eq_ignore_ascii_case(voice_id))
+                .map(|v| v.key)
+        })
+        .unwrap_or("danny")
+}
+
 /// Synthesizes `text` via the process-cached KittenTTS-2 Nano engine, lazy-loading once on first use.
 pub fn synthesize_pcm16_cached(
     text: &str,
     voice_id: &str,
     speed: f32,
 ) -> Result<(u32, Vec<i16>, KittenSynthMetrics), VoiceError> {
-    let voice_key = parse_kitten_voice_key(voice_id).unwrap_or("danny");
+    let voice_key = resolve_voice_key(voice_id);
     let root = default_models_root();
     let expected_dir = kitten_model_dir(&root);
 
@@ -598,6 +699,16 @@ pub fn synthesize_pcm16_cached(
         .ok_or_else(|| VoiceError::Bridge("KittenTTS engine unavailable".into()))?;
     let (pcm, metrics) = engine.synthesize_pcm16(text, voice_key, speed)?;
     Ok((KITTEN_SAMPLE_RATE_HZ, pcm, metrics))
+}
+
+/// Synthesizes `text` with `voice_id` (`"kitten:danny"`, `"danny"`, ...) on the warm
+/// process-cached KittenTTS-2 Nano ONNX session.
+pub fn synthesize_pcm16_with_voice(
+    text: &str,
+    voice_id: &str,
+    speed: f32,
+) -> Result<(u32, Vec<i16>, KittenSynthMetrics), VoiceError> {
+    synthesize_pcm16_cached(text, voice_id, speed)
 }
 
 fn parse_vocab_json(raw: &str) -> Result<HashMap<char, i64>, VoiceError> {
@@ -1119,15 +1230,19 @@ fn tech_override(lower: &str) -> Option<&'static str> {
     }
 }
 
-fn phonemize_word(raw_word: &str, cmu: &HashMap<String, String>) -> String {
+fn phonemize_word<'a>(raw_word: &str, cmu: &'a HashMap<String, String>) -> Cow<'a, str> {
     let trimmed = raw_word.trim_matches(|c| c == '\'' || c == '-');
     if trimmed.is_empty() {
-        return String::new();
+        return Cow::Borrowed("");
     }
-    let lower = trimmed.to_ascii_lowercase();
+    let lower: Cow<'_, str> = if trimmed.bytes().all(|b| !b.is_ascii_uppercase()) {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(trimmed.to_ascii_lowercase())
+    };
 
     if let Some(ov) = tech_override(&lower) {
-        return ov.to_owned();
+        return Cow::Borrowed(ov);
     }
     if let Some(hit) = lookup_cmu(&lower, cmu) {
         return hit;
@@ -1135,14 +1250,18 @@ fn phonemize_word(raw_word: &str, cmu: &HashMap<String, String>) -> String {
 
     // Split hyphenated compounds (e.g. "voice-back", "dry-run").
     if trimmed.contains('-') {
-        let parts: Vec<String> = trimmed
-            .split('-')
-            .filter(|p| !p.is_empty())
-            .map(|p| phonemize_word(p, cmu))
-            .filter(|p| !p.is_empty())
-            .collect();
-        if !parts.is_empty() {
-            return parts.join(" ");
+        let mut joined = String::new();
+        for part in trimmed.split('-').filter(|p| !p.is_empty()) {
+            let ph = phonemize_word(part, cmu);
+            if !ph.is_empty() {
+                if !joined.is_empty() {
+                    joined.push(' ');
+                }
+                joined.push_str(&ph);
+            }
+        }
+        if !joined.is_empty() {
+            return Cow::Owned(joined);
         }
     }
 
@@ -1163,63 +1282,70 @@ fn phonemize_word(raw_word: &str, cmu: &HashMap<String, String>) -> String {
             camel_parts.push(cur);
         }
         if camel_parts.len() > 1 {
-            let parts: Vec<String> = camel_parts
-                .iter()
-                .map(|p| phonemize_word(p, cmu))
-                .filter(|p| !p.is_empty())
-                .collect();
-            if !parts.is_empty() {
-                return parts.join(" ");
+            let mut joined = String::new();
+            for part in &camel_parts {
+                let ph = phonemize_word(part, cmu);
+                if !ph.is_empty() {
+                    if !joined.is_empty() {
+                        joined.push(' ');
+                    }
+                    joined.push_str(&ph);
+                }
+            }
+            if !joined.is_empty() {
+                return Cow::Owned(joined);
             }
         }
     }
 
     // Short all-caps acronyms (2..=4 letters not found in CMUdict) -> spell letters.
     if trimmed.len() >= 2 && trimmed.len() <= 4 && trimmed.chars().all(|c| c.is_ascii_uppercase()) {
-        return trimmed
-            .chars()
-            .filter_map(letter_phoneme)
-            .collect::<Vec<_>>()
-            .join(" ");
+        return Cow::Owned(
+            trimmed
+                .chars()
+                .filter_map(letter_phoneme)
+                .collect::<Vec<_>>()
+                .join(" "),
+        );
     }
 
     // Fallback English grapheme-to-phoneme rules in Misaki IPA alphabet.
-    fallback_g2p_en(&lower)
+    Cow::Owned(fallback_g2p_en(&lower))
 }
 
-fn lookup_cmu(lower: &str, cmu: &HashMap<String, String>) -> Option<String> {
+fn lookup_cmu<'a>(lower: &str, cmu: &'a HashMap<String, String>) -> Option<Cow<'a, str>> {
     if let Some(p) = cmu.get(lower) {
-        return Some(p.clone());
+        return Some(Cow::Borrowed(p.as_str()));
     }
     if let Some(stem) = lower.strip_suffix("'s")
         && let Some(base) = cmu.get(stem)
     {
-        return Some(append_plural_s(base));
+        return Some(Cow::Owned(append_plural_s(base)));
     }
     if let Some(stem) = lower.strip_suffix("es")
         && stem.len() > 2
         && let Some(base) = cmu.get(stem)
     {
-        return Some(append_plural_s(base));
+        return Some(Cow::Owned(append_plural_s(base)));
     }
     if let Some(stem) = lower.strip_suffix('s')
         && stem.len() > 2
         && !lower.ends_with("ss")
         && let Some(base) = cmu.get(stem)
     {
-        return Some(append_plural_s(base));
+        return Some(Cow::Owned(append_plural_s(base)));
     }
     if let Some(stem) = lower.strip_suffix("ed")
         && stem.len() > 2
         && let Some(base) = cmu.get(stem)
     {
-        return Some(append_past_ed(base));
+        return Some(Cow::Owned(append_past_ed(base)));
     }
     if let Some(stem) = lower.strip_suffix("ing")
         && stem.len() > 2
         && let Some(base) = cmu.get(stem)
     {
-        return Some(format!("{base}ɪŋ"));
+        return Some(Cow::Owned(format!("{base}ɪŋ")));
     }
     None
 }
@@ -1454,6 +1580,32 @@ mod tests {
         let second = postprocess_chunk(&raw, &durations, false);
         // lead=100, trail=100 -> 2200 samples
         assert_eq!(second.len(), 2200);
+
+        // Verify direct PCM16 postprocessing matches f32 postprocessing + inter-chunk gap.
+        let mut pcm_direct = Vec::new();
+        let bounds = summarize_durations_i64(&durations);
+        postprocess_chunk_into_pcm16(&raw, bounds, true, &mut pcm_direct);
+        assert_eq!(pcm_direct.len(), first.len());
+        assert_eq!(pcm_direct[0], 0);
+        assert_eq!(pcm_direct[pcm_direct.len() - 1], 0);
+        assert!((i32::from(pcm_direct[500]) - (0.8 * 32_767.0_f32).round() as i32).abs() <= 1);
+
+        postprocess_chunk_into_pcm16(&raw, bounds, false, &mut pcm_direct);
+        assert_eq!(
+            pcm_direct.len(),
+            first.len() + INTER_CHUNK_GAP_SAMPLES + second.len()
+        );
+        assert!(
+            pcm_direct[first.len()..first.len() + INTER_CHUNK_GAP_SAMPLES]
+                .iter()
+                .all(|&s| s == 0)
+        );
+    }
+
+    #[test]
+    fn recommended_threads_clamps_within_low_latency_bounds() {
+        let threads = recommended_intra_threads();
+        assert!((4..=8).contains(&threads));
     }
 
     #[test]
@@ -1522,5 +1674,60 @@ mod tests {
         assert_eq!(pack.rows, 2);
         assert_eq!(pack.style_for_token_len(1).len(), STYLE_DIM);
         assert!((pack.style_for_token_len(2)[0] - 0.256).abs() < 1e-4);
+    }
+
+    #[test]
+    #[ignore = "requires installed KittenTTS-2 Nano model and onnxruntime.dll"]
+    fn live_kitten_clause_streaming_cuts_ttfa() {
+        let root = default_models_root();
+        assert!(
+            is_ready_in(&root),
+            "KittenTTS not ready in {}",
+            root.display()
+        );
+        let reply = "Opening Google Chrome now. Let me know what you want to search for.";
+        let clauses = crate::tts::split_tts_clauses(reply);
+        assert_eq!(clauses.len(), 2);
+
+        // Warm the cached ONNX session once before measuring warm TTFA.
+        let (rate0, pcm0, _m0) =
+            synthesize_pcm16_with_voice("Ready.", DEFAULT_KITTEN_VOICE_ID, 1.0)
+                .expect("warmup synth failed");
+        assert_eq!(rate0, KITTEN_SAMPLE_RATE_HZ);
+        assert!(!pcm0.is_empty());
+
+        let (rate_full, pcm_full, m_full) =
+            synthesize_pcm16_with_voice(reply, DEFAULT_KITTEN_VOICE_ID, 1.0)
+                .expect("full reply synth failed");
+        let (rate_c1, pcm_c1, m_c1) =
+            synthesize_pcm16_with_voice(&clauses[0], DEFAULT_KITTEN_VOICE_ID, 1.0)
+                .expect("clause #1 synth failed");
+        let (rate_c2, pcm_c2, m_c2) =
+            synthesize_pcm16_with_voice(&clauses[1], DEFAULT_KITTEN_VOICE_ID, 1.0)
+                .expect("clause #2 synth failed");
+
+        assert_eq!(rate_full, KITTEN_SAMPLE_RATE_HZ);
+        assert_eq!(rate_c1, KITTEN_SAMPLE_RATE_HZ);
+        assert_eq!(rate_c2, KITTEN_SAMPLE_RATE_HZ);
+        assert!(!pcm_full.is_empty());
+        assert!(!pcm_c1.is_empty());
+        assert!(!pcm_c2.is_empty());
+        eprintln!(
+            "KittenTTS warm synth (intra_threads={}): full={:.1}ms ({:.0}ms audio), clause1={:.1}ms ({:.0}ms audio), clause2={:.1}ms ({:.0}ms audio), speedup={:.2}x",
+            recommended_intra_threads(),
+            m_full.synth_ms,
+            m_full.audio_ms,
+            m_c1.synth_ms,
+            m_c1.audio_ms,
+            m_c2.synth_ms,
+            m_c2.audio_ms,
+            m_full.synth_ms / m_c1.synth_ms.max(0.1),
+        );
+        assert!(
+            m_c1.synth_ms < m_full.synth_ms,
+            "expected clause #1 ({:.1}ms) faster than full reply ({:.1}ms)",
+            m_c1.synth_ms,
+            m_full.synth_ms
+        );
     }
 }

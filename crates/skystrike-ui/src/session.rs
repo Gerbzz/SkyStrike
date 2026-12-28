@@ -16,25 +16,36 @@ use skyproto::webrtc::run_webrtc_loopback_selftest;
 use skystrike_core::{
     ActionCommand, AgentMode, CoordinateSpace, MediaAction, MouseButton, SYSTEM_AUTOMATION_PROMPT,
     SnapDirection, UiElement, WindowIdentity,
-    instant::{InstantContext, is_cursor_click, is_stop_command, match_instant},
+    instant::{
+        InstantContext, is_cursor_click, is_fast_shortcut_safe, is_stop_command, match_instant,
+    },
     numbers::{
         BADGE_HELP, BadgeTarget, NumberCommand, NumbersIndex, parse_number_command,
         resolve_numbered_target,
     },
     parser::{
-        PlannerResponse, parse_action_line, parse_planner_response, parse_planner_response_in_space,
+        IncrementalActionParser, PlannerResponse, parse_action_line, parse_planner_response,
+        parse_planner_response_in_space,
     },
     safety::{self, ActionTargets, PermissionMode, SafetyDecision, SafetyGate},
 };
 use skystrike_providers::{
     VisionAttachment,
+    antigravity::{
+        prewarm_antigravity_session_background, run_hardened_antigravity_turn_streaming_with_reuse,
+        shutdown_warm_antigravity_pool,
+    },
     cli_agents::{
         self, antigravity_signed_in, discover_antigravity_models, find_antigravity_binary,
-        find_claude_binary, find_gemini_binary, run_hardened_antigravity_turn_streaming,
-        run_hardened_claude_turn_with_vision, run_hardened_gemini_turn,
-        verify_antigravity_identity, verify_claude_identity, verify_gemini_identity,
+        find_claude_binary, find_gemini_binary, run_hardened_claude_turn_with_vision,
+        run_hardened_gemini_turn, verify_antigravity_identity, verify_claude_identity,
+        verify_gemini_identity,
     },
     codex::{run_hardened_codex_turn_with_vision, verify_codex_identity},
+    live_bridge::{
+        LiveBridgeConfig, LiveBridgeEvent, LiveTransportKind, LiveVoiceVisionBridge,
+        MIN_VIDEO_FRAME_INTERVAL, detect_live_transport, resolve_live_model, start_live_bridge,
+    },
     router::{
         ModelVerificationState as Verification, PinnedModel, ProviderRoute,
         identified::{
@@ -116,6 +127,7 @@ pub struct UserSettings {
     pub brain_chosen: bool,
     pub voice_accepted: bool,
     pub mic_checked: bool,
+    pub live_stream_enabled: bool,
     pub azure_base_url: Option<String>,
     pub local_endpoints: HashMap<ProviderRoute, String>,
 }
@@ -145,6 +157,7 @@ impl Default for UserSettings {
             brain_chosen: false,
             voice_accepted: false,
             mic_checked: false,
+            live_stream_enabled: false,
             azure_base_url: None,
             local_endpoints: HashMap::new(),
         }
@@ -508,6 +521,7 @@ impl SessionTurnRecord {
 #[derive(Debug, Clone)]
 pub enum LiveSessionCommand {
     SetListening(bool),
+    SetLiveStreamEnabled(bool),
     SetPttMode(bool),
     SetPttPressed(bool),
     FeedTestAudioChunk(Vec<i16>),
@@ -690,6 +704,10 @@ impl Confirmation {
 pub struct LiveSessionSnapshot {
     pub settings: UserSettings,
     pub listening: bool,
+    pub live_stream_enabled: bool,
+    pub live_stream_available: bool,
+    pub live_stream_connected: bool,
+    pub live_stream_transport_label: String,
     pub ptt_mode: bool,
     pub ptt_pressed: bool,
     pub vad_speech_active: bool,
@@ -829,6 +847,10 @@ impl LiveSessionSnapshot {
             .or_else(|| available_voices.first().map(|v| v.id.clone()));
         Self {
             listening: false,
+            live_stream_enabled: settings.live_stream_enabled,
+            live_stream_available: false,
+            live_stream_connected: false,
+            live_stream_transport_label: String::new(),
             ptt_mode: false,
             ptt_pressed: false,
             vad_speech_active: false,
@@ -1565,6 +1587,10 @@ enum Event {
     Loaded(u64, Result<Box<Loaded>, String>),
     MicOpened(u64, Result<WasapiCaptureStream, String>),
     Heard(u64, Result<TranscriptionOutput, String>),
+    EarlyHeard(u64, Result<TranscriptionOutput, String>),
+    PreCapturedVision(Option<DesktopVisionCapture>),
+    LiveBridge(u64, LiveBridgeEvent),
+    LiveBridgeFrame(u64, DesktopVisionCapture),
     Playback(u64, Option<u64>, bool, Result<(), String>),
     KittenTtsUpdated(bool, Result<String, String>),
     SelfTest(String),
@@ -1591,6 +1617,15 @@ struct Audio {
     stop_rx: mpsc::UnboundedReceiver<String>,
     mic_epoch: u64,
     transcription: u64,
+    early_stt_id: u64,
+    early_stt_gen: u64,
+    early_stt_in_flight: bool,
+    early_stt_result: Option<(u64, TranscriptionOutput)>,
+    early_stt_fired_for_utterance: bool,
+    shortcut_pause_reached_gen: Option<u64>,
+    vad_silence_active: bool,
+    pre_captured_vision: Option<(Instant, DesktopVisionCapture)>,
+    pre_capture_in_flight: bool,
     playback: u64,
     speech_task: Option<AbortHandle>,
     held_pcm: Vec<i16>,
@@ -1626,8 +1661,8 @@ impl Audio {
             },
         )));
         let mut vad = HybridVoiceDetector::new(16000);
-        vad.set_hangover_ms(1_450, 2_000);
-        vad.set_trailing_pad_ms(Some(350));
+        vad.set_hangover_ms(1_050, 1_750);
+        vad.set_trailing_pad_ms(Some(300));
         Self {
             speaker,
             render,
@@ -1648,12 +1683,38 @@ impl Audio {
             stop_rx,
             mic_epoch: 0,
             transcription: 0,
+            early_stt_id: 0,
+            early_stt_gen: 0,
+            early_stt_in_flight: false,
+            early_stt_result: None,
+            early_stt_fired_for_utterance: false,
+            shortcut_pause_reached_gen: None,
+            vad_silence_active: false,
+            pre_captured_vision: None,
+            pre_capture_in_flight: false,
             playback: 0,
             speech_task: None,
             held_pcm: vec![],
             resume_after_ptt: false,
             check_started: None,
         }
+    }
+
+    fn reset_early_stt(&mut self) {
+        self.early_stt_gen = self.early_stt_gen.wrapping_add(1);
+        self.early_stt_in_flight = false;
+        self.early_stt_result = None;
+        self.early_stt_fired_for_utterance = false;
+        self.shortcut_pause_reached_gen = None;
+        self.vad_silence_active = false;
+    }
+
+    fn invalidate_early_stt_on_resume(&mut self) {
+        self.early_stt_gen = self.early_stt_gen.wrapping_add(1);
+        self.early_stt_in_flight = false;
+        self.early_stt_result = None;
+        self.shortcut_pause_reached_gen = None;
+        self.vad_silence_active = false;
     }
     fn abort_setup(&mut self) {
         self.setup_generation += 1;
@@ -1956,7 +2017,7 @@ impl Drop for WarmAntigravityGuard {
         if self.0
             && let Ok(handle) = tokio::runtime::Handle::try_current()
         {
-            handle.spawn(skystrike_providers::antigravity::shutdown_warm_antigravity_pool());
+            handle.spawn(shutdown_warm_antigravity_pool());
         }
     }
 }
@@ -2000,6 +2061,18 @@ struct Session {
     round_saw_done: bool,
     round_steps: Vec<String>,
     last_vision: Option<VisionGeometry>,
+    stream_parser: Option<IncrementalActionParser>,
+    streamed_action_count: usize,
+    streamed_actions_locked: bool,
+    streamed_spoke_in_turn: bool,
+    live_bridge: Option<LiveVoiceVisionBridge>,
+    live_bridge_gen: u64,
+    live_bridge_pump: Option<AbortHandle>,
+    live_bridge_video_task: Option<AbortHandle>,
+    live_bridge_parser: Option<IncrementalActionParser>,
+    live_bridge_vision: Option<VisionGeometry>,
+    live_bridge_action_count: usize,
+    live_bridge_last_transcript: String,
     replies: Vec<String>,
     spoken_reply_override: Option<String>,
     history: VecDeque<ChatMessage>,
@@ -2056,6 +2129,18 @@ impl Session {
             round_saw_done: false,
             round_steps: Vec::new(),
             last_vision: None,
+            stream_parser: None,
+            streamed_action_count: 0,
+            streamed_actions_locked: false,
+            streamed_spoke_in_turn: false,
+            live_bridge: None,
+            live_bridge_gen: 0,
+            live_bridge_pump: None,
+            live_bridge_video_task: None,
+            live_bridge_parser: None,
+            live_bridge_vision: None,
+            live_bridge_action_count: 0,
+            live_bridge_last_transcript: String::new(),
             replies: Vec::new(),
             spoken_reply_override: None,
             history: VecDeque::new(),
@@ -2068,7 +2153,315 @@ impl Session {
             && self.s.active_model.route == Some(ProviderRoute::AntigravityCli)
             && let Some(bin) = find_antigravity_binary()
         {
-            skystrike_providers::antigravity::prewarm_antigravity_acp_background(bin);
+            let preferred_model = self
+                .s
+                .active_model
+                .model_id
+                .clone()
+                .filter(|id| !id.trim().is_empty());
+            prewarm_antigravity_session_background(bin, preferred_model);
+        }
+    }
+
+    fn reset_stream_state(&mut self) {
+        self.stream_parser = None;
+        self.streamed_action_count = 0;
+        self.streamed_actions_locked = false;
+        self.streamed_spoke_in_turn = false;
+    }
+
+    fn detect_active_live_transport(&self) -> Option<(LiveTransportKind, String, String)> {
+        let model = &self.s.active_model;
+        let route = model.route?;
+        let model_id = model.model_id.as_deref().unwrap_or_default();
+        let api_key = resolve_provider_api_key(model, &self.keys);
+        let transport = detect_live_transport(route, model_id, api_key.is_some())?;
+        let key = api_key?;
+        let resolved_model = resolve_live_model(transport, model_id);
+        Some((transport, resolved_model, key))
+    }
+
+    fn refresh_live_stream_availability(&mut self) {
+        self.s.live_stream_enabled = self.s.settings.live_stream_enabled;
+        if let Some((transport, _, _)) = self.detect_active_live_transport() {
+            self.s.live_stream_available = true;
+            self.s.live_stream_transport_label = transport.display_name().to_owned();
+        } else {
+            self.s.live_stream_available = false;
+            self.s.live_stream_transport_label.clear();
+            if self.live_bridge.is_some() {
+                self.stop_live_bridge();
+            }
+        }
+    }
+
+    fn stop_live_bridge(&mut self) {
+        self.live_bridge_gen = self.live_bridge_gen.wrapping_add(1);
+        if let Some(task) = self.live_bridge_video_task.take() {
+            task.abort();
+        }
+        if let Some(task) = self.live_bridge_pump.take() {
+            task.abort();
+        }
+        if let Some(bridge) = self.live_bridge.take() {
+            bridge.close();
+        }
+        self.live_bridge_parser = None;
+        self.live_bridge_vision = None;
+        self.live_bridge_action_count = 0;
+        self.live_bridge_last_transcript.clear();
+        self.s.live_stream_connected = false;
+    }
+
+    fn sync_live_bridge(&mut self) {
+        self.refresh_live_stream_availability();
+        let should_run = self.live
+            && self.s.live_stream_enabled
+            && self.s.listening
+            && !self.s.safe_check
+            && self.s.allows(&self.s.active_model);
+        if !should_run {
+            if self.live_bridge.is_some() {
+                self.stop_live_bridge();
+            }
+            return;
+        }
+        let Some((transport, model, api_key)) = self.detect_active_live_transport() else {
+            if self.live_bridge.is_some() {
+                self.stop_live_bridge();
+            }
+            return;
+        };
+        let want_video = self.s.mode != AgentMode::Background && self.s.private_target.is_none();
+        if let Some(existing) = &self.live_bridge
+            && existing.transport() == transport
+            && existing.model() == model
+            && self.live_bridge_video_task.is_some() == want_video
+        {
+            return;
+        }
+        self.stop_live_bridge();
+        let bridge_gen = self.live_bridge_gen;
+        let cfg = LiveBridgeConfig {
+            transport,
+            api_key,
+            model: model.clone(),
+            base_url: None,
+            system_instruction: SYSTEM_AUTOMATION_PROMPT.to_owned(),
+            voice_name: None,
+        };
+        let (handle, mut bridge_rx) = start_live_bridge(cfg);
+        let tx = self.events.clone();
+        self.live_bridge_pump = Some(
+            tokio::spawn(async move {
+                while let Some(ev) = bridge_rx.recv().await {
+                    if tx.send(Event::LiveBridge(bridge_gen, ev)).is_err() {
+                        break;
+                    }
+                }
+            })
+            .abort_handle(),
+        );
+        if want_video {
+            let tx_vid = self.events.clone();
+            self.live_bridge_video_task = Some(
+                tokio::spawn(async move {
+                    let mut interval = tokio::time::interval(MIN_VIDEO_FRAME_INTERVAL);
+                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                    loop {
+                        interval.tick().await;
+                        if let Ok(Ok(cap)) =
+                            tokio::task::spawn_blocking(|| capture_desktop_vision(1280, 72)).await
+                            && tx_vid
+                                .send(Event::LiveBridgeFrame(bridge_gen, cap))
+                                .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+                .abort_handle(),
+            );
+        }
+        self.live_bridge = Some(handle);
+        self.s.live_stream_transport_label = transport.display_name().to_owned();
+        self.s.status_message = format!("Connecting {}…", transport.display_name());
+    }
+
+    fn handle_live_bridge_event(&mut self, ev: LiveBridgeEvent) {
+        match ev {
+            LiveBridgeEvent::Connected { transport, model } => {
+                self.s.live_stream_connected = true;
+                self.s.live_stream_transport_label = transport.display_name().to_owned();
+                self.s.status_message = format!("Live · {} ({model})", transport.display_name());
+                let (w, h) = self
+                    .live_bridge_vision
+                    .or(self.last_vision)
+                    .unwrap_or_else(VisionGeometry::from_virtual_desktop)
+                    .monitor_size();
+                self.live_bridge_parser = Some(IncrementalActionParser::new(
+                    CoordinateSpace::Norm1000,
+                    w,
+                    h,
+                ));
+                self.live_bridge_action_count = 0;
+            }
+            LiveBridgeEvent::InputTranscript(text) => {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    return;
+                }
+                if is_stop_command(trimmed) {
+                    self.s.last_transcript = trimmed.to_owned();
+                    self.stop("Stopped by voice");
+                    return;
+                }
+                self.s.last_transcript = trimmed.to_owned();
+                self.live_bridge_last_transcript = trimmed.to_owned();
+            }
+            LiveBridgeEvent::TextDelta(delta) => {
+                if self.live_bridge_parser.is_none() {
+                    let (w, h) = self
+                        .live_bridge_vision
+                        .or(self.last_vision)
+                        .unwrap_or_else(VisionGeometry::from_virtual_desktop)
+                        .monitor_size();
+                    self.live_bridge_parser = Some(IncrementalActionParser::new(
+                        CoordinateSpace::Norm1000,
+                        w,
+                        h,
+                    ));
+                }
+                let cmds = self
+                    .live_bridge_parser
+                    .as_mut()
+                    .map(|p| p.push_delta(&delta))
+                    .unwrap_or_default();
+                if !cmds.is_empty()
+                    && let Some(geom) = self.live_bridge_vision
+                {
+                    self.last_vision = Some(geom);
+                }
+                for cmd in cmds {
+                    if cmd.is_overlay_annotation() {
+                        let idx = self.live_bridge_action_count;
+                        self.apply_overlay_command(idx, &cmd);
+                        self.live_bridge_action_count += 1;
+                    } else if let Some(spoken) = extract_spoken_reply(&cmd) {
+                        let trimmed = spoken.trim();
+                        if !trimmed.is_empty() {
+                            self.s.last_spoken = Some(trimmed.to_owned());
+                        }
+                    }
+                }
+            }
+            LiveBridgeEvent::AudioOutPcm24k(pcm) => {
+                let tts_muted = self.s.tts_muted || self.s.settings.tts_muted == Some(true);
+                if !tts_muted && !pcm.is_empty() {
+                    self.s.speaking = true;
+                    self.audio.render.enqueue_pcm16(24_000, &pcm);
+                }
+            }
+            LiveBridgeEvent::Interrupted => {
+                self.audio.render.flush_immediate();
+                self.s.speaking = false;
+                self.live_bridge_parser = None;
+                self.live_bridge_action_count = 0;
+            }
+            LiveBridgeEvent::TurnComplete { latency_ms } => {
+                if let Some(parser) = &mut self.live_bridge_parser {
+                    let _ = parser.finish();
+                }
+                self.live_bridge_parser = None;
+                self.s.speaking = false;
+                let action_count = std::mem::take(&mut self.live_bridge_action_count);
+                let transcript = std::mem::take(&mut self.live_bridge_last_transcript);
+                if !transcript.is_empty() || action_count > 0 || latency_ms > 0 {
+                    self.turn += 1;
+                    let transport = if self.s.live_stream_transport_label.is_empty() {
+                        "Live WebSocket".to_owned()
+                    } else {
+                        self.s.live_stream_transport_label.clone()
+                    };
+                    let path = format!("Live · {transport}");
+                    let summary = self
+                        .s
+                        .last_spoken
+                        .clone()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or_else(|| {
+                            if action_count > 0 {
+                                format!("Drew {action_count} live cue(s)")
+                            } else {
+                                "Live voice reply".to_owned()
+                            }
+                        });
+                    let latency = TurnLatencyMetrics {
+                        wire_ms: f64::from(latency_ms),
+                        e2e_ms: f64::from(latency_ms),
+                        engine_used: transport.clone(),
+                        ..Default::default()
+                    };
+                    let voice = if self.s.tts_muted {
+                        "Muted"
+                    } else {
+                        "Live audio"
+                    };
+                    let attr = attribution(&transport, &path, latency.wire_ms, voice);
+                    self.s.latency = latency.clone();
+                    self.s.turn_log.push_front(SessionTurnRecord {
+                        id: self.turn,
+                        transcript: if transcript.is_empty() {
+                            "Live voice turn".into()
+                        } else {
+                            transcript
+                        },
+                        action_summary: summary,
+                        path_summary: path,
+                        commands_executed: action_count,
+                        latency,
+                        spoken_reply: self.s.last_spoken.clone(),
+                        speech: if self.s.tts_muted {
+                            SpeechState::Muted
+                        } else {
+                            SpeechState::Spoken
+                        },
+                        served_model: self.live_bridge.as_ref().map(|b| b.model().to_owned()),
+                        attribution_line: attr,
+                    });
+                    self.s.turn_log.truncate(MAX_TURN_LOG);
+                }
+            }
+            LiveBridgeEvent::Error(err) => {
+                self.s.provider_notice = Some(err.clone());
+                self.s.status_message = format!("Live stream error: {err}");
+            }
+            LiveBridgeEvent::Disconnected => {
+                self.stop_live_bridge();
+            }
+        }
+    }
+
+    fn execute_streamed_immediate_cue(&mut self, cmd: &ActionCommand) {
+        if cmd.is_overlay_annotation() {
+            let idx = self.s.turn_log[0].commands_executed;
+            self.apply_overlay_command(idx, cmd);
+            self.s.turn_log[0].commands_executed += 1;
+            let summary = humanize_command(cmd);
+            self.round_steps.push(summary.clone());
+            self.append(summary);
+        } else if let ActionCommand::Say { text } = cmd {
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                if self.s.mode == AgentMode::Guide || self.s.turn_log[0].action_summary.is_empty() {
+                    self.append(trimmed.to_owned());
+                }
+                let tts_muted = self.s.tts_muted || self.s.settings.tts_muted == Some(true);
+                if !tts_muted {
+                    self.speak(trimmed.to_owned(), Some(self.turn), None);
+                    self.streamed_spoke_in_turn = true;
+                }
+            }
         }
     }
 
@@ -2199,6 +2592,7 @@ impl Session {
         self.set_buddy_mode(BuddyMode::Idle, None);
         let auto = auto && std::env::var_os("SKYSTRIKE_NO_AUTO_SETUP").is_none();
         self.refresh_catalog(auto);
+        self.refresh_live_stream_availability();
         self.maybe_prewarm_antigravity();
         if auto {
             self.discover(false);
@@ -2264,6 +2658,7 @@ impl Session {
             mic.signal_stop();
         }
         self.stop("Stopped");
+        self.stop_live_bridge();
         if let Some(mic) = &mut capture {
             mic.stop_before(deadline);
         }
@@ -2276,11 +2671,7 @@ impl Session {
             let budget = remaining
                 .max(Duration::from_millis(50))
                 .min(Duration::from_millis(250));
-            let _ = tokio::time::timeout(
-                budget,
-                skystrike_providers::antigravity::shutdown_warm_antigravity_pool(),
-            )
-            .await;
+            let _ = tokio::time::timeout(budget, shutdown_warm_antigravity_pool()).await;
             self._antigravity_guard.0 = false;
         }
     }
@@ -2433,6 +2824,7 @@ impl Session {
         }
         self.s.settings.active_model = model;
         self.s.settings.brain_chosen = true;
+        self.sync_live_bridge();
         self.maybe_prewarm_antigravity();
         self.test_model();
     }
@@ -2614,6 +3006,7 @@ impl Session {
                 self.bind_mode();
                 self.persist_policy();
                 self.desktop.poll(&mut self.s);
+                self.sync_live_bridge();
             }
             UpdatePolicy {
                 mode,
@@ -2651,6 +3044,7 @@ impl Session {
                 }
                 self.persist_policy();
                 self.desktop.poll(&mut self.s);
+                self.sync_live_bridge();
                 if self.s.mode == mode && show_numbers && self.s.numbers.badges.is_empty() {
                     self.s.status_message = NO_WINDOW.into();
                 }
@@ -2792,6 +3186,7 @@ impl Session {
                 if !route.requires_custom_base_url() || model.is_some() {
                     self.select(Some(route), model, base);
                 }
+                self.sync_live_bridge();
                 self.s.provider_notice = Some(format!("{} key {note}.", provider_name(route)));
                 self.discover(false);
             }
@@ -2822,6 +3217,7 @@ impl Session {
                 if self.s.selection().route == Some(route) {
                     self.invalidate_probe();
                 }
+                self.sync_live_bridge();
                 self.discover(false);
             }
             LaunchCodexSignIn => {
@@ -2868,6 +3264,7 @@ impl Session {
                     self.s.settings.active_model.reset_verification();
                     self.history.clear();
                 }
+                self.sync_live_bridge();
             }
             AcknowledgeCloudDisclosure(dest) => {
                 if dest != destination(self.s.selection()) {
@@ -2875,6 +3272,7 @@ impl Session {
                 }
                 if !dest.is_empty() && !self.s.cloud_consent_destinations.contains(&dest) {
                     self.s.settings.cloud_consent_destinations.push(dest);
+                    self.sync_live_bridge();
                     self.test_model();
                 }
             }
@@ -2901,7 +3299,20 @@ impl Session {
             }
             SetListening(true) => self.listen(),
             SetListening(false) => self.close_mic(),
+            SetLiveStreamEnabled(enabled) => {
+                self.s.settings.live_stream_enabled = enabled;
+                self.s.live_stream_enabled = enabled;
+                self.sync_live_bridge();
+                if !enabled {
+                    self.s.status_message = if self.s.listening {
+                        "Listening".into()
+                    } else {
+                        "Ready".into()
+                    };
+                }
+            }
             RunSafeVoiceCheck => {
+                self.stop_live_bridge();
                 if self.s.busy {
                     self.cancel_turn("Running the microphone check");
                 }
@@ -3210,6 +3621,7 @@ impl Session {
                     self.maybe_prewarm_antigravity();
                     self.test_model();
                 }
+                self.sync_live_bridge();
             }
             Event::Login(route, result) => {
                 let success = result.is_ok();
@@ -3243,6 +3655,15 @@ impl Session {
             }
             Event::VisionCaptured(id, geom) if id == self.turn => {
                 self.last_vision = Some(geom);
+                let (mon_w, mon_h) = geom.monitor_size();
+                self.stream_parser = Some(IncrementalActionParser::new(
+                    CoordinateSpace::Norm1000,
+                    mon_w,
+                    mon_h,
+                ));
+                self.streamed_action_count = 0;
+                self.streamed_actions_locked = false;
+                self.streamed_spoke_in_turn = false;
                 if self.round > 1 && self.live && self.s.mode == AgentMode::Drive {
                     self.desktop.poll(&mut self.s);
                     self.rebind_drive_origin_from_target(true);
@@ -3252,11 +3673,47 @@ impl Session {
                 if self.s.stream_preview.len() < 8192 {
                     self.s.stream_preview.push_str(&delta);
                 }
+                if self.s.active_model.route != Some(ProviderRoute::GeminiCli)
+                    && self.s.mode != AgentMode::DryRun
+                    && !self.streamed_actions_locked
+                {
+                    if self.stream_parser.is_none() {
+                        let (mon_w, mon_h) = self
+                            .last_vision
+                            .unwrap_or_else(VisionGeometry::from_virtual_desktop)
+                            .monitor_size();
+                        self.stream_parser = Some(IncrementalActionParser::new(
+                            CoordinateSpace::Norm1000,
+                            mon_w,
+                            mon_h,
+                        ));
+                    }
+                    let cmds = self
+                        .stream_parser
+                        .as_mut()
+                        .map(|p| p.push_delta(&delta))
+                        .unwrap_or_default();
+                    for cmd in cmds {
+                        if self.streamed_actions_locked {
+                            break;
+                        }
+                        if is_streamable_immediate_cue(&cmd) {
+                            self.execute_streamed_immediate_cue(&cmd);
+                            self.streamed_action_count += 1;
+                        } else {
+                            self.streamed_actions_locked = true;
+                            break;
+                        }
+                    }
+                }
             }
             Event::Planned(id, result) if id == self.turn && self.s.thinking_summary.is_some() => {
                 self.s.thinking_summary = None;
                 self.s.stream_preview.clear();
                 self.task = None;
+                self.stream_parser = None;
+                let already_streamed = std::mem::take(&mut self.streamed_action_count);
+                self.streamed_actions_locked = false;
                 self.invalidate_probe();
                 match result {
                     Ok(reply)
@@ -3268,6 +3725,9 @@ impl Session {
                     Ok(reply) if reply.completed_cleanly && !reply.text.trim().is_empty() => {
                         self.s.turn_log[0].latency.wire_ms = reply.latency_ms as f64;
                         let Some(route) = self.s.active_model.route else {
+                            if already_streamed > 0 {
+                                self.clear_annotations();
+                            }
                             self.finish("Model selection changed. No actions ran.".into(), false);
                             return;
                         };
@@ -3283,6 +3743,9 @@ impl Session {
                             self.s.active_model.verification,
                             Verification::ConnectedUnverifiedModel { .. }
                         ) {
+                            if already_streamed > 0 {
+                                self.clear_annotations();
+                            }
                             let message =
                                 "Connected · model unverified. No actions ran.".to_owned();
                             self.s.provider_notice = Some(message.clone());
@@ -3290,6 +3753,9 @@ impl Session {
                             return;
                         }
                         if !self.s.active_model.is_verified() {
+                            if already_streamed > 0 {
+                                self.clear_annotations();
+                            }
                             self.model_failure(ProbeResult::ModelUnavailable(
                                 "Unexpected serving model. No actions ran.".into(),
                             ));
@@ -3329,7 +3795,16 @@ impl Session {
                             .or_else(|_| parse_planner_response(&reply.text))
                         };
                         match parsed {
-                            Ok(PlannerResponse::Actions(commands)) => {
+                            Ok(PlannerResponse::Actions(mut commands)) => {
+                                if already_streamed > 0 {
+                                    let skip = already_streamed.min(commands.len());
+                                    let safe_skip = commands
+                                        .iter()
+                                        .take(skip)
+                                        .take_while(|cmd| is_streamable_immediate_cue(cmd))
+                                        .count();
+                                    commands.drain(..safe_skip);
+                                }
                                 self.plan = commands.into();
                                 self.advance();
                             }
@@ -3343,14 +3818,25 @@ impl Session {
                                 self.finish(reply, true);
                             }
                             Err(_) => {
+                                if already_streamed > 0 {
+                                    self.clear_annotations();
+                                }
                                 self.finish("Invalid action plan. No input sent.".into(), false)
                             }
                         }
                     }
-                    Ok(_) => self.model_failure(ProbeResult::Offline(
-                        "The model response was incomplete. No actions ran.".into(),
-                    )),
+                    Ok(_) => {
+                        if already_streamed > 0 {
+                            self.clear_annotations();
+                        }
+                        self.model_failure(ProbeResult::Offline(
+                            "The model response was incomplete. No actions ran.".into(),
+                        ))
+                    }
                     Err(e) => {
+                        if already_streamed > 0 {
+                            self.clear_annotations();
+                        }
                         let message = e.to_ascii_lowercase();
                         let auth = skystrike_providers::auth_failure(&message);
                         let unavailable = [
@@ -3546,6 +4032,7 @@ impl Session {
                         if !self.s.busy {
                             self.set_buddy_mode(BuddyMode::Listening { mic_level: 0.0 }, None);
                         }
+                        self.sync_live_bridge();
                     }
                     Err(e) => self.mic_error(e),
                 }
@@ -3557,6 +4044,43 @@ impl Session {
                     self.s.status_message = format!("Could not transcribe: {e}");
                 }
             },
+            Event::EarlyHeard(_, Ok(output)) if is_stop_command(&output.text) => {
+                self.audio.vad.reset();
+                self.audio.reset_early_stt();
+                self.heard(output);
+            }
+            Event::EarlyHeard(early_gen, result) if early_gen == self.audio.early_stt_gen => {
+                self.audio.early_stt_in_flight = false;
+                if let Ok(output) = result {
+                    self.audio.early_stt_result = Some((early_gen, output));
+                    if self.audio.shortcut_pause_reached_gen == Some(early_gen) {
+                        let _ = self.try_dispatch_early_shortcut();
+                    }
+                }
+            }
+            Event::PreCapturedVision(cap) => {
+                self.audio.pre_capture_in_flight = false;
+                if let Some(cap) = cap {
+                    self.audio.pre_captured_vision = Some((Instant::now(), cap));
+                }
+            }
+            Event::LiveBridge(bridge_gen, ev) if bridge_gen == self.live_bridge_gen => {
+                self.handle_live_bridge_event(ev);
+            }
+            Event::LiveBridgeFrame(bridge_gen, cap) if bridge_gen == self.live_bridge_gen => {
+                let geom = VisionGeometry::from_capture(&cap);
+                self.live_bridge_vision = Some(geom);
+                self.last_vision = Some(geom);
+                if let Some(bridge) = &self.live_bridge
+                    && bridge.is_connected()
+                {
+                    let _ = bridge.send_screen_jpeg(
+                        cap.frame.jpeg_bytes,
+                        cap.frame.width,
+                        cap.frame.height,
+                    );
+                }
+            }
             Event::Playback(id, turn, sample, result) if id == self.audio.playback => {
                 self.audio.speech_task = None;
                 let voice = self.s.voice_label().to_owned();
@@ -3754,8 +4278,11 @@ impl Session {
     }
 
     fn close_mic(&mut self) {
+        self.stop_live_bridge();
         self.audio.mic_epoch += 1;
         self.audio.transcription += 1;
+        self.audio.reset_early_stt();
+        self.audio.pre_captured_vision = None;
         if let Some(stop) = self.audio.opening.take() {
             stop.signal();
         }
@@ -3794,6 +4321,7 @@ impl Session {
                 // convert a practice utterance into a live desktop request.
                 self.audio.resume_after_ptt = self.s.listening || self.s.safe_check;
                 self.audio.vad.reset();
+                self.audio.reset_early_stt();
                 self.audio.held_pcm.clear();
                 self.listen();
                 self.s.ptt_pressed = self.audio.opening.is_some() || self.s.listening;
@@ -3809,6 +4337,7 @@ impl Session {
                 self.s.ptt_pressed = false;
                 let pcm = std::mem::take(&mut self.audio.held_pcm);
                 self.audio.vad.reset();
+                self.audio.reset_early_stt();
                 if !self.audio.resume_after_ptt {
                     self.close_mic();
                 }
@@ -3824,6 +4353,115 @@ impl Session {
         }
     }
 
+    fn spawn_early_stt(&mut self, pcm_so_far: Vec<i16>) {
+        self.audio.early_stt_id = self.audio.early_stt_id.wrapping_add(1);
+        let early_gen = self.audio.early_stt_gen;
+        self.audio.early_stt_in_flight = true;
+        self.audio.early_stt_result = None;
+        let recognizer = self.audio.recognizer.clone();
+        let events = self.events.clone();
+        let stop = self.audio.stop_tx.clone();
+        let hooks = self.hooks.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || {
+                let output = recognizer
+                    .lock()
+                    .transcribe_16k_pcm16(&pcm_so_far)
+                    .map_err(|e| e.to_string());
+                if let Ok(out) = &output
+                    && is_stop_command(&out.text)
+                {
+                    hooks.abort_with(AbortReason::StopRequested);
+                    let _ = stop.send(out.text.clone());
+                } else {
+                    let _ = events.send(Event::EarlyHeard(early_gen, output));
+                }
+            });
+        } else {
+            self.audio.early_stt_in_flight = false;
+        }
+    }
+
+    fn try_dispatch_early_shortcut(&mut self) -> bool {
+        if self.s.safe_check || self.s.ptt_pressed {
+            return false;
+        }
+        if self.audio.shortcut_pause_reached_gen != Some(self.audio.early_stt_gen) {
+            return false;
+        }
+        let Some((early_gen, out)) = self.audio.early_stt_result.as_ref() else {
+            return false;
+        };
+        if *early_gen != self.audio.early_stt_gen {
+            return false;
+        }
+        let text = out.text.trim();
+        if text.is_empty() || is_ambient_stt_noise(text) {
+            return false;
+        }
+        if is_stop_command(text) {
+            let text_owned = text.to_owned();
+            self.audio.vad.reset();
+            self.audio.reset_early_stt();
+            self.s.last_transcript = text_owned;
+            self.stop("Stopped by voice");
+            return true;
+        }
+        if self.s.busy && !self.s.ptt_mode {
+            return false;
+        }
+        if self
+            .audio
+            .echo
+            .lock()
+            .is_ok_and(|mut e| e.is_self_echo(text, self.epoch.elapsed().as_secs_f64()))
+        {
+            return false;
+        }
+        self.instant.cursor_pos = current_cursor_pos();
+        self.instant.now_secs = self.epoch.elapsed().as_secs_f64();
+        self.instant.active_app = self.desktop.target.as_ref().map(|t| t.process_name.clone());
+        let Some(cmd) = match_instant(text, &self.instant) else {
+            return false;
+        };
+        if !is_fast_shortcut_safe(text, &cmd) {
+            return false;
+        }
+        let (_, out) = self
+            .audio
+            .early_stt_result
+            .take()
+            .expect("validated early_stt_result");
+        self.audio.vad.reset();
+        self.audio.reset_early_stt();
+        self.s.actual_engine_label = engine_name(out.engine_used).into();
+        self.s.actual_accelerator_label = out.accelerator_label;
+        self.s.last_transcribe_ms = Some(out.stt_ms.round() as u32);
+        self.submit(
+            out.text.trim(),
+            short_engine_name(out.engine_used),
+            out.stt_ms,
+        );
+        true
+    }
+
+    fn maybe_pre_capture_vision(&mut self) {
+        if self.live
+            && self.s.mode != AgentMode::Background
+            && self.s.private_target.is_none()
+            && !self.audio.pre_capture_in_flight
+            && !self.s.busy
+            && let Ok(rt) = tokio::runtime::Handle::try_current()
+        {
+            self.audio.pre_capture_in_flight = true;
+            let tx = self.events.clone();
+            rt.spawn_blocking(move || {
+                let cap = capture_desktop_vision(1280, 78).ok();
+                let _ = tx.send(Event::PreCapturedVision(cap));
+            });
+        }
+    }
+
     fn audio_chunk(&mut self, mut pcm: Vec<i16>) {
         if !self.s.listening || self.s.ptt_mode && !self.s.ptt_pressed && !self.s.safe_check {
             return;
@@ -3835,14 +4473,23 @@ impl Session {
         {
             pcm = resample_mono_i16(&mirror, 24000, 16000);
         }
-        let vad = &mut self.audio.vad;
-        let signals = vad.feed(&pcm);
-        push_vu_sample(
-            &mut self.s,
-            vad.last_vu_level(),
-            vad.last_db(),
-            vad.is_active(),
-        );
+        let (signals, vad_active, chunk_voiced) = {
+            let vad = &mut self.audio.vad;
+            let signals = vad.feed(&pcm);
+            push_vu_sample(
+                &mut self.s,
+                vad.last_vu_level(),
+                vad.last_db(),
+                vad.is_active(),
+            );
+            let chunk_voiced = if vad.neural_backend_name() == "Silero ONNX" {
+                vad.last_neural_probability() > 0.30
+            } else {
+                let threshold_db = (-45.0_f32).max(vad.noise_floor_db() + 12.0);
+                vad.last_db() > threshold_db
+            };
+            (signals, vad.is_active(), chunk_voiced)
+        };
         if !self.s.busy && self.last_buddy_vu_emit.elapsed() >= Duration::from_millis(40) {
             self.last_buddy_vu_emit = Instant::now();
             self.set_buddy_mode(
@@ -3861,18 +4508,68 @@ impl Session {
             }
             return;
         }
+        if !self.s.safe_check
+            && let Some(bridge) = &self.live_bridge
+        {
+            let _ = bridge.send_mic_pcm16(&pcm);
+            return;
+        }
         for signal in signals {
             match signal {
-                VadSignal::SpeechStart if self.s.speaking && !self.s.safe_check => {
-                    // Instant voice barge-in: silence playback as soon as the user begins speaking.
-                    self.interrupt_speech();
-                    self.s.speaking = false;
+                VadSignal::SpeechStart => {
+                    self.audio.reset_early_stt();
+                    if self.s.speaking && !self.s.safe_check {
+                        // Instant voice barge-in: silence playback as soon as the user begins speaking.
+                        self.interrupt_speech();
+                        self.s.speaking = false;
+                    }
+                }
+                VadSignal::EarlySttTrigger { pcm_so_far } => {
+                    if !self.s.safe_check && !self.s.ptt_pressed {
+                        if self.audio.early_stt_fired_for_utterance {
+                            self.audio.invalidate_early_stt_on_resume();
+                        } else if pcm_so_far.len() <= 16_000 * 6 {
+                            self.audio.early_stt_fired_for_utterance = true;
+                            self.audio.vad_silence_active = true;
+                            self.spawn_early_stt(pcm_so_far);
+                        }
+                    }
+                }
+                VadSignal::ShortcutPauseReached { pcm: _ } => {
+                    if !self.s.safe_check && !self.s.ptt_pressed {
+                        self.audio.vad_silence_active = true;
+                        self.audio.shortcut_pause_reached_gen = Some(self.audio.early_stt_gen);
+                        if self.try_dispatch_early_shortcut() {
+                            return;
+                        }
+                        self.maybe_pre_capture_vision();
+                    }
                 }
                 VadSignal::SpeechEnd { pcm } => {
-                    self.transcribe(pcm);
+                    let reused = if !self.s.safe_check && !self.s.ptt_pressed {
+                        self.audio
+                            .early_stt_result
+                            .take()
+                            .filter(|(early_gen, out)| {
+                                *early_gen == self.audio.early_stt_gen
+                                    && !out.text.trim().is_empty()
+                            })
+                            .map(|(_, out)| out)
+                    } else {
+                        None
+                    };
+                    self.audio.reset_early_stt();
+                    if let Some(out) = reused {
+                        self.heard(out);
+                    } else {
+                        self.transcribe(pcm);
+                    }
                 }
                 _ => {}
             }
+        }
+        if self.audio.vad_silence_active && vad_active && chunk_voiced {
+            self.audio.invalidate_early_stt_on_resume();
         }
     }
 
@@ -4264,6 +4961,7 @@ impl Session {
     }
 
     fn cancel_turn(&mut self, message: &str) {
+        self.reset_stream_state();
         if self.s.busy {
             self.hooks.abort_with(AbortReason::StopRequested);
         }
@@ -4363,6 +5061,7 @@ impl Session {
         self.round_saw_done = false;
         self.round_steps.clear();
         self.last_vision = None;
+        self.reset_stream_state();
         self.replies.clear();
         self.spoken_reply_override = None;
         self.started = Instant::now();
@@ -4679,6 +5378,16 @@ impl Session {
         }
         let capture_live_vision =
             self.live && self.s.mode != AgentMode::Background && self.s.private_target.is_none();
+        let pre_captured = if round <= 1 && capture_live_vision {
+            self.audio
+                .pre_captured_vision
+                .take()
+                .filter(|(captured_at, _)| captured_at.elapsed() < Duration::from_millis(1_500))
+                .map(|(_, cap)| cap)
+        } else {
+            None
+        };
+        self.reset_stream_state();
         let (id, tx) = (self.turn, self.events.clone());
         self.task = Some(
             tokio::spawn(async move {
@@ -4696,7 +5405,9 @@ impl Session {
                     let _ = tx.send(Event::DestinationChanged(id, locality, model.remote_origin));
                     return;
                 }
-                let captured = if capture_live_vision {
+                let captured = if let Some(cap) = pre_captured {
+                    Some(cap)
+                } else if capture_live_vision {
                     tokio::task::spawn_blocking(|| capture_desktop_vision(1280, 78).ok())
                         .await
                         .ok()
@@ -4747,11 +5458,12 @@ impl Session {
                     if let Some(bin) = subscription_binary(route) {
                         match route {
                             ProviderRoute::AntigravityCli => {
-                                run_hardened_antigravity_turn_streaming(
+                                run_hardened_antigravity_turn_streaming_with_reuse(
                                     &bin,
                                     &name,
                                     &input,
                                     vision.as_ref(),
+                                    round > 1,
                                     |delta| {
                                         let _ = tx.send(Event::Delta(id, delta.to_owned()));
                                     },
@@ -4834,13 +5546,21 @@ impl Session {
         self.s.busy = false;
         self.s.thinking_summary = None;
         self.s.stream_preview.clear();
+        self.stream_parser = None;
+        self.streamed_action_count = 0;
+        self.streamed_actions_locked = false;
+        let already_spoke = std::mem::take(&mut self.streamed_spoke_in_turn);
         if !message.is_empty() {
             self.append(message);
         }
         let voice = if self.s.tts_muted {
-            "Muted"
+            "Muted".to_owned()
+        } else if already_spoke && self.s.speaking {
+            "Pending".to_owned()
+        } else if already_spoke {
+            self.s.voice_label().to_owned()
         } else {
-            "No playback"
+            "No playback".to_owned()
         };
         let row = &mut self.s.turn_log[0];
         let latency = &mut row.latency;
@@ -4850,7 +5570,7 @@ impl Session {
             &latency.engine_used,
             &row.path_summary,
             latency.wire_ms,
-            voice,
+            &voice,
         );
         let reply = row.action_summary.clone();
         if speak && self.model_turn {
@@ -4868,13 +5588,21 @@ impl Session {
             }
         }
         self.s.status_message = if speak { "Ready".into() } else { reply.clone() };
+        let has_new_spoken_override = self
+            .spoken_reply_override
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty());
         let tts_text = self
             .spoken_reply_override
             .take()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| reply.clone());
         let tts_muted = self.s.tts_muted || self.s.settings.tts_muted == Some(true);
-        if speak && !tts_muted && !tts_text.is_empty() {
+        if speak
+            && !tts_muted
+            && !tts_text.is_empty()
+            && (!already_spoke || has_new_spoken_override)
+        {
             self.speak(tts_text, Some(self.turn), None);
         }
         if self.s.listening {
@@ -6199,6 +6927,10 @@ fn extract_spoken_reply(cmd: &ActionCommand) -> Option<&str> {
         ActionCommand::AskUser { question } => Some(question.as_str()),
         _ => None,
     }
+}
+
+fn is_streamable_immediate_cue(cmd: &ActionCommand) -> bool {
+    cmd.is_overlay_annotation() || matches!(cmd, ActionCommand::Say { .. })
 }
 
 fn compute_arrow_tail(sx: i32, sy: i32, monitor_rect: [i32; 4]) -> (i32, i32) {
@@ -9825,5 +10557,383 @@ mod tests {
         session.live = false;
         session.rebind_drive_origin_from_target(false);
         assert_eq!(session.origin, Some(target_id(&window_c)));
+    }
+
+    #[tokio::test]
+    async fn early_stt_reuses_transcript_on_speech_end_and_invalidates_when_user_resumes() {
+        let speech = vec![8_000i16; 320]; // 20 ms voiced chunk
+        let silence = vec![0i16; 320]; // 20 ms silence chunk
+
+        // (1) Uninterrupted utterance: EarlySttTrigger at 120 ms -> EarlyHeard arrives ->
+        // SpeechEnd at 1,050 ms reuses early_stt_result synchronously (0 ms STT wait).
+        let mut session = actor();
+        session.s.listening = true;
+        session.s.mode = AgentMode::DryRun;
+        session.s.settings.active_model = verified(ProviderRoute::Ollama);
+
+        for _ in 0..10 {
+            session.audio_chunk(speech.clone());
+        }
+        assert!(session.audio.vad.is_active());
+        let gen_after_start = session.audio.early_stt_gen;
+
+        // 120 ms silence triggers speculative EarlySttTrigger.
+        for _ in 0..6 {
+            session.audio_chunk(silence.clone());
+        }
+        assert!(session.audio.early_stt_fired_for_utterance);
+        assert!(session.audio.vad_silence_active);
+        assert_eq!(session.audio.early_stt_gen, gen_after_start);
+
+        // Deliver non-shortcut early transcript before SpeechEnd.
+        session.event(Event::EarlyHeard(
+            gen_after_start,
+            Ok(TranscriptionOutput {
+                text: "highlight the orange plus button".into(),
+                engine_used: SpeechEngineKind::ParakeetV3,
+                stt_ms: 48.0,
+                accelerator_label: "CPU".into(),
+            }),
+        ));
+        assert!(session.audio.early_stt_result.is_some());
+        assert!(session.s.turn_log.is_empty());
+
+        // Remaining silence to cross 1,050 ms hangover -> SpeechEnd reuses early_stt_result with 0 ms wait.
+        for _ in 0..50 {
+            session.audio_chunk(silence.clone());
+        }
+        assert!(!session.audio.vad.is_active());
+        assert_eq!(session.s.turn_log.len(), 1);
+        assert_eq!(
+            session.s.turn_log[0].transcript,
+            "highlight the orange plus button"
+        );
+        assert_eq!(session.s.last_transcribe_ms, Some(48));
+
+        // (2) Mid-sentence pause + resumed speech: early_stt_result MUST be invalidated so
+        // half a sentence is never prematurely reused on SpeechEnd.
+        let mut session2 = actor();
+        session2.s.listening = true;
+        session2.s.mode = AgentMode::DryRun;
+
+        for _ in 0..10 {
+            session2.audio_chunk(speech.clone());
+        }
+        let gen_first_pause = session2.audio.early_stt_gen;
+        for _ in 0..6 {
+            session2.audio_chunk(silence.clone());
+        }
+        session2.event(Event::EarlyHeard(
+            gen_first_pause,
+            Ok(TranscriptionOutput {
+                text: "open discord".into(),
+                engine_used: SpeechEngineKind::ParakeetV3,
+                stt_ms: 35.0,
+                accelerator_label: "CPU".into(),
+            }),
+        ));
+        assert!(session2.audio.early_stt_result.is_some());
+
+        // User resumes speaking ("...and message blue"): must bump generation & clear stale result.
+        for _ in 0..5 {
+            session2.audio_chunk(speech.clone());
+        }
+        assert_ne!(session2.audio.early_stt_gen, gen_first_pause);
+        assert!(session2.audio.early_stt_result.is_none());
+        assert!(!session2.audio.vad_silence_active);
+
+        // Late EarlyHeard for the invalidated generation must be ignored.
+        session2.event(Event::EarlyHeard(
+            gen_first_pause,
+            Ok(TranscriptionOutput {
+                text: "open discord".into(),
+                engine_used: SpeechEngineKind::ParakeetV3,
+                stt_ms: 35.0,
+                accelerator_label: "CPU".into(),
+            }),
+        ));
+        assert!(session2.audio.early_stt_result.is_none());
+
+        // When SpeechEnd finally fires, it must NOT synchronously reuse "open discord"; it
+        // dispatches full-utterance transcribe(pcm) instead.
+        let prev_transcribe_id = session2.audio.transcription;
+        for _ in 0..56 {
+            session2.audio_chunk(silence.clone());
+        }
+        assert!(session2.s.turn_log.is_empty());
+        assert!(session2.audio.transcription > prev_transcribe_id);
+    }
+
+    #[tokio::test]
+    async fn shortcut_pause_dispatches_safe_fast_shortcuts_at_260ms_and_defers_ambiguous_click() {
+        let speech = vec![8_000i16; 320]; // 20 ms voiced chunk
+        let silence = vec![0i16; 320]; // 20 ms silence chunk
+
+        // (1) "open google chrome" arrives before 260 ms -> dispatches immediately at ShortcutPauseReached.
+        let mut chrome_session = actor();
+        chrome_session.s.listening = true;
+        chrome_session.s.mode = AgentMode::DryRun;
+        for _ in 0..10 {
+            chrome_session.audio_chunk(speech.clone());
+        }
+        let early_gen = chrome_session.audio.early_stt_gen;
+        for _ in 0..6 {
+            chrome_session.audio_chunk(silence.clone()); // 120 ms
+        }
+        chrome_session.event(Event::EarlyHeard(
+            early_gen,
+            Ok(TranscriptionOutput {
+                text: "open google chrome".into(),
+                engine_used: SpeechEngineKind::ParakeetV3,
+                stt_ms: 40.0,
+                accelerator_label: "CPU".into(),
+            }),
+        ));
+        assert!(chrome_session.s.turn_log.is_empty());
+        for _ in 0..7 {
+            chrome_session.audio_chunk(silence.clone()); // +140 ms -> 260 ms total silence
+        }
+        assert!(!chrome_session.audio.vad.is_active());
+        assert_eq!(chrome_session.s.turn_log.len(), 1);
+        assert!(chrome_session.s.turn_log[0].latency.fast_path);
+        assert_eq!(
+            chrome_session.s.turn_log[0].transcript,
+            "open google chrome"
+        );
+        assert!(
+            chrome_session.s.turn_log[0]
+                .action_summary
+                .contains("open chrome")
+        );
+
+        // (2) "scroll down" EarlyHeard arrives just after 260 ms (before SpeechEnd) -> dispatches immediately.
+        let mut scroll_session = actor();
+        scroll_session.s.listening = true;
+        scroll_session.s.mode = AgentMode::DryRun;
+        for _ in 0..10 {
+            scroll_session.audio_chunk(speech.clone());
+        }
+        let gen2 = scroll_session.audio.early_stt_gen;
+        for _ in 0..13 {
+            scroll_session.audio_chunk(silence.clone()); // 260 ms total silence
+        }
+        assert_eq!(scroll_session.audio.shortcut_pause_reached_gen, Some(gen2));
+        assert!(scroll_session.s.turn_log.is_empty());
+        scroll_session.event(Event::EarlyHeard(
+            gen2,
+            Ok(TranscriptionOutput {
+                text: "scroll down".into(),
+                engine_used: SpeechEngineKind::ParakeetV3,
+                stt_ms: 36.0,
+                accelerator_label: "CPU".into(),
+            }),
+        ));
+        assert!(!scroll_session.audio.vad.is_active());
+        assert_eq!(scroll_session.s.turn_log.len(), 1);
+        assert!(scroll_session.s.turn_log[0].latency.fast_path);
+        assert_eq!(
+            scroll_session.s.turn_log[0].action_summary,
+            "Dry-Run: would scroll down"
+        );
+
+        // (3) Bare "click" is NOT safe for 260 ms shortcut dispatch (speaker may continue "click the blue button").
+        let mut click_session = actor();
+        click_session.s.listening = true;
+        click_session.s.mode = AgentMode::DryRun;
+        for _ in 0..10 {
+            click_session.audio_chunk(speech.clone());
+        }
+        let gen3 = click_session.audio.early_stt_gen;
+        for _ in 0..6 {
+            click_session.audio_chunk(silence.clone());
+        }
+        click_session.event(Event::EarlyHeard(
+            gen3,
+            Ok(TranscriptionOutput {
+                text: "click".into(),
+                engine_used: SpeechEngineKind::ParakeetV3,
+                stt_ms: 32.0,
+                accelerator_label: "CPU".into(),
+            }),
+        ));
+        for _ in 0..7 {
+            click_session.audio_chunk(silence.clone()); // crosses 260 ms
+        }
+        assert!(click_session.audio.vad.is_active());
+        assert!(click_session.s.turn_log.is_empty());
+    }
+
+    #[test]
+    fn incremental_delta_streaming_draws_immediately_and_deduplicates_on_planned() {
+        let mut session = actor();
+        assert_eq!(session.s.mode, AgentMode::Guide);
+        session.s.settings.active_model = verified(ProviderRoute::AntigravityCli);
+        let served = session.s.active_model.model_id.clone();
+
+        session.submit("say init", "Typed", 0.);
+        session.s.turn_log[0].action_summary.clear();
+        session.s.busy = true;
+        session.s.thinking_summary = Some("Thinking".into());
+        session.model_turn = true;
+        let turn_id = session.turn;
+
+        session.event(Event::VisionCaptured(
+            turn_id,
+            VisionGeometry {
+                monitor_rect: [0, 0, 1920, 1080],
+                frame_w: 1280,
+                frame_h: 720,
+            },
+        ));
+        assert!(session.stream_parser.is_some());
+
+        let full_response = "<actions>\narrow 750 350 \"You mean this?\"\ncircle 750 350 120 120 \"Plus button\"\nhighlight 100 100 200 150 \"Sidebar\"\nsay \"You mean this?\"\n</actions>";
+        // Stream response in tiny 7-byte chunks BEFORE Event::Planned arrives.
+        for chunk in full_response.as_bytes().chunks(7) {
+            let delta = std::str::from_utf8(chunk).unwrap().to_owned();
+            session.event(Event::Delta(turn_id, delta));
+        }
+        // All 3 visual cues MUST already be drawn & counted while still streaming!
+        assert_eq!(session.streamed_action_count, 4);
+        assert_eq!(session.s.pending_annotations.len(), 3);
+        assert_eq!(session.s.turn_log[0].commands_executed, 3);
+        assert!(session.s.busy);
+
+        // Now deliver the final Event::Planned with the exact same text:
+        // zero duplicate annotations or duplicate executions may occur!
+        session.event(Event::Planned(
+            turn_id,
+            Ok(StreamCompletionResult {
+                text: full_response.into(),
+                completed_cleanly: true,
+                latency_ms: 420,
+                served_model: served,
+            }),
+        ));
+        assert!(!session.s.busy);
+        assert_eq!(session.s.pending_annotations.len(), 3);
+        assert_eq!(session.s.turn_log[0].commands_executed, 3);
+        assert_eq!(session.streamed_action_count, 0);
+        assert!(session.stream_parser.is_none());
+        assert!(
+            session.s.turn_log[0]
+                .action_summary
+                .contains("You mean this?")
+        );
+
+        // Verify a leading non-immediate OS action (launch) locks streaming so a trailing
+        // `say` never fires before Event::Planned + execution.
+        let mut locked_session = actor();
+        locked_session.s.mode = AgentMode::Guide;
+        locked_session.s.settings.active_model = verified(ProviderRoute::AntigravityCli);
+        locked_session.submit("say init", "Typed", 0.);
+        locked_session.s.turn_log[0].action_summary.clear();
+        locked_session.s.busy = true;
+        locked_session.s.thinking_summary = Some("Thinking".into());
+        locked_session.model_turn = true;
+        let tid = locked_session.turn;
+        locked_session.event(Event::Delta(
+            tid,
+            "<actions>\nlaunch notepad\nsay \"Opened notepad\"\n</actions>".into(),
+        ));
+        assert!(locked_session.streamed_actions_locked);
+        assert_eq!(locked_session.streamed_action_count, 0);
+        assert!(locked_session.s.turn_log[0].action_summary.is_empty());
+    }
+
+    #[test]
+    fn live_stream_settings_round_trip_and_transport_availability_detection() {
+        // (1) Default false + settings persistence round-trip for live_stream_enabled.
+        assert!(!UserSettings::default().live_stream_enabled);
+        let path = std::env::temp_dir().join(format!(
+            "skystrike-live-stream-settings-{}-{}.json",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let enabled_settings = UserSettings {
+            live_stream_enabled: true,
+            ..UserSettings::default()
+        };
+        save_user_settings_to(&path, &enabled_settings).unwrap();
+        let restored = load_user_settings_from(&path);
+        let _ = std::fs::remove_file(&path);
+        assert!(restored.live_stream_enabled);
+
+        // (2) SetLiveStreamEnabled command + transport availability across providers.
+        let mut session = actor();
+        assert!(!session.s.live_stream_enabled);
+        assert!(!session.s.live_stream_available);
+        assert!(!session.s.live_stream_connected);
+        assert!(session.s.live_stream_transport_label.is_empty());
+
+        // Antigravity CLI has no direct WebSocket live transport.
+        session.s.settings.active_model = verified(ProviderRoute::AntigravityCli);
+        session.command(LiveSessionCommand::SetLiveStreamEnabled(true));
+        assert!(session.s.live_stream_enabled);
+        assert!(session.s.settings.live_stream_enabled);
+        assert!(!session.s.live_stream_available);
+        assert!(session.s.live_stream_transport_label.is_empty());
+
+        // Google AI Studio with API key unlocks Gemini Live.
+        let google_scope = CredentialScope::new(ProviderRoute::Google, None, None).unwrap();
+        session
+            .keys
+            .insert(google_scope, "AIza-unit-test-key".into());
+        session.s.settings.active_model = verified(ProviderRoute::Google);
+        session.refresh_live_stream_availability();
+        assert!(session.s.live_stream_available);
+        assert_eq!(session.s.live_stream_transport_label, "Gemini Live");
+
+        // OpenAI with API key unlocks OpenAI Realtime.
+        let openai_scope = CredentialScope::new(ProviderRoute::OpenAi, None, None).unwrap();
+        session
+            .keys
+            .insert(openai_scope, "sk-proj-unit-test-key".into());
+        session.s.settings.active_model = verified(ProviderRoute::OpenAi);
+        session.refresh_live_stream_availability();
+        assert!(session.s.live_stream_available);
+        assert_eq!(session.s.live_stream_transport_label, "OpenAI Realtime");
+
+        // Missing API key returns None for detect_live_transport.
+        assert!(detect_live_transport(ProviderRoute::Google, "gemini-2.5-flash", false).is_none());
+        assert!(detect_live_transport(ProviderRoute::OpenAi, "gpt-realtime", false).is_none());
+
+        // LiveBridgeEvent handling: Connected -> TextDelta -> AudioOutPcm24k -> TurnComplete -> Disconnected.
+        let bridge_gen = session.live_bridge_gen;
+        session.event(Event::LiveBridge(
+            bridge_gen,
+            LiveBridgeEvent::Connected {
+                transport: LiveTransportKind::GeminiLive,
+                model: "gemini-2.5-flash-native-audio-preview-12-2025".into(),
+            },
+        ));
+        assert!(session.s.live_stream_connected);
+        assert_eq!(session.s.live_stream_transport_label, "Gemini Live");
+
+        session.event(Event::LiveBridge(
+            bridge_gen,
+            LiveBridgeEvent::TextDelta("<actions>\narrow 500 500 \"Look here\"\n</actions>".into()),
+        ));
+        assert_eq!(session.s.pending_annotations.len(), 1);
+
+        session.s.tts_muted = false;
+        session.s.settings.tts_muted = Some(false);
+        session.event(Event::LiveBridge(
+            bridge_gen,
+            LiveBridgeEvent::AudioOutPcm24k(vec![1000, -1000, 500, -500]),
+        ));
+        assert!(session.s.speaking);
+        assert!(session.audio.render.queued_samples() > 0);
+
+        session.event(Event::LiveBridge(
+            bridge_gen,
+            LiveBridgeEvent::TurnComplete { latency_ms: 950 },
+        ));
+        assert!(!session.s.speaking);
+        assert_eq!(session.s.turn_log.len(), 1);
+        assert_eq!(session.s.turn_log[0].latency.wire_ms, 950.0);
+
+        session.event(Event::LiveBridge(bridge_gen, LiveBridgeEvent::Disconnected));
+        assert!(!session.s.live_stream_connected);
     }
 }

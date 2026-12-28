@@ -83,6 +83,8 @@ const FIRST_TRY_CHIPS: &[(&str, &str)] = &[
     ),
 ];
 
+const LIVE_WEBSOCKET_UNAVAILABLE_CAPTION: &str = "120 ms early-STT + 260 ms instant fast-path active · Add a Google AI Studio or OpenAI key to unlock ~1 s Live WebSocket mode.";
+
 /// PWDS 2026 obsidian-glass tokens for the floating Command Pill, Answer Card, and popovers.
 #[derive(Debug, Clone, Copy)]
 struct GlassTokens {
@@ -1538,7 +1540,7 @@ impl SkyStrikeApp {
             .frame(
                 egui::Frame::new()
                     .fill(p.canvas)
-                    .inner_margin(Margin::symmetric(20, 12)),
+                    .inner_margin(Margin::symmetric(20, 8)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -2271,13 +2273,22 @@ impl SkyStrikeApp {
                 }
 
                 let caption = format_turn_caption(turn);
-                if !caption.is_empty() {
-                    ui.label(
-                        RichText::new(caption)
-                            .font(font_body(11.5))
-                            .color(p.weak_text),
-                    )
-                    .on_hover_text(&turn.attribution_line);
+                let speed_badge = turn_speed_badge(turn);
+                if speed_badge.is_some() || !caption.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        if let Some(badge) = &speed_badge {
+                            render_turn_speed_badge(ui, p, badge);
+                        }
+                        if !caption.is_empty() {
+                            ui.label(
+                                RichText::new(caption)
+                                    .font(font_body(11.5))
+                                    .color(p.weak_text),
+                            )
+                            .on_hover_text(&turn.attribution_line);
+                        }
+                    });
                 }
             });
 
@@ -2328,10 +2339,8 @@ impl SkyStrikeApp {
         const RUN_AGAIN_W: f32 = 74.0;
         let mut replay_prompt: Option<String> = None;
         for turn in s.turn_log.iter().skip(start_idx).take(4) {
-            let summary_preview = format_answer_display(&turn.action_summary)
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let summary_preview = format_bounded_history_summary(&turn.action_summary, 160);
+            let speed_badge = turn_speed_badge(turn);
             let row_resp = egui::Frame::new()
                 .fill(glass.pill_bg)
                 .stroke(Stroke::new(1.0, glass.border))
@@ -2341,14 +2350,24 @@ impl SkyStrikeApp {
                     ui.set_width(ui.available_width());
                     let row_w = ui.available_width();
                     let spacing = ui.spacing().item_spacing.x;
-                    let right_w = RUN_AGAIN_W
+                    let run_again_w = RUN_AGAIN_W
                         .max(measure_text_width(ui, "Run again", font_body(11.5)).ceil() + 12.0);
+                    let badge_w = speed_badge.as_ref().map_or(0.0, |badge| {
+                        measure_text_width(ui, &badge.label, font_semibold(11.0)).ceil() + 20.0
+                    });
+                    let show_inline_badge = speed_badge.is_some()
+                        && row_w - run_again_w - badge_w - spacing * 2.0 >= 140.0;
+                    let right_w = if show_inline_badge {
+                        run_again_w + badge_w + spacing
+                    } else {
+                        run_again_w
+                    };
                     let left_w = (row_w - right_w - spacing)
                         .max(120.0)
                         .min((row_w - right_w).max(0.0));
                     ui.horizontal(|ui| {
                         ui.allocate_ui_with_layout(
-                            Vec2::new(left_w, 20.0),
+                            Vec2::new(left_w, 22.0),
                             Layout::left_to_right(Align::Center),
                             |ui| {
                                 ui.set_max_width(left_w);
@@ -2386,6 +2405,9 @@ impl SkyStrikeApp {
                                 .clicked()
                             {
                                 replay_prompt = Some(turn.transcript.clone());
+                            }
+                            if show_inline_badge && let Some(badge) = &speed_badge {
+                                render_turn_speed_badge(ui, p, badge);
                             }
                         });
                     });
@@ -2483,20 +2505,35 @@ impl SkyStrikeApp {
                                     }
                                 });
                             });
-                            if !display_summary.is_empty() {
-                                ui.label(
-                                    RichText::new(&display_summary)
-                                        .font(font_body(12.5))
-                                        .color(p.text_secondary),
+                            let bounded_summary =
+                                format_bounded_history_summary(&turn.action_summary, 240);
+                            if !bounded_summary.is_empty() {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&bounded_summary)
+                                            .font(font_body(12.5))
+                                            .color(p.text_secondary),
+                                    )
+                                    .wrap(),
                                 );
                             }
                             let caption = format_turn_caption(turn);
-                            if !caption.is_empty() {
-                                ui.label(
-                                    RichText::new(caption)
-                                        .font(font_body(11.0))
-                                        .color(p.weak_text),
-                                );
+                            let speed_badge = turn_speed_badge(turn);
+                            if speed_badge.is_some() || !caption.is_empty() {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                    if let Some(badge) = &speed_badge {
+                                        render_turn_speed_badge(ui, p, badge);
+                                    }
+                                    if !caption.is_empty() {
+                                        ui.label(
+                                            RichText::new(caption)
+                                                .font(font_body(11.0))
+                                                .color(p.weak_text),
+                                        )
+                                        .on_hover_text(&turn.attribution_line);
+                                    }
+                                });
                             }
                         });
                 }
@@ -2750,11 +2787,11 @@ impl SkyStrikeApp {
             .fill(p.surface)
             .stroke(Stroke::new(1.0, strip_border))
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 10))
+            .inner_margin(Margin::symmetric(10, 7))
             .show(ui, |ui| {
                 let inner_w = ui.available_width().max(160.0);
                 ui.set_width(inner_w);
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
 
                 // Row 1: Live Mic Signal, VU level bar, and dBFS readout.
                 let sig_font = font_semibold(12.0);
@@ -2933,6 +2970,104 @@ impl SkyStrikeApp {
             });
     }
 
+    fn render_live_websocket_row(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        s: &LiveSessionSnapshot,
+    ) {
+        let dark = ui.visuals().dark_mode;
+        let border = if s.live_stream_connected {
+            p.ok_dot
+        } else if s.live_stream_available && s.live_stream_enabled {
+            p.sky_accent
+        } else {
+            p.border
+        };
+
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(10, 5))
+            .show(ui, |ui| {
+                let inner_w = ui.available_width().max(160.0);
+                ui.set_width(inner_w);
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+
+                if s.live_stream_available {
+                    let transport = s.live_stream_transport_label.trim();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Live Voice+Vision WebSocket (Skydive Speed)")
+                                .font(font_semibold(12.0))
+                                .color(p.text),
+                        );
+
+                        let toggle_label = if s.live_stream_enabled {
+                            "Live WebSocket: On"
+                        } else {
+                            "Enable Live WebSocket"
+                        };
+                        if compact_pill_button(ui, p, toggle_label, s.live_stream_enabled)
+                            .on_hover_text(
+                                "Stream microphone audio and screen frames directly over WebSocket for ~1 s voice+vision turns",
+                            )
+                            .clicked()
+                        {
+                            self.session.send(LiveSessionCommand::SetLiveStreamEnabled(
+                                !s.live_stream_enabled,
+                            ));
+                        }
+
+                        if s.live_stream_connected {
+                            let pill_text = if transport.is_empty() {
+                                "Connected".to_string()
+                            } else if transport.starts_with("Connected") {
+                                transport.to_string()
+                            } else {
+                                format!("Connected · {transport}")
+                            };
+                            let pill_bg = live_ok_pill_bg(p, dark);
+                            compact_dot_pill(ui, &pill_text, p.ok_dot, pill_bg, p.ok_dot, p.ok_dot);
+                        } else if s.live_stream_enabled {
+                            let status = if transport.is_empty() {
+                                "Armed · connects on listen".to_string()
+                            } else {
+                                format!("Armed · {transport}")
+                            };
+                            let pill_bg = if dark { p.sky_soft } else { p.surface };
+                            inline_tag_pill(ui, &status, pill_bg, p.sky_accent, p.sky_accent);
+                        } else if !transport.is_empty() {
+                            ui.label(
+                                RichText::new(format!("{transport} · ~1 s mode ready"))
+                                    .font(font_body(11.5))
+                                    .color(p.weak_text),
+                            );
+                        }
+                    });
+                } else {
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(
+                        "Live Voice+Vision WebSocket (Skydive Speed)",
+                        0.0,
+                        egui::TextFormat::simple(font_semibold(11.5), p.text),
+                    );
+                    job.append(
+                        " · ",
+                        0.0,
+                        egui::TextFormat::simple(font_body(11.5), p.weak_text),
+                    );
+                    job.append(
+                        LIVE_WEBSOCKET_UNAVAILABLE_CAPTION,
+                        0.0,
+                        egui::TextFormat::simple(font_body(11.5), p.text_secondary),
+                    );
+                    ui.add(egui::Label::new(job).wrap());
+                }
+            });
+    }
+
     fn render_speech_engine_cards(
         &mut self,
         ui: &mut egui::Ui,
@@ -3041,14 +3176,14 @@ impl SkyStrikeApp {
             .fill(p.surface)
             .stroke(Stroke::new(stroke_w, border))
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(12, 10))
+            .inner_margin(Margin::symmetric(10, 7))
             .show(ui, |ui| {
                 let inner_w = ui.available_width().max(140.0);
                 ui.set_width(inner_w);
                 if side_by_side {
-                    ui.set_min_height(104.0);
+                    ui.set_min_height(88.0);
                 }
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -3942,7 +4077,9 @@ impl SkyStrikeApp {
 
     fn listening_menu(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
         self.render_mic_engine_status_strip(ui, p, s);
-        ui.add_space(8.0);
+        ui.add_space(4.0);
+        self.render_live_websocket_row(ui, p, s);
+        ui.add_space(4.0);
         self.render_speech_engine_cards(ui, p, s);
         ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
@@ -4220,7 +4357,7 @@ impl SkyStrikeApp {
                 self.view = StudioView::Workspace;
             }
         });
-        ui.add_space(8.);
+        ui.add_space(4.);
         studio_card(ui, p, "Listening", |ui| {
             ui.set_width(ui.available_width());
             self.listening_menu(ui, p, s);
@@ -4362,7 +4499,7 @@ impl SkyStrikeApp {
                             }
                         });
                         ui.separator();
-                        ui.add_space(14.0);
+                        ui.add_space(4.0);
                         match self.view {
                             StudioView::ModelsSpeech | StudioView::VoiceEcho => {
                                 self.render_models_speech_view(ui, p, snap);
@@ -5491,9 +5628,112 @@ fn format_answer_display(raw: &str) -> String {
     }
 }
 
+fn format_bounded_history_summary(raw: &str, max_chars: usize) -> String {
+    let collapsed = format_answer_display(raw)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let mut chars = collapsed.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{}…", head.trim_end())
+    } else {
+        head
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnSpeedKind {
+    Instant,
+    Live,
+    Model,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TurnSpeedBadge {
+    kind: TurnSpeedKind,
+    label: String,
+}
+
+fn format_turn_latency_short(ms: f64) -> String {
+    if !ms.is_finite() || ms < 1.0 {
+        "<1 ms".into()
+    } else if ms < 1000.0 {
+        format!("{} ms", ms.round() as u64)
+    } else {
+        format!("{:.1} s", ms / 1000.0)
+    }
+}
+
+fn turn_speed_badge(turn: &SessionTurnRecord) -> Option<TurnSpeedBadge> {
+    let lat = &turn.latency;
+    let is_instant = lat.fast_path
+        || turn.path_summary == "Instant local command"
+        || turn.path_summary == "Direct local command";
+    if is_instant {
+        let ms = if lat.e2e_ms > 0.0 {
+            lat.e2e_ms
+        } else {
+            lat.wire_ms
+        };
+        return Some(TurnSpeedBadge {
+            kind: TurnSpeedKind::Instant,
+            label: format!("Instant · {}", format_turn_latency_short(ms)),
+        });
+    }
+    let is_live = turn.path_summary.starts_with("Live · ");
+    let ms = if lat.wire_ms > 0.0 {
+        lat.wire_ms
+    } else if lat.e2e_ms > 0.0 {
+        lat.e2e_ms
+    } else {
+        0.0
+    };
+    if is_live {
+        let label = if ms > 0.0 {
+            format!("Live · {}", format_turn_latency_short(ms))
+        } else {
+            "Live".into()
+        };
+        return Some(TurnSpeedBadge {
+            kind: TurnSpeedKind::Live,
+            label,
+        });
+    }
+    if ms > 0.0 {
+        Some(TurnSpeedBadge {
+            kind: TurnSpeedKind::Model,
+            label: format!("Model · {}", format_turn_latency_short(ms)),
+        })
+    } else if turn.served_model.is_some() || turn.path_summary.contains(" / ") {
+        Some(TurnSpeedBadge {
+            kind: TurnSpeedKind::Model,
+            label: "Model".into(),
+        })
+    } else {
+        None
+    }
+}
+
+fn render_turn_speed_badge(ui: &mut egui::Ui, p: &Palette, badge: &TurnSpeedBadge) {
+    let dark = ui.visuals().dark_mode;
+    let (bg, fg, border) = match badge.kind {
+        TurnSpeedKind::Instant => (live_ok_pill_bg(p, dark), p.ok_dot, p.ok_dot),
+        TurnSpeedKind::Live => (
+            if dark { p.sky_soft } else { p.surface },
+            p.sky_accent,
+            p.sky_accent,
+        ),
+        TurnSpeedKind::Model => (p.control, p.text_secondary, p.border),
+    };
+    inline_tag_pill(ui, &badge.label, bg, fg, border);
+}
+
 fn format_turn_caption(turn: &SessionTurnRecord) -> String {
     if let Some((provider, id)) = turn.path_summary.split_once(" / ") {
         format!("{provider} · {}", friendly_name(id))
+    } else if let Some(transport) = turn.path_summary.strip_prefix("Live · ") {
+        transport.to_string()
     } else if !turn.path_summary.trim().is_empty() {
         turn.path_summary.clone()
     } else {
@@ -5899,10 +6139,10 @@ fn studio_card<R>(
         .fill(p.panel)
         .stroke(Stroke::new(1.0, p.border))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(16))
+        .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.label(RichText::new(title).font(font_semibold(15.0)).color(p.text));
-            ui.add_space(8.0);
+            ui.add_space(4.0);
             add_contents(ui);
         });
 }
@@ -6015,6 +6255,69 @@ fn format_mic_dbfs(vu_dbfs: f32) -> String {
         -96.0
     };
     format!("{clamped:.1} dBFS")
+}
+
+fn live_ok_pill_bg(p: &Palette, dark: bool) -> Color32 {
+    if dark {
+        Color32::from_rgba_unmultiplied(0x22, 0xC5, 0x5E, 28)
+    } else {
+        p.surface
+    }
+}
+
+fn compact_pill_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    active: bool,
+) -> egui::Response {
+    let dark = ui.visuals().dark_mode;
+    let fill = if active {
+        if dark { p.sky_soft } else { p.surface }
+    } else {
+        p.surface
+    };
+    let border = if active { p.sky_accent } else { p.border };
+    let text_col = if active {
+        p.sky_accent
+    } else {
+        p.text_secondary
+    };
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .font(font_semibold(11.5))
+                .color(text_col),
+        )
+        .fill(fill)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(12))
+        .min_size(Vec2::new(0.0, 22.0)),
+    )
+}
+
+fn compact_dot_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    dot_color: Color32,
+    bg: Color32,
+    fg: Color32,
+    border: Color32,
+) {
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
+                ui.painter()
+                    .circle_filled(dot_rect.center(), 3.2, dot_color);
+                ui.label(RichText::new(text).font(font_semibold(11.0)).color(fg));
+            });
+        });
 }
 
 fn inline_tag_pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32, border: Color32) {
@@ -7571,5 +7874,349 @@ mod tests {
                 SpeechEngineKind::Moonshine
             ))
         ));
+    }
+
+    #[test]
+    fn settings_listening_live_websocket_row_fits_all_sizes_and_emits_toggle_command() {
+        fn blend_premul_over(fg: Color32, bg: Color32) -> Color32 {
+            let inv_a = 1.0 - f32::from(fg.a()) / 255.0;
+            let mix = |c_fg: u8, c_bg: u8| -> u8 {
+                (f32::from(c_fg) + f32::from(c_bg) * inv_a)
+                    .clamp(0.0, 255.0)
+                    .round() as u8
+            };
+            Color32::from_rgb(
+                mix(fg.r(), bg.r()),
+                mix(fg.g(), bg.g()),
+                mix(fg.b(), bg.b()),
+            )
+        }
+        fn luminance(c: Color32) -> f64 {
+            let lin = |v: u8| {
+                let s = f64::from(v) / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        }
+        fn contrast(a: Color32, b: Color32) -> f64 {
+            let (x, y) = (luminance(a), luminance(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        }
+
+        // Verify WCAG AA (>= 4.5:1) for the Live WebSocket connected & Instant fast-path green pill in both themes.
+        for dark in [true, false] {
+            let p = palette::for_dark(dark);
+            let ok_bg = blend_premul_over(live_ok_pill_bg(p, dark), p.surface);
+            let ratio = contrast(p.ok_dot, ok_bg);
+            assert!(
+                ratio >= 4.5,
+                "dark={dark} live/instant green pill contrast {ratio:.2} < 4.5"
+            );
+        }
+
+        for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
+            for (available, enabled, connected, transport, expected_needle) in [
+                (
+                    false,
+                    false,
+                    false,
+                    "",
+                    "120 ms early-STT + 260 ms instant fast-path active",
+                ),
+                (true, true, true, "Gemini Live", "Connected · Gemini Live"),
+                (
+                    true,
+                    true,
+                    true,
+                    "OpenAI Realtime",
+                    "Connected · OpenAI Realtime",
+                ),
+            ] {
+                for size in [
+                    Vec2::new(1280.0, 800.0),
+                    Vec2::new(960.0, 640.0),
+                    Vec2::new(760.0, 560.0),
+                    Vec2::new(640.0, 480.0),
+                ] {
+                    let ctx = egui::Context::default();
+                    apply_studio_visuals(&ctx);
+                    let mut frame = eframe::Frame::_new_kittest();
+                    let mut app = SkyStrikeApp::new(HudLaunchConfig {
+                        initial_view: Some(StudioView::ModelsSpeech),
+                        initial_theme: Some(theme),
+                        ..Default::default()
+                    });
+                    let mut snap = app.session.snapshot();
+                    snap.listening = true;
+                    snap.actual_engine_label = "Parakeet V3 INT8".into();
+                    snap.actual_accelerator_label = "CPU".into();
+                    snap.live_stream_available = available;
+                    snap.live_stream_enabled = enabled;
+                    snap.live_stream_connected = connected;
+                    snap.live_stream_transport_label = transport.into();
+                    snap.voice_setup = VoiceSetupState::Ready {
+                        engine_name: snap.actual_engine_label.clone(),
+                        ort_present: true,
+                    };
+                    app.session =
+                        LiveSessionHandle::start(app.safety_hooks.clone(), snap, false, false);
+
+                    let screen = Rect::from_min_size(Pos2::ZERO, size);
+                    let mut last_out = None;
+                    for _ in 0..3 {
+                        let mut out = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(screen),
+                                ..Default::default()
+                            },
+                            |ui| eframe::App::ui(&mut app, ui, &mut frame),
+                        );
+                        out.textures_delta.clear();
+                        last_out = Some(out);
+                    }
+                    let out = last_out.expect("rendered Listening frame");
+                    let find_visible = |needle: &str| {
+                        out.shapes.iter().any(|shape| {
+                            let egui::Shape::Text(text) = &shape.shape else {
+                                return false;
+                            };
+                            let rect = text.visual_bounding_rect();
+                            text.galley.text().contains(needle)
+                                && !text.galley.elided
+                                && shape
+                                    .clip_rect
+                                    .intersect(screen)
+                                    .expand(1.5)
+                                    .contains_rect(rect)
+                        })
+                    };
+                    assert!(
+                        find_visible("Live Voice+Vision WebSocket (Skydive Speed)"),
+                        "theme={theme:?} size={size:?}: missing Live WebSocket title"
+                    );
+                    assert!(
+                        find_visible(expected_needle),
+                        "theme={theme:?} size={size:?} avail={available}: missing or clipped {expected_needle:?}"
+                    );
+                    for shape in &out.shapes {
+                        let egui::Shape::Text(text) = &shape.shape else {
+                            continue;
+                        };
+                        let rect = text.visual_bounding_rect();
+                        if rect.top() < screen.bottom() && rect.bottom() > screen.top() {
+                            assert!(
+                                rect.left() >= shape.clip_rect.left() - 1.5
+                                    && rect.right() <= shape.clip_rect.right() + 1.5,
+                                "theme={theme:?} size={size:?}: horizontal clipping on {:?}",
+                                text.galley.text()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify clicking the toggle button emits SetLiveStreamEnabled(!current) for both false->true and true->false.
+        for initial_enabled in [false, true] {
+            let ctx = egui::Context::default();
+            apply_studio_visuals(&ctx);
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut app = SkyStrikeApp::new(HudLaunchConfig {
+                initial_view: Some(StudioView::ModelsSpeech),
+                ..Default::default()
+            });
+            let mut snap = app.session.snapshot();
+            snap.live_stream_available = true;
+            snap.live_stream_enabled = initial_enabled;
+            snap.live_stream_connected = initial_enabled;
+            snap.live_stream_transport_label = "Gemini Live".into();
+            app.session = LiveSessionHandle::start(app.safety_hooks.clone(), snap, false, false);
+            let mut commands = app.session.capture_headless_commands();
+
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 640.0));
+            let mut render = |events| {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ui| eframe::App::ui(&mut app, ui, &mut frame),
+                );
+                out.textures_delta.clear();
+                out
+            };
+            for _ in 0..2 {
+                let _ = render(vec![]);
+            }
+            let button_text = if initial_enabled {
+                "Live WebSocket: On"
+            } else {
+                "Enable Live WebSocket"
+            };
+            let pos = render(vec![])
+                .shapes
+                .iter()
+                .find_map(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else {
+                        return None;
+                    };
+                    (text.galley.text() == button_text).then(|| text.pos + text.galley.size() * 0.5)
+                })
+                .expect("Live WebSocket toggle button");
+            for pressed in [true, false] {
+                let _ = render(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    },
+                ]);
+            }
+            assert!(matches!(
+                commands.try_recv(),
+                Ok(LiveSessionCommand::SetLiveStreamEnabled(next)) if next == !initial_enabled
+            ));
+        }
+    }
+
+    #[test]
+    fn turn_speed_badges_format_and_render_cleanly_in_recent_turns_and_history() {
+        let make_turn = |id: u64,
+                         transcript: &str,
+                         summary: &str,
+                         path_summary: &str,
+                         fast_path: bool,
+                         wire_ms: f64,
+                         e2e_ms: f64| SessionTurnRecord {
+            id,
+            transcript: transcript.into(),
+            action_summary: summary.into(),
+            attribution_line: format!("{path_summary} · {wire_ms:.0} ms"),
+            commands_executed: 1,
+            latency: TurnLatencyMetrics {
+                fast_path,
+                wire_ms,
+                e2e_ms,
+                engine_used: "Parakeet V3".into(),
+                ..Default::default()
+            },
+            spoken_reply: None,
+            speech: crate::session::SpeechState::Muted,
+            served_model: (!fast_path).then(|| "gemini-4-hydrogen-low".into()),
+            path_summary: path_summary.into(),
+        };
+
+        let instant_turn = make_turn(
+            3,
+            "Scroll down",
+            "Scrolled down",
+            "Instant local command",
+            true,
+            0.0,
+            0.4,
+        );
+        let model_turn = make_turn(
+            2,
+            "Explain the chart on screen",
+            "Revenue grew 18% quarter over quarter.",
+            "Antigravity / gemini-4-hydrogen-low",
+            false,
+            2410.0,
+            2580.0,
+        );
+        let live_turn = make_turn(
+            1,
+            "Point to settings",
+            "Pointed to the settings gear icon.",
+            "Live · Gemini Live",
+            false,
+            950.0,
+            950.0,
+        );
+
+        assert_eq!(
+            turn_speed_badge(&instant_turn),
+            Some(TurnSpeedBadge {
+                kind: TurnSpeedKind::Instant,
+                label: "Instant · <1 ms".into(),
+            })
+        );
+        assert_eq!(
+            turn_speed_badge(&model_turn),
+            Some(TurnSpeedBadge {
+                kind: TurnSpeedKind::Model,
+                label: "Model · 2.4 s".into(),
+            })
+        );
+        assert_eq!(
+            turn_speed_badge(&live_turn),
+            Some(TurnSpeedBadge {
+                kind: TurnSpeedKind::Live,
+                label: "Live · 950 ms".into(),
+            })
+        );
+        assert_eq!(format_turn_caption(&live_turn), "Gemini Live");
+        let long_summary = "word ".repeat(80);
+        let bounded = format_bounded_history_summary(&long_summary, 40);
+        assert!(bounded.chars().count() <= 41 && bounded.ends_with('…'));
+
+        for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
+            let ctx = egui::Context::default();
+            apply_studio_visuals(&ctx);
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut snap = LiveSessionSnapshot::new(default_models_root(), None, None, false);
+            snap.settings.onboarding_completed = true;
+            snap.turn_log.push_back(model_turn.clone());
+            snap.turn_log.push_back(instant_turn.clone());
+            snap.turn_log.push_back(live_turn.clone());
+
+            let mut app = SkyStrikeApp::new(HudLaunchConfig {
+                initial_theme: Some(theme),
+                ..Default::default()
+            });
+            app.session = LiveSessionHandle::start(app.safety_hooks.clone(), snap, false, false);
+
+            for history_open in [false, true] {
+                app.history_open = history_open;
+                let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(640.0, 520.0));
+                let mut last_out = None;
+                for _ in 0..3 {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| eframe::App::ui(&mut app, ui, &mut frame),
+                    );
+                    out.textures_delta.clear();
+                    last_out = Some(out);
+                }
+                let out = last_out.expect("rendered turns frame");
+                let text_shapes: Vec<(String, Rect)> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| {
+                        let egui::Shape::Text(t) = &s.shape else {
+                            return None;
+                        };
+                        Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                    })
+                    .collect();
+
+                for expected in ["Model · 2.4 s", "Instant · <1 ms", "Live · 950 ms"] {
+                    assert!(
+                        text_shapes.iter().any(|(txt, _)| txt == expected),
+                        "theme={theme:?} history={history_open}: missing speed badge {expected:?}"
+                    );
+                }
+            }
+        }
     }
 }

@@ -370,6 +370,231 @@ pub fn parse_planner_response_in_space(
     ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IncrementalState {
+    BeforeActions,
+    InThink,
+    InActions,
+    Closed,
+}
+
+/// Zero-wait line-by-line streaming parser for `<actions>...</actions>` LLM responses.
+///
+/// Buffers incoming text deltas, ignores leading whitespace and `<think>...</think>` blocks,
+/// never executes conversational prose outside `<actions>...</actions>`, never emits partial
+/// lines before `\n` or `</actions>`, and parses each complete action line using the exact
+/// same coordinate-space and line-parsing rules as [`parse_planner_response_in_space`].
+#[derive(Debug)]
+pub struct IncrementalActionParser {
+    space: CoordinateSpace,
+    width: u32,
+    height: u32,
+    state: IncrementalState,
+    buffer: String,
+    saw_actions_open: bool,
+    emitted_count: usize,
+    in_fence: bool,
+    fence_opened: bool,
+    fence_closed: bool,
+    saw_action_line: bool,
+}
+
+impl IncrementalActionParser {
+    /// Creates a new incremental `<actions>` parser targeting `space` over a `(width, height)` frame.
+    pub fn new(space: CoordinateSpace, width: u32, height: u32) -> Self {
+        Self {
+            space,
+            width: width.max(1),
+            height: height.max(1),
+            state: IncrementalState::BeforeActions,
+            buffer: String::new(),
+            saw_actions_open: false,
+            emitted_count: 0,
+            in_fence: false,
+            fence_opened: false,
+            fence_closed: false,
+            saw_action_line: false,
+        }
+    }
+
+    /// Returns `true` once a valid `<actions>` opener has been seen.
+    pub fn saw_actions_open(&self) -> bool {
+        self.saw_actions_open
+    }
+
+    /// Total number of valid [`ActionCommand`]s emitted so far.
+    pub fn emitted_count(&self) -> usize {
+        self.emitted_count
+    }
+
+    /// Ingests a streamed text delta and immediately returns every newly completed
+    /// valid [`ActionCommand`] inside `<actions>...</actions>`.
+    pub fn push_delta(&mut self, delta: &str) -> Vec<ActionCommand> {
+        if delta.is_empty() || self.state == IncrementalState::Closed {
+            return Vec::new();
+        }
+        self.buffer.push_str(delta);
+        let mut emitted = Vec::new();
+
+        loop {
+            match self.state {
+                IncrementalState::Closed => {
+                    self.buffer.clear();
+                    break;
+                }
+                IncrementalState::BeforeActions => {
+                    let trim_len = self.buffer.len() - self.buffer.trim_start().len();
+                    if trim_len > 0 {
+                        self.buffer.drain(..trim_len);
+                    }
+                    if self.buffer.is_empty() {
+                        break;
+                    }
+                    if self.buffer.starts_with("<think>") {
+                        self.buffer.drain(.."<think>".len());
+                        self.state = IncrementalState::InThink;
+                        continue;
+                    }
+                    if self.buffer.starts_with("<actions>") {
+                        self.buffer.drain(.."<actions>".len());
+                        self.saw_actions_open = true;
+                        self.state = IncrementalState::InActions;
+                        continue;
+                    }
+                    if "<think>".starts_with(&self.buffer) || "<actions>".starts_with(&self.buffer)
+                    {
+                        break;
+                    }
+                    // Conversational prose outside `<actions>` is never an action plan.
+                    self.buffer.clear();
+                    self.state = IncrementalState::Closed;
+                    break;
+                }
+                IncrementalState::InThink => {
+                    let nested = self.buffer.find("<think>");
+                    let close = self.buffer.find("</think>");
+                    if let Some(n) = nested
+                        && close.is_none_or(|c| n < c)
+                    {
+                        self.buffer.clear();
+                        self.state = IncrementalState::Closed;
+                        break;
+                    }
+                    if let Some(c) = close {
+                        self.buffer.drain(..c + "</think>".len());
+                        self.state = IncrementalState::BeforeActions;
+                        continue;
+                    }
+                    // Keep memory bounded while preserving enough trailing bytes so neither
+                    // `<think>` nor `</think>` can be missed across compaction.
+                    const KEEP_TAIL: usize = "</think>".len() - 1;
+                    if self.buffer.len() > 256 {
+                        let mut keep_from = self.buffer.len() - KEEP_TAIL;
+                        while keep_from > 0 && !self.buffer.is_char_boundary(keep_from) {
+                            keep_from -= 1;
+                        }
+                        self.buffer.drain(..keep_from);
+                    }
+                    break;
+                }
+                IncrementalState::InActions => {
+                    let next_nl = self.buffer.find('\n');
+                    let close_pos = self.buffer.find("</actions>");
+
+                    if let Some(c) = close_pos
+                        && next_nl.is_none_or(|nl| c < nl)
+                    {
+                        let line = self.buffer[..c].trim_end_matches('\r').to_owned();
+                        self.buffer.clear();
+                        self.state = IncrementalState::Closed;
+                        if let Some(cmd) = self.process_action_line(&line) {
+                            emitted.push(cmd);
+                        }
+                        break;
+                    }
+
+                    if let Some(nl) = next_nl {
+                        let line = self.buffer[..nl].trim_end_matches('\r').to_owned();
+                        self.buffer.drain(..=nl);
+                        if let Some(cmd) = self.process_action_line(&line) {
+                            emitted.push(cmd);
+                        }
+                        continue;
+                    }
+
+                    break;
+                }
+            }
+        }
+
+        emitted
+    }
+
+    /// Closes the stream and discards any incomplete trailing line that never reached
+    /// `\n` or `</actions>` so partial coordinates or truncated actions can never fire.
+    pub fn finish(&mut self) -> Vec<ActionCommand> {
+        self.buffer.clear();
+        self.state = IncrementalState::Closed;
+        Vec::new()
+    }
+
+    fn process_action_line(&mut self, raw: &str) -> Option<ActionCommand> {
+        let line = raw.trim();
+        if line.is_empty() {
+            return None;
+        }
+        if line.contains('\0')
+            || ["<actions>", "</actions>", "<think>", "</think>"]
+                .iter()
+                .any(|tag| line.contains(tag))
+        {
+            return None;
+        }
+        if line.starts_with("```") {
+            if !self.in_fence && !self.fence_opened && !self.saw_action_line {
+                if matches!(line, "```" | "```dsl") {
+                    self.in_fence = true;
+                    self.fence_opened = true;
+                } else {
+                    self.state = IncrementalState::Closed;
+                    self.buffer.clear();
+                }
+                return None;
+            }
+            if self.in_fence && line == "```" {
+                self.in_fence = false;
+                self.fence_closed = true;
+                return None;
+            }
+            self.state = IncrementalState::Closed;
+            self.buffer.clear();
+            return None;
+        }
+        if self.fence_closed || line.contains("```") {
+            self.state = IncrementalState::Closed;
+            self.buffer.clear();
+            return None;
+        }
+
+        self.saw_action_line = true;
+        let cleaned = strip_list_prefix(line).trim_matches('`').trim();
+        if cleaned.is_empty()
+            || cleaned.starts_with("//")
+            || (cleaned.starts_with('#') && !cleaned[1..].starts_with(|c: char| c.is_ascii_digit()))
+        {
+            return None;
+        }
+
+        match parse_action_line_in_space(cleaned, self.space, self.width, self.height) {
+            Ok(cmd) => {
+                self.emitted_count += 1;
+                Some(cmd)
+            }
+            Err(_) => None,
+        }
+    }
+}
+
 fn strip_list_prefix(s: &str) -> &str {
     let trimmed = s.trim();
     if let Some(rest) = trimmed
@@ -1612,6 +1837,199 @@ mod tests {
             assert!(
                 SYSTEM_AUTOMATION_PROMPT.contains(required),
                 "missing rule marker: {required}"
+            );
+        }
+    }
+
+    fn feed_incremental_by_chars(
+        text: &str,
+        chunk_chars: usize,
+        space: CoordinateSpace,
+        width: u32,
+        height: u32,
+    ) -> (Vec<ActionCommand>, bool, usize) {
+        let mut parser = IncrementalActionParser::new(space, width, height);
+        let chars: Vec<char> = text.chars().collect();
+        let mut out = Vec::new();
+        for chunk in chars.chunks(chunk_chars.max(1)) {
+            let s: String = chunk.iter().collect();
+            out.extend(parser.push_delta(&s));
+        }
+        out.extend(parser.finish());
+        (out, parser.saw_actions_open(), parser.emitted_count())
+    }
+
+    #[test]
+    fn incremental_action_parser_matches_planner_across_1_byte_3_byte_and_random_splits() {
+        let plans = [
+            "<actions>\narrow 750 350 \"You mean this?\"\ncircle 750 350 120 120 \"Plus\"\nclick 500 250\nsay \"You mean this?\"\n</actions>",
+            "<think>Checking the orange plus icon.\nMaybe <actions>click 1 1</actions>?</think>\n<actions>\n```dsl\narrow 750 350 \"Target 🎯\"\nbox 100 200 300 150 \"Search bar\"\nsay \"Café — ready!\"\n```\n</actions>",
+            "  \r\n<actions>click 500 500\r\ntype \"hello world\"\r\npress ctrl+enter</actions>  ",
+            "<actions>say \"single line without newline\"</actions>",
+            "<think>step 1</think><think>step 2</think><actions>\n- click_norm 250 500\n2. `done \"finished\"`\n</actions>",
+        ];
+
+        for plan in plans {
+            let expected =
+                match parse_planner_response_in_space(plan, CoordinateSpace::Norm1000, 1920, 1080)
+                    .expect("valid plan")
+                {
+                    PlannerResponse::Actions(cmds) => cmds,
+                    PlannerResponse::Prose(_) => panic!("expected actions for {plan}"),
+                };
+
+            // 1-char, 2-char, 3-char, 7-char, and whole-buffer splits must all match identically.
+            for chunk_size in [1, 2, 3, 7, 13, plan.len()] {
+                let (actual, saw_open, count) = feed_incremental_by_chars(
+                    plan,
+                    chunk_size,
+                    CoordinateSpace::Norm1000,
+                    1920,
+                    1080,
+                );
+                assert!(saw_open, "chunk={chunk_size} plan={plan}");
+                assert_eq!(count, expected.len(), "chunk={chunk_size} plan={plan}");
+                assert_eq!(actual, expected, "chunk={chunk_size} plan={plan}");
+            }
+
+            // Deterministic pseudo-random variable chunk sizes (1..=9 chars).
+            let chars: Vec<char> = plan.chars().collect();
+            let mut state = 0x5EED_CAFE_1234_5678u64;
+            for _ in 0..20 {
+                let mut parser =
+                    IncrementalActionParser::new(CoordinateSpace::Norm1000, 1920, 1080);
+                let mut actual = Vec::new();
+                let mut i = 0;
+                while i < chars.len() {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    let step = ((state >> 33) as usize % 9) + 1;
+                    let end = (i + step).min(chars.len());
+                    let piece: String = chars[i..end].iter().collect();
+                    actual.extend(parser.push_delta(&piece));
+                    i = end;
+                }
+                actual.extend(parser.finish());
+                assert!(parser.saw_actions_open());
+                assert_eq!(parser.emitted_count(), expected.len());
+                assert_eq!(actual, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn incremental_action_parser_emits_immediately_on_newline_and_never_on_partial_lines() {
+        let mut parser = IncrementalActionParser::new(CoordinateSpace::Norm1000, 2000, 1000);
+        assert!(!parser.saw_actions_open());
+        assert_eq!(parser.emitted_count(), 0);
+
+        assert!(parser.push_delta("<act").is_empty());
+        assert!(!parser.saw_actions_open());
+
+        assert!(parser.push_delta("ions>\n").is_empty());
+        assert!(parser.saw_actions_open());
+
+        // Partial line must never emit before `\n` or `</actions>`.
+        assert!(parser.push_delta("arrow 750 350 \"You mean").is_empty());
+        assert_eq!(parser.emitted_count(), 0);
+
+        // Terminating `\n` emits the arrow immediately while later lines are still streaming.
+        let first = parser.push_delta(" this?\"\nclick 500 2");
+        assert_eq!(
+            first,
+            vec![ActionCommand::DrawArrow {
+                x: 750,
+                y: 350,
+                from_x: None,
+                from_y: None,
+                label: Some("You mean this?".into()),
+                space: CoordinateSpace::Norm1000,
+            }]
+        );
+        assert_eq!(parser.emitted_count(), 1);
+
+        // Completing the coordinate without `\n` or `</actions>` still must not emit.
+        assert!(parser.push_delta("50").is_empty());
+        assert_eq!(parser.emitted_count(), 1);
+
+        // Closing `</actions>` flushes the final action right before the tag and ignores trailing prose.
+        let second = parser.push_delta("</actions>\nclick 100 100\nsay \"ignored\"\n");
+        assert_eq!(
+            second,
+            vec![ActionCommand::Click {
+                x: 1000,
+                y: 250,
+                button: MouseButton::Left,
+                count: 1,
+            }]
+        );
+        assert_eq!(parser.emitted_count(), 2);
+        assert!(parser.push_delta("click 10 20\n").is_empty());
+        assert!(parser.finish().is_empty());
+        assert_eq!(parser.emitted_count(), 2);
+    }
+
+    #[test]
+    fn incremental_action_parser_enforces_prose_and_truncation_guards() {
+        // Pure prose and DSL quoted inside conversational prose must never emit.
+        for prose in [
+            "Press Enter\nclick 500 500\nsay \"hello\"\n",
+            "Here is an example block:\n<actions>\nclick 500 500\nsay \"hi\"\n</actions>",
+            "<think>unclosed reasoning\n<actions>\nclick 500 500\n</actions>",
+            "<think>outer <think>nested</think></think><actions>\nclick 500 500\n</actions>",
+            "<actions>\n```python\npress enter\n```\n</actions>",
+        ] {
+            for chunk_size in [1, 3, prose.len().max(1)] {
+                let (actual, _, count) = feed_incremental_by_chars(
+                    prose,
+                    chunk_size,
+                    CoordinateSpace::Norm1000,
+                    1920,
+                    1080,
+                );
+                assert!(
+                    actual.is_empty(),
+                    "prose must emit nothing (chunk={chunk_size}): {prose}"
+                );
+                assert_eq!(count, 0);
+            }
+        }
+
+        // Truncated stream with an unterminated trailing line must drop the partial line on finish().
+        let mut truncated = IncrementalActionParser::new(CoordinateSpace::Norm1000, 1920, 1080);
+        let emitted = truncated.push_delta("<actions>\nsay \"starting\"\nclick 500 2");
+        assert_eq!(
+            emitted,
+            vec![ActionCommand::Say {
+                text: "starting".into()
+            }]
+        );
+        assert!(truncated.finish().is_empty());
+        assert_eq!(truncated.emitted_count(), 1);
+    }
+
+    #[test]
+    fn incremental_action_parser_skips_malformed_lines_without_dropping_valid_ones() {
+        let text = "<actions>\n# explanation line\nnot_a_real_verb 1 2 3\narrow 750 350 \"Valid\"\nclick 10 20 left right\nsay \"Still emitted\"\n</actions>";
+        for chunk_size in [1, 3, text.len()] {
+            let (actual, saw_open, count) =
+                feed_incremental_by_chars(text, chunk_size, CoordinateSpace::Norm1000, 1920, 1080);
+            assert!(saw_open);
+            assert_eq!(count, 2);
+            assert_eq!(
+                actual,
+                vec![
+                    ActionCommand::DrawArrow {
+                        x: 750,
+                        y: 350,
+                        from_x: None,
+                        from_y: None,
+                        label: Some("Valid".into()),
+                        space: CoordinateSpace::Norm1000,
+                    },
+                    ActionCommand::Say {
+                        text: "Still emitted".into(),
+                    },
+                ]
             );
         }
     }
