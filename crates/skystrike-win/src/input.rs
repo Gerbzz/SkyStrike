@@ -703,6 +703,8 @@ impl WinInputInjector {
                 } else {
                     live.needs_drag_review()
                 }
+            } else if matches!(cmd, ActionCommand::Stroke { .. }) {
+                live.primary.is_some() || live.destination.is_some()
             } else {
                 live.primary.is_some()
             };
@@ -865,6 +867,7 @@ impl WinInputInjector {
             ActionCommand::Drag { x1, y1, x2, y2 } => {
                 self.drag_pointer(hwnd, *x1, *y1, *x2, *y2, &targets).await
             }
+            ActionCommand::Stroke { points } => self.stroke_pointer(hwnd, points).await,
             ActionCommand::Scroll { x, y, dx, dy } => self.send_scroll(hwnd, *x, *y, *dx, *dy),
             _ => Err("Command requires coordinator handling".into()),
         };
@@ -1420,6 +1423,69 @@ impl WinInputInjector {
         #[cfg(not(windows))]
         {
             let _ = (hwnd, x1, y1, x2, y2, targets);
+            Err("Input requires Windows".into())
+        }
+    }
+
+    async fn stroke_pointer(&self, hwnd: isize, points: &[(i32, i32)]) -> Result<(), String> {
+        if points.len() < 2 {
+            return Err("Stroke requires at least two points".into());
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_LEFTDOWN;
+            if self.window.is_some_and(|w| w.pid == std::process::id())
+                || points
+                    .iter()
+                    .any(|&(px, py)| point_hits_own_process(px, py))
+            {
+                return Err("Cannot stroke on SkyStrike's own window".into());
+            }
+            if self.baselines.iter().flatten().any(|patch| patch.redacted) {
+                return Err("Masked stroke baseline".into());
+            }
+            let masks = crate::capture::visible_password_manager_rects_win()?;
+            let check_freehand_point = |px: i32, py: i32| -> Result<(), String> {
+                self.ensure_safe()?;
+                if point_hits_own_process(px, py) {
+                    return Err("Cannot stroke on SkyStrike's own window".into());
+                }
+                if point_in_padded_rects(px, py, &masks, crate::capture::PASSWORD_REDACT_PADDING_PX)
+                {
+                    return Err("Pointer destination is inside a masked window".into());
+                }
+                self.check_point(hwnd, px, py)
+            };
+            for &(px, py) in points {
+                check_freehand_point(px, py)?;
+            }
+            let (x0, y0) = points[0];
+            let mut guard = PointerGuard::save(self)?;
+            self.move_pointer(hwnd, x0, y0)?;
+            check_freehand_point(x0, y0)?;
+            self.check_cursor(hwnd, Some((x0, y0)))?;
+            send_exact(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])?;
+            guard.begin_drag(self.generation, x0, y0);
+            guard
+                .finish_drag(
+                    async { check_freehand_point(x0, y0) },
+                    run_freehand_stroke_points_with(
+                        points,
+                        2,
+                        check_freehand_point,
+                        |ix, iy| self.move_pointer(hwnd, ix, iy),
+                        |ms| tokio::time::sleep(Duration::from_millis(ms)),
+                    ),
+                    async { Err("No cursor rollback on freehand canvas stroke".into()) },
+                    || Ok(()),
+                    crate::hooks::send_inputs,
+                    crate::hooks::release_cursor,
+                )
+                .await
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (hwnd, points);
             Err("Input requires Windows".into())
         }
     }
@@ -1990,6 +2056,34 @@ async fn run_freehand_drag_steps_with<F: std::future::Future<Output = ()>>(
     check_step(x2, y2)
 }
 
+#[cfg(any(windows, test))]
+async fn run_freehand_stroke_points_with<F: std::future::Future<Output = ()>>(
+    points: &[(i32, i32)],
+    step_ms: u64,
+    mut check_step: impl FnMut(i32, i32) -> Result<(), String>,
+    mut move_to: impl FnMut(i32, i32) -> Result<(), String>,
+    mut sleep_ms: impl FnMut(u64) -> F,
+) -> Result<(), String> {
+    if points.len() < 2 {
+        return Err("Stroke requires at least two points".into());
+    }
+    for segment in points.windows(2) {
+        let (x1, y1) = segment[0];
+        let (x2, y2) = segment[1];
+        let dist =
+            ((i64::from(x2) - i64::from(x1)) as f64).hypot((i64::from(y2) - i64::from(y1)) as f64);
+        let steps = ((dist / 16.0).ceil() as usize).clamp(3, 12);
+        for step in 1..=steps {
+            let (ix, iy) = interpolate_drag_point(x1, y1, x2, y2, step, steps);
+            check_step(ix, iy)?;
+            move_to(ix, iy)?;
+            sleep_ms(step_ms).await;
+        }
+    }
+    let &(last_x, last_y) = points.last().expect("points.len() >= 2");
+    check_step(last_x, last_y)
+}
+
 #[cfg(windows)]
 async fn move_then_press(
     move_pointer: impl FnOnce() -> Result<(), String>,
@@ -2241,11 +2335,11 @@ fn needs_patch(hit: &[PointControl], approved: Option<&UiElement>) -> Result<boo
             identified_action = true;
         }
     }
-    // A canvas can have a stable UIA container ID but no individual targets.
-    Ok(!identified_action
-        || hit
-            .iter()
-            .any(|control| control.runtime_id.is_empty() || control.surface()))
+    // Once a discrete action control with a valid `runtime_id` is identified at the pointer,
+    // `target.hit == after` verifies that exact control survived movement — avoid forcing
+    // strict pixel equality just because an ancestor in Chrome/Electron is a Document/Pane
+    // surface (otherwise CSS `:hover` highlights abort legitimate button clicks).
+    Ok(!identified_action)
 }
 
 /// Returns `true` when `hit` represents a raw, opaque full-window canvas with no discrete UIA
@@ -3282,28 +3376,66 @@ impl WinInputInjector {
 }
 
 #[cfg(windows)]
-fn find_visible_hwnd_by_title(
+fn is_window_cloaked(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
+    let mut cloaked: u32 = 0;
+    let hr = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED,
+            std::ptr::from_mut(&mut cloaked).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+    hr.is_ok() && cloaked != 0
+}
+
+#[cfg(windows)]
+fn find_visible_hwnds_by_title(
     title_needle: &str,
-) -> Result<windows::Win32::Foundation::HWND, String> {
-    use windows::Win32::Foundation::{HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsWindowVisible};
+) -> Result<Vec<(windows::Win32::Foundation::HWND, String, bool)>, String> {
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+        IsIconic, IsWindowVisible, WS_EX_TOOLWINDOW,
+    };
     use windows::core::BOOL;
 
     struct Search {
         needle_lower: String,
-        found: Vec<HWND>,
+        own_pid: u32,
+        found: Vec<(HWND, String, bool)>,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         let st = unsafe { &mut *(lparam.0 as *mut Search) };
         unsafe {
-            if !IsWindowVisible(hwnd).as_bool() {
+            if !IsWindowVisible(hwnd).as_bool() || is_window_cloaked(hwnd) {
                 return BOOL(1);
             }
-            if window_title_for_hwnd(hwnd.0 as isize)
-                .is_some_and(|t| t.to_ascii_lowercase().contains(&st.needle_lower))
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == 0 || pid == st.own_pid {
+                return BOOL(1);
+            }
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+                return BOOL(1);
+            }
+            let iconic = IsIconic(hwnd).as_bool();
+            if !iconic {
+                let mut rect = RECT::default();
+                if GetWindowRect(hwnd, &mut rect).is_err()
+                    || rect.right <= rect.left
+                    || rect.bottom <= rect.top
+                {
+                    return BOOL(1);
+                }
+            }
+            if let Some(title) = window_title_for_hwnd(hwnd.0 as isize)
+                && title.to_ascii_lowercase().contains(&st.needle_lower)
             {
-                st.found.push(hwnd);
+                st.found.push((hwnd, title, iconic));
             }
         }
         BOOL(1)
@@ -3315,6 +3447,7 @@ fn find_visible_hwnd_by_title(
     }
     let mut state = Search {
         needle_lower: clean.to_ascii_lowercase(),
+        own_pid: std::process::id(),
         found: Vec::new(),
     };
     unsafe {
@@ -3324,7 +3457,60 @@ fn find_visible_hwnd_by_title(
         )
     }
     .map_err(|e| e.to_string())?;
-    unique_visible_window(clean, &state.found)
+    Ok(state.found)
+}
+
+#[cfg(windows)]
+fn find_visible_hwnd_by_title(
+    title_needle: &str,
+) -> Result<windows::Win32::Foundation::HWND, String> {
+    let clean = title_needle.trim();
+    let matches: Vec<_> = find_visible_hwnds_by_title(clean)?
+        .into_iter()
+        .map(|(hwnd, _, _)| hwnd)
+        .collect();
+    unique_visible_window(clean, &matches)
+}
+
+#[cfg(windows)]
+fn pick_focus_window(
+    clean: &str,
+    foreground: Option<windows::Win32::Foundation::HWND>,
+    windows: &[(windows::Win32::Foundation::HWND, String, bool)],
+) -> Result<windows::Win32::Foundation::HWND, String> {
+    if windows.is_empty() {
+        return Err(format!("Window matching '{clean}' not found"));
+    }
+    let exact: Vec<_> = windows
+        .iter()
+        .filter(|(_, title, _)| title.eq_ignore_ascii_case(clean))
+        .collect();
+    let pool: Vec<_> = if exact.is_empty() {
+        windows.iter().collect()
+    } else {
+        exact
+    };
+    if let Some(fg) = foreground
+        && let Some((hwnd, _, _)) = pool.iter().find(|(h, _, _)| *h == fg)
+    {
+        return Ok(*hwnd);
+    }
+    if let Some((hwnd, _, _)) = pool.iter().find(|(_, _, iconic)| !*iconic) {
+        return Ok(*hwnd);
+    }
+    Ok(pool[0].0)
+}
+
+#[cfg(windows)]
+fn find_focusable_hwnd_by_title(
+    title_needle: &str,
+) -> Result<windows::Win32::Foundation::HWND, String> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    let clean = title_needle.trim();
+    let matches = find_visible_hwnds_by_title(clean)?;
+    let fg = unsafe { GetForegroundWindow() };
+    let fg_opt = (!fg.is_invalid()).then_some(fg);
+    pick_focus_window(clean, fg_opt, &matches)
 }
 
 #[cfg(windows)]
@@ -3354,13 +3540,31 @@ pub fn resolve_named_window(title: &str) -> Result<BoundPrivateWindow, String> {
     }
 }
 
+/// Resolves the best visible, non-cloaked target window for `FocusWindow` (preferring exact title
+/// match, current foreground window, then topmost non-minimized Z-order window so Windows 11
+/// WinUI apps like MS Paint or multi-window apps focus cleanly without ambiguous-window aborts).
+pub fn resolve_focus_window(title: &str) -> Result<BoundPrivateWindow, String> {
+    #[cfg(windows)]
+    {
+        let hwnd = find_focusable_hwnd_by_title(title)?;
+        crate::uia_worker::window_identity(hwnd.0 as isize)
+            .filter(|w| w.pid != std::process::id())
+            .ok_or_else(|| "Cannot verify the requested application window".into())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = title;
+        Err("Window selection requires Windows".into())
+    }
+}
+
 fn focus_window_by_title(injector: &WinInputInjector, title: &str) -> Result<(), String> {
     #[cfg(windows)]
     {
         use windows::Win32::UI::WindowsAndMessaging::{
             IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
         };
-        let hwnd = find_visible_hwnd_by_title(title)?;
+        let hwnd = find_focusable_hwnd_by_title(title)?;
         injector.check_named_window(hwnd.0 as isize)?;
         unsafe {
             if IsIconic(hwnd).as_bool() {
@@ -3393,6 +3597,44 @@ pub const MOUSE_BORROW_MAX_HAND_DELTA_PX: i64 = 200;
 
 /// Returns `[left, top, right, bottom]` in physical Win32 virtual-screen pixels for the monitor
 /// currently containing the mouse cursor, falling back to the primary monitor.
+pub fn monitor_rect_for_window(hwnd: Option<isize>) -> [i32; 4] {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::HWND,
+            Graphics::Gdi::{
+                GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+            },
+        };
+        if let Some(raw_hwnd) = hwnd.filter(|&h| h != 0) {
+            unsafe {
+                let hmon = MonitorFromWindow(
+                    HWND(raw_hwnd as *mut core::ffi::c_void),
+                    MONITOR_DEFAULTTONEAREST,
+                );
+                if !hmon.is_invalid() {
+                    let mut info = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(hmon, &mut info).as_bool() {
+                        let r = info.rcMonitor;
+                        if r.right > r.left && r.bottom > r.top {
+                            return [r.left, r.top, r.right, r.bottom];
+                        }
+                    }
+                }
+            }
+        }
+        primary_or_cursor_monitor_rect()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        primary_or_cursor_monitor_rect()
+    }
+}
+
 pub fn primary_or_cursor_monitor_rect() -> [i32; 4] {
     #[cfg(windows)]
     {
@@ -6097,6 +6339,25 @@ mod tests {
             &masks,
             crate::capture::PASSWORD_REDACT_PADDING_PX
         ));
+
+        // 4. Multi-point freehand polyline stroke traces every waypoint continuously and aborts on takeover.
+        let poly_moves = RefCell::new(Vec::new());
+        run_freehand_stroke_points_with(
+            &[(100, 100), (200, 100), (200, 140), (100, 140)],
+            2,
+            |_, _| Ok(()),
+            |x, y| {
+                poly_moves.borrow_mut().push((x, y));
+                Ok(())
+            },
+            |_| async {},
+        )
+        .await
+        .unwrap();
+        let traced = poly_moves.borrow();
+        assert!(traced.contains(&(200, 100)));
+        assert!(traced.contains(&(200, 140)));
+        assert_eq!(traced.last().copied(), Some((100, 140)));
     }
 
     #[tokio::test]
@@ -6129,5 +6390,52 @@ mod tests {
                 .await,
             Err(WinError::PrivacyBlocked(_))
         ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pick_focus_window_resolves_duplicate_paint_windows_cleanly() {
+        use windows::Win32::Foundation::HWND;
+        let a = HWND(101 as _);
+        let b = HWND(202 as _);
+        let c = HWND(303 as _);
+        // Empty returns not-found error.
+        assert!(pick_focus_window("Untitled - Paint", None, &[]).is_err());
+        // Exact title match beats substring match.
+        let candidates = vec![
+            (a, "Untitled - Paint - Notes".to_string(), false),
+            (b, "Untitled - Paint".to_string(), false),
+        ];
+        assert_eq!(
+            pick_focus_window("Untitled - Paint", None, &candidates).unwrap(),
+            b
+        );
+        // Multiple exact matches prefer foreground, else topmost non-minimized Z-order window.
+        let dup_paint = vec![
+            (a, "Untitled - Paint".to_string(), true),
+            (b, "Untitled - Paint".to_string(), false),
+            (c, "Untitled - Paint".to_string(), false),
+        ];
+        assert_eq!(
+            pick_focus_window("Untitled - Paint", Some(c), &dup_paint).unwrap(),
+            c
+        );
+        assert_eq!(
+            pick_focus_window("Untitled - Paint", None, &dup_paint).unwrap(),
+            b
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn web_button_inside_document_surface_skips_css_hover_pixel_abort() {
+        use windows::Win32::UI::Accessibility::*;
+        let mut doc = point_control(UIA_DocumentControlTypeId, 1, "Antigravity");
+        doc.action_patterns = 0;
+        let button = point_control(UIA_ButtonControlTypeId, 2, "Next arrow");
+        let hit = vec![doc, button];
+        // A discrete web/Electron button inside a Document surface is already verified by
+        // its stable `runtime_id` and must not fail clicks when CSS `:hover` brightens pixels.
+        assert!(!needs_patch(&hit, None).unwrap());
     }
 }

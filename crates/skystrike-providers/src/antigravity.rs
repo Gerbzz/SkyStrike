@@ -1026,7 +1026,8 @@ impl WarmAcpClient {
     async fn run_turn<F>(
         &mut self,
         model: &str,
-        prompt: &str,
+        full_prompt: &str,
+        reuse_delta_prompt: &str,
         image: Option<&VisionAttachment>,
         reuse_active_session: bool,
         start: Instant,
@@ -1064,6 +1065,11 @@ impl WarmAcpClient {
             (staged, false)
         };
         *used_reused_session = reusing_active;
+        let active_prompt = if reusing_active {
+            reuse_delta_prompt
+        } else {
+            full_prompt
+        };
 
         if !session.supports_model(model) {
             if !reusing_active {
@@ -1087,7 +1093,7 @@ impl WarmAcpClient {
 
         let mut blocks = vec![json!({
             "type": "text",
-            "text": prompt
+            "text": active_prompt
         })];
         if let Some(frame) = image {
             blocks.push(json!({
@@ -1513,6 +1519,37 @@ pub async fn run_hardened_antigravity_turn_streaming_with_reuse<F>(
     prompt: &str,
     image: Option<&VisionAttachment>,
     reuse_active_session: bool,
+    on_delta: F,
+) -> Result<StreamCompletionResult, ProviderError>
+where
+    F: FnMut(&str),
+{
+    run_hardened_antigravity_turn_streaming_with_fallback(
+        binary,
+        model,
+        prompt,
+        prompt,
+        image,
+        reuse_active_session,
+        on_delta,
+    )
+    .await
+}
+
+/// Streaming multimodal turn against `agy acp --stdio` with multi-step session reuse and
+/// automatic full-prompt fallback.
+///
+/// When `reuse_active_session` is `true` and the previous ACP session is reused live, sends
+/// `reuse_delta_prompt` to preserve server KV-cache. Whenever a fresh session is created
+/// (cold start, model switch, evicted session, or transport retry), automatically sends
+/// `full_prompt` so the model never loses system instructions or the original goal.
+pub async fn run_hardened_antigravity_turn_streaming_with_fallback<F>(
+    binary: &Path,
+    model: &str,
+    full_prompt: &str,
+    reuse_delta_prompt: &str,
+    image: Option<&VisionAttachment>,
+    reuse_active_session: bool,
     mut on_delta: F,
 ) -> Result<StreamCompletionResult, ProviderError>
 where
@@ -1572,7 +1609,8 @@ where
         let attempt = client
             .run_turn(
                 model,
-                prompt,
+                full_prompt,
+                reuse_delta_prompt,
                 image,
                 reuse_active_session,
                 start,
@@ -1590,13 +1628,15 @@ where
             Err(first_err) => {
                 if matches!(first_err, ProviderError::Transport(_)) {
                     // On a transport/protocol error with a reused session whose warm stdio
-                    // stream is still intact, fall back once to a fresh clean session.
+                    // stream is still intact, fall back once to a fresh clean session using
+                    // `full_prompt` (never sending an orphan delta prompt to an empty session).
                     if used_reused_session && client.stdio_healthy && client.is_alive() {
                         let mut retry_reused = false;
                         let retry = client
                             .run_turn(
                                 model,
-                                prompt,
+                                full_prompt,
+                                reuse_delta_prompt,
                                 image,
                                 false,
                                 start,
@@ -1626,7 +1666,8 @@ where
                         let retry = fresh
                             .run_turn(
                                 model,
-                                prompt,
+                                full_prompt,
+                                reuse_delta_prompt,
                                 image,
                                 false,
                                 start,

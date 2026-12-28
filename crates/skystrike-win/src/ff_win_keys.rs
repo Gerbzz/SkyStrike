@@ -1101,6 +1101,30 @@ pub fn action_to_planned_events(cmd: &ActionCommand) -> Result<Vec<PlannedEvent>
                 button: MouseButton::Left,
             },
         ]),
+        ActionCommand::Stroke { points } => {
+            if points.len() < 2 {
+                return Err("stroke requires at least two points".into());
+            }
+            let mut events = Vec::with_capacity(points.len() + 2);
+            let (x0, y0) = points[0];
+            events.push(PlannedEvent::MouseMove {
+                x: f64::from(x0),
+                y: f64::from(y0),
+            });
+            events.push(PlannedEvent::MouseDown {
+                button: MouseButton::Left,
+            });
+            for &(px, py) in &points[1..] {
+                events.push(PlannedEvent::MouseMove {
+                    x: f64::from(px),
+                    y: f64::from(py),
+                });
+            }
+            events.push(PlannedEvent::MouseUp {
+                button: MouseButton::Left,
+            });
+            Ok(events)
+        }
         ActionCommand::Move { x, y } => Ok(vec![PlannedEvent::MouseMove {
             x: f64::from(*x),
             y: f64::from(*y),
