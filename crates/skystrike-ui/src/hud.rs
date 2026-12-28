@@ -2720,45 +2720,401 @@ impl SkyStrikeApp {
         }
     }
 
-    fn engine_buttons(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
-        ui.horizontal_wrapped(|ui| {
-            for (kind, left) in [SpeechEngineKind::ParakeetV3, SpeechEngineKind::Moonshine]
-                .into_iter()
-                .zip(s.remaining_bytes)
-            {
-                let label = if left > 0 {
-                    format!(
-                        "Download {} · {:.2} MB",
-                        engine_name(kind),
-                        left as f64 / 1e6
-                    )
+    fn render_mic_engine_status_strip(
+        &self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        s: &LiveSessionSnapshot,
+    ) {
+        let mic = active_microphone_info(s.microphone.as_deref(), &self.audio_endpoints);
+        let vu_fraction = mic_signal_meter_fraction(s.vu_level_rms, s.vu_dbfs);
+        let dbfs_text = format_mic_dbfs(s.vu_dbfs);
+        let (signal_label, signal_color) = if s.mic_error.is_some() {
+            ("Mic unavailable", p.error_text)
+        } else if s.vad_speech_active {
+            ("Speech detected", p.ok_dot)
+        } else if s.listening {
+            ("Mic live", p.sky_accent)
+        } else {
+            ("Mic standby", p.weak_text)
+        };
+        let strip_border = if s.vad_speech_active {
+            p.ok_dot
+        } else if s.mic_error.is_some() {
+            p.error_text
+        } else {
+            p.border
+        };
+
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(Stroke::new(1.0, strip_border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                let inner_w = ui.available_width().max(160.0);
+                ui.set_width(inner_w);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+
+                // Row 1: Live Mic Signal, VU level bar, and dBFS readout.
+                let sig_font = font_semibold(12.0);
+                let dbfs_font = font_mono(11.5);
+                let dbfs_w = measure_text_width(ui, "-96.0 dBFS", dbfs_font.clone())
+                    .max(measure_text_width(ui, &dbfs_text, dbfs_font.clone()))
+                    .ceil()
+                    + 4.0;
+                let item_gap = ui.spacing().item_spacing.x;
+                let fixed_w = 8.0
+                    + item_gap
+                    + measure_text_width(ui, signal_label, sig_font.clone()).ceil()
+                    + item_gap
+                    + item_gap
+                    + dbfs_w
+                    + 8.0;
+                let inline_bar_w = inner_w - fixed_w;
+                let dbfs_color = if s.vad_speech_active {
+                    p.ok_dot
+                } else if s.listening {
+                    p.text
                 } else {
-                    engine_name(kind).to_string()
+                    p.text_secondary
                 };
-                let active = !s.text_only && s.actual_engine_label == engine_name(kind);
-                if ui
-                    .add_enabled_ui(!s.voice_setup.is_downloading(), |ui| {
-                        quiet_pill_button(ui, p, &label, active)
-                    })
-                    .inner
-                    .on_hover_text(
-                        "Includes missing ONNX Runtime, Silero VAD and speech model files",
-                    )
-                    .clicked()
-                {
-                    self.session.send(if left > 0 {
-                        LiveSessionCommand::ApproveAndStartVoiceSetup(kind)
-                    } else {
-                        LiveSessionCommand::SetSpeechEngine(kind)
+
+                if inline_bar_w >= 80.0 {
+                    ui.horizontal(|ui| {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), 3.5, signal_color);
+                        ui.label(
+                            RichText::new(signal_label)
+                                .font(sig_font)
+                                .color(signal_color),
+                        );
+                        paint_vu_level_bar(
+                            ui,
+                            p,
+                            inline_bar_w,
+                            vu_fraction,
+                            s.vu_dbfs,
+                            s.vad_speech_active,
+                            s.listening,
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(&dbfs_text).font(dbfs_font).color(dbfs_color));
+                        });
                     });
-                    self.close_switcher();
+                } else {
+                    ui.horizontal_wrapped(|ui| {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        ui.painter()
+                            .circle_filled(dot_rect.center(), 3.5, signal_color);
+                        ui.label(
+                            RichText::new(signal_label)
+                                .font(sig_font)
+                                .color(signal_color),
+                        );
+                        ui.label(RichText::new("·").font(font_body(11.5)).color(p.weak_text));
+                        ui.label(RichText::new(&dbfs_text).font(dbfs_font).color(dbfs_color));
+                    });
+                    paint_vu_level_bar(
+                        ui,
+                        p,
+                        inner_w,
+                        vu_fraction,
+                        s.vu_dbfs,
+                        s.vad_speech_active,
+                        s.listening,
+                    );
                 }
-            }
-            if quiet_pill_button(ui, p, "Text only", s.text_only).clicked() {
-                self.session.send(LiveSessionCommand::TextOnly);
-                self.close_switcher();
-            }
-        });
+
+                // Row 2: Active microphone name with Windows Default vs Explicit Device highlight.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    ui.label(
+                        RichText::new("Active mic")
+                            .font(font_body(11.5))
+                            .color(p.weak_text),
+                    );
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(mic.device_name)
+                                .font(font_semibold(12.5))
+                                .color(if mic.available { p.text } else { p.error_text }),
+                        )
+                        .wrap(),
+                    );
+                    let dark = ui.visuals().dark_mode;
+                    let (badge_bg, badge_fg, badge_border) = if mic.is_windows_default {
+                        (
+                            if dark { p.sky_soft } else { p.surface },
+                            p.sky_accent,
+                            p.sky_accent,
+                        )
+                    } else if mic.available {
+                        (
+                            if dark { p.accent_soft } else { p.surface },
+                            p.accent_text,
+                            p.accent,
+                        )
+                    } else {
+                        (p.surface, p.error_text, p.error_text)
+                    };
+                    inline_tag_pill(ui, mic.source_badge, badge_bg, badge_fg, badge_border);
+                });
+
+                // Subtle hairline divider between mic health and active engine telemetry.
+                let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::hover());
+                ui.painter().rect_filled(sep_rect, 0.0, p.border);
+
+                // Row 3: Active recognizer, accelerator, and last transcription speed.
+                let engine_label = if s.actual_engine_label.trim().is_empty() {
+                    "Text only"
+                } else {
+                    s.actual_engine_label.as_str()
+                };
+                let (accel_label, accel_color) = if !s.actual_accelerator_label.trim().is_empty() {
+                    (s.actual_accelerator_label.as_str(), p.sky_accent)
+                } else if s.text_only || engine_label == "Text only" {
+                    ("Off", p.weak_text)
+                } else {
+                    (s.accelerator.unwrap_or_default().label(), p.text_secondary)
+                };
+                let (speed_label, speed_color) = match s.last_transcribe_ms {
+                    Some(ms) => {
+                        let col = if ms <= 350 {
+                            p.ok_dot
+                        } else if ms <= 1200 {
+                            p.text
+                        } else {
+                            p.warn_text
+                        };
+                        (format!("{ms} ms"), col)
+                    }
+                    None => ("No runs yet".to_string(), p.weak_text),
+                };
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                    ui.label(
+                        RichText::new("Engine")
+                            .font(font_body(11.5))
+                            .color(p.weak_text),
+                    );
+                    ui.label(
+                        RichText::new(engine_label)
+                            .font(font_semibold(12.0))
+                            .color(p.text),
+                    );
+                    ui.label(RichText::new("·").font(font_body(11.5)).color(p.weak_text));
+                    ui.label(
+                        RichText::new("Accelerator")
+                            .font(font_body(11.5))
+                            .color(p.weak_text),
+                    );
+                    ui.label(
+                        RichText::new(accel_label)
+                            .font(font_semibold(12.0))
+                            .color(accel_color),
+                    );
+                    ui.label(RichText::new("·").font(font_body(11.5)).color(p.weak_text));
+                    ui.label(
+                        RichText::new("Last transcription")
+                            .font(font_body(11.5))
+                            .color(p.weak_text),
+                    );
+                    ui.label(
+                        RichText::new(speed_label)
+                            .font(font_mono(11.5))
+                            .color(speed_color),
+                    );
+                });
+            });
+    }
+
+    fn render_speech_engine_cards(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        s: &LiveSessionSnapshot,
+    ) {
+        let avail_w = ui.available_width().max(180.0);
+        let gap = 10.0;
+        if avail_w >= 520.0 {
+            let col_w = ((avail_w - gap) * 0.5).floor();
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(col_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(col_w);
+                        self.render_speech_engine_card(
+                            ui,
+                            p,
+                            s,
+                            SpeechEngineKind::ParakeetV3,
+                            s.remaining_bytes[0],
+                            true,
+                        );
+                    },
+                );
+                ui.allocate_ui_with_layout(
+                    Vec2::new(col_w, 0.0),
+                    Layout::top_down(Align::Min),
+                    |ui| {
+                        ui.set_width(col_w);
+                        self.render_speech_engine_card(
+                            ui,
+                            p,
+                            s,
+                            SpeechEngineKind::Moonshine,
+                            s.remaining_bytes[1],
+                            true,
+                        );
+                    },
+                );
+            });
+        } else {
+            self.render_speech_engine_card(
+                ui,
+                p,
+                s,
+                SpeechEngineKind::ParakeetV3,
+                s.remaining_bytes[0],
+                false,
+            );
+            ui.add_space(6.0);
+            self.render_speech_engine_card(
+                ui,
+                p,
+                s,
+                SpeechEngineKind::Moonshine,
+                s.remaining_bytes[1],
+                false,
+            );
+        }
+    }
+
+    fn render_speech_engine_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        s: &LiveSessionSnapshot,
+        kind: SpeechEngineKind,
+        remaining_bytes: u64,
+        side_by_side: bool,
+    ) {
+        let active = !s.text_only && s.actual_engine_label == engine_name(kind);
+        let (badge_text, badge_bg, badge_fg, badge_border, description, use_label) = match kind {
+            SpeechEngineKind::ParakeetV3 => (
+                "Recommended",
+                p.accent,
+                p.accent_ink,
+                p.accent,
+                "Fastest & most accurate English engine — immune to repeat loops. Auto-punctuated local recognition.",
+                "Use Parakeet V3",
+            ),
+            SpeechEngineKind::Moonshine => (
+                "CPU Lightweight Fallback",
+                p.control,
+                p.text_secondary,
+                p.border,
+                "CPU lightweight fallback (~58 MB) for low-RAM or constrained machines.",
+                "Use Moonshine Base",
+            ),
+            SpeechEngineKind::Whisper => (
+                "Local Server",
+                p.control,
+                p.text_secondary,
+                p.border,
+                "Multilingual Whisper via local server.",
+                "Use Whisper",
+            ),
+        };
+
+        let border = if active { p.sky_accent } else { p.border };
+        let stroke_w = if active { 1.5 } else { 1.0 };
+
+        egui::Frame::new()
+            .fill(p.surface)
+            .stroke(Stroke::new(stroke_w, border))
+            .corner_radius(CornerRadius::same(10))
+            .inner_margin(Margin::symmetric(12, 10))
+            .show(ui, |ui| {
+                let inner_w = ui.available_width().max(140.0);
+                ui.set_width(inner_w);
+                if side_by_side {
+                    ui.set_min_height(104.0);
+                }
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(engine_name(kind))
+                            .font(font_semibold(13.5))
+                            .color(p.text),
+                    );
+                    inline_tag_pill(ui, badge_text, badge_bg, badge_fg, badge_border);
+                    if active {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 3.5, p.ok_dot);
+                        ui.label(
+                            RichText::new("Active")
+                                .font(font_semibold(11.5))
+                                .color(p.ok_dot),
+                        );
+                    }
+                });
+
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(description)
+                            .font(font_body(12.0))
+                            .color(p.text_secondary),
+                    )
+                    .wrap(),
+                );
+
+                ui.horizontal_wrapped(|ui| {
+                    let button_label = if active {
+                        "Selected".to_string()
+                    } else if remaining_bytes > 0 {
+                        format!("Download · {:.0} MB", remaining_bytes as f64 / 1e6)
+                    } else {
+                        use_label.to_string()
+                    };
+                    if ui
+                        .add_enabled_ui(!s.voice_setup.is_downloading(), |ui| {
+                            quiet_pill_button(ui, p, &button_label, active)
+                        })
+                        .inner
+                        .on_hover_text(
+                            "Includes missing ONNX Runtime, Silero VAD and speech model files",
+                        )
+                        .clicked()
+                    {
+                        self.session.send(if remaining_bytes > 0 {
+                            LiveSessionCommand::ApproveAndStartVoiceSetup(kind)
+                        } else {
+                            LiveSessionCommand::SetSpeechEngine(kind)
+                        });
+                        self.close_switcher();
+                    }
+                    let size_note = if remaining_bytes > 0 {
+                        "On-device install"
+                    } else {
+                        "Installed locally"
+                    };
+                    ui.label(
+                        RichText::new(size_note)
+                            .font(font_body(11.5))
+                            .color(p.weak_text),
+                    );
+                });
+            });
     }
 
     fn render_switcher(&mut self, ctx: &egui::Context, p: &Palette, s: &LiveSessionSnapshot) {
@@ -3585,36 +3941,51 @@ impl SkyStrikeApp {
     }
 
     fn listening_menu(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
-        self.engine_buttons(ui, p, s);
-        if s.voice_downloads_approved
-            && ui
-                .button(if s.voice_setup.is_downloading() {
-                    "Cancel download"
-                } else {
-                    "Revoke voice download approval"
-                })
-                .clicked()
-        {
-            self.session.send(LiveSessionCommand::RevokeVoiceDownloads);
-        }
-        if ui
-            .add_enabled(
-                s.whisper_configured,
-                egui::Button::new(if s.whisper_configured {
-                    "Whisper"
-                } else {
-                    "Whisper · Requires local Whisper server"
-                }),
-            )
-            .clicked()
-        {
-            self.session.send(LiveSessionCommand::SetSpeechEngine(
-                SpeechEngineKind::Whisper,
-            ));
-            self.close_switcher();
-        }
+        self.render_mic_engine_status_strip(ui, p, s);
+        ui.add_space(8.0);
+        self.render_speech_engine_cards(ui, p, s);
+        ui.add_space(6.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label("Microphone");
+            if quiet_pill_button(ui, p, "Text only", s.text_only).clicked() {
+                self.session.send(LiveSessionCommand::TextOnly);
+                self.close_switcher();
+            }
+            if ui
+                .add_enabled(
+                    s.whisper_configured,
+                    egui::Button::new(if s.whisper_configured {
+                        "Whisper"
+                    } else {
+                        "Whisper · Requires local Whisper server"
+                    }),
+                )
+                .clicked()
+            {
+                self.session.send(LiveSessionCommand::SetSpeechEngine(
+                    SpeechEngineKind::Whisper,
+                ));
+                self.close_switcher();
+            }
+            if s.voice_downloads_approved
+                && ui
+                    .button(if s.voice_setup.is_downloading() {
+                        "Cancel download"
+                    } else {
+                        "Revoke voice download approval"
+                    })
+                    .clicked()
+            {
+                self.session.send(LiveSessionCommand::RevokeVoiceDownloads);
+            }
+        });
+        ui.add_space(6.0);
+        let avail_w = ui.available_width().max(180.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Microphone")
+                    .font(font_semibold(12.5))
+                    .color(p.text_secondary),
+            );
             let selected = s.microphone.as_ref().map_or("System default", |id| {
                 self.audio_endpoints
                     .iter()
@@ -3622,18 +3993,27 @@ impl SkyStrikeApp {
                     .map_or("Device unavailable", |ep| ep.name.as_str())
             });
             egui::ComboBox::from_id_salt("microphone")
+                .width((avail_w - 24.0).clamp(150.0, 260.0))
                 .selected_text(selected)
                 .show_ui(ui, |ui| {
                     if ui
-                        .selectable_label(s.microphone.is_none(), "System default")
+                        .selectable_label(
+                            s.microphone.is_none(),
+                            "System default (Windows Default)",
+                        )
                         .clicked()
                     {
                         self.session
                             .send(LiveSessionCommand::SelectMicrophone(None));
                     }
                     for ep in self.audio_endpoints.iter().filter(|ep| ep.is_capture) {
+                        let item_label = if ep.is_default {
+                            format!("{} (Windows Default)", ep.name)
+                        } else {
+                            ep.name.clone()
+                        };
                         if ui
-                            .selectable_label(Some(&ep.id) == s.microphone.as_ref(), &ep.name)
+                            .selectable_label(Some(&ep.id) == s.microphone.as_ref(), item_label)
                             .on_hover_text(&ep.id)
                             .clicked()
                         {
@@ -3655,24 +4035,38 @@ impl SkyStrikeApp {
             }
         });
         ui.horizontal_wrapped(|ui| {
-            ui.label("Acceleration");
-            for (a, label) in [
-                (AcceleratorMode::Auto, "Auto (DirectML)"),
-                (AcceleratorMode::CpuOnly, "CPU"),
+            ui.label(
+                RichText::new("Acceleration")
+                    .font(font_semibold(12.5))
+                    .color(p.text_secondary),
+            );
+            for (a, label, tip) in [
+                (
+                    AcceleratorMode::Auto,
+                    "Auto (Recommended)",
+                    "Automatically uses the fastest stable local backend for the active engine.",
+                ),
+                (
+                    AcceleratorMode::CpuOnly,
+                    "CPU only",
+                    "Forces CPU-only inference with zero GPU contention.",
+                ),
             ] {
-                if quiet_pill_button(ui, p, label, s.accelerator.unwrap_or_default() == a).clicked()
+                if quiet_pill_button(ui, p, label, s.accelerator.unwrap_or_default() == a)
+                    .on_hover_text(tip)
+                    .clicked()
                 {
                     self.session.send(LiveSessionCommand::SetAccelerator(a));
                 }
             }
-            if let Some(ms) = s.last_transcribe_ms {
-                ui.label(format!("Last transcription · {ms} ms"));
-            }
         });
-        ui.label(
-            RichText::new(s.voice_setup.summary())
-                .font(font_body(12.))
-                .color(p.text_secondary),
+        ui.add(
+            egui::Label::new(
+                RichText::new(s.voice_setup.summary())
+                    .font(font_body(12.0))
+                    .color(p.text_secondary),
+            )
+            .wrap(),
         );
     }
 
@@ -3931,14 +4325,13 @@ impl SkyStrikeApp {
         p: &Palette,
         snap: &LiveSessionSnapshot,
     ) {
-        let avail_w = ui.available_width();
-        let content_w = avail_w.min(STAGE_MAX_WIDTH);
-        let pad = ((avail_w - content_w) * 0.5).max(0.0);
-
         egui::ScrollArea::vertical()
             .id_salt("skystrike-settings-scroll")
             .auto_shrink([false, false])
             .show(ui, |ui| {
+                let avail_w = ui.available_width();
+                let content_w = avail_w.min(STAGE_MAX_WIDTH);
+                let pad = ((avail_w - content_w) * 0.5).max(0.0);
                 ui.horizontal(|ui| {
                     if pad > 0.0 {
                         ui.add_space(pad);
@@ -5551,6 +5944,147 @@ fn quiet_pill_button(ui: &mut egui::Ui, p: &Palette, label: &str, active: bool) 
     )
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveMicInfo<'a> {
+    device_name: &'a str,
+    source_badge: &'static str,
+    is_windows_default: bool,
+    available: bool,
+}
+
+fn active_microphone_info<'a>(
+    selected_id: Option<&str>,
+    endpoints: &'a [AudioEndpointInfo],
+) -> ActiveMicInfo<'a> {
+    match selected_id {
+        None => {
+            if let Some(ep) = endpoints.iter().find(|ep| ep.is_capture && ep.is_default) {
+                ActiveMicInfo {
+                    device_name: ep.name.as_str(),
+                    source_badge: "Windows Default",
+                    is_windows_default: true,
+                    available: true,
+                }
+            } else {
+                ActiveMicInfo {
+                    device_name: "System default microphone",
+                    source_badge: "Windows Default",
+                    is_windows_default: true,
+                    available: true,
+                }
+            }
+        }
+        Some(id) => {
+            if let Some(ep) = endpoints.iter().find(|ep| ep.id == id) {
+                ActiveMicInfo {
+                    device_name: ep.name.as_str(),
+                    source_badge: "Explicit device",
+                    is_windows_default: false,
+                    available: true,
+                }
+            } else {
+                ActiveMicInfo {
+                    device_name: "Device unavailable",
+                    source_badge: "Unavailable",
+                    is_windows_default: false,
+                    available: false,
+                }
+            }
+        }
+    }
+}
+
+fn mic_signal_meter_fraction(vu_level_rms: f32, vu_dbfs: f32) -> f32 {
+    let linear = if vu_level_rms.is_finite() {
+        vu_level_rms.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let log_level = if vu_dbfs.is_finite() && vu_dbfs > -90.0 {
+        ((vu_dbfs + 60.0) / 60.0).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    linear.max(log_level)
+}
+
+fn format_mic_dbfs(vu_dbfs: f32) -> String {
+    let clamped = if vu_dbfs.is_finite() {
+        vu_dbfs.clamp(-96.0, 0.0)
+    } else {
+        -96.0
+    };
+    format!("{clamped:.1} dBFS")
+}
+
+fn inline_tag_pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32, border: Color32) {
+    egui::Frame::new()
+        .fill(bg)
+        .stroke(Stroke::new(1.0, border))
+        .corner_radius(CornerRadius::same(10))
+        .inner_margin(Margin::symmetric(7, 2))
+        .show(ui, |ui| {
+            ui.label(RichText::new(text).font(font_semibold(11.0)).color(fg));
+        });
+}
+
+fn paint_vu_level_bar(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    width: f32,
+    level: f32,
+    dbfs: f32,
+    speech_active: bool,
+    listening: bool,
+) {
+    let w = width.max(48.0);
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(w, 10.0), Sense::hover());
+    let painter = ui.painter();
+    painter.rect(
+        rect,
+        CornerRadius::same(5),
+        p.control,
+        Stroke::new(1.0, p.border),
+        StrokeKind::Inside,
+    );
+
+    let inner = rect.shrink(1.5);
+    if inner.width() > 2.0 && inner.height() > 1.0 {
+        for frac in [0.5_f32, 0.85_f32] {
+            let x = inner.left() + inner.width() * frac;
+            painter.line_segment(
+                [Pos2::new(x, inner.top()), Pos2::new(x, inner.bottom())],
+                Stroke::new(
+                    1.0,
+                    Color32::from_rgba_unmultiplied(p.border.r(), p.border.g(), p.border.b(), 150),
+                ),
+            );
+        }
+
+        let clamped = level.clamp(0.0, 1.0);
+        if clamped > 0.005 {
+            let fill_color = if dbfs.is_finite() && dbfs > -3.0 {
+                p.error_text
+            } else if speech_active {
+                p.ok_dot
+            } else if listening {
+                p.sky_accent
+            } else {
+                p.weak_text
+            };
+            let fill_w = (inner.width() * clamped).clamp(4.0, inner.width());
+            let fill_rect = Rect::from_min_size(inner.min, Vec2::new(fill_w, inner.height()));
+            painter.rect_filled(fill_rect, CornerRadius::same(4), fill_color);
+        }
+    }
+
+    if listening {
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+    }
+    response.on_hover_text("Live microphone level (turns green when speech is detected)");
+}
+
 fn status_pill(
     ui: &mut egui::Ui,
     text: &str,
@@ -6647,5 +7181,395 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn active_microphone_and_vu_helpers_distinguish_windows_default_and_explicit_device() {
+        let endpoints = vec![
+            AudioEndpointInfo {
+                id: "{0.0.1.00000000}.{default-mic}".into(),
+                name: "Microphone (HyperX QuadCast)".into(),
+                is_capture: true,
+                is_default: true,
+            },
+            AudioEndpointInfo {
+                id: "{0.0.1.00000000}.{usb-mic}".into(),
+                name: "Headset Mic (Yeti Nano)".into(),
+                is_capture: true,
+                is_default: false,
+            },
+            AudioEndpointInfo {
+                id: "{0.0.0.00000000}.{speakers}".into(),
+                name: "Speakers (Realtek)".into(),
+                is_capture: false,
+                is_default: true,
+            },
+        ];
+
+        assert_eq!(
+            active_microphone_info(None, &endpoints),
+            ActiveMicInfo {
+                device_name: "Microphone (HyperX QuadCast)",
+                source_badge: "Windows Default",
+                is_windows_default: true,
+                available: true,
+            }
+        );
+        assert_eq!(
+            active_microphone_info(None, &[]),
+            ActiveMicInfo {
+                device_name: "System default microphone",
+                source_badge: "Windows Default",
+                is_windows_default: true,
+                available: true,
+            }
+        );
+        assert_eq!(
+            active_microphone_info(Some("{0.0.1.00000000}.{usb-mic}"), &endpoints),
+            ActiveMicInfo {
+                device_name: "Headset Mic (Yeti Nano)",
+                source_badge: "Explicit device",
+                is_windows_default: false,
+                available: true,
+            }
+        );
+        assert_eq!(
+            active_microphone_info(Some("{missing-id}"), &endpoints),
+            ActiveMicInfo {
+                device_name: "Device unavailable",
+                source_badge: "Unavailable",
+                is_windows_default: false,
+                available: false,
+            }
+        );
+
+        assert_eq!(mic_signal_meter_fraction(0.0, -96.0), 0.0);
+        assert!(mic_signal_meter_fraction(0.08, -22.0) > 0.6);
+        assert_eq!(mic_signal_meter_fraction(0.45, -96.0), 0.45);
+        assert_eq!(mic_signal_meter_fraction(f32::NAN, f32::NEG_INFINITY), 0.0);
+        assert_eq!(format_mic_dbfs(-18.42), "-18.4 dBFS");
+        assert_eq!(format_mic_dbfs(-120.0), "-96.0 dBFS");
+        assert_eq!(format_mic_dbfs(f32::NAN), "-96.0 dBFS");
+    }
+
+    #[test]
+    fn settings_listening_status_strip_and_engine_cards_fit_both_themes_with_zero_clipping() {
+        fn blend_premul_over(fg: Color32, bg: Color32) -> Color32 {
+            let inv_a = 1.0 - f32::from(fg.a()) / 255.0;
+            let mix = |c_fg: u8, c_bg: u8| -> u8 {
+                (f32::from(c_fg) + f32::from(c_bg) * inv_a)
+                    .clamp(0.0, 255.0)
+                    .round() as u8
+            };
+            Color32::from_rgb(
+                mix(fg.r(), bg.r()),
+                mix(fg.g(), bg.g()),
+                mix(fg.b(), bg.b()),
+            )
+        }
+        fn luminance(c: Color32) -> f64 {
+            let lin = |v: u8| {
+                let s = f64::from(v) / 255.0;
+                if s <= 0.04045 {
+                    s / 12.92
+                } else {
+                    ((s + 0.055) / 1.055).powf(2.4)
+                }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        }
+        fn contrast(a: Color32, b: Color32) -> f64 {
+            let (x, y) = (luminance(a), luminance(b));
+            (x.max(y) + 0.05) / (x.min(y) + 0.05)
+        }
+
+        // Verify WCAG AA (>= 4.5:1) for every badge and telemetry color pair in both themes.
+        for dark in [true, false] {
+            let p = palette::for_dark(dark);
+            let default_bg = if dark {
+                blend_premul_over(p.sky_soft, p.surface)
+            } else {
+                p.surface
+            };
+            let explicit_bg = if dark {
+                blend_premul_over(p.accent_soft, p.surface)
+            } else {
+                p.surface
+            };
+            let pairs = [
+                ("Windows Default badge", p.sky_accent, default_bg),
+                ("Explicit device badge", p.accent_text, explicit_bg),
+                ("Recommended badge", p.accent_ink, p.accent),
+                ("CPU fallback badge", p.text_secondary, p.control),
+                ("Speech active status", p.ok_dot, p.surface),
+                ("Slow latency warn", p.warn_text, p.surface),
+            ];
+            for (name, fg, bg) in pairs {
+                let ratio = contrast(fg, bg);
+                assert!(ratio >= 4.5, "dark={dark} {name} contrast {ratio:.2} < 4.5");
+            }
+        }
+
+        let endpoints = vec![
+            AudioEndpointInfo {
+                id: "mic-default".into(),
+                name: "Microphone (HyperX QuadCast S USB Condenser)".into(),
+                is_capture: true,
+                is_default: true,
+            },
+            AudioEndpointInfo {
+                id: "mic-explicit".into(),
+                name: "Headset Mic (Yeti Nano)".into(),
+                is_capture: true,
+                is_default: false,
+            },
+        ];
+
+        for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
+            for explicit_mic in [false, true] {
+                for size in [
+                    Vec2::new(1280.0, 800.0),
+                    Vec2::new(960.0, 640.0),
+                    Vec2::new(760.0, 560.0),
+                    Vec2::new(640.0, 480.0),
+                ] {
+                    let ctx = egui::Context::default();
+                    apply_studio_visuals(&ctx);
+                    let mut frame = eframe::Frame::_new_kittest();
+                    let mut app = SkyStrikeApp::new(HudLaunchConfig {
+                        initial_view: Some(StudioView::ModelsSpeech),
+                        initial_theme: Some(theme),
+                        ..Default::default()
+                    });
+                    app.audio_endpoints = endpoints.clone();
+
+                    let mut snap = app.session.snapshot();
+                    snap.listening = true;
+                    snap.vad_speech_active = !explicit_mic;
+                    snap.vu_level_rms = 0.24;
+                    snap.vu_dbfs = -16.4;
+                    snap.actual_engine_label = "Parakeet V3 INT8".into();
+                    snap.actual_accelerator_label = "CPU".into();
+                    snap.last_transcribe_ms = Some(118);
+                    snap.remaining_bytes = [0, VoiceModelId::MoonshineBase.download_bytes()];
+                    snap.settings.microphone = explicit_mic.then(|| "mic-explicit".into());
+                    snap.voice_setup = VoiceSetupState::Ready {
+                        engine_name: snap.actual_engine_label.clone(),
+                        ort_present: true,
+                    };
+                    app.session =
+                        LiveSessionHandle::start(app.safety_hooks.clone(), snap, false, false);
+
+                    let screen = Rect::from_min_size(Pos2::ZERO, size);
+                    let mut last_out = None;
+                    for _ in 0..3 {
+                        let mut out = ctx.run_ui(
+                            egui::RawInput {
+                                screen_rect: Some(screen),
+                                ..Default::default()
+                            },
+                            |ui| eframe::App::ui(&mut app, ui, &mut frame),
+                        );
+                        out.textures_delta.clear();
+                        last_out = Some(out);
+                    }
+                    let out = last_out.expect("rendered Settings -> Listening frame");
+
+                    let find_visible = |needle: &str| {
+                        out.shapes.iter().any(|shape| {
+                            let egui::Shape::Text(text) = &shape.shape else {
+                                return false;
+                            };
+                            let rect = text.visual_bounding_rect();
+                            text.galley.text().contains(needle)
+                                && !text.galley.elided
+                                && shape
+                                    .clip_rect
+                                    .intersect(screen)
+                                    .expand(1.5)
+                                    .contains_rect(rect)
+                        })
+                    };
+
+                    let expected_mic = if explicit_mic {
+                        "Headset Mic (Yeti Nano)"
+                    } else {
+                        "Microphone (HyperX QuadCast S USB Condenser)"
+                    };
+                    let expected_mic_badge = if explicit_mic {
+                        "Explicit device"
+                    } else {
+                        "Windows Default"
+                    };
+                    let expected_signal = if explicit_mic {
+                        "Mic live"
+                    } else {
+                        "Speech detected"
+                    };
+
+                    for needle in [
+                        expected_signal,
+                        "-16.4 dBFS",
+                        expected_mic,
+                        expected_mic_badge,
+                        "Parakeet V3 INT8",
+                        "CPU",
+                        "118 ms",
+                        "Recommended",
+                        "Fastest & most accurate English engine",
+                        "immune to repeat loops",
+                        "Moonshine Base",
+                        "CPU Lightweight Fallback",
+                        "CPU lightweight fallback",
+                    ] {
+                        assert!(
+                            find_visible(needle),
+                            "theme={theme:?} explicit_mic={explicit_mic} size={size:?}: missing or clipped {needle:?}"
+                        );
+                    }
+
+                    // Ensure no horizontal right-edge clipping occurs on any rendered text in Listening.
+                    for shape in &out.shapes {
+                        let egui::Shape::Text(text) = &shape.shape else {
+                            continue;
+                        };
+                        let rect = text.visual_bounding_rect();
+                        if rect.top() < screen.bottom() && rect.bottom() > screen.top() {
+                            assert!(
+                                rect.left() >= shape.clip_rect.left() - 1.5
+                                    && rect.right() <= shape.clip_rect.right() + 1.5,
+                                "theme={theme:?} size={size:?}: horizontal clipping on {:?}: rect={rect:?}, clip={:?}",
+                                text.galley.text(),
+                                shape.clip_rect
+                            );
+                        }
+                    }
+                }
+            }
+
+            // Also verify the compact Voice popover (`Switcher::Listening`) renders with zero horizontal clipping.
+            let ctx = egui::Context::default();
+            apply_studio_visuals(&ctx);
+            let mut frame = eframe::Frame::_new_kittest();
+            let mut app = SkyStrikeApp::new(HudLaunchConfig {
+                initial_theme: Some(theme),
+                ..Default::default()
+            });
+            app.audio_endpoints = endpoints.clone();
+            let mut snap = app.session.snapshot();
+            snap.listening = true;
+            snap.vad_speech_active = true;
+            snap.vu_level_rms = 0.30;
+            snap.vu_dbfs = -14.2;
+            snap.actual_engine_label = "Parakeet V3 INT8".into();
+            snap.actual_accelerator_label = "CPU".into();
+            snap.last_transcribe_ms = Some(92);
+            snap.remaining_bytes = [0, VoiceModelId::MoonshineBase.download_bytes()];
+            snap.voice_setup = VoiceSetupState::Ready {
+                engine_name: snap.actual_engine_label.clone(),
+                ort_present: true,
+            };
+            app.session = LiveSessionHandle::start(app.safety_hooks.clone(), snap, false, false);
+            app.switcher = Some(Switcher::Listening);
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(760.0, 400.0));
+            let mut last_out = None;
+            for _ in 0..3 {
+                let mut out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ui| eframe::App::ui(&mut app, ui, &mut frame),
+                );
+                out.textures_delta.clear();
+                last_out = Some(out);
+            }
+            let out = last_out.expect("rendered Voice popover frame");
+            assert!(
+                app.switcher_rect.is_positive() && screen.contains_rect(app.switcher_rect),
+                "theme={theme:?}: listening popover {:?} out of screen {screen:?}",
+                app.switcher_rect
+            );
+            for shape in &out.shapes {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    continue;
+                };
+                let rect = text.visual_bounding_rect();
+                if app.switcher_rect.contains(rect.center()) {
+                    assert!(
+                        rect.left() >= shape.clip_rect.left() - 1.5
+                            && rect.right() <= shape.clip_rect.right() + 1.5,
+                        "theme={theme:?} voice popover horizontal clipping on {:?}: rect={rect:?}, clip={:?}",
+                        text.galley.text(),
+                        shape.clip_rect
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn settings_listening_engine_card_buttons_emit_expected_session_commands() {
+        let ctx = egui::Context::default();
+        apply_studio_visuals(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut app = SkyStrikeApp::new(HudLaunchConfig {
+            initial_view: Some(StudioView::ModelsSpeech),
+            ..Default::default()
+        });
+        let mut snap = app.session.snapshot();
+        snap.actual_engine_label = "Parakeet V3 INT8".into();
+        snap.remaining_bytes = [0, 0];
+        snap.voice_setup = VoiceSetupState::Ready {
+            engine_name: snap.actual_engine_label.clone(),
+            ort_present: true,
+        };
+        app.session = LiveSessionHandle::start(app.safety_hooks.clone(), snap, false, false);
+        let mut commands = app.session.capture_headless_commands();
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 720.0));
+        let mut render = |events| {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(&mut app, ui, &mut frame),
+            );
+            out.textures_delta.clear();
+            out
+        };
+        for _ in 0..2 {
+            let _ = render(vec![]);
+        }
+        let pos = render(vec![])
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    return None;
+                };
+                (text.galley.text() == "Use Moonshine Base")
+                    .then(|| text.pos + text.galley.size() * 0.5)
+            })
+            .expect("Use Moonshine Base button");
+        for pressed in [true, false] {
+            let _ = render(vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ]);
+        }
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(LiveSessionCommand::SetSpeechEngine(
+                SpeechEngineKind::Moonshine
+            ))
+        ));
     }
 }

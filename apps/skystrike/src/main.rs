@@ -17,6 +17,169 @@ const DEFAULT_CAPTURE_HEIGHT: f32 = 800.0;
 const MIN_GUI_WIDTH: f32 = 560.0;
 const MIN_GUI_HEIGHT: f32 = 220.0;
 
+#[cfg(windows)]
+mod single_instance {
+    use std::ffi::c_void;
+    use std::ptr;
+
+    /// Per-user named Win32 mutex guarding live interactive SkyStrike GUI instances.
+    pub(super) const LIVE_MUTEX_NAME: &str = "Local\\SkyStrike_LiveOverlay_SingleInstance_v1";
+
+    /// Top-level window titles checked when bringing an already-running SkyStrike
+    /// instance to the foreground (prefer the interactive HUD window, falling back
+    /// to the layered ink overlay window).
+    const EXISTING_WINDOW_TITLES: &[&str] = &["SkyStrike", "SkyStrike Overlay"];
+
+    const ERROR_ACCESS_DENIED: u32 = 5;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *const c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn SetLastError(dw_err_code: u32);
+        fn GetLastError() -> u32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> *mut c_void;
+        fn IsIconic(h_wnd: *mut c_void) -> i32;
+        fn ShowWindow(h_wnd: *mut c_void, n_cmd_show: i32) -> i32;
+        fn SetForegroundWindow(h_wnd: *mut c_void) -> i32;
+    }
+
+    /// RAII handle holding the single-instance Win32 named mutex until process exit.
+    #[derive(Debug)]
+    #[must_use = "dropping SingleInstanceGuard immediately releases the single-instance mutex"]
+    pub(super) struct SingleInstanceGuard {
+        handle: *mut c_void,
+    }
+
+    // SAFETY: The mutex is created with `bInitialOwner = FALSE`, so the kernel
+    // handle has no thread-affine ownership and can be safely closed from any thread.
+    unsafe impl Send for SingleInstanceGuard {}
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if !self.handle.is_null() {
+                // SAFETY: `self.handle` was returned by `CreateMutexW`, is non-null,
+                // and is uniquely owned by this guard; it is closed exactly once here.
+                unsafe {
+                    let _ = CloseHandle(self.handle);
+                }
+                self.handle = ptr::null_mut();
+            }
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) enum AcquireResult {
+        Acquired(SingleInstanceGuard),
+        AlreadyRunning,
+        Failed(u32),
+    }
+
+    fn encode_wide_null(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    impl SingleInstanceGuard {
+        /// Attempts to create or open the named per-user Win32 mutex.
+        ///
+        /// Returns [`AcquireResult::AlreadyRunning`] if another live SkyStrike
+        /// instance already holds the mutex, immediately closing the duplicate
+        /// handle so the kernel object's lifetime remains tied solely to the
+        /// original owner.
+        pub(super) fn acquire(mutex_name: &str) -> AcquireResult {
+            if mutex_name.is_empty() || mutex_name.contains('\0') {
+                return AcquireResult::Failed(ERROR_INVALID_PARAMETER);
+            }
+            let wide_name = encode_wide_null(mutex_name);
+            // SAFETY: `wide_name` is a valid NUL-terminated UTF-16 string and
+            // `lp_mutex_attributes` is null (default per-user security descriptor).
+            // Resetting `SetLastError(0)` before `CreateMutexW` and reading
+            // `GetLastError()` immediately afterwards ensures an accurate check for
+            // `ERROR_ALREADY_EXISTS`.
+            let (handle, last_error) = unsafe {
+                SetLastError(0);
+                let handle = CreateMutexW(ptr::null(), 0, wide_name.as_ptr());
+                let last_error = GetLastError();
+                (handle, last_error)
+            };
+
+            if handle.is_null() {
+                return if last_error == ERROR_ACCESS_DENIED {
+                    AcquireResult::AlreadyRunning
+                } else {
+                    AcquireResult::Failed(last_error)
+                };
+            }
+
+            if last_error == ERROR_ALREADY_EXISTS {
+                // SAFETY: `handle` is a valid non-null handle returned by `CreateMutexW`.
+                // Close it immediately so we do not hold an extra reference to the
+                // existing mutex object.
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return AcquireResult::AlreadyRunning;
+            }
+
+            AcquireResult::Acquired(Self { handle })
+        }
+    }
+
+    pub(super) fn focus_window_by_title(title: &str) -> bool {
+        if title.is_empty() || title.contains('\0') {
+            return false;
+        }
+        let wide_title = encode_wide_null(title);
+        // SAFETY: `wide_title` is a valid NUL-terminated UTF-16 string; passing a
+        // null class name matches any top-level window with that exact title.
+        let hwnd = unsafe { FindWindowW(ptr::null(), wide_title.as_ptr()) };
+        if hwnd.is_null() {
+            return false;
+        }
+        // SAFETY: `hwnd` is a non-null HWND returned by `FindWindowW`. Calling
+        // `IsIconic`, `ShowWindow`, and `SetForegroundWindow` on an existing (or
+        // concurrently closing) HWND is safe in Win32.
+        unsafe {
+            if IsIconic(hwnd) != 0 {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
+            let _ = SetForegroundWindow(hwnd);
+        }
+        true
+    }
+
+    pub(super) fn focus_existing_window() -> bool {
+        EXISTING_WINDOW_TITLES
+            .iter()
+            .any(|title| focus_window_by_title(title))
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn requires_single_instance_guard(cmd: &LaunchCommand) -> bool {
+    matches!(
+        cmd,
+        LaunchCommand::Gui {
+            capture_out: None,
+            ..
+        }
+    )
+}
+
 #[derive(Debug, Clone, PartialEq)]
 enum LaunchCommand {
     UiaWorker {
@@ -278,6 +441,26 @@ fn main() -> eframe::Result {
         }
     };
 
+    #[cfg(windows)]
+    let _single_instance_guard = if requires_single_instance_guard(&cmd) {
+        match single_instance::SingleInstanceGuard::acquire(single_instance::LIVE_MUTEX_NAME) {
+            single_instance::AcquireResult::Acquired(guard) => Some(guard),
+            single_instance::AcquireResult::AlreadyRunning => {
+                single_instance::focus_existing_window();
+                return Ok(());
+            }
+            single_instance::AcquireResult::Failed(code) => {
+                tracing::warn!(
+                    win32_error = code,
+                    "Single-instance mutex acquisition failed; continuing startup"
+                );
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     match cmd {
         LaunchCommand::UiaWorker { pipe, shm } => {
             if let Err(e) = run_uia_worker_loop(&pipe, &shm) {
@@ -493,5 +676,117 @@ mod tests {
                 ..
             }) if (width - 1280.0).abs() < f32::EPSILON && (height - 800.0).abs() < f32::EPSILON
         ));
+    }
+
+    #[test]
+    fn single_instance_guard_only_applies_to_live_gui_launches() {
+        let live_default = parse_args(["skystrike.exe"].map(String::from)).unwrap();
+        assert!(requires_single_instance_guard(&live_default));
+
+        let live_no_overlay =
+            parse_args(["skystrike.exe", "--no-overlay"].map(String::from)).unwrap();
+        assert!(requires_single_instance_guard(&live_no_overlay));
+
+        let live_with_flags =
+            parse_args(["skystrike.exe", "--mode", "drive", "--theme", "dark"].map(String::from))
+                .unwrap();
+        assert!(requires_single_instance_guard(&live_with_flags));
+
+        let uia_worker = parse_args(
+            [
+                "skystrike.exe",
+                "--uia-worker",
+                "--pipe",
+                "\\\\.\\pipe\\test",
+                "--shm",
+                "Local\\TestArena",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(!requires_single_instance_guard(&uia_worker));
+
+        let capture =
+            parse_args(["skystrike.exe", "--capture", "proof.png"].map(String::from)).unwrap();
+        assert!(!requires_single_instance_guard(&capture));
+
+        let capture_demo = parse_args(
+            [
+                "skystrike.exe",
+                "--capture",
+                "proof.png",
+                "--demo-state",
+                "ready",
+            ]
+            .map(String::from),
+        )
+        .unwrap();
+        assert!(!requires_single_instance_guard(&capture_demo));
+
+        // Help/version flags fail argument parsing before any single-instance lock is touched.
+        assert!(parse_args(["skystrike.exe", "--help"].map(String::from)).is_err());
+        assert!(parse_args(["skystrike.exe", "--version"].map(String::from)).is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn single_instance_guard_blocks_duplicate_and_releases_on_drop() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        static TEST_MUTEX_SEQ: AtomicU64 = AtomicU64::new(0);
+
+        assert_eq!(
+            single_instance::LIVE_MUTEX_NAME,
+            "Local\\SkyStrike_LiveOverlay_SingleInstance_v1"
+        );
+
+        let seq = TEST_MUTEX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let mutex_name = format!(
+            "Local\\SkyStrike_SingleInstance_UnitTest_{}_{seq}",
+            std::process::id()
+        );
+
+        let first_guard = match single_instance::SingleInstanceGuard::acquire(&mutex_name) {
+            single_instance::AcquireResult::Acquired(guard) => guard,
+            other => panic!("expected first mutex acquisition to succeed, got {other:?}"),
+        };
+
+        assert!(matches!(
+            single_instance::SingleInstanceGuard::acquire(&mutex_name),
+            single_instance::AcquireResult::AlreadyRunning
+        ));
+
+        // Also confirm a second thread observes the active mutex while held.
+        let thread_name = mutex_name.clone();
+        let thread_result =
+            std::thread::spawn(move || single_instance::SingleInstanceGuard::acquire(&thread_name))
+                .join()
+                .expect("worker thread panicked");
+        assert!(matches!(
+            thread_result,
+            single_instance::AcquireResult::AlreadyRunning
+        ));
+
+        // Dropping the guard closes the Win32 handle so the next launch can acquire it cleanly.
+        drop(first_guard);
+
+        let reacquired_guard = match single_instance::SingleInstanceGuard::acquire(&mutex_name) {
+            single_instance::AcquireResult::Acquired(guard) => guard,
+            other => panic!("expected mutex acquisition after drop to succeed, got {other:?}"),
+        };
+        drop(reacquired_guard);
+
+        assert!(matches!(
+            single_instance::SingleInstanceGuard::acquire(""),
+            single_instance::AcquireResult::Failed(_)
+        ));
+        assert!(matches!(
+            single_instance::SingleInstanceGuard::acquire("Local\\Bad\0Name"),
+            single_instance::AcquireResult::Failed(_)
+        ));
+        assert!(!single_instance::focus_window_by_title(&format!(
+            "SkyStrike_NonExistent_Window_{}_{seq}",
+            std::process::id()
+        )));
     }
 }

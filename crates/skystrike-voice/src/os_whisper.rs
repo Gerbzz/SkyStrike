@@ -997,12 +997,17 @@ impl<S: PackagedServerSpec> PackagedServer<S> {
         let mut closed_rx = self.closed_tx.subscribe();
         let mut closed_rx_check = self.closed_tx.subscribe();
         let startup_result = tokio::select! {
-            exit = process.wait_exit() => {
-                self.clear_if_current(child_id);
-                Err(exit_to_error(program, exit))
-            }
+            biased;
             _ = wait_until_closed(&mut closed_rx) => {
                 Err(WhisperServerError::Closing)
+            }
+            exit = process.wait_exit() => {
+                self.clear_if_current(child_id);
+                if self.is_closed() {
+                    Err(WhisperServerError::Closing)
+                } else {
+                    Err(exit_to_error(program, exit))
+                }
             }
             check = self.check(&url, &mut closed_rx_check) => check,
         };

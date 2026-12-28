@@ -70,6 +70,13 @@ pub struct AdaptiveEnergyVad {
     pub early_stt_ms: u32,
     pub shortcut_pause_ms: u32,
     pub hangover_ms: u32,
+    /// Optional trailing audio pad (in milliseconds) retained after the last voiced sample when
+    /// `SpeechEnd` fires due to silence hangover (`silent_ms >= hangover_ms`).
+    ///
+    /// Defaults to `None` (no trimming) to preserve full hangover audio; setting e.g. `Some(350)`
+    /// with a `1,450 ms` hangover keeps trailing unvoiced consonants while stripping >1 s of dead
+    /// room silence before STT.
+    pub trailing_pad_ms: Option<u32>,
     pub partial_intent_ms: u32,
     pub noise_escape_ms: u32,
     pub max_utterance_ms: u32,
@@ -88,6 +95,7 @@ pub struct AdaptiveEnergyVad {
     steady_hi: f32,
     preroll: VecDeque<Vec<i16>>,
     utterance: Vec<i16>,
+    last_voiced_len: usize,
 }
 
 impl AdaptiveEnergyVad {
@@ -100,6 +108,7 @@ impl AdaptiveEnergyVad {
             early_stt_ms: EARLY_STT_TRIGGER_MS,
             shortcut_pause_ms: SHORTCUT_PAUSE_MS,
             hangover_ms: GENERAL_HANGOVER_MS,
+            trailing_pad_ms: None,
             partial_intent_ms: PARTIAL_INTENT_INTERVAL_MS,
             noise_escape_ms: NOISE_ESCAPE_MS,
             max_utterance_ms: 20_000,
@@ -117,6 +126,7 @@ impl AdaptiveEnergyVad {
             steady_hi: 0.0,
             preroll: VecDeque::with_capacity(12),
             utterance: Vec::new(),
+            last_voiced_len: 0,
         }
     }
 
@@ -130,18 +140,21 @@ impl AdaptiveEnergyVad {
 
     /// Feeds one 20 ms mono PCM16 chunk and returns all triggered VAD signals.
     pub fn feed(&mut self, samples: &[i16]) -> Vec<VadSignal> {
-        self.feed_classified(samples, None)
+        let mut out = Vec::new();
+        self.feed_classified_into(samples, None, &mut out);
+        out
     }
 
     /// Reuse the audio pre-roll, pause triggers and hangover for neural
     /// frames without second-guessing Silero using input amplitude.
-    pub(crate) fn feed_classified(
+    pub(crate) fn feed_classified_into(
         &mut self,
         samples: &[i16],
         neural: Option<bool>,
-    ) -> Vec<VadSignal> {
+        out: &mut Vec<VadSignal>,
+    ) {
         if samples.is_empty() {
-            return Vec::new();
+            return;
         }
         let chunk_ms =
             (((samples.len() as u64) * 1000) / (self.sample_rate_hz as u64)).max(1) as u32;
@@ -153,12 +166,16 @@ impl AdaptiveEnergyVad {
             self.noise_db = 0.95 * self.noise_db + 0.05 * db;
         }
 
-        let mut out = Vec::new();
         if !self.active {
-            if self.preroll.len() >= 10 {
-                self.preroll.pop_front();
-            }
-            self.preroll.push_back(samples.to_vec());
+            let mut slot = if self.preroll.len() >= 10 {
+                let mut reused = self.preroll.pop_front().unwrap_or_default();
+                reused.clear();
+                reused
+            } else {
+                Vec::with_capacity(samples.len())
+            };
+            slot.extend_from_slice(samples);
+            self.preroll.push_back(slot);
             if voiced {
                 self.voiced_ms = self.voiced_ms.saturating_add(chunk_ms);
                 self.peak_db = self.peak_db.max(db);
@@ -175,18 +192,22 @@ impl AdaptiveEnergyVad {
                 self.shortcut_fired = false;
                 self.steady_ms = 0;
                 self.utterance.clear();
+                let preroll_samples: usize = self.preroll.iter().map(Vec::len).sum();
+                self.utterance.reserve(preroll_samples);
                 for chunk in &self.preroll {
                     self.utterance.extend_from_slice(chunk);
                 }
+                self.last_voiced_len = self.utterance.len();
                 out.push(VadSignal::SpeechStart);
             }
-            return out;
+            return;
         }
 
         self.utterance.extend_from_slice(samples);
         self.active_elapsed_ms = self.active_elapsed_ms.saturating_add(chunk_ms);
 
         if voiced {
+            self.last_voiced_len = self.utterance.len();
             self.peak_db = self.peak_db.max(db);
             self.silent_ms = 0;
             self.early_stt_fired = false;
@@ -245,16 +266,22 @@ impl AdaptiveEnergyVad {
             self.noise_db = self.noise_db.max(self.steady_hi);
         }
 
-        if self.silent_ms >= self.hangover_ms
-            || escaped
-            || self.active_elapsed_ms >= self.max_utterance_ms
-        {
-            let pcm = std::mem::take(&mut self.utterance);
+        let hangover_expired = self.silent_ms >= self.hangover_ms;
+        if hangover_expired || escaped || self.active_elapsed_ms >= self.max_utterance_ms {
+            let mut pcm = std::mem::take(&mut self.utterance);
+            if hangover_expired && let Some(pad_ms) = self.trailing_pad_ms {
+                let pad_samples =
+                    usize::try_from((u64::from(pad_ms) * u64::from(self.sample_rate_hz)) / 1000)
+                        .unwrap_or(usize::MAX);
+                let keep = self
+                    .last_voiced_len
+                    .saturating_add(pad_samples)
+                    .min(pcm.len());
+                pcm.truncate(keep);
+            }
             self.reset();
             out.push(VadSignal::SpeechEnd { pcm });
         }
-
-        out
     }
 
     pub fn reset(&mut self) {
@@ -269,6 +296,7 @@ impl AdaptiveEnergyVad {
         self.steady_ms = 0;
         self.preroll.clear();
         self.utterance.clear();
+        self.last_voiced_len = 0;
     }
 }
 
@@ -315,6 +343,111 @@ mod tests {
         assert!(saw_early);
         assert!(saw_shortcut);
         assert!(saw_end);
+        assert!(!vad.is_active());
+    }
+
+    #[test]
+    fn trailing_pad_trims_hangover_dead_air_while_preserving_speech_tail() {
+        let mut vad = AdaptiveEnergyVad::new(16_000);
+        vad.hangover_ms = 1_450;
+        vad.noise_escape_ms = 2_000;
+        vad.trailing_pad_ms = Some(350);
+
+        let speech_chunk = vec![8_000i16; 320]; // 20 ms voiced speech
+        let final_speech_chunk = vec![9_500i16; 320]; // 20 ms marked final voiced chunk
+        let quiet_tail_chunk = vec![42i16; 320]; // ~-58 dBFS unvoiced consonant tail
+        let silent_chunk = vec![0i16; 320]; // 20 ms dead silence
+
+        // Populate pre-roll with 200 ms of pre-speech silence (100 ms remains before 100 ms onset).
+        for _ in 0..10 {
+            assert!(vad.feed(&silent_chunk).is_empty());
+        }
+
+        // Feed 1.0 s of speech (50 * 20 ms = 16,000 samples).
+        for _ in 0..49 {
+            let _ = vad.feed(&speech_chunk);
+        }
+        let _ = vad.feed(&final_speech_chunk);
+        assert!(vad.is_active());
+
+        // Feed 300 ms quiet consonant tail + 1,200 ms dead room silence (1.5 s total).
+        let mut ended_pcm = None;
+        for i in 0..75 {
+            let chunk = if i < 15 {
+                &quiet_tail_chunk
+            } else {
+                &silent_chunk
+            };
+            for sig in vad.feed(chunk) {
+                if let VadSignal::SpeechEnd { pcm } = sig {
+                    ended_pcm = Some(pcm);
+                }
+            }
+        }
+
+        let pcm = ended_pcm.expect("SpeechEnd should fire after 1,450 ms hangover");
+        let preroll_samples = 5 * 320; // 100 ms pre-speech preroll
+        let speech_samples = 50 * 320; // 1,000 ms speech
+        let pad_samples = 350 * 16; // 350 ms trailing pad (5,600 samples)
+        let untrimmed_samples = preroll_samples + speech_samples + 73 * 320; // 1,460 ms hangover
+
+        assert_eq!(pcm.len(), preroll_samples + speech_samples + pad_samples);
+        assert!(
+            untrimmed_samples - pcm.len() > 16_000,
+            "expected >1 s of dead air stripped, dropped {} samples",
+            untrimmed_samples - pcm.len()
+        );
+        // Full voiced speech tail is intact.
+        let last_voiced_end = preroll_samples + speech_samples;
+        assert_eq!(
+            &pcm[last_voiced_end - 320..last_voiced_end],
+            final_speech_chunk.as_slice()
+        );
+        // Full 300 ms quiet consonant tail after last voiced frame is intact.
+        assert!(
+            pcm[last_voiced_end..last_voiced_end + 15 * 320]
+                .iter()
+                .all(|&s| s == 42)
+        );
+        assert!(!vad.is_active());
+    }
+
+    #[test]
+    fn default_trailing_pad_none_preserves_full_hangover_pcm() {
+        let mut vad = AdaptiveEnergyVad::new(16_000);
+        assert_eq!(vad.trailing_pad_ms, None);
+        vad.hangover_ms = 1_450;
+        vad.noise_escape_ms = 2_000;
+
+        let speech_chunk = vec![8_000i16; 320];
+        let silent_chunk = vec![0i16; 320];
+        let hangover_end_marker = vec![7i16; 320]; // ~-73 dBFS, below silence threshold
+
+        for _ in 0..10 {
+            assert!(vad.feed(&silent_chunk).is_empty());
+        }
+        for _ in 0..50 {
+            let _ = vad.feed(&speech_chunk);
+        }
+        assert!(vad.is_active());
+
+        let mut ended_pcm = None;
+        for i in 0..75 {
+            let chunk = if i == 72 {
+                &hangover_end_marker
+            } else {
+                &silent_chunk
+            };
+            for sig in vad.feed(chunk) {
+                if let VadSignal::SpeechEnd { pcm } = sig {
+                    ended_pcm = Some(pcm);
+                }
+            }
+        }
+
+        let pcm = ended_pcm.expect("SpeechEnd should fire at 1,460 ms silence");
+        assert_eq!(pcm.len(), 5 * 320 + 50 * 320 + 73 * 320);
+        assert!(pcm.ends_with(&hangover_end_marker));
         assert!(!vad.is_active());
     }
 }

@@ -67,6 +67,74 @@ pub fn pcm16_to_f32(samples: &[i16]) -> Vec<f32> {
     samples.iter().map(|&s| (s as f32) * INV_SCALE).collect()
 }
 
+/// Conditions `16 kHz` mono PCM16 speech audio for local ONNX ASR models without
+/// phase distortion or destructive amplitude cropping:
+/// 1. Lightweight DC-offset mean removal (zero phase shift, preserves full sample length
+///    and quiet word onsets/endings).
+/// 2. Gentle bounded gain boost (up to `0.55` peak, max `4×` gain) strictly when
+///    `0.008 < peak < 0.18` so quiet headset microphones gain clean SNR without amplifying
+///    room noise or altering normal-level speech.
+pub fn prepare_stt_audio(samples_16k: &[i16]) -> Vec<f32> {
+    if samples_16k.is_empty() {
+        return Vec::new();
+    }
+    const INV_SCALE: f32 = 1.0 / 32768.0;
+
+    // 1. Lightweight DC-offset mean removal (zero phase distortion).
+    let mean = ((samples_16k.iter().map(|&s| i64::from(s)).sum::<i64>() as f64)
+        / (samples_16k.len() as f64)) as f32
+        * INV_SCALE;
+
+    let mut out = Vec::with_capacity(samples_16k.len());
+    let mut peak = 0.0_f32;
+    for &s in samples_16k {
+        let centered = ((s as f32) * INV_SCALE - mean).clamp(-1.0, 1.0);
+        peak = peak.max(centered.abs());
+        out.push(centered);
+    }
+
+    // 2. Gentle bounded quiet-mic gain boost ONLY when 0.008 < peak < 0.18
+    //    (boosting up to 0.55 peak, max 4.0x gain) without cropping quiet edges.
+    if peak > 0.008 && peak < 0.18 {
+        let gain = (0.55 / peak).min(4.0);
+        for s in &mut out {
+            *s = (*s * gain).clamp(-1.0, 1.0);
+        }
+    }
+    out
+}
+
+/// Guards against autoregressive decoder repetition loops (e.g. Moonshine repeating
+/// `"open open open open open..."` on trailing noise/silence).
+pub fn collapse_decoder_repetition(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < 4 {
+        return text.trim().to_string();
+    }
+    let mut out: Vec<&str> = Vec::with_capacity(words.len());
+    let mut run_word = "";
+    let mut run_len = 0usize;
+    for &w in &words {
+        let norm = w.trim_matches(|c: char| !c.is_alphanumeric());
+        if !norm.is_empty() && norm.eq_ignore_ascii_case(run_word) {
+            run_len += 1;
+            if run_len <= 2 {
+                out.push(w);
+            }
+        } else {
+            run_word = norm;
+            run_len = 1;
+            out.push(w);
+        }
+    }
+    // If a single word repeated >= 4 times at the tail, collapse down to one occurrence
+    // instead of keeping a stuttered pair ("open open").
+    if run_len >= 4 && out.len() >= 2 {
+        out.pop();
+    }
+    out.join(" ")
+}
+
 /// Backwards-compatible CLI entry point. A missing download can be retried.
 pub fn ensure_ort_initialized(
     models_root: &Path,
@@ -83,17 +151,39 @@ pub fn ensure_ort_initialized(
     Ok(Some(path))
 }
 
+fn resolve_engine_accelerator(
+    engine: SpeechEngineKind,
+    requested: AcceleratorMode,
+) -> AcceleratorMode {
+    match engine {
+        // DirectML (`DmlExecutionProvider`) with `ort 2.0.0-rc.12` corrupts Moonshine's
+        // merged KV-cache decoder (`decoder_model_merged.onnx`) into gibberish and infinite
+        // repetition loops, so Moonshine ALWAYS runs on CPU.
+        SpeechEngineKind::Moonshine => AcceleratorMode::CpuOnly,
+        // Parakeet V3 INT8 suffers multi-second per-step DirectML PCIe/GPU-contention stalls
+        // in Auto mode while CPU is fast and uses 0% GPU; explicit DirectML still works when
+        // requested directly by users or tests.
+        SpeechEngineKind::ParakeetV3 => match requested {
+            AcceleratorMode::Auto => AcceleratorMode::CpuOnly,
+            other => other,
+        },
+        SpeechEngineKind::Whisper => requested,
+    }
+}
+
 fn preferred_accelerator(requested: AcceleratorMode, path: &Path) -> transcribe_rs::OrtAccelerator {
     use transcribe_rs::OrtAccelerator;
     // transcribe-rs 0.3.12 omits DirectML in Auto and this build does not
     // enable transcribe-rs/ort-cuda, even when the ort crate has CUDA support.
+    // Auto resolves to CPU to avoid DirectML GPU stalls/contention; explicit
+    // DirectMl requests still select DirectML when `DirectML.dll` is present.
     let has_dml = cfg!(windows)
         && (path.with_file_name("DirectML.dll").is_file()
             || std::env::current_exe().is_ok_and(|p| p.with_file_name("DirectML.dll").is_file())
             || std::env::var_os("SystemRoot")
                 .is_some_and(|p| PathBuf::from(p).join("System32/DirectML.dll").is_file()));
     match requested {
-        AcceleratorMode::Auto | AcceleratorMode::DirectMl if has_dml => OrtAccelerator::DirectMl,
+        AcceleratorMode::DirectMl if has_dml => OrtAccelerator::DirectMl,
         _ => OrtAccelerator::CpuOnly,
     }
 }
@@ -174,7 +264,11 @@ impl ParakeetV3Engine {
     pub fn load(models_root: &Path, accelerator: AcceleratorMode) -> Result<Self, VoiceError> {
         crate::models::verify_cached_model(models_root, VoiceModelId::ParakeetV3Int8)?;
         let dir = model_dir(models_root, VoiceModelId::ParakeetV3Int8);
-        let (model, accelerator) = load_onnx(models_root, accelerator, || {
+        // Resolve `Auto` to `CpuOnly` for fast, consistent latency with 0% GPU contention
+        // against games; explicit `DirectMl` still honors DirectML with CPU fallback.
+        let effective_accelerator =
+            resolve_engine_accelerator(SpeechEngineKind::ParakeetV3, accelerator);
+        let (model, accelerator) = load_onnx(models_root, effective_accelerator, || {
             let mut model = ParakeetModel::load(&dir, &Quantization::Int8).map_err(|e| {
                 VoiceError::Bridge(format!(
                     "Parakeet V3 load failed from {}: {e}",
@@ -206,7 +300,7 @@ impl SkyStrikeSpeechEngine for ParakeetV3Engine {
         samples_16k: &[i16],
         _language: Option<&str>,
     ) -> Result<String, VoiceError> {
-        let audio = pcm16_to_f32(samples_16k);
+        let audio = prepare_stt_audio(samples_16k);
         let params = ParakeetParams {
             timestamp_granularity: Some(TimestampGranularity::Word),
             ..Default::default()
@@ -219,6 +313,11 @@ impl SkyStrikeSpeechEngine for ParakeetV3Engine {
     }
 }
 
+fn moonshine_max_tokens(sample_count: usize) -> usize {
+    let duration_secs = (sample_count as f32) / 16_000.0;
+    (duration_secs * 10.0).ceil().clamp(24.0, 256.0) as usize
+}
+
 /// UsefulSensors Moonshine Base ONNX edge engine (`encoder_model.onnx` + `decoder_model_merged.onnx`).
 pub struct MoonshineEngine {
     model: MoonshineModel,
@@ -229,7 +328,12 @@ impl MoonshineEngine {
     pub fn load(models_root: &Path, accelerator: AcceleratorMode) -> Result<Self, VoiceError> {
         crate::models::verify_cached_model(models_root, VoiceModelId::MoonshineBase)?;
         let dir = model_dir(models_root, VoiceModelId::MoonshineBase);
-        let (model, accelerator) = load_onnx(models_root, accelerator, || {
+        // `DmlExecutionProvider` with `ort 2.0.0-rc.12` corrupts Moonshine's merged KV-cache
+        // decoder (`decoder_model_merged.onnx`) into gibberish and infinite repeat loops, so
+        // ALWAYS force `AcceleratorMode::CpuOnly` regardless of the requested mode.
+        let effective_accelerator =
+            resolve_engine_accelerator(SpeechEngineKind::Moonshine, accelerator);
+        let (model, accelerator) = load_onnx(models_root, effective_accelerator, || {
             let mut model = MoonshineModel::load(&dir, MoonshineVariant::Base, &Quantization::FP32)
                 .map_err(|e| {
                     VoiceError::Bridge(format!(
@@ -266,16 +370,19 @@ impl SkyStrikeSpeechEngine for MoonshineEngine {
         samples_16k: &[i16],
         language: Option<&str>,
     ) -> Result<String, VoiceError> {
-        let audio = pcm16_to_f32(samples_16k);
+        let audio = prepare_stt_audio(samples_16k);
+        // Moonshine's autoregressive decoder can enter infinite repetition loops
+        // ("open open open...") if max_length is unconstrained; cap at ~10 tok/s.
+        let max_tokens = moonshine_max_tokens(audio.len());
         let params = MoonshineParams {
             language: language.map(str::to_string),
-            max_length: None,
+            max_length: Some(max_tokens),
         };
         let out = self
             .model
             .transcribe_with(&audio, &params)
             .map_err(|e| VoiceError::Bridge(format!("Moonshine inference error: {e}")))?;
-        Ok(out.text.trim().to_string())
+        Ok(collapse_decoder_repetition(&out.text))
     }
 }
 
@@ -827,6 +934,235 @@ mod tests {
             let cpu_result = rec.transcribe_16k_pcm16(&pcm).unwrap();
             eprintln!("CPU test: {cpu_result:?}");
             assert!(cpu_result.text.to_lowercase().contains("scroll down"));
+        }
+    }
+
+    #[test]
+    fn prepare_stt_audio_preserves_length_removes_dc_and_boosts_only_quiet_speech() {
+        assert!(prepare_stt_audio(&[]).is_empty());
+
+        // 1. Quiet word onset + normal speech + quiet word ending + trailing silence:
+        //    must preserve 100% of samples (zero destructive cropping) and leave
+        //    normal-level speech amplitude untouched.
+        let mut normal = Vec::with_capacity(40_000);
+        // Quiet onset (~0.025 peak) simulating soft leading syllable ("It").
+        for i in 0..4_800 {
+            normal.push(((i as f32 * 0.25).sin() * 820.0) as i16);
+        }
+        // Normal speech body (~0.35 peak >= 0.18, zero gain boost expected).
+        for i in 0..8_000 {
+            normal.push(((i as f32 * 0.25).sin() * 11_469.0) as i16);
+        }
+        // Quiet ending (~0.025 peak) simulating soft trailing consonant ("-cord", "app").
+        for i in 0..3_200 {
+            normal.push(((i as f32 * 0.25).sin() * 820.0) as i16);
+        }
+        normal.extend(vec![0i16; 24_000]); // trailing silence preserved intact
+        let prepared_normal = prepare_stt_audio(&normal);
+        assert_eq!(
+            prepared_normal.len(),
+            normal.len(),
+            "prepare_stt_audio must preserve full sample length without cropping quiet tails"
+        );
+        let normal_peak = prepared_normal.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(
+            (normal_peak - 0.35).abs() < 0.015,
+            "normal speech should remain unboosted, peak={normal_peak}"
+        );
+        let tail_peak = prepared_normal[12_800..16_000]
+            .iter()
+            .fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(
+            tail_peak > 0.02,
+            "quiet trailing syllable must remain intact, tail_peak={tail_peak}"
+        );
+
+        // 2. DC offset removal with zero phase shift on normal speech.
+        let dc_offset: i16 = 3_277; // ~+0.10 DC bias
+        let zero_dc: Vec<i16> = (0..8_000)
+            .map(|i| ((i as f32 * std::f32::consts::TAU / 64.0).sin() * 8_192.0) as i16)
+            .collect();
+        let biased: Vec<i16> = zero_dc.iter().map(|&s| s + dc_offset).collect();
+        let cleaned = prepare_stt_audio(&biased);
+        assert_eq!(cleaned.len(), biased.len());
+        let cleaned_mean = cleaned.iter().sum::<f32>() / (cleaned.len() as f32);
+        assert!(
+            cleaned_mean.abs() < 1e-4,
+            "DC offset should be removed, mean={cleaned_mean}"
+        );
+        let reference = pcm16_to_f32(&zero_dc);
+        let max_phase_err = cleaned
+            .iter()
+            .zip(&reference)
+            .fold(0.0_f32, |m, (&a, &b)| m.max((a - b).abs()));
+        assert!(
+            max_phase_err < 1e-3,
+            "DC removal must not introduce phase distortion, max_err={max_phase_err}"
+        );
+
+        // 3. Very quiet speech (0.008 < peak < 0.18) gets bounded boost:
+        //    (a) 0.08 peak hits 4.0x cap -> ~0.32 peak
+        let very_quiet: Vec<i16> = (0..8_000)
+            .map(|i| ((i as f32 * 0.25).sin() * 2_621.0) as i16)
+            .collect();
+        let boosted_capped = prepare_stt_audio(&very_quiet);
+        assert_eq!(boosted_capped.len(), very_quiet.len());
+        let capped_peak = boosted_capped.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(
+            (capped_peak - 0.32).abs() < 0.015,
+            "expected 4.0x capped boost (~0.32), peak={capped_peak}"
+        );
+
+        //    (b) 0.15 peak boosts cleanly to 0.55 target peak (< 4.0x gain)
+        let mod_quiet: Vec<i16> = (0..8_000)
+            .map(|i| ((i as f32 * 0.25).sin() * 4_915.0) as i16)
+            .collect();
+        let boosted_target = prepare_stt_audio(&mod_quiet);
+        assert_eq!(boosted_target.len(), mod_quiet.len());
+        let target_peak = boosted_target.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(
+            (target_peak - 0.55).abs() < 0.01,
+            "expected 0.55 target peak boost, peak={target_peak}"
+        );
+
+        // 4. Low room-noise floor (peak <= 0.008) is NOT boosted.
+        let noise_floor: Vec<i16> = (0..4_000)
+            .map(|i| ((i as f32 * 0.25).sin() * 131.0) as i16)
+            .collect();
+        let prepared_noise = prepare_stt_audio(&noise_floor);
+        let noise_peak = prepared_noise.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(
+            noise_peak < 0.006,
+            "room silence must not be amplified, noise_peak={noise_peak}"
+        );
+    }
+
+    #[test]
+    fn collapse_decoder_repetition_and_moonshine_max_tokens_work() {
+        assert_eq!(
+            collapse_decoder_repetition("open open open open open open open open"),
+            "open"
+        );
+        assert_eq!(
+            collapse_decoder_repetition("click the button button button button button"),
+            "click the button"
+        );
+        assert_eq!(
+            collapse_decoder_repetition("open google chrome"),
+            "open google chrome"
+        );
+        assert_eq!(
+            collapse_decoder_repetition("Message blue on Discord."),
+            "Message blue on Discord."
+        );
+        assert_eq!(
+            collapse_decoder_repetition("It just said the target changed"),
+            "It just said the target changed"
+        );
+        assert_eq!(
+            collapse_decoder_repetition("very very good morning everyone"),
+            "very very good morning everyone"
+        );
+
+        assert_eq!(moonshine_max_tokens(0), 24);
+        assert_eq!(moonshine_max_tokens(16_000), 24);
+        assert_eq!(moonshine_max_tokens(16_000 * 5), 50);
+        assert_eq!(moonshine_max_tokens(16_000 * 60), 256);
+    }
+
+    #[test]
+    fn accelerator_routing_prefers_cpu_for_moonshine_and_auto_parakeet() {
+        use transcribe_rs::OrtAccelerator;
+
+        // Moonshine ALWAYS forces CPU regardless of requested mode.
+        for mode in AcceleratorMode::ALL {
+            assert_eq!(
+                resolve_engine_accelerator(SpeechEngineKind::Moonshine, *mode),
+                AcceleratorMode::CpuOnly,
+                "Moonshine must always force CpuOnly (requested {mode:?})"
+            );
+        }
+
+        // Parakeet V3 resolves Auto -> CpuOnly while preserving explicit DirectML.
+        assert_eq!(
+            resolve_engine_accelerator(SpeechEngineKind::ParakeetV3, AcceleratorMode::Auto),
+            AcceleratorMode::CpuOnly
+        );
+        assert_eq!(
+            resolve_engine_accelerator(SpeechEngineKind::ParakeetV3, AcceleratorMode::CpuOnly),
+            AcceleratorMode::CpuOnly
+        );
+        assert_eq!(
+            resolve_engine_accelerator(SpeechEngineKind::ParakeetV3, AcceleratorMode::DirectMl),
+            AcceleratorMode::DirectMl
+        );
+        assert_eq!(
+            resolve_engine_accelerator(SpeechEngineKind::ParakeetV3, AcceleratorMode::Cuda),
+            AcceleratorMode::Cuda
+        );
+
+        // preferred_accelerator resolves Auto/CpuOnly/Cuda to CpuOnly.
+        let dummy_ort = Path::new("onnxruntime.dll");
+        assert_eq!(
+            preferred_accelerator(AcceleratorMode::Auto, dummy_ort),
+            OrtAccelerator::CpuOnly
+        );
+        assert_eq!(
+            preferred_accelerator(AcceleratorMode::CpuOnly, dummy_ort),
+            OrtAccelerator::CpuOnly
+        );
+        assert_eq!(
+            preferred_accelerator(AcceleratorMode::Cuda, dummy_ort),
+            OrtAccelerator::CpuOnly
+        );
+
+        #[cfg(windows)]
+        {
+            let temp_dir = std::env::temp_dir().join(format!(
+                "skystrike_dml_routing_{}_{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&temp_dir).unwrap();
+            std::fs::write(temp_dir.join("DirectML.dll"), b"").unwrap();
+            let fake_ort = temp_dir.join("onnxruntime.dll");
+
+            assert_eq!(
+                preferred_accelerator(AcceleratorMode::DirectMl, &fake_ort),
+                OrtAccelerator::DirectMl
+            );
+            assert_eq!(
+                preferred_accelerator(
+                    resolve_engine_accelerator(
+                        SpeechEngineKind::ParakeetV3,
+                        AcceleratorMode::DirectMl,
+                    ),
+                    &fake_ort,
+                ),
+                OrtAccelerator::DirectMl
+            );
+            assert_eq!(
+                preferred_accelerator(
+                    resolve_engine_accelerator(SpeechEngineKind::ParakeetV3, AcceleratorMode::Auto),
+                    &fake_ort,
+                ),
+                OrtAccelerator::CpuOnly
+            );
+            assert_eq!(
+                preferred_accelerator(
+                    resolve_engine_accelerator(
+                        SpeechEngineKind::Moonshine,
+                        AcceleratorMode::DirectMl,
+                    ),
+                    &fake_ort,
+                ),
+                OrtAccelerator::CpuOnly
+            );
+
+            let _ = std::fs::remove_dir_all(&temp_dir);
         }
     }
 

@@ -2,7 +2,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use skystrike_core::patch::{PATCH_HEIGHT, PATCH_WIDTH, patch_matches};
 use skystrike_core::{CapturedFrame, CoordinateSpace};
 
@@ -15,13 +14,16 @@ const MAX_CAPTURE_EDGE_PX: u32 = 16_384;
 /// Default vision frame maximum width (px), preserving aspect ratio.
 pub const DEFAULT_VISION_MAX_WIDTH: u32 = MAX_CAPTURE_WIDTH_PX;
 /// Default JPEG encoding quality `[1..=100]` for desktop vision frames and zoom crops.
-pub const DEFAULT_VISION_JPEG_QUALITY: u8 = 78;
+pub const DEFAULT_VISION_JPEG_QUALITY: u8 = 80;
 /// Default polling cadence (ms) for [`wait_for_visual_settle`].
-pub const SETTLE_POLL_CADENCE_MS: u64 = 35;
+pub const SETTLE_POLL_CADENCE_MS: u64 = 20;
 /// Default quiet window (ms) after a visual reaction before declaring settled.
 pub const DEFAULT_SETTLE_QUIET_MS: u64 = 90;
 /// Minimum consecutive identical frames required after a reaction to count as visually quiet.
 const MIN_QUIET_CONSECUTIVE_FRAMES: u32 = 2;
+/// Short DXGI acquire timeout (ms) used on cold vision capture before falling back to GDI.
+#[cfg(windows)]
+const VISION_DXGI_COLD_TIMEOUT_MS: u32 = 4;
 
 /// Screen-space rectangle in physical virtual desktop pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +121,47 @@ pub fn compute_patch_hash(bgra: &[u8]) -> u64 {
     h
 }
 
+/// Fast 4-lane word-level 64-bit hash over visible RGB channels of a `BGRA8888` buffer.
+/// Masks out the alpha byte of every pixel so GDI `BitBlt` captures need no alpha-fixup pass
+/// while inspecting 100% of RGB bytes ~20-30x faster than byte-wise FNV-1a.
+pub(crate) fn hash_bgra_rgb_fast(bgra: &[u8]) -> u64 {
+    const RGB_MASK_U64: u64 = 0x00FF_FFFF_00FF_FFFF;
+    const K0: u64 = 0x9E37_79B9_7F4A_7C15;
+    const K1: u64 = 0xBF58_476D_1CE4_E5B9;
+    const K2: u64 = 0x94D0_49BB_1331_11EB;
+    const K3: u64 = 0xD6E8_FEB8_6659_FD93;
+
+    let mut h0 = K0 ^ (bgra.len() as u64);
+    let mut h1 = K1;
+    let mut h2 = K2;
+    let mut h3 = K3;
+
+    let (blocks, rem) = bgra.as_chunks::<32>();
+    for blk in blocks {
+        let words = blk.as_chunks::<8>().0;
+        let w0 = u64::from_le_bytes(words[0]) & RGB_MASK_U64;
+        let w1 = u64::from_le_bytes(words[1]) & RGB_MASK_U64;
+        let w2 = u64::from_le_bytes(words[2]) & RGB_MASK_U64;
+        let w3 = u64::from_le_bytes(words[3]) & RGB_MASK_U64;
+        h0 = (h0 ^ w0).wrapping_mul(K1).rotate_left(27);
+        h1 = (h1 ^ w1).wrapping_mul(K2).rotate_left(31);
+        h2 = (h2 ^ w2).wrapping_mul(K3).rotate_left(29);
+        h3 = (h3 ^ w3).wrapping_mul(K0).rotate_left(23);
+    }
+
+    for px in rem.as_chunks::<4>().0 {
+        let rgb = u64::from(u32::from_le_bytes([px[0], px[1], px[2], 0]));
+        h0 = (h0 ^ rgb).wrapping_mul(K1).rotate_left(27);
+    }
+
+    let mut h = h0 ^ h1.rotate_left(13) ^ h2.rotate_left(29) ^ h3.rotate_left(47);
+    h ^= h >> 30;
+    h = h.wrapping_mul(K1);
+    h ^= h >> 27;
+    h = h.wrapping_mul(K2);
+    h ^ (h >> 31)
+}
+
 /// Extracts a sub-rectangle [`PatchDigest`] from an in-memory `BGRA8888` desktop frame when `rect`
 /// lies completely inside `[frame_origin, frame_origin + (frame_w, frame_h))`.
 pub fn extract_bgra_patch(
@@ -160,109 +203,220 @@ pub fn extract_bgra_patch(
     PatchDigest::from_bgra(rect, out).ok()
 }
 
+/// Persistent top-down 32-bit GDI DIB section and reusable 24bpp BGR scratch buffer.
+/// Eliminates repeated `CreateDIBSection` virtual-memory commits, kernel page faults,
+/// and 15-33 MB `Vec` copies during desktop vision fallback and visual settle polling.
+#[cfg(windows)]
+struct GdiCaptureScratch {
+    mem_dc: windows::Win32::Graphics::Gdi::HDC,
+    dib: windows::Win32::Graphics::Gdi::HBITMAP,
+    old_obj: windows::Win32::Graphics::Gdi::HGDIOBJ,
+    bits: *mut u8,
+    width: u32,
+    height: u32,
+    bgr_buf: Vec<u8>,
+}
+
+#[cfg(windows)]
+unsafe impl Send for GdiCaptureScratch {}
+
+#[cfg(windows)]
+impl GdiCaptureScratch {
+    fn new() -> Self {
+        Self {
+            mem_dc: windows::Win32::Graphics::Gdi::HDC::default(),
+            dib: windows::Win32::Graphics::Gdi::HBITMAP::default(),
+            old_obj: windows::Win32::Graphics::Gdi::HGDIOBJ::default(),
+            bits: std::ptr::null_mut(),
+            width: 0,
+            height: 0,
+            bgr_buf: Vec::new(),
+        }
+    }
+
+    fn release_dib(&mut self) {
+        use windows::Win32::Graphics::Gdi::{DeleteObject, HBITMAP, HGDIOBJ, SelectObject};
+        if !self.dib.is_invalid() {
+            unsafe {
+                if !self.mem_dc.is_invalid() && !self.old_obj.is_invalid() {
+                    let _ = SelectObject(self.mem_dc, self.old_obj);
+                }
+                let _ = DeleteObject(HGDIOBJ(self.dib.0));
+            }
+            self.dib = HBITMAP::default();
+            self.old_obj = HGDIOBJ::default();
+            self.bits = std::ptr::null_mut();
+            self.width = 0;
+            self.height = 0;
+        }
+    }
+
+    fn capture_with<T>(
+        &mut self,
+        rect: CaptureRect,
+        include_layered: bool,
+        f: impl FnOnce(&mut [u8], &mut Vec<u8>) -> Result<T, WinError>,
+    ) -> Result<T, WinError> {
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
+            CreateDIBSection, DIB_RGB_COLORS, DeleteObject, GdiFlush, GetDC, HDC, HGDIOBJ,
+            ROP_CODE, ReleaseDC, SRCCOPY, SelectObject,
+        };
+
+        struct ScreenDcGuard(HDC);
+        impl Drop for ScreenDcGuard {
+            fn drop(&mut self) {
+                if !self.0.is_invalid() {
+                    unsafe {
+                        let _ = ReleaseDC(None, self.0);
+                    }
+                }
+            }
+        }
+
+        if rect.width == 0 || rect.height == 0 {
+            return Err(WinError::Os(
+                "GDI capture requires non-zero width and height".into(),
+            ));
+        }
+        if rect.width > MAX_CAPTURE_EDGE_PX || rect.height > MAX_CAPTURE_EDGE_PX {
+            return Err(WinError::Os(format!(
+                "GDI capture dimensions {}x{} exceed max {}px",
+                rect.width, rect.height, MAX_CAPTURE_EDGE_PX
+            )));
+        }
+
+        let w = rect.width as i32;
+        let h = rect.height as i32;
+        let byte_len = (rect.width as usize)
+            .saturating_mul(rect.height as usize)
+            .saturating_mul(4);
+        let rop = if include_layered {
+            ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0)
+        } else {
+            SRCCOPY
+        };
+
+        unsafe {
+            let screen_dc = ScreenDcGuard(GetDC(None));
+            if screen_dc.0.is_invalid() {
+                return Err(WinError::Os("GetDC(None) failed".into()));
+            }
+            if self.mem_dc.is_invalid() {
+                self.mem_dc = CreateCompatibleDC(Some(screen_dc.0));
+                if self.mem_dc.is_invalid() {
+                    return Err(WinError::Os("CreateCompatibleDC failed".into()));
+                }
+            }
+            if self.dib.is_invalid()
+                || self.bits.is_null()
+                || self.width != rect.width
+                || self.height != rect.height
+            {
+                self.release_dib();
+                let bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: -h, // top-down DIB
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+                let dib =
+                    CreateDIBSection(Some(self.mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                        .map_err(|e| WinError::Os(format!("CreateDIBSection failed: {e}")))?;
+                if dib.is_invalid() || bits.is_null() {
+                    return Err(WinError::Os(
+                        "CreateDIBSection returned invalid bitmap".into(),
+                    ));
+                }
+                let old_obj = SelectObject(self.mem_dc, HGDIOBJ(dib.0));
+                if old_obj.is_invalid() {
+                    let _ = DeleteObject(HGDIOBJ(dib.0));
+                    return Err(WinError::Os("Could not select the capture bitmap".into()));
+                }
+                self.dib = dib;
+                self.old_obj = old_obj;
+                self.bits = bits.cast::<u8>();
+                self.width = rect.width;
+                self.height = rect.height;
+            }
+
+            let blit_res = BitBlt(
+                self.mem_dc,
+                0,
+                0,
+                w,
+                h,
+                Some(screen_dc.0),
+                rect.x,
+                rect.y,
+                rop,
+            );
+            let ok = blit_res.is_ok() && GdiFlush().as_bool();
+            drop(screen_dc);
+            if !ok {
+                return Err(WinError::Os(format!(
+                    "BitBlt ({}, {}, {}x{}) failed",
+                    rect.x, rect.y, rect.width, rect.height
+                )));
+            }
+
+            let bgra = std::slice::from_raw_parts_mut(self.bits, byte_len);
+            f(bgra, &mut self.bgr_buf)
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for GdiCaptureScratch {
+    fn drop(&mut self) {
+        self.release_dib();
+        if !self.mem_dc.is_invalid() {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::DeleteDC(self.mem_dc);
+            }
+            self.mem_dc = windows::Win32::Graphics::Gdi::HDC::default();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn shared_gdi_scratch() -> &'static Mutex<GdiCaptureScratch> {
+    static SHARED: OnceLock<Mutex<GdiCaptureScratch>> = OnceLock::new();
+    SHARED.get_or_init(|| Mutex::new(GdiCaptureScratch::new()))
+}
+
+/// Captures a raw `BGRA8888` screen rectangle via Win32 GDI `BitBlt` into a top-down 32-bit DIB,
+/// invoking `f` directly on the writable DIB pixels with zero intermediate copy.
+#[cfg(windows)]
+fn with_gdi_capture_once<T>(
+    rect: CaptureRect,
+    include_layered: bool,
+    f: impl FnOnce(&mut [u8]) -> Result<T, WinError>,
+) -> Result<T, WinError> {
+    let mut scratch = GdiCaptureScratch::new();
+    scratch.capture_with(rect, include_layered, |bgra, _| f(bgra))
+}
+
 /// Captures a raw `BGRA8888` screen rectangle via Win32 GDI `BitBlt` into a top-down 32-bit DIB.
 /// When `include_layered` is `true`, uses `SRCCOPY | CAPTUREBLT` so layered Win11 windows/popups
 /// are captured cleanly while still honoring `WDA_EXCLUDEFROMCAPTURE` on excluded overlays.
 #[cfg(windows)]
 fn capture_bgra_gdi(rect: CaptureRect, include_layered: bool) -> Result<Vec<u8>, WinError> {
-    use windows::Win32::Graphics::Gdi::{
-        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
-        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HGDIOBJ,
-        ROP_CODE, ReleaseDC, SRCCOPY, SelectObject,
-    };
-
-    if rect.width == 0 || rect.height == 0 {
-        return Err(WinError::Os(
-            "GDI capture requires non-zero width and height".into(),
-        ));
-    }
-    if rect.width > MAX_CAPTURE_EDGE_PX || rect.height > MAX_CAPTURE_EDGE_PX {
-        return Err(WinError::Os(format!(
-            "GDI capture dimensions {}x{} exceed max {}px",
-            rect.width, rect.height, MAX_CAPTURE_EDGE_PX
-        )));
-    }
-
-    let w = rect.width as i32;
-    let h = rect.height as i32;
-    let byte_len = (rect.width as usize)
-        .saturating_mul(rect.height as usize)
-        .saturating_mul(4);
-    let rop = if include_layered {
-        ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0)
-    } else {
-        SRCCOPY
-    };
-
-    unsafe {
-        let screen_dc = GetDC(None);
-        if screen_dc.is_invalid() {
-            return Err(WinError::Os("GetDC(None) failed".into()));
+    with_gdi_capture_once(rect, include_layered, |bits| {
+        let mut buf = Vec::with_capacity(bits.len());
+        buf.extend_from_slice(bits);
+        for px in buf.as_chunks_mut::<4>().0 {
+            px[3] = 0xFF;
         }
-        let mem_dc = CreateCompatibleDC(Some(screen_dc));
-        if mem_dc.is_invalid() {
-            let _ = ReleaseDC(None, screen_dc);
-            return Err(WinError::Os("CreateCompatibleDC failed".into()));
-        }
-
-        let bmi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w,
-                biHeight: -h, // top-down DIB
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-        let dib = match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
-            Ok(bmp) => bmp,
-            Err(e) => {
-                let _ = DeleteDC(mem_dc);
-                let _ = ReleaseDC(None, screen_dc);
-                return Err(WinError::Os(format!("CreateDIBSection failed: {e}")));
-            }
-        };
-        if dib.is_invalid() || bits.is_null() {
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(None, screen_dc);
-            return Err(WinError::Os(
-                "CreateDIBSection returned invalid bitmap".into(),
-            ));
-        }
-
-        let old_obj = SelectObject(mem_dc, HGDIOBJ(dib.0));
-        if old_obj.is_invalid() {
-            let _ = DeleteObject(HGDIOBJ(dib.0));
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(None, screen_dc);
-            return Err(WinError::Os("Could not select the capture bitmap".into()));
-        }
-        let blit_res = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), rect.x, rect.y, rop);
-        let bgra = if blit_res.is_ok() && GdiFlush().as_bool() {
-            let src = std::slice::from_raw_parts(bits as *const u8, byte_len);
-            let mut buf = src.to_vec();
-            for px in buf.as_chunks_mut::<4>().0 {
-                px[3] = 0xFF;
-            }
-            Ok(buf)
-        } else {
-            Err(WinError::Os(format!(
-                "BitBlt ({}, {}, {}x{}) failed",
-                rect.x, rect.y, rect.width, rect.height
-            )))
-        };
-
-        let _ = SelectObject(mem_dc, old_obj);
-        let _ = DeleteObject(HGDIOBJ(dib.0));
-        let _ = DeleteDC(mem_dc);
-        let _ = ReleaseDC(None, screen_dc);
-
-        bgra
-    }
+        Ok(buf)
+    })
 }
 
 /// Captures a lightweight screen-space `BGRA8888` [`PatchDigest`] via Win32 GDI `BitBlt` into a
@@ -433,6 +587,18 @@ pub fn should_emit_frame(
     dirty_rects.iter().any(|r| r[2] > r[0] && r[3] > r[1])
 }
 
+/// Returns `true` when `exe_path` identifies Windows Explorer, the only executable for which
+/// [`is_password_manager_window`] inspects the window title (`"Credential Manager"`).
+#[cfg(any(windows, test))]
+pub(crate) fn exe_requires_title_for_password_check(exe_path: &str) -> bool {
+    let file = exe_path
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or(exe_path)
+        .trim();
+    file.eq_ignore_ascii_case("explorer") || file.eq_ignore_ascii_case("explorer.exe")
+}
+
 /// Fixed-point (`8.8`) bilinear BGRA downscaler reusing `out`'s heap capacity.
 pub fn downscale_bgra_bilinear_into(
     bgra: &[u8],
@@ -453,6 +619,49 @@ pub fn downscale_bgra_bilinear_into(
     let dst_stride = (dst_w as usize) * 4;
     out.resize(dst_stride * (dst_h as usize), 0);
 
+    // Exact 2x2 box fast-path (e.g. 2560x1440 -> 1280x720): mathematically identical to 8.8
+    // bilinear at fx=0.5, fy=0.5 with zero multiplications and zero LUT allocation.
+    if width == dst_w.saturating_mul(2) && height == dst_h.saturating_mul(2) {
+        for dy in 0..(dst_h as usize) {
+            let row0 = &bgra[(dy * 2) * src_stride..(dy * 2 + 1) * src_stride];
+            let row1 = &bgra[(dy * 2 + 1) * src_stride..(dy * 2 + 2) * src_stride];
+            let dst_row = &mut out[dy * dst_stride..(dy + 1) * dst_stride];
+            for ((p0, p1), dst) in row0
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(row1.as_chunks::<8>().0.iter())
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                dst[0] = ((u32::from(p0[0])
+                    + u32::from(p0[4])
+                    + u32::from(p1[0])
+                    + u32::from(p1[4])
+                    + 2)
+                    >> 2) as u8;
+                dst[1] = ((u32::from(p0[1])
+                    + u32::from(p0[5])
+                    + u32::from(p1[1])
+                    + u32::from(p1[5])
+                    + 2)
+                    >> 2) as u8;
+                dst[2] = ((u32::from(p0[2])
+                    + u32::from(p0[6])
+                    + u32::from(p1[2])
+                    + u32::from(p1[6])
+                    + 2)
+                    >> 2) as u8;
+                dst[3] = ((u32::from(p0[3])
+                    + u32::from(p0[7])
+                    + u32::from(p1[3])
+                    + u32::from(p1[7])
+                    + 2)
+                    >> 2) as u8;
+            }
+        }
+        return Some((dst_w, dst_h));
+    }
+
     const FP_SHIFT: u32 = 8;
     const FP_ONE: u64 = 1 << FP_SHIFT;
     const FP_ONE_U32: u32 = 1 << FP_SHIFT;
@@ -462,18 +671,17 @@ pub fn downscale_bgra_bilinear_into(
     let max_src_x_fp = ((width - 1) as u64) << FP_SHIFT;
     let max_src_y_fp = ((height - 1) as u64) << FP_SHIFT;
 
-    let x_lut: Vec<(usize, usize, u32)> = (0..dst_w)
-        .map(|dx| {
-            let num = (2 * dx as u64 + 1) * (width as u64) * FP_HALF;
-            let src_x_fp = (num / dst_w as u64)
-                .saturating_sub(FP_HALF)
-                .min(max_src_x_fp);
-            let x0 = (src_x_fp >> FP_SHIFT) as usize;
-            let x1 = (x0 + 1).min(width as usize - 1);
-            let fx = (src_x_fp & (FP_ONE - 1)) as u32;
-            (x0 * 4, x1 * 4, fx)
-        })
-        .collect();
+    let mut x_lut: Vec<(usize, usize, u32)> = Vec::with_capacity(dst_w as usize);
+    for dx in 0..dst_w {
+        let num = (2 * dx as u64 + 1) * (width as u64) * FP_HALF;
+        let src_x_fp = (num / dst_w as u64)
+            .saturating_sub(FP_HALF)
+            .min(max_src_x_fp);
+        let x0 = (src_x_fp >> FP_SHIFT) as usize;
+        let x1 = (x0 + 1).min(width as usize - 1);
+        let fx = (src_x_fp & (FP_ONE - 1)) as u32;
+        x_lut.push((x0 * 4, x1 * 4, fx));
+    }
 
     for dy in 0..(dst_h as usize) {
         let num = (2 * dy as u64 + 1) * (height as u64) * FP_HALF;
@@ -489,23 +697,309 @@ pub fn downscale_bgra_bilinear_into(
         let row1 = &bgra[y1 * src_stride..(y1 + 1) * src_stride];
         let dst_row = &mut out[dy * dst_stride..(dy + 1) * dst_stride];
 
-        for (dx, &(x0_off, x1_off, fx)) in x_lut.iter().enumerate() {
+        for (&(x0_off, x1_off, fx), dst) in
+            x_lut.iter().zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+        {
             let inv_fx = FP_ONE_U32 - fx;
             let w00 = inv_fx * inv_fy;
             let w10 = fx * inv_fy;
             let w01 = inv_fx * fy;
             let w11 = fx * fy;
-            let dst_off = dx * 4;
+            let p00 = &row0[x0_off..x0_off + 4];
+            let p10 = &row0[x1_off..x1_off + 4];
+            let p01 = &row1[x0_off..x0_off + 4];
+            let p11 = &row1[x1_off..x1_off + 4];
             for c in 0..4 {
-                let v = (row0[x0_off + c] as u32) * w00
-                    + (row0[x1_off + c] as u32) * w10
-                    + (row1[x0_off + c] as u32) * w01
-                    + (row1[x1_off + c] as u32) * w11;
-                dst_row[dst_off + c] = ((v + FP_HALF_SQ) >> (FP_SHIFT * 2)) as u8;
+                let v = u32::from(p00[c]) * w00
+                    + u32::from(p10[c]) * w10
+                    + u32::from(p01[c]) * w01
+                    + u32::from(p11[c]) * w11;
+                dst[c] = ((v + FP_HALF_SQ) >> (FP_SHIFT * 2)) as u8;
             }
         }
     }
     Some((dst_w, dst_h))
+}
+
+/// Converts packed `BGRA8888` pixels directly into packed `BGR888` bytes inside `bgr_out`,
+/// reusing `bgr_out`'s heap capacity with zero `Vec::push` branching.
+pub(crate) fn bgra_to_bgr_into(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    bgr_out: &mut Vec<u8>,
+) -> bool {
+    let Some(px_count) = (width as usize).checked_mul(height as usize) else {
+        return false;
+    };
+    let Some(expected_bgra) = px_count.checked_mul(4) else {
+        return false;
+    };
+    let Some(dst_len) = px_count.checked_mul(3) else {
+        return false;
+    };
+    if width == 0 || height == 0 || bgra.len() < expected_bgra {
+        return false;
+    }
+    bgr_out.resize(dst_len, 0);
+    for (src, dst) in bgra[..expected_bgra]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(bgr_out.as_chunks_mut::<3>().0.iter_mut())
+    {
+        dst[0] = src[0];
+        dst[1] = src[1];
+        dst[2] = src[2];
+    }
+    true
+}
+
+/// Fused aspect-preserving BGRA -> 24bpp BGR downscaler writing directly into `bgr_out` with
+/// zero intermediate 32bpp `scaled_buf` allocation or alpha work:
+/// - Exact `2×2` box average for 1440p (`2560×1440 -> 1280×720`)
+/// - Exact `3×3` box average for 4K (`3840×2160 -> 1280×720`), preserving thin 1px UI text
+/// - Area box average for ratios `> 2×` (5K / ultrawide), eliminating point-sampling aliasing
+/// - Fixed-point `8.8` bilinear for ratios in `(1×, 2×]` (e.g. 1080p `1920×1080 -> 1280×720`)
+pub(crate) fn downscale_bgra_to_bgr_into(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    max_width: u32,
+    bgr_out: &mut Vec<u8>,
+) -> Option<(u32, u32)> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if width <= max_width || width == 0 || height == 0 || max_width == 0 || bgra.len() < expected {
+        return None;
+    }
+    let dst_w = max_width;
+    let dst_h = ((u64::from(height) * u64::from(dst_w)) / u64::from(width)).max(1) as u32;
+    let src_stride = (width as usize) * 4;
+    let dst_stride = (dst_w as usize) * 3;
+    let dst_len = dst_stride.checked_mul(dst_h as usize)?;
+    bgr_out.resize(dst_len, 0);
+
+    // Fast-path A: Exact 2x2 box (e.g. 2560x1440 -> 1280x720).
+    if width == dst_w.saturating_mul(2) && height == dst_h.saturating_mul(2) {
+        for dy in 0..(dst_h as usize) {
+            let row0 = &bgra[(dy * 2) * src_stride..(dy * 2 + 1) * src_stride];
+            let row1 = &bgra[(dy * 2 + 1) * src_stride..(dy * 2 + 2) * src_stride];
+            let dst_row = &mut bgr_out[dy * dst_stride..(dy + 1) * dst_stride];
+            for ((p0, p1), dst) in row0
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .zip(row1.as_chunks::<8>().0.iter())
+                .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
+            {
+                dst[0] = ((u32::from(p0[0])
+                    + u32::from(p0[4])
+                    + u32::from(p1[0])
+                    + u32::from(p1[4])
+                    + 2)
+                    >> 2) as u8;
+                dst[1] = ((u32::from(p0[1])
+                    + u32::from(p0[5])
+                    + u32::from(p1[1])
+                    + u32::from(p1[5])
+                    + 2)
+                    >> 2) as u8;
+                dst[2] = ((u32::from(p0[2])
+                    + u32::from(p0[6])
+                    + u32::from(p1[2])
+                    + u32::from(p1[6])
+                    + 2)
+                    >> 2) as u8;
+            }
+        }
+        return Some((dst_w, dst_h));
+    }
+
+    // Fast-path B: Exact 3x3 box (e.g. 4K 3840x2160 -> 1280x720) — keeps 1px UI text crisp.
+    if width == dst_w.saturating_mul(3) && height == dst_h.saturating_mul(3) {
+        for dy in 0..(dst_h as usize) {
+            let sy = dy * 3;
+            let row0 = &bgra[sy * src_stride..(sy + 1) * src_stride];
+            let row1 = &bgra[(sy + 1) * src_stride..(sy + 2) * src_stride];
+            let row2 = &bgra[(sy + 2) * src_stride..(sy + 3) * src_stride];
+            let dst_row = &mut bgr_out[dy * dst_stride..(dy + 1) * dst_stride];
+            for (((p0, p1), p2), dst) in row0
+                .as_chunks::<12>()
+                .0
+                .iter()
+                .zip(row1.as_chunks::<12>().0.iter())
+                .zip(row2.as_chunks::<12>().0.iter())
+                .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
+            {
+                let b = u32::from(p0[0])
+                    + u32::from(p0[4])
+                    + u32::from(p0[8])
+                    + u32::from(p1[0])
+                    + u32::from(p1[4])
+                    + u32::from(p1[8])
+                    + u32::from(p2[0])
+                    + u32::from(p2[4])
+                    + u32::from(p2[8]);
+                let g = u32::from(p0[1])
+                    + u32::from(p0[5])
+                    + u32::from(p0[9])
+                    + u32::from(p1[1])
+                    + u32::from(p1[5])
+                    + u32::from(p1[9])
+                    + u32::from(p2[1])
+                    + u32::from(p2[5])
+                    + u32::from(p2[9]);
+                let r = u32::from(p0[2])
+                    + u32::from(p0[6])
+                    + u32::from(p0[10])
+                    + u32::from(p1[2])
+                    + u32::from(p1[6])
+                    + u32::from(p1[10])
+                    + u32::from(p2[2])
+                    + u32::from(p2[6])
+                    + u32::from(p2[10]);
+                dst[0] = ((b + 4) / 9) as u8;
+                dst[1] = ((g + 4) / 9) as u8;
+                dst[2] = ((r + 4) / 9) as u8;
+            }
+        }
+        return Some((dst_w, dst_h));
+    }
+
+    // Fast-path C: Area box downscale for >2x reduction (e.g. 5K, 3440x1440 ultrawide)
+    // so every source pixel contributes and thin UI strokes never alias away.
+    if width > dst_w.saturating_mul(2) {
+        let mut x_ranges: Vec<(usize, usize)> = Vec::with_capacity(dst_w as usize);
+        for dx in 0..(dst_w as usize) {
+            let x0 = (dx * width as usize) / dst_w as usize;
+            let x1 = (((dx + 1) * width as usize) / dst_w as usize)
+                .max(x0 + 1)
+                .min(width as usize);
+            x_ranges.push((x0, x1));
+        }
+        for dy in 0..(dst_h as usize) {
+            let y0 = (dy * height as usize) / dst_h as usize;
+            let y1 = (((dy + 1) * height as usize) / dst_h as usize)
+                .max(y0 + 1)
+                .min(height as usize);
+            let y_count = (y1 - y0) as u64;
+            let dst_row = &mut bgr_out[dy * dst_stride..(dy + 1) * dst_stride];
+            for (&(x0, x1), dst) in x_ranges
+                .iter()
+                .zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
+            {
+                let mut b = 0u64;
+                let mut g = 0u64;
+                let mut r = 0u64;
+                for sy in y0..y1 {
+                    let row = &bgra[sy * src_stride + x0 * 4..sy * src_stride + x1 * 4];
+                    for px in row.as_chunks::<4>().0 {
+                        b += u64::from(px[0]);
+                        g += u64::from(px[1]);
+                        r += u64::from(px[2]);
+                    }
+                }
+                let count = y_count * (x1 - x0) as u64;
+                let half = count / 2;
+                dst[0] = ((b + half) / count) as u8;
+                dst[1] = ((g + half) / count) as u8;
+                dst[2] = ((r + half) / count) as u8;
+            }
+        }
+        return Some((dst_w, dst_h));
+    }
+
+    // Fast-path D: Fused 8.8 fixed-point bilinear BGRA -> BGR for (1x, 2x] ratios (e.g. 1080p).
+    const FP_SHIFT: u32 = 8;
+    const FP_ONE: u64 = 1 << FP_SHIFT;
+    const FP_ONE_U32: u32 = 1 << FP_SHIFT;
+    const FP_HALF: u64 = FP_ONE / 2;
+    const FP_HALF_SQ: u32 = 1 << (FP_SHIFT * 2 - 1);
+
+    let max_src_x_fp = ((width - 1) as u64) << FP_SHIFT;
+    let max_src_y_fp = ((height - 1) as u64) << FP_SHIFT;
+
+    let mut x_lut: Vec<(usize, usize, u32)> = Vec::with_capacity(dst_w as usize);
+    for dx in 0..dst_w {
+        let num = (2 * dx as u64 + 1) * (width as u64) * FP_HALF;
+        let src_x_fp = (num / dst_w as u64)
+            .saturating_sub(FP_HALF)
+            .min(max_src_x_fp);
+        let x0 = (src_x_fp >> FP_SHIFT) as usize;
+        let x1 = (x0 + 1).min(width as usize - 1);
+        let fx = (src_x_fp & (FP_ONE - 1)) as u32;
+        x_lut.push((x0 * 4, x1 * 4, fx));
+    }
+
+    for dy in 0..(dst_h as usize) {
+        let num = (2 * dy as u64 + 1) * (height as u64) * FP_HALF;
+        let src_y_fp = (num / dst_h as u64)
+            .saturating_sub(FP_HALF)
+            .min(max_src_y_fp);
+        let y0 = (src_y_fp >> FP_SHIFT) as usize;
+        let y1 = (y0 + 1).min(height as usize - 1);
+        let fy = (src_y_fp & (FP_ONE - 1)) as u32;
+        let inv_fy = FP_ONE_U32 - fy;
+
+        let row0 = &bgra[y0 * src_stride..(y0 + 1) * src_stride];
+        let row1 = &bgra[y1 * src_stride..(y1 + 1) * src_stride];
+        let dst_row = &mut bgr_out[dy * dst_stride..(dy + 1) * dst_stride];
+
+        for (&(x0_off, x1_off, fx), dst) in
+            x_lut.iter().zip(dst_row.as_chunks_mut::<3>().0.iter_mut())
+        {
+            let inv_fx = FP_ONE_U32 - fx;
+            let w00 = inv_fx * inv_fy;
+            let w10 = fx * inv_fy;
+            let w01 = inv_fx * fy;
+            let w11 = fx * fy;
+            let p00 = &row0[x0_off..x0_off + 3];
+            let p10 = &row0[x1_off..x1_off + 3];
+            let p01 = &row1[x0_off..x0_off + 3];
+            let p11 = &row1[x1_off..x1_off + 3];
+            dst[0] = ((u32::from(p00[0]) * w00
+                + u32::from(p10[0]) * w10
+                + u32::from(p01[0]) * w01
+                + u32::from(p11[0]) * w11
+                + FP_HALF_SQ)
+                >> (FP_SHIFT * 2)) as u8;
+            dst[1] = ((u32::from(p00[1]) * w00
+                + u32::from(p10[1]) * w10
+                + u32::from(p01[1]) * w01
+                + u32::from(p11[1]) * w11
+                + FP_HALF_SQ)
+                >> (FP_SHIFT * 2)) as u8;
+            dst[2] = ((u32::from(p00[2]) * w00
+                + u32::from(p10[2]) * w10
+                + u32::from(p01[2]) * w01
+                + u32::from(p11[2]) * w11
+                + FP_HALF_SQ)
+                >> (FP_SHIFT * 2)) as u8;
+        }
+    }
+    Some((dst_w, dst_h))
+}
+
+/// Prepares packed 24bpp BGR pixels in `bgr_out` for JPEG encoding, fusing downscale +
+/// channel strip into one pass whenever `max_width` requires shrinking.
+pub(crate) fn prepare_bgr_for_jpeg(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    max_width: Option<u32>,
+    bgr_out: &mut Vec<u8>,
+) -> Result<(u32, u32), String> {
+    if let Some(mw) = max_width
+        && let Some((out_w, out_h)) = downscale_bgra_to_bgr_into(bgra, width, height, mw, bgr_out)
+    {
+        return Ok((out_w, out_h));
+    }
+    if !bgra_to_bgr_into(bgra, width, height, bgr_out) {
+        return Err("Invalid BGRA dimensions or buffer length for JPEG encoding".into());
+    }
+    Ok((width, height))
 }
 
 /// Applies `WDA_EXCLUDEFROMCAPTURE` and verifies via `GetWindowDisplayAffinity` readback that
@@ -699,14 +1193,31 @@ pub fn clamp_zoom_crop_rect(
 /// Returns `true` when every pixel in `bgra` has `B == 0 && G == 0 && R == 0` (or buffer is empty),
 /// used to catch hybrid-GPU DXGI black-frame failures and trigger GDI `BitBlt` fallback.
 pub fn is_all_black_bgra(bgra: &[u8]) -> bool {
+    const RGB_MASK_U64: u64 = 0x00FF_FFFF_00FF_FFFF;
     if bgra.len() < 4 {
         return true;
     }
-    !bgra
-        .as_chunks::<4>()
+    let (pairs, rem) = bgra.as_chunks::<8>();
+    if pairs
+        .iter()
+        .any(|w| (u64::from_le_bytes(*w) & RGB_MASK_U64) != 0)
+    {
+        return false;
+    }
+    !rem.as_chunks::<4>()
         .0
         .iter()
         .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+}
+
+/// Resolves the effective desktop vision width cap so 1440p/4K displays always downscale
+/// cleanly to `<= MAX_CAPTURE_WIDTH_PX` (`1280px`) and never emit oversized raw JPEGs.
+pub(crate) fn clamp_vision_max_width(max_width: u32) -> u32 {
+    if max_width == 0 {
+        DEFAULT_VISION_MAX_WIDTH
+    } else {
+        max_width.min(MAX_CAPTURE_WIDTH_PX)
+    }
 }
 
 /// Computes the downscaled dimensions `(out_w, out_h)` for `(width, height)` under `max_width`
@@ -735,9 +1246,10 @@ fn shared_dxgi_capturer() -> &'static Mutex<DxgiScreenCapture> {
 /// Captures the active/primary monitor into a redacted, aspect-preserving downscaled JPEG frame
 /// together with its exact physical Win32 `monitor_rect`.
 ///
-/// Tries [`DxgiScreenCapture`] first when the active monitor matches DXGI output 0, and instantly
-/// falls back to Win32 GDI `BitBlt` (`SRCCOPY | CAPTUREBLT`) on any DXGI init error, timeout,
-/// `DXGI_ERROR_ACCESS_LOST`, multi-monitor mismatch, or hybrid-GPU black-frame failure.
+/// Tries [`DxgiScreenCapture`] first when the active monitor matches DXGI output 0 (reusing
+/// persistent buffers with zero full-frame clones), and instantly falls back to Win32 GDI
+/// `BitBlt` (`SRCCOPY | CAPTUREBLT`) via a persistent DIB scratch section on any DXGI init error,
+/// timeout, `DXGI_ERROR_ACCESS_LOST`, multi-monitor mismatch, or hybrid-GPU black-frame failure.
 pub fn capture_desktop_vision(
     max_width: u32,
     jpeg_quality: u8,
@@ -752,61 +1264,55 @@ pub fn capture_desktop_vision(
             width: mon_w,
             height: mon_h,
         };
-        let effective_max_w = if max_width == 0 {
-            DEFAULT_VISION_MAX_WIDTH
-        } else {
-            max_width
-        };
+        let effective_max_w = clamp_vision_max_width(max_width);
         let effective_quality = if jpeg_quality == 0 {
             DEFAULT_VISION_JPEG_QUALITY
         } else {
             jpeg_quality.clamp(1, 100)
         };
 
-        let mut bgra = None;
         if let Ok(mut dxgi) = shared_dxgi_capturer().lock() {
-            match dxgi.capture_redacted_bgra_for_monitor(monitor_rect) {
-                Ok(Some(buf)) => bgra = Some((buf, true)),
+            match dxgi.capture_vision_jpeg_for_monitor(
+                monitor_rect,
+                effective_max_w,
+                effective_quality,
+            ) {
+                Ok(Some((out_w, out_h, jpeg_bytes))) => {
+                    return Ok(DesktopVisionCapture {
+                        frame: CapturedFrame {
+                            width: out_w,
+                            height: out_h,
+                            jpeg_bytes,
+                            secure_desktop_active: false,
+                            is_private_mode: false,
+                        },
+                        monitor_rect,
+                    });
+                }
                 Ok(None) => {}
                 Err(WinError::PrivacyBlocked(msg)) => return Err(WinError::PrivacyBlocked(msg)),
                 Err(_) => {}
             }
         }
 
-        let raw_bgra = match bgra {
-            Some((buf, true)) => buf,
-            _ => {
-                let mut gdi_bgra = capture_bgra_gdi(region, true)?;
-                let masks =
-                    visible_password_manager_rects_win().map_err(WinError::PrivacyBlocked)?;
-                let local_masks: Vec<[i32; 4]> = masks
-                    .into_iter()
-                    .map(|r| {
-                        [
-                            r[0].saturating_sub(monitor_rect[0]),
-                            r[1].saturating_sub(monitor_rect[1]),
-                            r[2].saturating_sub(monitor_rect[0]),
-                            r[3].saturating_sub(monitor_rect[1]),
-                        ]
-                    })
-                    .collect();
-                redact_password_rects(&mut gdi_bgra, mon_w, mon_h, &local_masks);
-                gdi_bgra
-            }
-        };
-
-        let mut scaled_buf = Vec::new();
-        let mut bgr_buf = Vec::new();
-        let (out_w, out_h, jpeg_bytes) = encode_bgra_jpeg_wic_with_options(
-            &raw_bgra,
-            mon_w,
-            mon_h,
-            Some(effective_max_w),
-            effective_quality,
-            &mut scaled_buf,
-            &mut bgr_buf,
-        )
-        .map_err(WinError::Os)?;
+        let mut gdi = shared_gdi_scratch()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (out_w, out_h, jpeg_bytes) = gdi.capture_with(region, true, |bgra, bgr_buf| {
+            let masks = visible_password_manager_rects_win().map_err(WinError::PrivacyBlocked)?;
+            let _ = redact_region(bgra, region, &masks);
+            let mut unused_scaled = Vec::new();
+            encode_bgra_jpeg_wic_with_options(
+                bgra,
+                mon_w,
+                mon_h,
+                Some(effective_max_w),
+                effective_quality,
+                &mut unused_scaled,
+                bgr_buf,
+            )
+            .map_err(WinError::Os)
+        })?;
 
         Ok(DesktopVisionCapture {
             frame: CapturedFrame {
@@ -855,22 +1361,24 @@ pub fn capture_zoom_crop(
     };
     #[cfg(windows)]
     {
-        let mut bgra = capture_bgra_gdi(crop, true)?;
-        let masks = visible_password_manager_rects_win().map_err(WinError::PrivacyBlocked)?;
-        let _ = redact_region(&mut bgra, crop, &masks);
-
-        let mut scaled_buf = Vec::new();
-        let mut bgr_buf = Vec::new();
-        let (out_w, out_h, jpeg_bytes) = encode_bgra_jpeg_wic_with_options(
-            &bgra,
-            crop.width,
-            crop.height,
-            Some(MAX_CAPTURE_WIDTH_PX),
-            effective_quality,
-            &mut scaled_buf,
-            &mut bgr_buf,
-        )
-        .map_err(WinError::Os)?;
+        let (out_w, out_h, jpeg_bytes) = with_gdi_capture_once(crop, true, |bgra| {
+            let masks = visible_password_manager_rects_win().map_err(WinError::PrivacyBlocked)?;
+            let _ = redact_region(bgra, crop, &masks);
+            let (est_w, est_h) =
+                compute_scaled_dimensions(crop.width, crop.height, MAX_CAPTURE_WIDTH_PX);
+            let mut unused_scaled = Vec::new();
+            let mut bgr_buf = Vec::with_capacity((est_w as usize) * (est_h as usize) * 3);
+            encode_bgra_jpeg_wic_with_options(
+                bgra,
+                crop.width,
+                crop.height,
+                Some(MAX_CAPTURE_WIDTH_PX),
+                effective_quality,
+                &mut unused_scaled,
+                &mut bgr_buf,
+            )
+            .map_err(WinError::Os)
+        })?;
 
         Ok(CapturedFrame {
             width: out_w,
@@ -953,18 +1461,23 @@ impl VisualSettleMachine {
         false
     }
 
-    /// Suggests the next sleep interval (ms) so we poll at `cadence_ms` and land cleanly on
-    /// `quiet_ms` once at least one quiet frame has already matched.
-    fn next_poll_delay_ms(&self, now_ms: u64, cadence_ms: u64) -> u64 {
+    /// Suggests the next sleep interval (ms) so we maintain `cadence_ms` after accounting for
+    /// `sample_cost_ms` and land cleanly on `quiet_ms` once at least one quiet frame has matched.
+    fn next_poll_delay_ms(&self, now_ms: u64, cadence_ms: u64, sample_cost_ms: u64) -> u64 {
         let cadence = cadence_ms.max(1);
+        let adjusted_cadence = if sample_cost_ms == 0 {
+            cadence
+        } else {
+            cadence.saturating_sub(sample_cost_ms).max(1)
+        };
         if self.reacted && self.quiet_consecutive >= 1 {
             let elapsed_quiet = now_ms.saturating_sub(self.last_change_ms);
             let remaining_quiet = self.quiet_ms.saturating_sub(elapsed_quiet);
-            if remaining_quiet > 0 && remaining_quiet < cadence {
+            if remaining_quiet > 0 && remaining_quiet < adjusted_cadence {
                 return remaining_quiet;
             }
         }
-        cadence
+        adjusted_cadence
     }
 
     fn report(&self, elapsed_ms: u64) -> SettleReport {
@@ -977,8 +1490,8 @@ impl VisualSettleMachine {
     }
 }
 
-/// Captures a baseline FNV-1a hash for `region` (or the active/primary monitor when `None`)
-/// using the exact same redacted GDI sampler as [`wait_for_visual_settle`].
+/// Captures a baseline RGB digest for `region` (or the active/primary monitor when `None`)
+/// using the exact same persistent-DIB redacted GDI sampler as [`wait_for_visual_settle`].
 pub fn capture_settle_baseline_hash(region: Option<CaptureRect>) -> Result<u64, WinError> {
     #[cfg(windows)]
     {
@@ -995,10 +1508,14 @@ pub fn capture_settle_baseline_hash(region: Option<CaptureRect>) -> Result<u64, 
                 }
             }
         };
-        let mut bgra = capture_bgra_gdi(rect, false)?;
-        let masks = visible_password_manager_rects_win().map_err(WinError::PrivacyBlocked)?;
-        let _ = redact_region(&mut bgra, rect, &masks);
-        Ok(compute_patch_hash(&bgra))
+        let mut gdi = shared_gdi_scratch()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        gdi.capture_with(rect, false, |bgra, _| {
+            let masks = visible_password_manager_rects_win().map_err(WinError::PrivacyBlocked)?;
+            let _ = redact_region(bgra, rect, &masks);
+            Ok(hash_bgra_rgb_fast(bgra))
+        })
     }
     #[cfg(not(windows))]
     {
@@ -1038,9 +1555,9 @@ fn wait_for_visual_settle_with(
         if abort.load(Ordering::Acquire) {
             return machine.report(elapsed_ms_fn());
         }
-        let now_ms = elapsed_ms_fn();
-        if now_ms >= max_wait_ms {
-            return machine.report(now_ms);
+        let poll_start_ms = elapsed_ms_fn();
+        if poll_start_ms >= max_wait_ms {
+            return machine.report(poll_start_ms);
         }
         if let Ok(hash) = sample_fn() {
             let sample_ms = elapsed_ms_fn();
@@ -1052,21 +1569,26 @@ fn wait_for_visual_settle_with(
         if abort.load(Ordering::Acquire) || after_sample_ms >= max_wait_ms {
             return machine.report(after_sample_ms);
         }
-        let desired_wait = machine.next_poll_delay_ms(after_sample_ms, cadence_ms);
+        let sample_cost_ms = after_sample_ms.saturating_sub(poll_start_ms);
+        let desired_wait = machine.next_poll_delay_ms(after_sample_ms, cadence_ms, sample_cost_ms);
         let remaining_budget = max_wait_ms.saturating_sub(after_sample_ms);
-        let mut wait_left = desired_wait.min(remaining_budget);
-        while wait_left > 0 {
+        let wake_at_ms = after_sample_ms.saturating_add(desired_wait.min(remaining_budget));
+        loop {
             if abort.load(Ordering::Acquire) {
                 return machine.report(elapsed_ms_fn());
             }
-            let slice = wait_left.min(10);
+            let now = elapsed_ms_fn();
+            let remaining = wake_at_ms.saturating_sub(now);
+            if remaining == 0 {
+                break;
+            }
+            let slice = remaining.min(10);
             sleep_ms_fn(slice);
-            wait_left = wait_left.saturating_sub(slice);
         }
     }
 }
 
-/// Polls fast screen/region hashes at a ~35 ms cadence, detects when pixels react after an
+/// Polls fast screen/region hashes at a ~20 ms cadence, detects when pixels react after an
 /// action, and returns the millisecond 2 consecutive frames stay visually quiet (`quiet_ms`),
 /// or aborts immediately when `abort` is set (`Esc` / `Stop`).
 pub fn wait_for_visual_settle(
@@ -1114,6 +1636,15 @@ pub struct DxgiScreenCapture {
 }
 
 #[cfg(windows)]
+struct CachedVisionJpeg {
+    max_width: u32,
+    jpeg_quality: u8,
+    out_w: u32,
+    out_h: u32,
+    jpeg_bytes: Vec<u8>,
+}
+
+#[cfg(windows)]
 struct DxgiState {
     origin: [i32; 2],
     device: windows::Win32::Graphics::Direct3D11::ID3D11Device,
@@ -1132,6 +1663,7 @@ struct DxgiState {
     frame_redactions: Vec<[i32; 4]>,
     scaled_buf: Vec<u8>,
     bgr_buf: Vec<u8>,
+    cached_vision: Option<CachedVisionJpeg>,
 }
 
 #[cfg(windows)]
@@ -1314,6 +1846,7 @@ impl DxgiScreenCapture {
                 frame_redactions: Vec::new(),
                 scaled_buf: Vec::new(),
                 bgr_buf: Vec::new(),
+                cached_vision: None,
             });
             self.force_next_frame = true;
             Ok(())
@@ -1505,10 +2038,16 @@ impl DxgiScreenCapture {
                 unsafe {
                     let base = mapped.pData as *const u8;
                     let pitch = mapped.RowPitch as usize;
-                    for y in 0..(height as usize) {
-                        let src = std::slice::from_raw_parts(base.add(y * pitch), bgra_stride);
-                        let dst = &mut state.bgra_buf[y * bgra_stride..(y + 1) * bgra_stride];
-                        dst.copy_from_slice(src);
+                    if pitch == bgra_stride {
+                        let total = bgra_stride * (height as usize);
+                        let src = std::slice::from_raw_parts(base, total);
+                        state.bgra_buf[..total].copy_from_slice(src);
+                    } else {
+                        for y in 0..(height as usize) {
+                            let src = std::slice::from_raw_parts(base.add(y * pitch), bgra_stride);
+                            let dst = &mut state.bgra_buf[y * bgra_stride..(y + 1) * bgra_stride];
+                            dst.copy_from_slice(src);
+                        }
                     }
                     state.context.Unmap(staging, 0);
                 }
@@ -1540,6 +2079,7 @@ impl DxgiScreenCapture {
             }
             redact_password_rects(&mut state.bgra_buf, width, height, &local_redactions);
             state.frame_redactions = local_redactions;
+            state.cached_vision = None;
 
             let jpeg_bytes = encode_bgra_jpeg_wic(
                 &state.bgra_buf,
@@ -1554,7 +2094,7 @@ impl DxgiScreenCapture {
                 frame: CapturedFrame {
                     width,
                     height,
-                    jpeg_bytes: Bytes::from(jpeg_bytes).to_vec(),
+                    jpeg_bytes,
                     secure_desktop_active: false,
                     is_private_mode: false,
                 },
@@ -1569,20 +2109,123 @@ impl DxgiScreenCapture {
         if result.is_err() {
             state.bgra_buf.clear();
             state.frame_redactions.clear();
+            state.cached_vision = None;
         }
         result
     }
 
-    /// Attempts a fast DXGI capture for `monitor_rect`, returning redacted `BGRA8888` pixels
-    /// without redundant JPEG encoding. Returns `Ok(None)` when DXGI is unavailable, output 0
-    /// does not match `monitor_rect`, `AcquireNextFrame` times out without cached pixels,
-    /// `DXGI_ERROR_ACCESS_LOST` occurs, or the raw frame is all-black (hybrid-GPU bug), allowing
-    /// the caller to fall back immediately to Win32 GDI `BitBlt`.
+    /// Collects current local-origin redaction rectangles (`password_rects` + visible password
+    /// managers) fail-closed.
     #[cfg(windows)]
-    fn capture_redacted_bgra_for_monitor(
+    fn collect_local_redactions(&self, origin: [i32; 2]) -> Result<Vec<[i32; 4]>, WinError> {
+        let mut local_redactions: Vec<[i32; 4]> = Vec::new();
+        {
+            let pw_rects = self
+                .password_rects
+                .read()
+                .map_err(|_| WinError::PrivacyBlocked("Password masks unavailable".into()))?;
+            for r in pw_rects.iter() {
+                local_redactions.push([
+                    r[0].saturating_sub(origin[0]),
+                    r[1].saturating_sub(origin[1]),
+                    r[2].saturating_sub(origin[0]),
+                    r[3].saturating_sub(origin[1]),
+                ]);
+            }
+        }
+        for pm_rect in visible_password_manager_rects_win().map_err(WinError::PrivacyBlocked)? {
+            local_redactions.push([
+                pm_rect[0].saturating_sub(origin[0]),
+                pm_rect[1].saturating_sub(origin[1]),
+                pm_rect[2].saturating_sub(origin[0]),
+                pm_rect[3].saturating_sub(origin[1]),
+            ]);
+        }
+        Ok(local_redactions)
+    }
+
+    /// Encodes the cached `state.bgra_buf` for `capture_vision_jpeg_for_monitor` when DXGI
+    /// reported no pixel changes (timeout or cursor-only update), reusing `cached_vision` when
+    /// active redaction masks and output options match.
+    #[cfg(windows)]
+    fn encode_cached_vision_frame(
+        &mut self,
+        max_width: u32,
+        jpeg_quality: u8,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, WinError> {
+        let Some(state) = self.state.as_ref() else {
+            return Ok(None);
+        };
+        let expected = (state.width as usize)
+            .saturating_mul(state.height as usize)
+            .saturating_mul(4);
+        if expected == 0 || state.bgra_buf.len() < expected {
+            return Ok(None);
+        }
+        let origin = state.origin;
+        let width = state.width;
+        let height = state.height;
+        let local_redactions = self.collect_local_redactions(origin)?;
+        let Some(state) = self.state.as_mut() else {
+            return Ok(None);
+        };
+        if local_redactions == state.frame_redactions {
+            if let Some(cached) = &state.cached_vision
+                && cached.max_width == max_width
+                && cached.jpeg_quality == jpeg_quality
+            {
+                return Ok(Some((
+                    cached.out_w,
+                    cached.out_h,
+                    cached.jpeg_bytes.clone(),
+                )));
+            }
+            let (out_w, out_h, jpeg_bytes) = encode_bgra_jpeg_wic_with_options(
+                &state.bgra_buf[..expected],
+                width,
+                height,
+                Some(max_width),
+                jpeg_quality,
+                &mut state.scaled_buf,
+                &mut state.bgr_buf,
+            )
+            .map_err(WinError::Os)?;
+            state.cached_vision = Some(CachedVisionJpeg {
+                max_width,
+                jpeg_quality,
+                out_w,
+                out_h,
+                jpeg_bytes: jpeg_bytes.clone(),
+            });
+            return Ok(Some((out_w, out_h, jpeg_bytes)));
+        }
+        let mut redacted_copy = state.bgra_buf[..expected].to_vec();
+        redact_password_rects(&mut redacted_copy, width, height, &local_redactions);
+        let (out_w, out_h, jpeg_bytes) = encode_bgra_jpeg_wic_with_options(
+            &redacted_copy,
+            width,
+            height,
+            Some(max_width),
+            jpeg_quality,
+            &mut state.scaled_buf,
+            &mut state.bgr_buf,
+        )
+        .map_err(WinError::Os)?;
+        Ok(Some((out_w, out_h, jpeg_bytes)))
+    }
+
+    /// Attempts a fast DXGI capture for `monitor_rect`, encoding directly from persistent DXGI
+    /// scratch buffers without cloning the 15-33 MB BGRA frame. Returns `Ok(None)` when DXGI is
+    /// unavailable, output 0 does not match `monitor_rect`, cold acquire times out without cached
+    /// pixels, `DXGI_ERROR_ACCESS_LOST` occurs, or the raw frame is all-black (hybrid-GPU bug),
+    /// allowing the caller to fall back immediately to Win32 GDI `BitBlt`.
+    #[cfg(windows)]
+    fn capture_vision_jpeg_for_monitor(
         &mut self,
         monitor_rect: [i32; 4],
-    ) -> Result<Option<Vec<u8>>, WinError> {
+        max_width: u32,
+        jpeg_quality: u8,
+    ) -> Result<Option<(u32, u32, Vec<u8>)>, WinError> {
         use windows::Win32::Graphics::Direct3D11::{
             D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
             D3D11_USAGE_STAGING, ID3D11Texture2D,
@@ -1609,41 +2252,32 @@ impl DxgiScreenCapture {
             return Ok(None);
         }
 
+        let origin = state.origin;
+        let expected = (state.width as usize)
+            .saturating_mul(state.height as usize)
+            .saturating_mul(4);
+        let has_cached_frame = expected > 0 && state.bgra_buf.len() >= expected;
+        let timeout_ms = if has_cached_frame {
+            0
+        } else {
+            VISION_DXGI_COLD_TIMEOUT_MS
+        };
+
         let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
         let mut desktop_resource = None;
         let acquire_res = unsafe {
-            state.duplication.AcquireNextFrame(
-                self.acquire_timeout_ms,
-                &mut frame_info,
-                &mut desktop_resource,
-            )
+            state
+                .duplication
+                .AcquireNextFrame(timeout_ms, &mut frame_info, &mut desktop_resource)
         };
 
         if let Err(err) = acquire_res {
             let code = err.code();
             if code == DXGI_ERROR_WAIT_TIMEOUT {
-                let expected = (state.width as usize)
-                    .saturating_mul(state.height as usize)
-                    .saturating_mul(4);
-                if expected == 0 || state.bgra_buf.len() < expected {
+                if !has_cached_frame {
                     return Ok(None);
                 }
-                let mut cached = state.bgra_buf[..expected].to_vec();
-                let masks =
-                    visible_password_manager_rects_win().map_err(WinError::PrivacyBlocked)?;
-                let local_masks: Vec<[i32; 4]> = masks
-                    .into_iter()
-                    .map(|r| {
-                        [
-                            r[0].saturating_sub(state.origin[0]),
-                            r[1].saturating_sub(state.origin[1]),
-                            r[2].saturating_sub(state.origin[0]),
-                            r[3].saturating_sub(state.origin[1]),
-                        ]
-                    })
-                    .collect();
-                redact_password_rects(&mut cached, state.width, state.height, &local_masks);
-                return Ok(Some(cached));
+                return self.encode_cached_vision_frame(max_width, jpeg_quality);
             }
             if code == DXGI_ERROR_ACCESS_LOST {
                 self.state = None;
@@ -1652,7 +2286,18 @@ impl DxgiScreenCapture {
             return Ok(None);
         }
 
-        let copy_result = (|| -> Result<Option<Vec<u8>>, WinError> {
+        let cursor_only_update = has_cached_frame
+            && frame_info.AccumulatedFrames == 0
+            && frame_info.LastPresentTime == 0;
+        let encode_result = (|| -> Result<Option<(u32, u32, Vec<u8>)>, WinError> {
+            if cursor_only_update {
+                return self.encode_cached_vision_frame(max_width, jpeg_quality);
+            }
+
+            let state = self
+                .state
+                .as_mut()
+                .ok_or_else(|| WinError::Os("DXGI state unexpectedly cleared".into()))?;
             let Some(resource) = desktop_resource else {
                 return Ok(None);
             };
@@ -1719,7 +2364,9 @@ impl DxgiScreenCapture {
             }
 
             let bgra_stride = (width as usize) * 4;
-            state.bgra_buf.resize(bgra_stride * (height as usize), 0);
+            let total_bytes = bgra_stride * (height as usize);
+            state.bgra_buf.resize(total_bytes, 0);
+            state.cached_vision = None;
 
             if tex_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
                 let src_row_bytes = (width as usize) * 8;
@@ -1742,10 +2389,15 @@ impl DxgiScreenCapture {
                 unsafe {
                     let base = mapped.pData as *const u8;
                     let pitch = mapped.RowPitch as usize;
-                    for y in 0..(height as usize) {
-                        let src = std::slice::from_raw_parts(base.add(y * pitch), bgra_stride);
-                        let dst = &mut state.bgra_buf[y * bgra_stride..(y + 1) * bgra_stride];
-                        dst.copy_from_slice(src);
+                    if pitch == bgra_stride {
+                        let src = std::slice::from_raw_parts(base, total_bytes);
+                        state.bgra_buf[..total_bytes].copy_from_slice(src);
+                    } else {
+                        for y in 0..(height as usize) {
+                            let src = std::slice::from_raw_parts(base.add(y * pitch), bgra_stride);
+                            let dst = &mut state.bgra_buf[y * bgra_stride..(y + 1) * bgra_stride];
+                            dst.copy_from_slice(src);
+                        }
                     }
                     state.context.Unmap(staging, 0);
                 }
@@ -1754,46 +2406,50 @@ impl DxgiScreenCapture {
             // Catch hybrid-GPU DXGI black-frame failures before redaction so GDI takes over.
             if is_all_black_bgra(&state.bgra_buf) {
                 state.bgra_buf.clear();
+                state.frame_redactions.clear();
                 return Ok(None);
             }
 
-            let mut local_redactions: Vec<[i32; 4]> = Vec::new();
-            {
-                let pw_rects = self
-                    .password_rects
-                    .read()
-                    .map_err(|_| WinError::PrivacyBlocked("Password masks unavailable".into()))?;
-                for r in pw_rects.iter() {
-                    local_redactions.push([
-                        r[0].saturating_sub(state.origin[0]),
-                        r[1].saturating_sub(state.origin[1]),
-                        r[2].saturating_sub(state.origin[0]),
-                        r[3].saturating_sub(state.origin[1]),
-                    ]);
-                }
-            }
-            for pm_rect in visible_password_manager_rects_win().map_err(WinError::PrivacyBlocked)? {
-                local_redactions.push([
-                    pm_rect[0].saturating_sub(state.origin[0]),
-                    pm_rect[1].saturating_sub(state.origin[1]),
-                    pm_rect[2].saturating_sub(state.origin[0]),
-                    pm_rect[3].saturating_sub(state.origin[1]),
-                ]);
-            }
+            let local_redactions = self.collect_local_redactions(origin)?;
+            let state = self
+                .state
+                .as_mut()
+                .ok_or_else(|| WinError::Os("DXGI state unexpectedly cleared".into()))?;
             redact_password_rects(&mut state.bgra_buf, width, height, &local_redactions);
             state.frame_redactions = local_redactions;
             self.force_next_frame = false;
-            Ok(Some(state.bgra_buf.clone()))
+
+            let (out_w, out_h, jpeg_bytes) = encode_bgra_jpeg_wic_with_options(
+                &state.bgra_buf,
+                width,
+                height,
+                Some(max_width),
+                jpeg_quality,
+                &mut state.scaled_buf,
+                &mut state.bgr_buf,
+            )
+            .map_err(WinError::Os)?;
+            state.cached_vision = Some(CachedVisionJpeg {
+                max_width,
+                jpeg_quality,
+                out_w,
+                out_h,
+                jpeg_bytes: jpeg_bytes.clone(),
+            });
+            Ok(Some((out_w, out_h, jpeg_bytes)))
         })();
 
-        unsafe {
-            let _ = state.duplication.ReleaseFrame();
+        if let Some(state) = self.state.as_mut() {
+            unsafe {
+                let _ = state.duplication.ReleaseFrame();
+            }
+            if encode_result.is_err() {
+                state.bgra_buf.clear();
+                state.frame_redactions.clear();
+                state.cached_vision = None;
+            }
         }
-        if copy_result.is_err() {
-            state.bgra_buf.clear();
-            state.frame_redactions.clear();
-        }
-        copy_result
+        encode_result
     }
 }
 
@@ -1890,16 +2546,23 @@ pub fn visible_password_manager_rects_win() -> Result<Vec<[i32; 4]>, String> {
                 crate::uia_worker::window_identity(hwnd.0 as isize).filter(|w| w.pid == pid)
             });
             let image = identity.as_ref().map(|w| w.process_name.as_str()).ok_or(());
-            // A caption cannot make a failed process lookup safe.
-            let tlen = if image.is_ok() {
-                GetWindowTextLengthW(hwnd)
-            } else {
-                0
-            };
-            let title = if tlen > 0 {
-                let mut tbuf = vec![0u16; (tlen as usize) + 1];
-                let copied = GetWindowTextW(hwnd, &mut tbuf);
-                String::from_utf16_lossy(&tbuf[..copied.max(0) as usize])
+            // Only explorer.exe titles ("Credential Manager") can affect password-manager
+            // classification; skip cross-process GetWindowTextW for all other executables.
+            let title = if matches!(image, Ok(exe) if exe_requires_title_for_password_check(exe)) {
+                let tlen = GetWindowTextLengthW(hwnd);
+                if tlen > 0 {
+                    let mut stack_buf = [0u16; 256];
+                    if (tlen as usize) < stack_buf.len() {
+                        let copied = GetWindowTextW(hwnd, &mut stack_buf);
+                        String::from_utf16_lossy(&stack_buf[..copied.max(0) as usize])
+                    } else {
+                        let mut tbuf = vec![0u16; (tlen as usize) + 1];
+                        let copied = GetWindowTextW(hwnd, &mut tbuf);
+                        String::from_utf16_lossy(&tbuf[..copied.max(0) as usize])
+                    }
+                } else {
+                    String::new()
+                }
             } else {
                 String::new()
             };
@@ -1967,7 +2630,7 @@ pub(crate) fn encode_bgra_jpeg_wic_with_options(
     height: u32,
     max_width: Option<u32>,
     jpeg_quality: u8,
-    scaled_buf: &mut Vec<u8>,
+    _scaled_buf: &mut Vec<u8>,
     bgr_buf: &mut Vec<u8>,
 ) -> Result<(u32, u32, Vec<u8>), String> {
     use windows::Win32::Foundation::HGLOBAL;
@@ -1975,14 +2638,18 @@ pub(crate) fn encode_bgra_jpeg_wic_with_options(
         CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
         IWICBitmapEncoder, IWICImagingFactory, WICBitmapEncoderNoCache,
     };
-    use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2};
+    use windows::Win32::System::Com::StructuredStorage::{
+        CreateStreamOnHGlobal, GetHGlobalFromStream, PROPBAG2,
+    };
     use windows::Win32::System::Com::{
         CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, IStream,
         STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
     };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
     use windows::Win32::System::Variant::VARIANT;
     use windows::core::{GUID, PWSTR, w};
 
+    let (out_w, out_h) = prepare_bgr_for_jpeg(bgra, width, height, max_width, bgr_buf)?;
     let quality_f32 = f32::from(jpeg_quality.clamp(1, 100)) / 100.0;
 
     unsafe {
@@ -2016,14 +2683,6 @@ pub(crate) fn encode_bgra_jpeg_wic_with_options(
             let _ = bag.Write(1, &prop, &val);
         }
 
-        let (scaled, out_w, out_h): (&[u8], u32, u32) = if let Some(mw) = max_width
-            && let Some((w, h)) = downscale_bgra_bilinear_into(bgra, width, height, mw, scaled_buf)
-        {
-            (scaled_buf.as_slice(), w, h)
-        } else {
-            (bgra, width, height)
-        };
-
         frame_encode
             .Initialize(prop_bag.as_ref())
             .map_err(|e| format!("WIC frame Initialize failed: {e}"))?;
@@ -2034,15 +2693,6 @@ pub(crate) fn encode_bgra_jpeg_wic_with_options(
         frame_encode
             .SetPixelFormat(&mut pixel_format)
             .map_err(|e| format!("WIC SetPixelFormat failed: {e}"))?;
-
-        let px_count = (out_w as usize) * (out_h as usize);
-        bgr_buf.clear();
-        bgr_buf.reserve(px_count * 3);
-        for px in scaled.as_chunks::<4>().0.iter().take(px_count) {
-            bgr_buf.push(px[0]);
-            bgr_buf.push(px[1]);
-            bgr_buf.push(px[2]);
-        }
 
         frame_encode
             .WritePixels(out_h, out_w * 3, bgr_buf.as_slice())
@@ -2059,16 +2709,33 @@ pub(crate) fn encode_bgra_jpeg_wic_with_options(
             .Stat(&mut stat, STATFLAG_NONAME)
             .map_err(|e| format!("IStream Stat failed: {e}"))?;
         let len = usize::try_from(stat.cbSize).unwrap_or(0);
-        stream
-            .Seek(0, STREAM_SEEK_SET, None)
-            .map_err(|e| format!("IStream Seek failed: {e}"))?;
-        let mut out = vec![0u8; len];
-        let mut read = 0u32;
-        stream
-            .Read(out.as_mut_ptr().cast(), len as u32, Some(&mut read))
-            .ok()
-            .map_err(|e| format!("IStream Read failed: {e}"))?;
-        out.truncate(read as usize);
+        let mut out = Vec::with_capacity(len);
+        let copied_direct = if len == 0 {
+            true
+        } else if let Ok(hglobal) = GetHGlobalFromStream(&stream) {
+            let ptr = GlobalLock(hglobal);
+            if !ptr.is_null() {
+                out.extend_from_slice(std::slice::from_raw_parts(ptr.cast::<u8>(), len));
+                let _ = GlobalUnlock(hglobal);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !copied_direct {
+            stream
+                .Seek(0, STREAM_SEEK_SET, None)
+                .map_err(|e| format!("IStream Seek failed: {e}"))?;
+            out.resize(len, 0);
+            let mut read = 0u32;
+            stream
+                .Read(out.as_mut_ptr().cast(), len as u32, Some(&mut read))
+                .ok()
+                .map_err(|e| format!("IStream Read failed: {e}"))?;
+            out.truncate(read as usize);
+        }
         Ok((out_w, out_h, out))
     }
 }
@@ -2477,5 +3144,248 @@ mod tests {
         assert!(!mid.settled);
         assert_eq!(polls, 1);
         assert_eq!(mid.elapsed_ms, 10);
+    }
+
+    #[test]
+    fn fast_rgb_hash_ignores_alpha_and_detects_single_pixel_change() {
+        let mut frame_a = vec![0u8; 32 * 4 + 12]; // 35 pixels (4 full 32B blocks + 3 tail pixels)
+        for (i, px) in frame_a.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = (i * 7) as u8;
+            px[1] = (i * 13) as u8;
+            px[2] = (i * 29) as u8;
+            px[3] = 0x00;
+        }
+        let mut frame_b = frame_a.clone();
+        for px in frame_b.as_chunks_mut::<4>().0 {
+            px[3] = 0xFF;
+        }
+        assert_eq!(hash_bgra_rgb_fast(&frame_a), hash_bgra_rgb_fast(&frame_b));
+
+        // Flip 1 bit in an aligned block pixel -> different hash.
+        let mut mutated_block = frame_a.clone();
+        mutated_block[10 * 4 + 1] ^= 1;
+        assert_ne!(
+            hash_bgra_rgb_fast(&frame_a),
+            hash_bgra_rgb_fast(&mutated_block)
+        );
+
+        // Flip 1 bit in a tail pixel -> different hash.
+        let mut mutated_tail = frame_a.clone();
+        let last_px = frame_a.len() - 4;
+        mutated_tail[last_px + 2] ^= 1;
+        assert_ne!(
+            hash_bgra_rgb_fast(&frame_a),
+            hash_bgra_rgb_fast(&mutated_tail)
+        );
+    }
+
+    #[test]
+    fn fused_bgra_to_bgr_downscalers_cover_1x_1_5x_2x_3x_and_area_box() {
+        // Vision width clamping guarantees 1440p/4K never bypass the 1280px cap.
+        assert_eq!(clamp_vision_max_width(0), DEFAULT_VISION_MAX_WIDTH);
+        assert_eq!(clamp_vision_max_width(2560), MAX_CAPTURE_WIDTH_PX);
+        assert_eq!(clamp_vision_max_width(3840), MAX_CAPTURE_WIDTH_PX);
+        assert_eq!(clamp_vision_max_width(1280), 1280);
+        assert_eq!(clamp_vision_max_width(960), 960);
+
+        // 1x direct BGRA -> BGR strip (no downscale).
+        let src_1x = [10u8, 20, 30, 0xFF, 40, 50, 60, 0x00];
+        let mut bgr = Vec::new();
+        assert_eq!(
+            prepare_bgr_for_jpeg(&src_1x, 2, 1, Some(1280), &mut bgr).unwrap(),
+            (2, 1)
+        );
+        assert_eq!(bgr, vec![10, 20, 30, 40, 50, 60]);
+
+        // Exact 2x2 fast-path matches bilinear RGB bit-for-bit.
+        let (w2, h2) = (8u32, 4u32);
+        let mut src_2x = vec![0u8; (w2 * h2 * 4) as usize];
+        for (i, px) in src_2x.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = ((i * 19) % 256) as u8;
+            px[1] = ((i * 37) % 256) as u8;
+            px[2] = ((i * 73) % 256) as u8;
+            px[3] = 255;
+        }
+        let mut ref_bgra = Vec::new();
+        assert_eq!(
+            downscale_bgra_bilinear_into(&src_2x, w2, h2, 4, &mut ref_bgra),
+            Some((4, 2))
+        );
+        assert_eq!(
+            prepare_bgr_for_jpeg(&src_2x, w2, h2, Some(4), &mut bgr).unwrap(),
+            (4, 2)
+        );
+        let expected_2x: Vec<u8> = ref_bgra
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        assert_eq!(bgr, expected_2x);
+
+        // Exact 3x3 box fast-path (4K -> 1280 proportion): a single 1px white UI stroke on the
+        // outer edge of a 3x3 cell must contribute (~28), never drop out like point sampling.
+        let mut src_3x = vec![0u8; 9 * 6 * 4];
+        src_3x[0] = 255;
+        src_3x[1] = 255;
+        src_3x[2] = 255;
+        src_3x[3] = 255;
+        assert_eq!(
+            prepare_bgr_for_jpeg(&src_3x, 9, 6, Some(3), &mut bgr).unwrap(),
+            (3, 2)
+        );
+        assert_eq!(&bgr[0..3], &[28, 28, 28]);
+        assert_eq!(&bgr[3..6], &[0, 0, 0]);
+
+        // >2x non-integer area box (ultrawide proportion 11x6 -> 4x2): solid color stays exact.
+        let src_area = [12u8, 134, 210, 255].repeat(11 * 6);
+        assert_eq!(
+            prepare_bgr_for_jpeg(&src_area, 11, 6, Some(4), &mut bgr).unwrap(),
+            (4, 2)
+        );
+        assert_eq!(bgr, [12u8, 134, 210].repeat(8));
+
+        // 1.5x fused bilinear (1080p -> 720p proportion 6x4 -> 4x2) matches bilinear RGB exact.
+        let (w15, h15) = (6u32, 4u32);
+        let mut src_15 = vec![0u8; (w15 * h15 * 4) as usize];
+        for (i, px) in src_15.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px[0] = ((i * 23) % 256) as u8;
+            px[1] = ((i * 53) % 256) as u8;
+            px[2] = ((i * 97) % 256) as u8;
+            px[3] = 255;
+        }
+        let mut ref_15 = Vec::new();
+        assert_eq!(
+            downscale_bgra_bilinear_into(&src_15, w15, h15, 4, &mut ref_15),
+            Some((4, 2))
+        );
+        assert_eq!(
+            prepare_bgr_for_jpeg(&src_15, w15, h15, Some(4), &mut bgr).unwrap(),
+            (4, 2)
+        );
+        let expected_15: Vec<u8> = ref_15
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        assert_eq!(bgr, expected_15);
+    }
+
+    #[test]
+    fn visual_settle_compensates_sample_cost_and_respects_wall_clock_wake_deadline() {
+        use std::cell::Cell;
+
+        let abort = AtomicBool::new(false);
+        let clock = Cell::new(0u64);
+        // Simulate a 10ms capture per poll on a 20ms cadence with immediate reaction at poll 1.
+        // Without sample-cost compensation each cycle would take 30ms instead of 20ms.
+        let report = wait_for_visual_settle_with(
+            SettleParams {
+                baseline_hash: 100,
+                max_wait_ms: 500,
+                quiet_ms: 60,
+                cadence_ms: 20,
+            },
+            &abort,
+            || clock.get(),
+            || {
+                clock.set(clock.get() + 10);
+                Ok(200)
+            },
+            |ms| clock.set(clock.get() + ms),
+        );
+        assert!(report.reacted);
+        assert!(report.settled);
+        // Poll 1: 0..10 (react, last_change=10), wait 10 -> 20
+        // Poll 2: 20..30 (q1, dt=20), wait 10 -> 40
+        // Poll 3: 40..50 (q2, dt=40), wait 10 -> 60
+        // Poll 4: 60..70 (q3, dt=60 >= 60) -> settled at 70ms!
+        assert_eq!(report.elapsed_ms, 70);
+        assert_eq!(report.frames_checked, 4);
+
+        // Simulate Windows 16ms timer oversleep on sleep(10): wall-clock wake deadline must exit
+        // immediately after 1 oversleep instead of issuing extra fixed 10ms sleep slices.
+        let clock2 = Cell::new(0u64);
+        let mut sleep_calls = 0u32;
+        let report2 = wait_for_visual_settle_with(
+            SettleParams {
+                baseline_hash: 100,
+                max_wait_ms: 500,
+                quiet_ms: 30,
+                cadence_ms: 15,
+            },
+            &abort,
+            || clock2.get(),
+            || Ok(200),
+            |_requested| {
+                sleep_calls += 1;
+                clock2.set(clock2.get() + 16);
+            },
+        );
+        assert!(report2.reacted);
+        assert!(report2.settled);
+        // Poll 1 @0 (react) -> 1 oversleep(16) >= 15 -> Poll 2 @16 (q1, rem=14) -> 1 oversleep(16) -> Poll 3 @32 (q2, dt=32>=30 -> settled!)
+        assert_eq!(sleep_calls, 2);
+        assert_eq!(report2.elapsed_ms, 32);
+    }
+
+    #[test]
+    fn explorer_title_check_shortcut_matches_password_manager_rules() {
+        assert!(exe_requires_title_for_password_check("explorer"));
+        assert!(exe_requires_title_for_password_check("explorer.exe"));
+        assert!(exe_requires_title_for_password_check(
+            r"C:\Windows\EXPLORER.EXE"
+        ));
+        assert!(!exe_requires_title_for_password_check(
+            r"C:\Windows\System32\notepad.exe"
+        ));
+        assert!(!exe_requires_title_for_password_check(
+            r"C:\Program Files\1Password\1Password.exe"
+        ));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn wic_jpeg_encode_roundtrips_high_res_downscale_cleanly() {
+        // Verify 1440p (2x2 box) and 4K (3x3 box) both downscale to 1280x720 with valid JPEG
+        // markers, compact payloads, and zero allocation into unused scaled_buf.
+        for (w, h) in [(2560u32, 1440u32), (3840u32, 2160u32)] {
+            let mut bgra = vec![0u8; (w as usize) * (h as usize) * 4];
+            for y in 0..(h as usize) {
+                let row_off = y * (w as usize) * 4;
+                for x in (0..(w as usize)).step_by(16) {
+                    let off = row_off + x * 4;
+                    bgra[off] = (x & 0xFF) as u8;
+                    bgra[off + 1] = (y & 0xFF) as u8;
+                    bgra[off + 2] = 0xE0;
+                    bgra[off + 3] = 0xFF;
+                }
+            }
+            let mut scaled_buf = Vec::new();
+            let mut bgr_buf = Vec::new();
+            let (out_w, out_h, jpeg) = encode_bgra_jpeg_wic_with_options(
+                &bgra,
+                w,
+                h,
+                Some(DEFAULT_VISION_MAX_WIDTH),
+                DEFAULT_VISION_JPEG_QUALITY,
+                &mut scaled_buf,
+                &mut bgr_buf,
+            )
+            .expect("WIC JPEG encode should succeed");
+            assert_eq!((out_w, out_h), (1280, 720));
+            assert!(
+                scaled_buf.is_empty(),
+                "fused downscaler must not allocate scaled_buf"
+            );
+            assert!(jpeg.len() > 256 && jpeg.len() < 512 * 1024);
+            assert_eq!(&jpeg[..2], &[0xFF, 0xD8], "missing JPEG SOI marker");
+            assert_eq!(
+                &jpeg[jpeg.len() - 2..],
+                &[0xFF, 0xD9],
+                "missing JPEG EOI marker"
+            );
+        }
     }
 }

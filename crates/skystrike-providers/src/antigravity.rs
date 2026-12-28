@@ -8,7 +8,10 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{Command as StdCommand, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -26,8 +29,8 @@ use crate::{
 
 const ACP_TURN_TIMEOUT: Duration = Duration::from_secs(90);
 const ACP_VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
+const ACP_PREWARM_TIMEOUT: Duration = Duration::from_secs(20);
 const MAX_ACP_STDOUT_BYTES: usize = 4 * 1024 * 1024;
-const MAX_ACP_STDERR_BYTES: u64 = 128 * 1024;
 
 /// Preferred model ranking for Antigravity live discovery.
 const PRIORITY_MODELS: &[&str] = &[
@@ -396,6 +399,43 @@ pub(crate) fn resolve_confirmed_model(
     Some(base.to_owned())
 }
 
+/// Returns `true` when `session/new` has already confirmed a serving model matching `requested`,
+/// allowing [`WarmAcpClient::run_turn`] to skip the redundant `session/set_model` round-trip.
+pub(crate) fn should_skip_set_model(
+    requested: &str,
+    base_model: Option<&str>,
+    thought_level: Option<&str>,
+) -> bool {
+    resolve_confirmed_model(requested, base_model, thought_level).is_some_and(|served| {
+        probe_model_matches(ProviderRoute::AntigravityCli, requested, &served)
+    })
+}
+
+fn extract_session_confirmed_model(
+    session_res: &Value,
+    confirmed_base: &mut Option<String>,
+    confirmed_level: &mut Option<String>,
+) {
+    if let Some(opts) = session_res["configOptions"].as_array() {
+        let (b, l) = extract_config_model(opts);
+        if b.is_some() {
+            *confirmed_base = b;
+        }
+        if l.is_some() {
+            *confirmed_level = l;
+        }
+    }
+    if confirmed_base.is_none()
+        && let Some(current_id) = session_res
+            .pointer("/models/currentModelId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        *confirmed_base = Some(current_id.to_owned());
+    }
+}
+
 async fn write_json_line(
     stdin: &mut tokio::process::ChildStdin,
     payload: &Value,
@@ -428,44 +468,41 @@ pub async fn run_hardened_antigravity_turn(
     run_hardened_antigravity_turn_streaming(binary, model, prompt, image, |_| {}).await
 }
 
-/// Streaming variant of [`run_hardened_antigravity_turn`] that invokes `on_delta` for each
-/// `agent_message_chunk` text fragment as it arrives over ACP stdio.
-pub async fn run_hardened_antigravity_turn_streaming<F>(
-    binary: &Path,
-    model: &str,
-    prompt: &str,
-    image: Option<&VisionAttachment>,
-    mut on_delta: F,
-) -> Result<StreamCompletionResult, ProviderError>
-where
-    F: FnMut(&str),
-{
-    validate_model_id(model)?;
-    if let Some(frame) = image
-        && !frame.is_valid()
-    {
-        return Err(ProviderError::Config(
-            "Empty or invalid screenshot attachment".into(),
-        ));
+struct WarmAcpClient {
+    binary: PathBuf,
+    stdin: tokio::process::ChildStdin,
+    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    child: tokio::process::Child,
+    work: AcpScratch,
+    supports_image: bool,
+    next_id: u64,
+}
+
+impl Drop for WarmAcpClient {
+    fn drop(&mut self) {
+        let _ = self.child.start_kill();
     }
+}
 
-    let start = Instant::now();
-    let io_error =
-        |e: std::io::Error| ProviderError::Transport(format!("Antigravity CLI I/O failed: {e}"));
-    let work = AcpScratch::new().map_err(io_error)?;
-    let mut cmd = build_tokio_command(binary)?;
-    cmd.current_dir(&work.0)
-        .args([
-            "acp",
-            "--stdio",
-            "--disable-telemetry",
-            "--include-default-customizations=false",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+impl WarmAcpClient {
+    async fn spawn(binary: &Path) -> Result<Self, ProviderError> {
+        let io_error = |e: std::io::Error| {
+            ProviderError::Transport(format!("Antigravity CLI I/O failed: {e}"))
+        };
+        let work = AcpScratch::new().map_err(io_error)?;
+        let mut cmd = build_tokio_command(binary)?;
+        cmd.current_dir(&work.0)
+            .args([
+                "acp",
+                "--stdio",
+                "--disable-telemetry",
+                "--include-default-customizations=false",
+            ])
+            .kill_on_drop(true)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
 
-    let task = async {
         let mut child = cmd.spawn().map_err(io_error)?;
         let mut stdin = child
             .stdin
@@ -475,22 +512,8 @@ where
             .stdout
             .take()
             .ok_or_else(|| ProviderError::Transport("Antigravity stdout unavailable".into()))?;
-        let stderr = child
-            .stderr
-            .take()
-            .ok_or_else(|| ProviderError::Transport("Antigravity stderr unavailable".into()))?;
-
-        // Drain stderr concurrently on a bounded cap so the child can never block on pipe writes.
-        let stderr_task =
-            tokio::spawn(crate::cli_agents::read_capped(stderr, MAX_ACP_STDERR_BYTES));
         let mut lines = BufReader::new(stdout).lines();
 
-        let mut total_bytes: usize = 0;
-        let mut confirmed_base: Option<String> = None;
-        let mut confirmed_level: Option<String> = None;
-        let mut reply_text = String::new();
-
-        // Step 1: initialize
         write_json_line(
             &mut stdin,
             &json!({
@@ -500,12 +523,17 @@ where
                 "params": {
                     "protocolVersion": 1,
                     "clientCapabilities": {},
-                    "clientInfo": { "name": "skystrike", "version": "0.4.0" }
+                    "clientInfo": { "name": "skystrike", "version": env!("CARGO_PKG_VERSION") }
                 }
             }),
         )
         .await?;
 
+        let mut total_bytes = 0usize;
+        let mut confirmed_base = None;
+        let mut confirmed_level = None;
+        let mut reply_text = String::new();
+        let mut noop = |_: &str| {};
         let init_res = wait_for_response(
             &mut lines,
             &mut stdin,
@@ -514,30 +542,69 @@ where
             &mut confirmed_base,
             &mut confirmed_level,
             &mut reply_text,
-            &mut on_delta,
+            &mut noop,
         )
         .await?;
 
-        if image.is_some()
-            && init_res
-                .pointer("/agentCapabilities/promptCapabilities/image")
-                .and_then(Value::as_bool)
-                != Some(true)
-        {
+        let supports_image = init_res
+            .pointer("/agentCapabilities/promptCapabilities/image")
+            .and_then(Value::as_bool)
+            == Some(true);
+
+        Ok(Self {
+            binary: binary.to_path_buf(),
+            work,
+            child,
+            stdin,
+            lines,
+            supports_image,
+            next_id: 2,
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.stdin.shutdown().await;
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+    }
+
+    async fn run_turn<F>(
+        &mut self,
+        model: &str,
+        prompt: &str,
+        image: Option<&VisionAttachment>,
+        start: Instant,
+        on_delta: &mut F,
+    ) -> Result<StreamCompletionResult, ProviderError>
+    where
+        F: FnMut(&str),
+    {
+        if image.is_some() && !self.supports_image {
             return Err(ProviderError::Config(
                 "Installed Antigravity CLI does not advertise image vision support.".into(),
             ));
         }
 
-        // Step 2: session/new with zero MCP servers in an empty temp working directory.
+        let mut total_bytes: usize = 0;
+        let mut confirmed_base: Option<String> = None;
+        let mut confirmed_level: Option<String> = None;
+        let mut reply_text = String::new();
+
+        // Fresh clean zero-MCP session on the already-warm ACP process.
+        let new_id = self.next_id;
+        self.next_id += 1;
         write_json_line(
-            &mut stdin,
+            &mut self.stdin,
             &json!({
                 "jsonrpc": "2.0",
-                "id": 2,
+                "id": new_id,
                 "method": "session/new",
                 "params": {
-                    "cwd": work.0.to_string_lossy(),
+                    "cwd": self.work.0.to_string_lossy(),
                     "mcpServers": []
                 }
             }),
@@ -545,14 +612,14 @@ where
         .await?;
 
         let session_res = wait_for_response(
-            &mut lines,
-            &mut stdin,
-            2,
+            &mut self.lines,
+            &mut self.stdin,
+            new_id,
             &mut total_bytes,
             &mut confirmed_base,
             &mut confirmed_level,
             &mut reply_text,
-            &mut on_delta,
+            on_delta,
         )
         .await?;
 
@@ -562,15 +629,7 @@ where
             .ok_or_else(|| ProviderError::Transport("Antigravity ACP missing sessionId".into()))?
             .to_owned();
 
-        if let Some(opts) = session_res["configOptions"].as_array() {
-            let (b, l) = extract_config_model(opts);
-            if b.is_some() {
-                confirmed_base = b;
-            }
-            if l.is_some() {
-                confirmed_level = l;
-            }
-        }
+        extract_session_confirmed_model(&session_res, &mut confirmed_base, &mut confirmed_level);
 
         if let Some(available) = session_res
             .pointer("/models/availableModels")
@@ -586,34 +645,37 @@ where
             ));
         }
 
-        // Step 3: session/set_model
-        write_json_line(
-            &mut stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": 3,
-                "method": "session/set_model",
-                "params": {
-                    "sessionId": session_id,
-                    "modelId": model
-                }
-            }),
-        )
-        .await?;
+        if !should_skip_set_model(model, confirmed_base.as_deref(), confirmed_level.as_deref()) {
+            let set_id = self.next_id;
+            self.next_id += 1;
+            write_json_line(
+                &mut self.stdin,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": set_id,
+                    "method": "session/set_model",
+                    "params": {
+                        "sessionId": session_id,
+                        "modelId": model
+                    }
+                }),
+            )
+            .await?;
 
-        let _ = wait_for_response(
-            &mut lines,
-            &mut stdin,
-            3,
-            &mut total_bytes,
-            &mut confirmed_base,
-            &mut confirmed_level,
-            &mut reply_text,
-            &mut on_delta,
-        )
-        .await?;
+            let set_res = wait_for_response(
+                &mut self.lines,
+                &mut self.stdin,
+                set_id,
+                &mut total_bytes,
+                &mut confirmed_base,
+                &mut confirmed_level,
+                &mut reply_text,
+                on_delta,
+            )
+            .await?;
+            extract_session_confirmed_model(&set_res, &mut confirmed_base, &mut confirmed_level);
+        }
 
-        // Step 4: session/prompt with text + optional real JPEG image block.
         let mut blocks = vec![json!({
             "type": "text",
             "text": prompt
@@ -626,11 +688,13 @@ where
             }));
         }
 
+        let prompt_id = self.next_id;
+        self.next_id += 1;
         write_json_line(
-            &mut stdin,
+            &mut self.stdin,
             &json!({
                 "jsonrpc": "2.0",
-                "id": 4,
+                "id": prompt_id,
                 "method": "session/prompt",
                 "params": {
                     "sessionId": session_id,
@@ -641,24 +705,19 @@ where
         .await?;
 
         let prompt_res = wait_for_response(
-            &mut lines,
-            &mut stdin,
-            4,
+            &mut self.lines,
+            &mut self.stdin,
+            prompt_id,
             &mut total_bytes,
             &mut confirmed_base,
             &mut confirmed_level,
             &mut reply_text,
-            &mut on_delta,
+            on_delta,
         )
         .await?;
 
         let stop_reason = prompt_res["stopReason"].as_str();
         let completed_cleanly = stop_reason == Some("end_turn") && !reply_text.trim().is_empty();
-
-        // Shut down ACP child cleanly now that the turn is complete.
-        let _ = stdin.shutdown().await;
-        let _ = child.kill().await;
-        let _ = stderr_task.await;
 
         let served_model =
             resolve_confirmed_model(model, confirmed_base.as_deref(), confirmed_level.as_deref());
@@ -681,11 +740,223 @@ where
             latency_ms: start.elapsed().as_millis().min(u32::MAX as u128) as u32,
             served_model,
         })
+    }
+}
+
+struct PrewarmState {
+    in_flight: Option<(PathBuf, u64, tokio::task::JoinHandle<()>)>,
+    generation: u64,
+}
+
+fn prewarm_state() -> &'static std::sync::Mutex<PrewarmState> {
+    static STATE: OnceLock<std::sync::Mutex<PrewarmState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        std::sync::Mutex::new(PrewarmState {
+            in_flight: None,
+            generation: 0,
+        })
+    })
+}
+
+struct PrewarmGuard(u64);
+
+impl Drop for PrewarmGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = prewarm_state().lock()
+            && state
+                .in_flight
+                .as_ref()
+                .is_some_and(|(_, generation, _)| *generation == self.0)
+        {
+            state.in_flight = None;
+        }
+    }
+}
+
+fn warm_acp_pool() -> &'static tokio::sync::Mutex<Option<WarmAcpClient>> {
+    static POOL: OnceLock<tokio::sync::Mutex<Option<WarmAcpClient>>> = OnceLock::new();
+    POOL.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+/// Spawns a detached background task to start and `initialize` a warm `agy acp --stdio`
+/// worker process so Turn #1 avoids cold-start overhead.
+///
+/// Idempotent: returns immediately if a live warm ACP worker for `binary` is already pooled,
+/// if a prewarm for `binary` is already in-flight, if `binary` fails validation, or if no
+/// Tokio runtime is currently active.
+pub fn prewarm_antigravity_acp_background(binary: PathBuf) {
+    if validate_antigravity_binary(&binary).is_err() {
+        return;
+    }
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    if let Ok(mut slot) = warm_acp_pool().try_lock()
+        && slot
+            .as_mut()
+            .is_some_and(|existing| existing.binary == binary && existing.is_alive())
+    {
+        return;
+    }
+
+    let replaced = {
+        let mut state = prewarm_state().lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .in_flight
+            .as_ref()
+            .is_some_and(|(path, _, join)| path == &binary && !join.is_finished())
+        {
+            return;
+        }
+        let previous = state.in_flight.take().map(|(_, _, join)| join);
+        state.generation = state.generation.wrapping_add(1);
+        let generation = state.generation;
+        let task_binary = binary.clone();
+        let join = handle.spawn(async move {
+            let _guard = PrewarmGuard(generation);
+            let mut slot = warm_acp_pool().lock().await;
+            let still_current = prewarm_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .generation
+                == generation;
+            if !still_current {
+                return;
+            }
+            if let Some(existing) = slot.as_mut() {
+                if existing.binary == task_binary && existing.is_alive() {
+                    return;
+                }
+                if let Some(stale) = slot.take() {
+                    stale.shutdown().await;
+                }
+            }
+            if let Ok(Ok(client)) =
+                tokio::time::timeout(ACP_PREWARM_TIMEOUT, WarmAcpClient::spawn(&task_binary)).await
+            {
+                let still_current = prewarm_state()
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .generation
+                    == generation;
+                if still_current {
+                    *slot = Some(client);
+                } else {
+                    client.shutdown().await;
+                }
+            }
+        });
+        state.in_flight = Some((binary, generation, join));
+        previous
     };
 
-    tokio::time::timeout(ACP_TURN_TIMEOUT, task)
-        .await
-        .map_err(|_| ProviderError::Transport("Antigravity CLI timed out".into()))?
+    if let Some(previous) = replaced {
+        previous.abort();
+    }
+}
+
+/// Cleanly terminates any in-flight prewarm task and any cached warm `agy acp --stdio`
+/// worker process.
+pub async fn shutdown_warm_antigravity_pool() {
+    let in_flight = {
+        let mut state = prewarm_state().lock().unwrap_or_else(|e| e.into_inner());
+        state.generation = state.generation.wrapping_add(1);
+        state.in_flight.take().map(|(_, _, join)| join)
+    };
+    if let Some(join) = in_flight {
+        join.abort();
+        let _ = join.await;
+    }
+    let mut slot = warm_acp_pool().lock().await;
+    if let Some(client) = slot.take() {
+        client.shutdown().await;
+    }
+}
+
+/// Streaming variant of [`run_hardened_antigravity_turn`] that invokes `on_delta` for each
+/// `agent_message_chunk` text fragment as it arrives over ACP stdio.
+///
+/// Reuses one persistent warm `agy acp --stdio` child process across turns (still opening a
+/// fresh zero-MCP `session/new` per turn) to eliminate multi-second cold-start overhead.
+pub async fn run_hardened_antigravity_turn_streaming<F>(
+    binary: &Path,
+    model: &str,
+    prompt: &str,
+    image: Option<&VisionAttachment>,
+    mut on_delta: F,
+) -> Result<StreamCompletionResult, ProviderError>
+where
+    F: FnMut(&str),
+{
+    validate_model_id(model)?;
+    if let Some(frame) = image
+        && !frame.is_valid()
+    {
+        return Err(ProviderError::Config(
+            "Empty or invalid screenshot attachment".into(),
+        ));
+    }
+
+    let start = Instant::now();
+    let task = async {
+        let mut slot = warm_acp_pool().lock().await;
+        let mut reused = false;
+        let mut client = match slot.take() {
+            Some(mut existing) => {
+                if existing.binary == binary && existing.is_alive() {
+                    reused = true;
+                    existing
+                } else {
+                    existing.shutdown().await;
+                    WarmAcpClient::spawn(binary).await?
+                }
+            }
+            None => WarmAcpClient::spawn(binary).await?,
+        };
+
+        let attempt = client
+            .run_turn(model, prompt, image, start, &mut on_delta)
+            .await;
+
+        match attempt {
+            Ok(res) => {
+                *slot = Some(client);
+                Ok(res)
+            }
+            Err(first_err) => {
+                client.shutdown().await;
+                // If a reused persistent process died mid-idle, transparently respawn once.
+                if reused && matches!(first_err, ProviderError::Transport(_)) {
+                    let mut fresh = WarmAcpClient::spawn(binary).await?;
+                    let retry = fresh
+                        .run_turn(model, prompt, image, start, &mut on_delta)
+                        .await;
+                    if retry.is_ok() {
+                        *slot = Some(fresh);
+                    } else {
+                        fresh.shutdown().await;
+                    }
+                    retry
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
+    };
+
+    match tokio::time::timeout(ACP_TURN_TIMEOUT, task).await {
+        Ok(res) => res,
+        Err(_) => {
+            // Any in-flight client was taken out of `warm_acp_pool()` and killed on drop when
+            // `task` was cancelled by timeout; also clear any pooled worker defensively.
+            if let Ok(mut slot) = warm_acp_pool().try_lock()
+                && let Some(hung) = slot.take()
+            {
+                hung.shutdown().await;
+            }
+            Err(ProviderError::Transport("Antigravity CLI timed out".into()))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -909,6 +1180,117 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
         );
     }
 
+    #[test]
+    fn skips_set_model_only_when_session_new_confirms_matching_model() {
+        assert!(should_skip_set_model(
+            "gemini-4-neon-medium",
+            Some("gemini-4-neon"),
+            Some("medium"),
+        ));
+        assert!(should_skip_set_model(
+            "gemini-pro-orchestrator-neon",
+            Some("gemini-pro-orchestrator-neon"),
+            Some("high"),
+        ));
+        assert!(should_skip_set_model(
+            "gemini-4-neon-medium",
+            Some("gemini-4-neon-medium"),
+            None,
+        ));
+        assert!(!should_skip_set_model(
+            "gemini-4-neon-high",
+            Some("gemini-4-neon"),
+            Some("medium"),
+        ));
+        assert!(!should_skip_set_model(
+            "gemini-4-carbon-medium",
+            Some("gemini-4-neon"),
+            Some("medium"),
+        ));
+        assert!(!should_skip_set_model(
+            "gemini-4-neon-medium",
+            Some("gemini-4-neon"),
+            None,
+        ));
+        assert!(!should_skip_set_model(
+            "gemini-4-neon-medium",
+            None,
+            Some("medium"),
+        ));
+        assert!(!should_skip_set_model(
+            "gemini-4-neon-medium",
+            Some("   "),
+            Some("medium"),
+        ));
+    }
+
+    #[test]
+    fn extracts_session_confirmed_model_from_config_options_or_current_model_id() {
+        let with_config = json!({
+            "sessionId": "sess-1",
+            "configOptions": [
+                { "id": "model", "currentValue": "gemini-4-neon" },
+                { "id": "thought_level", "currentValue": "medium" }
+            ],
+            "models": {
+                "currentModelId": "gemini-4-carbon-high"
+            }
+        });
+        let mut base = None;
+        let mut level = None;
+        extract_session_confirmed_model(&with_config, &mut base, &mut level);
+        assert!(should_skip_set_model(
+            "gemini-4-neon-medium",
+            base.as_deref(),
+            level.as_deref()
+        ));
+        assert!(!should_skip_set_model(
+            "gemini-4-neon-high",
+            base.as_deref(),
+            level.as_deref()
+        ));
+
+        let with_current_id_only = json!({
+            "sessionId": "sess-2",
+            "models": {
+                "currentModelId": "gemini-4-neon-medium"
+            }
+        });
+        let mut base2 = None;
+        let mut level2 = None;
+        extract_session_confirmed_model(&with_current_id_only, &mut base2, &mut level2);
+        assert!(should_skip_set_model(
+            "gemini-4-neon-medium",
+            base2.as_deref(),
+            level2.as_deref()
+        ));
+        assert!(!should_skip_set_model(
+            "gemini-4-carbon-medium",
+            base2.as_deref(),
+            level2.as_deref()
+        ));
+    }
+
+    #[test]
+    fn prewarm_outside_tokio_runtime_is_a_safe_noop() {
+        prewarm_antigravity_acp_background(PathBuf::from("relative-agy.exe"));
+        prewarm_antigravity_acp_background(env::temp_dir().join("nonexistent-skystrike-agy.exe"));
+    }
+
+    #[tokio::test]
+    async fn prewarm_skips_invalid_binary_and_shutdown_handles_idle_pool() {
+        prewarm_antigravity_acp_background(PathBuf::from("relative-agy.exe"));
+        prewarm_antigravity_acp_background(env::temp_dir().join("nonexistent-skystrike-agy.exe"));
+        assert!(
+            prewarm_state()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .in_flight
+                .is_none()
+        );
+        shutdown_warm_antigravity_pool().await;
+    }
+
     #[tokio::test]
     #[ignore = "live test requiring signed-in agy.exe on host"]
     async fn live_antigravity_acp_vision_sees_orange_plus_and_emits_arrow() {
@@ -931,20 +1313,34 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
             "{}\n\nUser asks: Do you see an orange plus sign on the dark square? Point to it!",
             crate::SYSTEM_AUTOMATION_PROMPT
         );
-        let res =
+
+        let turn1 =
             run_hardened_antigravity_turn(&bin, "gemini-4-neon-medium", &prompt, Some(&frame))
-                .await
-                .expect("antigravity vision turn should succeed");
-        println!("Antigravity vision reply:\n{}", res.text);
-        assert!(res.completed_cleanly);
-        assert_eq!(res.served_model.as_deref(), Some("gemini-4-neon-medium"));
+                .await;
+        let turn2 = if turn1.is_ok() {
+            Some(
+                run_hardened_antigravity_turn(&bin, "gemini-4-neon-medium", "Reply with OK.", None)
+                    .await,
+            )
+        } else {
+            None
+        };
+        shutdown_warm_antigravity_pool().await;
+
+        let res1 = turn1.expect("antigravity Turn 1 vision should succeed");
+        println!(
+            "Antigravity Turn 1 (cold vision) latency: {} ms\n{}",
+            res1.latency_ms, res1.text
+        );
+        assert!(res1.completed_cleanly);
+        assert_eq!(res1.served_model.as_deref(), Some("gemini-4-neon-medium"));
         let parsed = skystrike_core::parser::parse_planner_response_in_space(
-            &res.text,
+            &res1.text,
             skystrike_core::CoordinateSpace::Norm1000,
             400,
             400,
         )
-        .expect("reply should parse as valid SkyStrike DSL");
+        .expect("Turn 1 reply should parse as valid SkyStrike DSL");
         match parsed {
             skystrike_core::parser::PlannerResponse::Actions(actions) => {
                 assert!(
@@ -958,5 +1354,20 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
             }
             other => panic!("expected Actions, got {other:?}"),
         }
+
+        let res2 = turn2
+            .expect("Turn 2 should execute after Turn 1")
+            .expect("antigravity Turn 2 warm follow-up should succeed");
+        println!(
+            "Antigravity Turn 2 (warm reuse) latency: {} ms\n{}",
+            res2.latency_ms, res2.text
+        );
+        assert!(res2.completed_cleanly);
+        assert!(
+            probe_ok(&res2.text),
+            "expected OK in Turn 2, got {}",
+            res2.text
+        );
+        assert_eq!(res2.served_model.as_deref(), Some("gemini-4-neon-medium"));
     }
 }
