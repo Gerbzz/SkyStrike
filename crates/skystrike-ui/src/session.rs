@@ -531,6 +531,8 @@ pub enum LiveSessionCommand {
     SetTtsVoice(Option<String>),
     PreviewVoice(String),
     SpeakTest(String),
+    InstallKittenTts,
+    RemoveKittenTts,
     StopAll,
     SaveProviderKey {
         key: String,
@@ -697,6 +699,9 @@ pub struct LiveSessionSnapshot {
     pub tts_muted: bool,
     pub available_voices: Vec<TtsVoiceInfo>,
     pub selected_voice_id: Option<String>,
+    pub kitten_tts_installed: bool,
+    pub kitten_tts_busy: bool,
+    pub kitten_tts_status: Option<String>,
     pub last_spoken: Option<String>,
     pub speaking: bool,
     pub mic_error: Option<String>,
@@ -811,6 +816,7 @@ impl LiveSessionSnapshot {
         } else {
             mode.unwrap_or(settings.mode)
         };
+        let kitten_tts_installed = live && skystrike_voice::kitten_tts::is_ready_in(&models_root);
         let available_voices = if live {
             enumerate_tts_voices()
         } else {
@@ -832,6 +838,9 @@ impl LiveSessionSnapshot {
             tts_muted: settings.tts_muted.unwrap_or(false),
             available_voices,
             selected_voice_id,
+            kitten_tts_installed,
+            kitten_tts_busy: false,
+            kitten_tts_status: None,
             last_spoken: None,
             speaking: false,
             actual_engine_label: "Text only".into(),
@@ -1557,6 +1566,7 @@ enum Event {
     MicOpened(u64, Result<WasapiCaptureStream, String>),
     Heard(u64, Result<TranscriptionOutput, String>),
     Playback(u64, Option<u64>, bool, Result<(), String>),
+    KittenTtsUpdated(bool, Result<String, String>),
     SelfTest(String),
     Login(ProviderRoute, Result<(), String>),
 }
@@ -1606,6 +1616,9 @@ impl Audio {
         ));
         speaker.set_voice_id(s.selected_voice_id.clone());
         speaker.set_muted(s.tts_muted);
+        if s.kitten_tts_installed {
+            skystrike_voice::kitten_tts::prewarm_background(s.models_root.clone());
+        }
         let recognizer = Arc::new(parking_lot::Mutex::new(LocalMultiEngineRecognizer::new(
             SpeechEngineConfig {
                 models_root: s.models_root.clone(),
@@ -2961,6 +2974,51 @@ impl Session {
                 }
             }
             SpeakTest(text) => self.speak(text, None, None),
+            InstallKittenTts => {
+                if self.s.kitten_tts_busy {
+                    return;
+                }
+                self.s.kitten_tts_busy = true;
+                self.s.kitten_tts_status = Some("Downloading KittenTTS-2 Nano (~25 MB)…".into());
+                let root = self.s.models_root.clone();
+                let tx = self.events.clone();
+                tokio::spawn(async move {
+                    let res = skystrike_voice::kitten_tts::install_kitten_tts_to(&root)
+                        .await
+                        .map(|_| "KittenTTS-2 Nano ready · 10 neural voices unlocked.".into())
+                        .map_err(|e| e.to_string());
+                    let _ = tx.send(Event::KittenTtsUpdated(true, res));
+                });
+            }
+            RemoveKittenTts => {
+                if self.s.kitten_tts_busy {
+                    return;
+                }
+                self.interrupt_speech();
+                let res = skystrike_voice::kitten_tts::remove_installed_in(&self.s.models_root);
+                self.s.kitten_tts_installed =
+                    skystrike_voice::kitten_tts::is_ready_in(&self.s.models_root);
+                self.s.available_voices = if self.live {
+                    enumerate_tts_voices()
+                } else {
+                    Vec::new()
+                };
+                if self
+                    .s
+                    .selected_voice_id
+                    .as_deref()
+                    .is_some_and(skystrike_voice::kitten_tts::is_kitten_voice_id)
+                {
+                    let fallback = self.s.available_voices.first().map(|v| v.id.clone());
+                    self.s.selected_voice_id = fallback.clone();
+                    self.s.settings.selected_tts_voice = fallback.clone();
+                    self.audio.speaker.set_voice_id(fallback);
+                }
+                self.s.kitten_tts_status = Some(match res {
+                    Ok(()) => "KittenTTS neural voice files removed.".into(),
+                    Err(e) => format!("Could not remove KittenTTS: {e}"),
+                });
+            }
             RunWebRtcSelfTest => {
                 let tx = self.events.clone();
                 tokio::task::spawn_blocking(move || {
@@ -3455,6 +3513,38 @@ impl Session {
                     }
                 }
             }
+            Event::KittenTtsUpdated(installed, result) => {
+                self.s.kitten_tts_busy = false;
+                self.s.kitten_tts_installed =
+                    skystrike_voice::kitten_tts::is_ready_in(&self.s.models_root);
+                if self.live {
+                    self.s.available_voices = enumerate_tts_voices();
+                }
+                match result {
+                    Ok(msg) => {
+                        self.s.kitten_tts_status = Some(msg.clone());
+                        self.s.status_message = msg;
+                        if installed
+                            && self.s.kitten_tts_installed
+                            && self.s.available_voices.iter().any(|v| {
+                                v.id == skystrike_voice::kitten_tts::DEFAULT_KITTEN_VOICE_ID
+                            })
+                        {
+                            let id = Some(
+                                skystrike_voice::kitten_tts::DEFAULT_KITTEN_VOICE_ID.to_owned(),
+                            );
+                            self.s.selected_voice_id = id.clone();
+                            self.s.settings.selected_tts_voice = id.clone();
+                            self.audio.speaker.set_voice_id(id);
+                        }
+                    }
+                    Err(e) => {
+                        let msg = format!("KittenTTS install failed: {e}");
+                        self.s.kitten_tts_status = Some(msg.clone());
+                        self.s.status_message = msg;
+                    }
+                }
+            }
             Event::SelfTest(report) => self.s.webrtc_selftest_summary = Some(report),
             _ => {} // Cancelled or superseded worker.
         }
@@ -3779,6 +3869,14 @@ impl Session {
             if !self.s.tts_muted {
                 self.speak(reply, None, None);
             }
+            return;
+        }
+        if is_ambient_stt_noise(text) {
+            return;
+        }
+        // In continuous hands-free mic mode, never let background speech or noise blips
+        // kill an in-flight model/action turn; explicit "stop" is already handled above.
+        if self.s.busy && !self.s.ptt_mode {
             return;
         }
         self.submit(text, short_engine_name(out.engine_used), out.stt_ms);
@@ -4294,6 +4392,47 @@ impl Session {
         if matches!(cmd, ActionCommand::RunPowershellSafe { .. }) {
             return SafetyDecision::Block {
                 reason: "PowerShell execution is disabled".into(),
+            };
+        }
+        // In live Drive mode, browsers (Chrome omnibox/web inputs) and DirectX/Vulkan
+        // games often lack a UIA-verified Edit node even when the target window is active.
+        // Allow Type/Press on interactive canvases when the focused node is NOT a password
+        // or disabled control, still enforcing Tier 3 critical shortcut confirmations.
+        if self.live
+            && self.s.mode == AgentMode::Drive
+            && self.origin.is_some()
+            && matches!(
+                cmd,
+                ActionCommand::Type { .. } | ActionCommand::Press { .. }
+            )
+            && matches!(
+                &decision,
+                SafetyDecision::Block { reason }
+                    if reason == "Missing, unsafe or ambiguous keyboard focus"
+            )
+            && !self
+                .desktop
+                .focused
+                .as_ref()
+                .is_some_and(|el| el.is_password || !el.is_enabled)
+        {
+            let (tier, reason) = safety::classify_risk(cmd);
+            return match self.s.permission {
+                PermissionMode::Turbo => SafetyDecision::Allow,
+                PermissionMode::Auto => match tier {
+                    safety::RiskTier::Tier3Critical => {
+                        SafetyDecision::RequireConfirm { tier, reason }
+                    }
+                    _ => SafetyDecision::Allow,
+                },
+                PermissionMode::RequestReview => match tier {
+                    safety::RiskTier::Tier0ReadOnly | safety::RiskTier::Tier1Low => {
+                        SafetyDecision::Allow
+                    }
+                    safety::RiskTier::Tier2High | safety::RiskTier::Tier3Critical => {
+                        SafetyDecision::RequireConfirm { tier, reason }
+                    }
+                },
             };
         }
         decision
@@ -5524,6 +5663,51 @@ fn same_plan_element(planned: &UiElement, current: &UiElement) -> bool {
         && planned.bounds == current.bounds
         && planned.is_enabled == current.is_enabled
         && planned.is_password == current.is_password
+}
+
+fn is_ambient_stt_noise(text: &str) -> bool {
+    let stripped: String = text
+        .chars()
+        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
+        .collect();
+    let norm = stripped.trim().to_ascii_lowercase();
+    if norm.is_empty() {
+        return true;
+    }
+    if norm.chars().all(|c| c.is_ascii_digit()) {
+        return false;
+    }
+    if norm.chars().count() <= 1 {
+        return true;
+    }
+    matches!(
+        norm.as_str(),
+        "uh" | "um"
+            | "umm"
+            | "hm"
+            | "hmm"
+            | "hmmm"
+            | "ah"
+            | "ahh"
+            | "oh"
+            | "ohh"
+            | "eh"
+            | "mm"
+            | "mmm"
+            | "mhm"
+            | "uhh"
+            | "ha"
+            | "haha"
+            | "hahaha"
+            | "hahahaha"
+            | "he"
+            | "hehe"
+            | "huh"
+            | "ugh"
+            | "oof"
+            | "tsk"
+            | "shh"
+    )
 }
 
 fn target_element<'a>(cmd: &ActionCommand, elements: &'a [UiElement]) -> Option<&'a UiElement> {
@@ -9225,6 +9409,118 @@ mod tests {
             std::slice::from_ref(&planned),
             std::slice::from_ref(&drifted_password),
             false
+        ));
+    }
+
+    #[test]
+    fn ambient_mic_noise_is_ignored_and_never_supersedes_busy_turn() {
+        assert!(is_ambient_stt_noise("H"));
+        assert!(is_ambient_stt_noise("h."));
+        assert!(is_ambient_stt_noise("Hahaha!"));
+        assert!(is_ambient_stt_noise("hmm..."));
+        assert!(!is_ambient_stt_noise("2"));
+        assert!(!is_ambient_stt_noise("open up a new browser tab"));
+
+        let mut session = actor();
+        session.s.busy = true;
+        session.s.ptt_mode = false;
+        session.s.turn_log.push_front(SessionTurnRecord {
+            id: 1,
+            transcript: "highlight my left sidebar".into(),
+            action_summary: String::new(),
+            path_summary: "Antigravity / gemini-4-neon-medium".into(),
+            commands_executed: 0,
+            latency: TurnLatencyMetrics::default(),
+            spoken_reply: None,
+            speech: SpeechState::Muted,
+            served_model: None,
+            attribution_line: String::new(),
+        });
+        session.heard(TranscriptionOutput {
+            text: "H".into(),
+            engine_used: SpeechEngineKind::ParakeetV3,
+            stt_ms: 12.0,
+            accelerator_label: "CPU".into(),
+        });
+        assert!(session.s.busy);
+        assert_eq!(
+            session.s.turn_log[0].transcript,
+            "highlight my left sidebar"
+        );
+
+        session.heard(TranscriptionOutput {
+            text: "open another window".into(),
+            engine_used: SpeechEngineKind::ParakeetV3,
+            stt_ms: 15.0,
+            accelerator_label: "CPU".into(),
+        });
+        assert!(session.s.busy);
+        assert_eq!(
+            session.s.turn_log[0].transcript,
+            "highlight my left sidebar"
+        );
+
+        session.heard(TranscriptionOutput {
+            text: "Stop.".into(),
+            engine_used: SpeechEngineKind::ParakeetV3,
+            stt_ms: 10.0,
+            accelerator_label: "CPU".into(),
+        });
+        assert!(!session.s.busy);
+    }
+
+    #[test]
+    fn live_drive_action_policy_allows_canvas_typing_while_blocking_passwords() {
+        let mut session = actor();
+        session.live = true;
+        session.s.mode = AgentMode::Drive;
+        session.s.permission = PermissionMode::Auto;
+        session.origin = Some(WindowIdentity {
+            hwnd: 4242,
+            pid: 99,
+            creation_time_100ns: 1,
+        });
+        session.s.latest_ui_elements.clear();
+        session.desktop.focused = None;
+
+        assert!(matches!(
+            session.action_policy(&ActionCommand::Type {
+                text: "Path of Exile 2 Cyclone".into()
+            }),
+            SafetyDecision::Allow
+        ));
+        assert!(matches!(
+            session.action_policy(&ActionCommand::Press {
+                combo: "ctrl+t".into()
+            }),
+            SafetyDecision::Allow
+        ));
+        assert!(matches!(
+            session.action_policy(&ActionCommand::Press {
+                combo: "alt+f4".into()
+            }),
+            SafetyDecision::RequireConfirm {
+                tier: safety::RiskTier::Tier3Critical,
+                ..
+            }
+        ));
+
+        session.desktop.focused = Some(UiElement {
+            runtime_id: vec![1, 2],
+            name: "Password".into(),
+            control_type: "Edit".into(),
+            bounds: [0, 0, 100, 30],
+            is_enabled: true,
+            is_password: true,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        });
+        assert!(matches!(
+            session.action_policy(&ActionCommand::Type {
+                text: "secret".into()
+            }),
+            SafetyDecision::Block { .. }
         ));
     }
 }

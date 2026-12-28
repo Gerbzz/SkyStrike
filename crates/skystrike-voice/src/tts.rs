@@ -23,7 +23,9 @@ pub enum TtsBackend {
     /// Built-in Windows WinRT OneCore voices (`SpeechSynthesizer`), zero download required.
     #[default]
     WindowsNative,
-    /// Reserved for future use. Only Windows native synthesis is wired.
+    /// Local KittenTTS-2 Nano (`24 kHz`, 17M INT8 ONNX on CPU, 10 neural English voices).
+    KittenOnnx,
+    /// Reserved for future use.
     KokoroOnnx,
 }
 
@@ -35,46 +37,49 @@ pub struct TtsVoiceInfo {
     pub language: String,
 }
 
-/// Lists installed Windows TTS voices without spawning external tools or shell processes.
+/// Lists available TTS voices: installed KittenTTS-2 Nano neural voices first, followed by
+/// built-in Windows WinRT voices (zero external subprocesses).
 pub fn enumerate_tts_voices() -> Vec<TtsVoiceInfo> {
+    let mut out = Vec::new();
+    let root = crate::models::default_models_root();
+    if crate::kitten_tts::is_ready_in(&root) {
+        out.extend(crate::kitten_tts::kitten_voice_catalog());
+    }
     #[cfg(windows)]
     {
         use windows::Media::SpeechSynthesis::SpeechSynthesizer;
         let _com = crate::wasapi::audio_com_scope();
-        let Ok(list) = SpeechSynthesizer::AllVoices() else {
-            return Vec::new();
-        };
-        let count = list.Size().unwrap_or(0);
-        let mut out = Vec::with_capacity(count as usize);
-        for idx in 0..count {
-            if let Ok(voice) = list.GetAt(idx) {
-                let id = voice.Id().map(|h| h.to_string()).unwrap_or_default();
-                let display_name = voice
-                    .DisplayName()
-                    .map(|h| h.to_string())
-                    .unwrap_or_else(|_| format!("Voice #{idx}"));
-                let language = voice
-                    .Language()
-                    .map(|h| h.to_string())
-                    .unwrap_or_else(|_| "en-US".to_string());
-                if !id.is_empty() {
-                    out.push(TtsVoiceInfo {
-                        id,
-                        display_name,
-                        language,
-                    });
+        if let Ok(list) = SpeechSynthesizer::AllVoices() {
+            let count = list.Size().unwrap_or(0);
+            out.reserve(count as usize);
+            for idx in 0..count {
+                if let Ok(voice) = list.GetAt(idx) {
+                    let id = voice.Id().map(|h| h.to_string()).unwrap_or_default();
+                    let display_name = voice
+                        .DisplayName()
+                        .map(|h| h.to_string())
+                        .unwrap_or_else(|_| format!("Voice #{idx}"));
+                    let language = voice
+                        .Language()
+                        .map(|h| h.to_string())
+                        .unwrap_or_else(|_| "en-US".to_string());
+                    if !id.is_empty() {
+                        out.push(TtsVoiceInfo {
+                            id,
+                            display_name,
+                            language,
+                        });
+                    }
                 }
             }
         }
-        out
     }
-    #[cfg(not(windows))]
-    {
-        Vec::new()
-    }
+    out
 }
 
-/// Synthesizes `text` into `(sample_rate_hz, mono_pcm16)` via native WinRT `SpeechSynthesizer`.
+/// Synthesizes `text` into `(sample_rate_hz, mono_pcm16)` via KittenTTS-2 Nano ONNX when a
+/// `kitten:*` voice is selected (falling back cleanly to Windows WinRT if unavailable), or
+/// directly via native WinRT `SpeechSynthesizer` for Windows voices.
 pub fn synthesize_text_to_pcm16(
     text: &str,
     preferred_voice_id: Option<&str>,
@@ -84,6 +89,23 @@ pub fn synthesize_text_to_pcm16(
         return Ok((24_000, Vec::new()));
     }
 
+    if let Some(id) = preferred_voice_id.filter(|id| crate::kitten_tts::is_kitten_voice_id(id)) {
+        match crate::kitten_tts::synthesize_pcm16_cached(trimmed, id, 1.0) {
+            Ok((rate, pcm, _metrics)) if !pcm.is_empty() => return Ok((rate, pcm)),
+            Ok(_) => return Ok((crate::kitten_tts::KITTEN_SAMPLE_RATE_HZ, Vec::new())),
+            Err(err) => {
+                tracing::warn!(%err, voice = id, "KittenTTS synthesis failed; falling back to Windows native TTS");
+            }
+        }
+    }
+
+    synthesize_windows_native_pcm16(trimmed, preferred_voice_id)
+}
+
+fn synthesize_windows_native_pcm16(
+    trimmed: &str,
+    preferred_voice_id: Option<&str>,
+) -> Result<(u32, Vec<i16>), VoiceError> {
     #[cfg(windows)]
     {
         use crate::packetizer::decode_wav_pcm16;
@@ -97,7 +119,9 @@ pub fn synthesize_text_to_pcm16(
             VoiceError::AudioDevice(format!("WinRT SpeechSynthesizer::new failed: {e}"))
         })?;
 
-        if let Some(wanted) = preferred_voice_id.filter(|id| !id.is_empty() && *id != "default") {
+        if let Some(wanted) = preferred_voice_id.filter(|id| {
+            !id.is_empty() && *id != "default" && !crate::kitten_tts::is_kitten_voice_id(id)
+        }) {
             let voices = SpeechSynthesizer::AllVoices()
                 .map_err(|e| VoiceError::AudioDevice(format!("Cannot enumerate voices: {e}")))?;
             let voice = (0..voices.Size().unwrap_or_default())
