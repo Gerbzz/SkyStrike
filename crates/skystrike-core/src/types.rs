@@ -253,6 +253,12 @@ pub enum ActionCommand {
     SwitchMonitor {
         index: u8,
     },
+    /// Smoothly auto-scrolls the active window at `dy_per_tick` wheel units every `interval_ms` ms
+    /// until the user says `"stop"`, presses `Esc×2`, takes over input, or issues a new command.
+    AutoScroll {
+        dy_per_tick: i32,
+        interval_ms: u32,
+    },
     Say {
         text: String,
     },

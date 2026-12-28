@@ -87,6 +87,7 @@ use skystrike_win::{
         LaunchReceipt, LaunchResolution, WinInputInjector, click_with_mouse_borrow,
         enumerate_monitors_and_windows, primary_or_cursor_monitor_rect, resolve_element_by_name,
         resolve_focus_window, resolve_monitor_rect_for_request, resolve_named_window,
+        send_smooth_scroll_tick,
     },
     uia_worker::{
         BoundPrivateWindow, ForegroundTarget, ForegroundWindowTracker, UiaPrefetchSupervisor,
@@ -2144,6 +2145,8 @@ struct Session {
     round_saw_ask_user: bool,
     turn_ever_mutated: bool,
     turn_task_tier: TaskTier,
+    turn_requested_model: Option<String>,
+    auto_scroll_task: Option<AbortHandle>,
     pending_deictic_target: Option<(Instant, UiElement, Option<WindowIdentity>)>,
     work_verified_ok: bool,
     verify_attempts: u8,
@@ -2228,6 +2231,8 @@ impl Session {
             round_saw_ask_user: false,
             turn_ever_mutated: false,
             turn_task_tier: TaskTier::FastUi,
+            turn_requested_model: None,
+            auto_scroll_task: None,
             pending_deictic_target: None,
             work_verified_ok: false,
             verify_attempts: 0,
@@ -2469,7 +2474,12 @@ impl Session {
                 }
                 if is_stop_command(trimmed) {
                     self.s.last_transcript = trimmed.to_owned();
-                    self.stop("Stopped by voice");
+                    if !self.s.busy && self.stop_auto_scroll() {
+                        self.s.status_message = "Stopped scrolling.".into();
+                        self.sync_caption_banner();
+                    } else {
+                        self.stop("Stopped by voice");
+                    }
                     return;
                 }
                 self.s.last_transcript = trimmed.to_owned();
@@ -3926,13 +3936,29 @@ impl Session {
                             self.finish("Model selection changed. No actions ran.".into(), false);
                             return;
                         };
+                        // When FastUi intentionally routes a turn to the lower-effort variant of
+                        // the user's selected Antigravity model (e.g. helium-medium -> helium-low),
+                        // verify against `self.turn_requested_model` while keeping the strict
+                        // serving-model guard intact against any unexpected substitution.
+                        let verification_served = match (
+                            reply.served_model.as_deref(),
+                            self.turn_requested_model.as_deref(),
+                            self.s.active_model.model_id.as_deref(),
+                        ) {
+                            (Some(served), Some(requested), Some(active))
+                                if served == requested && requested != active =>
+                            {
+                                Some(active.to_owned())
+                            }
+                            _ => reply.served_model.clone(),
+                        };
                         self.s
                             .settings
                             .active_model
                             .apply_verification(ProbeResult::completed(
                                 reply.latency_ms,
                                 now_epoch_ms() / 1000,
-                                reply.served_model.clone(),
+                                verification_served,
                             ));
                         if matches!(
                             self.s.active_model.verification,
@@ -4878,6 +4904,7 @@ impl Session {
         self.round_saw_done = false;
         self.round_saw_ask_user = false;
         self.turn_ever_mutated = false;
+        self.stop_auto_scroll();
         self.work_verified_ok = false;
         self.verify_attempts = 0;
         self.pending_done_summary = None;
@@ -4971,6 +4998,11 @@ impl Session {
             self.audio.vad.reset();
             self.audio.reset_early_stt();
             self.s.last_transcript = text;
+            if !self.s.busy && self.stop_auto_scroll() {
+                self.s.status_message = "Stopped scrolling.".into();
+                self.sync_caption_banner();
+                return true;
+            }
             self.stop("Stopped by voice");
             return true;
         }
@@ -5220,6 +5252,11 @@ impl Session {
         }
         if is_stop_command(text) {
             self.s.last_transcript = text.into();
+            if !self.s.busy && self.stop_auto_scroll() {
+                self.s.status_message = "Stopped scrolling.".into();
+                self.sync_caption_banner();
+                return;
+            }
             self.sync_caption_banner();
             self.stop("Stopped by voice");
             return;
@@ -5535,7 +5572,16 @@ impl Session {
         changed
     }
 
+    fn stop_auto_scroll(&mut self) -> bool {
+        if let Some(handle) = self.auto_scroll_task.take() {
+            handle.abort();
+            return true;
+        }
+        false
+    }
+
     fn stop(&mut self, message: &str) {
+        self.stop_auto_scroll();
         self.clear_task_queue();
         self.hooks.abort_with(AbortReason::StopRequested);
         self.invalidate_probe();
@@ -5694,6 +5740,7 @@ impl Session {
         self.round_saw_done = false;
         self.round_saw_ask_user = false;
         self.turn_ever_mutated = false;
+        self.stop_auto_scroll();
         self.work_verified_ok = false;
         self.verify_attempts = 0;
         self.pending_done_summary = None;
@@ -6094,6 +6141,7 @@ impl Session {
             } else {
                 base_name
             };
+        self.turn_requested_model = Some(name.clone());
         if self.live && task_tier == TaskTier::FastUi {
             model.reasoning_effort = ReasoningEffort::Low;
         }
@@ -6908,7 +6956,6 @@ impl Session {
                     || (!self.model_turn && is_instant_zero_uia_shortcut(&cmd)));
             let needs_target = private || !independent(&cmd);
             if fresh.is_none()
-                && !skip_canvas_uia_refresh
                 && self.s.mode == AgentMode::Drive
                 && needs_target
                 && !allow_desktop_click
@@ -7025,6 +7072,62 @@ impl Session {
                 }
                 self.plan.pop_front();
                 continue;
+            }
+            if let AutoScroll {
+                dy_per_tick,
+                interval_ms,
+            } = &cmd
+            {
+                if self.s.mode == AgentMode::DryRun {
+                    self.preview_action(self.s.turn_log[0].commands_executed, &cmd, &decision);
+                    self.plan.pop_front();
+                    continue;
+                }
+                let dy = *dy_per_tick;
+                let step_ms = (*interval_ms).clamp(16, 250) as u64;
+                let dir_word = if dy < 0 { "down" } else { "up" };
+                self.stop_auto_scroll();
+                if self.live
+                    && let Some(WindowIdentity { hwnd, .. }) = self.origin
+                {
+                    let hooks = self.hooks.clone();
+                    let cancel_gen = self.turn_cancel_gen;
+                    let handle = tokio::spawn(async move {
+                        let started = Instant::now();
+                        let mut first = true;
+                        let mut interval = tokio::time::interval(Duration::from_millis(step_ms));
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            interval.tick().await;
+                            if started.elapsed() >= Duration::from_secs(90)
+                                || hooks.is_aborted()
+                                || hooks.physical_takeover_detected()
+                                || hooks.turn_cancel_gen() != cancel_gen
+                            {
+                                break;
+                            }
+                            let move_first = first;
+                            first = false;
+                            let ok = tokio::task::spawn_blocking(move || {
+                                send_smooth_scroll_tick(hwnd, dy, move_first).is_ok()
+                            })
+                            .await
+                            .unwrap_or(false);
+                            if !ok {
+                                break;
+                            }
+                        }
+                    })
+                    .abort_handle();
+                    self.auto_scroll_task = Some(handle);
+                }
+                self.s.turn_log[0].commands_executed += 1;
+                self.plan.pop_front();
+                self.finish(
+                    format!("Auto-scrolling {dir_word} · Say \"stop\" or Esc×2"),
+                    true,
+                );
+                return;
             }
             if let SwitchMonitor { index } = &cmd {
                 let (monitors, _) =
@@ -8427,7 +8530,8 @@ fn is_instant_zero_uia_shortcut(cmd: &ActionCommand) -> bool {
     match cmd {
         ActionCommand::Scroll {
             x: None, y: None, ..
-        } => true,
+        }
+        | ActionCommand::AutoScroll { .. } => true,
         ActionCommand::Press { combo } => matches!(
             combo.to_ascii_lowercase().as_str(),
             "pageup"
@@ -8813,6 +8917,13 @@ pub fn humanize_command(cmd: &ActionCommand) -> String {
         ActionCommand::SetPlan { steps } => format!("Planned {} steps", steps.len()),
         ActionCommand::CompletePlanStep { step } => format!("Completed step #{step}"),
         ActionCommand::SwitchMonitor { index } => format!("Switched to Monitor {index}"),
+        ActionCommand::AutoScroll { dy_per_tick, .. } => {
+            if *dy_per_tick < 0 {
+                "Auto-scrolling down".into()
+            } else {
+                "Auto-scrolling up".into()
+            }
+        }
         ActionCommand::Say { text } => text.clone(),
         ActionCommand::DrawArrow { label, .. } => match label {
             Some(text) => format!("Pointed at \"{text}\""),

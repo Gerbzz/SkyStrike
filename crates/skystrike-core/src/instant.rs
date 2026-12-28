@@ -59,7 +59,7 @@ fn patterns() -> &'static InstantPatterns {
                 r"(?i)(?:[,\s]+(?:please|for\s+me|right\s+now|now|real\s+quick|quickly|thanks|thank\s+you|buddy))+[.!?]*$",
             ),
             scroll: rx(
-                r"(?i)^(?:(?:slowly|gently|slightly|quickly|fast)\s+)?(?:(?:keep\s+)?scrolling|scroll|desplazar|desplaza|faire\s+défiler|scrollen)\s+(?:way\s+|all\s+the\s+way\s+)?(up|down|left|right|arriba|abajo|haut|bas|hoch|runter)(?:\s+(?:(slowly|slow|gently|slightly|a\s+tiny\s+bit|tiny\s+bit|a\s+little\s+slowly)|(a\s+(?:little(?:\s+bit)?|bit)|more)|(a\s+lot|a\s+bunch|fast|quickly|far|way\s+(?:down|up))|(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?))?$",
+                r"(?i)^(?:(?:slowly|gently|slightly|quickly|fast|smoothly|smooth|auto)\s+)?(?:(?:keep\s+|start\s+|auto[\s-]+|smooth[\s-]+)?scrolling|(?:auto[\s-]+|smooth[\s-]+)?scroll|desplazar|desplaza|faire\s+défiler|scrollen)\s+(?:way\s+|all\s+the\s+way\s+)?(up|down|left|right|arriba|abajo|haut|bas|hoch|runter)(?:\s+(?:(slowly|slow|gently|smoothly|smooth|continuously)|(slightly|a\s+tiny\s+bit|tiny\s+bit)|(a\s+(?:little(?:\s+bit)?|bit)|more)|(a\s+lot|a\s+bunch|fast|quickly|far|way\s+(?:down|up))|(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?))?(?:\s+(?:on\s+(?:this|the)\s+(?:page|screen|window|tab)|in\s+(?:this|the)\s+(?:window|tab|app|page)|(?:in|on)\s+(?:my\s+|the\s+)?[a-z0-9._-]{2,28}|here))?$",
             ),
             scroll_edge: rx(
                 r"(?i)^(?:(?:scroll|go|jump|move)\s+(?:all\s+the\s+way\s+)?(?:to\s+(?:the\s+)?)?(top|bottom)(?:\s+of\s+(?:the\s+)?(?:page|screen|list|document))?|(?:scroll)\s+all\s+the\s+way\s+(up|down))$",
@@ -98,7 +98,7 @@ fn patterns() -> &'static InstantPatterns {
                 r"(?i)^(?:open(?:\s+up)?|launch|switch\s+to|focus(?:\s+on)?|bring\s+up|abrir|ouvrir|[oö]ffnen)\s+(?:the\s+|my\s+)?([a-z0-9 ._'&/-]{1,60})$",
             ),
             stop: rx(
-                r"(?i)^(?:stop|cancel|abort|never\s*mind|halt|wait|freeze|shut\s+up|quiet|parar|detener|arr[eê]ter|stopp|停止|やめて)$",
+                r"(?i)^(?:stop(?:\s+(?:auto[\s-]+)?scrolling)?|pause(?:\s+(?:auto[\s-]+)?scrolling)|cancel|abort|never\s*mind|halt|wait|freeze|shut\s+up|quiet|that'?s\s+enough|parar|detener|arr[eê]ter|stopp|停止|やめて)$",
             ),
             undo: rx(r"(?i)^(?:undo(?:\s+(?:that|it|this|last))?|deshac(?:er|e)|annuler|r[uü]ckg[aä]ngig|元に戻す)$"),
             redo: rx(r"(?i)^(?:redo(?:\s+(?:that|it|this))?|rehacer|r[eé]tablir|wiederherstellen)$"),
@@ -256,7 +256,27 @@ fn strip_polite(input: &str, pats: &InstantPatterns) -> String {
     while let Some(m) = pats.polite_suffix.find(s) {
         s = trim_command(&s[..m.start()]);
     }
-    s.to_owned()
+    // Strip spoken hesitation fillers ("uh", "um", "umm", "uhh", "er", "hmm") outside dictation
+    // payloads so phrases like "Can you scroll down in uh Gmail?" resolve cleanly.
+    let mut cleaned = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        let bare = word.trim_matches(|c: char| matches!(c, ',' | '.' | '?' | '!'));
+        if matches!(
+            bare.to_ascii_lowercase().as_str(),
+            "uh" | "uhh" | "um" | "umm" | "er" | "hmm"
+        ) {
+            continue;
+        }
+        if !cleaned.is_empty() {
+            cleaned.push(' ');
+        }
+        cleaned.push_str(word);
+    }
+    if cleaned.is_empty() {
+        s.to_owned()
+    } else {
+        trim_command(&cleaned).to_owned()
+    }
 }
 
 pub(crate) fn clean_command(input: &str) -> String {
@@ -317,6 +337,7 @@ pub fn is_fast_shortcut_safe(text: &str, cmd: &ActionCommand) -> bool {
 
     match cmd {
         ActionCommand::Scroll { .. }
+        | ActionCommand::AutoScroll { .. }
         | ActionCommand::WindowSnap { .. }
         | ActionCommand::MediaKey { .. }
         | ActionCommand::SetVolume { .. }
@@ -447,25 +468,31 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
             .get_group(1)
             .map(|sp| clean[sp.range()].to_ascii_lowercase())?;
         let lower_clean = clean.to_ascii_lowercase();
-        let leading_slow = lower_clean.starts_with("slowly ")
+        let wants_smooth_auto = caps.get_group(2).is_some()
+            || lower_clean.starts_with("slowly ")
             || lower_clean.starts_with("gently ")
-            || lower_clean.starts_with("slightly ");
+            || lower_clean.starts_with("smoothly ")
+            || lower_clean.starts_with("smooth ")
+            || lower_clean.starts_with("auto scroll")
+            || lower_clean.starts_with("auto-scroll")
+            || lower_clean.starts_with("keep scrolling");
+        let leading_slight = lower_clean.starts_with("slightly ");
         let leading_fast = lower_clean.starts_with("quickly ")
             || lower_clean.starts_with("fast ")
             || lower_clean.contains(" way ");
-        let notches = if caps.get_group(2).is_some() || leading_slow {
-            1
-        } else if caps.get_group(3).is_some() {
-            2
-        } else if caps.get_group(4).is_some() || leading_fast {
-            8
-        } else {
-            caps.get_group(5)
-                .and_then(|sp| clean[sp.range()].parse::<i32>().ok())
-                .unwrap_or(DEFAULT_NOTCHES)
-                .clamp(1, MAX_NOTCHES)
-        };
         if matches!(dir.as_str(), "left" | "right") {
+            let notches = if wants_smooth_auto || caps.get_group(3).is_some() || leading_slight {
+                1
+            } else if caps.get_group(4).is_some() {
+                2
+            } else if caps.get_group(5).is_some() || leading_fast {
+                8
+            } else {
+                caps.get_group(6)
+                    .and_then(|sp| clean[sp.range()].parse::<i32>().ok())
+                    .unwrap_or(DEFAULT_NOTCHES)
+                    .clamp(1, MAX_NOTCHES)
+            };
             let sign = if dir == "right" { 1 } else { -1 };
             return Some(ActionCommand::Scroll {
                 x: None,
@@ -477,6 +504,25 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         let sign = match dir.as_str() {
             "up" | "arriba" | "haut" | "hoch" => 1,
             _ => -1,
+        };
+        if wants_smooth_auto {
+            // Smooth 30 FPS micro-wheel glide until the user says "stop" or presses Escx2.
+            return Some(ActionCommand::AutoScroll {
+                dy_per_tick: sign * 24,
+                interval_ms: 33,
+            });
+        }
+        let notches = if caps.get_group(3).is_some() || leading_slight {
+            1
+        } else if caps.get_group(4).is_some() {
+            2
+        } else if caps.get_group(5).is_some() || leading_fast {
+            8
+        } else {
+            caps.get_group(6)
+                .and_then(|sp| clean[sp.range()].parse::<i32>().ok())
+                .unwrap_or(DEFAULT_NOTCHES)
+                .clamp(1, MAX_NOTCHES)
         };
         return Some(ActionCommand::Scroll {
             x: None,
@@ -2820,10 +2866,26 @@ mod tests {
     fn matches_natural_scroll_and_tab_phrasing() {
         let ctx = InstantContext::default();
         for (phrase, expected_dy) in [
-            ("scroll down slowly", -120),
-            ("slowly scroll down", -120),
-            ("scroll up slowly", 120),
-            ("scroll down gently", -120),
+            ("scroll down slowly", -24),
+            ("slowly scroll down", -24),
+            ("scroll up slowly", 24),
+            ("scroll down gently", -24),
+            ("auto scroll down", -24),
+            ("keep scrolling down", -24),
+            ("Can you scroll down slowly in uh Gmail?", -24),
+        ] {
+            assert_eq!(
+                match_instant(phrase, &ctx),
+                Some(ActionCommand::AutoScroll {
+                    dy_per_tick: expected_dy,
+                    interval_ms: 33,
+                }),
+                "{phrase}"
+            );
+        }
+        assert!(is_stop_command("stop scrolling"));
+        assert!(is_stop_command("pause scrolling"));
+        for (phrase, expected_dy) in [
             ("scroll down slightly", -120),
             ("scroll down a tiny bit", -120),
             ("scroll down a little", -240),
@@ -2836,6 +2898,8 @@ mod tests {
             ("scroll way down", -960),
             ("scroll up a lot", 960),
             ("scroll down", -360),
+            ("Can you scroll down in uh Gmail?", -360),
+            ("scroll down on this page", -360),
         ] {
             assert_eq!(
                 match_instant(phrase, &ctx),

@@ -1705,7 +1705,20 @@ impl WinInputInjector {
             if x.is_some() != y.is_some() {
                 return Err("Incomplete scroll point".into());
             }
-            let destination = x.zip(y);
+            let mut destination = x.zip(y);
+            // If no explicit coordinates were given and the cursor is currently over SkyStrike
+            // or another monitor instead of `hwnd`, automatically borrow the cursor to the center
+            // of `hwnd` so "scroll down" always scrolls the active target app cleanly!
+            if destination.is_none() {
+                let cursor_in_target = crate::hooks::current_cursor_pos()
+                    .is_some_and(|(cx, cy)| self.check_point(hwnd, cx, cy).is_ok());
+                if !cursor_in_target
+                    && let Some((cx, cy)) = window_center_point(hwnd)
+                    && self.check_point(hwnd, cx, cy).is_ok()
+                {
+                    destination = Some((cx, cy));
+                }
+            }
             let _guard = if let Some((x, y)) = destination {
                 let guard = PointerGuard::save(self)?;
                 self.move_pointer(hwnd, x, y)?;
@@ -1729,6 +1742,7 @@ impl WinInputInjector {
             Err("Input requires Windows".into())
         }
     }
+
     async fn dispatch_uia(
         &self,
         hwnd: isize,
@@ -4234,6 +4248,65 @@ fn current_foreground_hwnd() -> Option<isize> {
     #[cfg(not(windows))]
     {
         None
+    }
+}
+
+#[cfg(windows)]
+fn window_center_point(hwnd: isize) -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut rect) }.is_err() {
+        return None;
+    }
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w < 16 || h < 16 {
+        return None;
+    }
+    Some((rect.left + w / 2, rect.top + h / 2))
+}
+
+/// Dispatches a single smooth micro-wheel tick (`MOUSEEVENTF_WHEEL`) to foreground window `hwnd`.
+/// On the first tick (`move_cursor_if_outside == true`), if the cursor is outside `hwnd` or over
+/// SkyStrike's own window, moves the cursor once onto `hwnd`'s center so wheel events land cleanly.
+pub fn send_smooth_scroll_tick(
+    hwnd: isize,
+    dy: i32,
+    move_cursor_if_outside: bool,
+) -> Result<(), String> {
+    if dy == 0 {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_WHEEL;
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+        if unsafe { GetForegroundWindow() } != HWND(hwnd as *mut _) {
+            return Err("Foreground window changed".into());
+        }
+        if move_cursor_if_outside {
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut rect) }.is_ok() {
+                let inside = crate::hooks::current_cursor_pos().is_some_and(|(cx, cy)| {
+                    cx >= rect.left
+                        && cx < rect.right
+                        && cy >= rect.top
+                        && cy < rect.bottom
+                        && !point_hits_own_process(cx, cy)
+                });
+                if !inside && let Some((cx, cy)) = window_center_point(hwnd) {
+                    send_exact(&[absolute_move(cx, cy)])?;
+                }
+            }
+        }
+        send_exact(&[mouse_event(MOUSEEVENTF_WHEEL, dy as u32)])
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, dy, move_cursor_if_outside);
+        Err("Input requires Windows".into())
     }
 }
 
