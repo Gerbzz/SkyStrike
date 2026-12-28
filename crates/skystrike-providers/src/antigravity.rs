@@ -9,8 +9,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command as StdCommand, Stdio},
     sync::{
-        OnceLock,
-        atomic::{AtomicU64, Ordering},
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -31,7 +31,8 @@ const ACP_TURN_TIMEOUT: Duration = Duration::from_secs(45);
 const ACP_VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_PREWARM_TIMEOUT: Duration = Duration::from_secs(12);
 const ACP_STAGE_TIMEOUT: Duration = Duration::from_secs(6);
-const ACP_POST_TURN_STAGE_DEBOUNCE: Duration = Duration::from_millis(800);
+const ACP_POST_TURN_STAGE_DEBOUNCE: Duration = Duration::from_millis(200);
+const ACP_CANCEL_GRACE_TIMEOUT: Duration = Duration::from_millis(500);
 const ACP_CONFIG_CONFIRM_WAIT: Duration = Duration::from_millis(150);
 const MODEL_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_ACP_STDOUT_BYTES: usize = 4 * 1024 * 1024;
@@ -768,6 +769,18 @@ impl WarmAcpClient {
         let _ = self.child.wait().await;
     }
 
+    /// Detaches child teardown onto a background Tokio task so respawn and error paths never
+    /// block the critical turn path waiting for an old worker process to exit.
+    fn shutdown_detached(self) {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                self.shutdown().await;
+            });
+        } else {
+            drop(self);
+        }
+    }
+
     async fn create_fresh_session(&mut self) -> Result<StagedSession, ProviderError> {
         let new_id = self.next_id;
         self.next_id += 1;
@@ -899,32 +912,37 @@ impl WarmAcpClient {
         &mut self,
         session: &mut StagedSession,
         requested_model: &str,
+        cancel: &PrewarmCancel,
     ) -> Result<(), ProviderError> {
         let deadline = Instant::now() + ACP_CONFIG_CONFIRM_WAIT;
         let mut total_bytes = 0usize;
         let mut other_updates = Vec::new();
 
-        while !session.matches_model(requested_model) {
+        while !session.matches_model(requested_model) && !cancel.is_cancelled() {
             let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
                 break;
             };
-            let next = match tokio::time::timeout(remaining, self.lines.next_line()).await {
-                Ok(Ok(Some(line))) => line,
-                Ok(Ok(None)) => {
-                    self.stdio_healthy = false;
-                    self.apply_deferred_config_updates(other_updates);
-                    return Err(ProviderError::Transport(
-                        "Antigravity ACP closed while confirming staged model".into(),
-                    ));
-                }
-                Ok(Err(e)) => {
-                    self.stdio_healthy = false;
-                    self.apply_deferred_config_updates(other_updates);
-                    return Err(ProviderError::Transport(format!(
-                        "Antigravity ACP read failed: {e}"
-                    )));
-                }
-                Err(_) => break,
+            let next = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => break,
+                res = tokio::time::timeout(remaining, self.lines.next_line()) => match res {
+                    Ok(Ok(Some(line))) => line,
+                    Ok(Ok(None)) => {
+                        self.stdio_healthy = false;
+                        self.apply_deferred_config_updates(other_updates);
+                        return Err(ProviderError::Transport(
+                            "Antigravity ACP closed while confirming staged model".into(),
+                        ));
+                    }
+                    Ok(Err(e)) => {
+                        self.stdio_healthy = false;
+                        self.apply_deferred_config_updates(other_updates);
+                        return Err(ProviderError::Transport(format!(
+                            "Antigravity ACP read failed: {e}"
+                        )));
+                    }
+                    Err(_) => break,
+                },
             };
             total_bytes = total_bytes.saturating_add(next.len());
             if total_bytes > MAX_ACP_STDOUT_BYTES {
@@ -979,15 +997,36 @@ impl WarmAcpClient {
     async fn stage_ready_session(
         &mut self,
         preferred_model: Option<&str>,
+        cancel: &PrewarmCancel,
     ) -> Result<(), ProviderError> {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
         let preferred = preferred_model.map(str::trim).filter(|m| !m.is_empty());
 
         let mut staged = match self.ready_session.take() {
             Some(existing) if !existing.session_id.trim().is_empty() => existing,
-            _ => self.create_fresh_session().await?,
+            _ => match await_stage_rpc(
+                self.create_fresh_session(),
+                cancel,
+                ACP_CANCEL_GRACE_TIMEOUT,
+            )
+            .await
+            {
+                StageRpcOutcome::Completed(Ok(session)) => session,
+                StageRpcOutcome::Completed(Err(err)) => return Err(err),
+                StageRpcOutcome::CancelledTimedOut => {
+                    self.stdio_healthy = false;
+                    self.ready_session = None;
+                    return Err(ProviderError::Transport(
+                        "Antigravity ACP staging cancelled mid-RPC".into(),
+                    ));
+                }
+            },
         };
 
-        if let Some(target) = preferred
+        if !cancel.is_cancelled()
+            && let Some(target) = preferred
             && validate_model_id(target).is_ok()
             && staged.supports_model(target)
             && !staged.matches_model(target)
@@ -995,26 +1034,36 @@ impl WarmAcpClient {
             let mut total_bytes = 0usize;
             let mut reply_text = String::new();
             let mut noop = |_: &str| {};
-            match self
-                .set_session_model(
+            match await_stage_rpc(
+                self.set_session_model(
                     &mut staged,
                     target,
                     &mut total_bytes,
                     &mut reply_text,
                     &mut noop,
-                )
-                .await
+                ),
+                cancel,
+                ACP_CANCEL_GRACE_TIMEOUT,
+            )
+            .await
             {
-                Ok(()) => {
-                    if !staged.matches_model(target) {
-                        self.await_staged_config_confirmation(&mut staged, target)
+                StageRpcOutcome::Completed(Ok(())) => {
+                    if !staged.matches_model(target) && !cancel.is_cancelled() {
+                        self.await_staged_config_confirmation(&mut staged, target, cancel)
                             .await?;
                     }
                 }
-                Err(ProviderError::Config(_)) if self.stdio_healthy => {
+                StageRpcOutcome::Completed(Err(ProviderError::Config(_))) if self.stdio_healthy => {
                     // Keep the clean staged session; an actual turn will report Config errors.
                 }
-                Err(err) => return Err(err),
+                StageRpcOutcome::Completed(Err(err)) => return Err(err),
+                StageRpcOutcome::CancelledTimedOut => {
+                    self.stdio_healthy = false;
+                    self.ready_session = None;
+                    return Err(ProviderError::Transport(
+                        "Antigravity ACP staging cancelled mid-RPC".into(),
+                    ));
+                }
             }
         }
 
@@ -1183,10 +1232,74 @@ impl WarmAcpClient {
 static TURN_EPOCH: AtomicU64 = AtomicU64::new(0);
 static SHUTDOWN_EPOCH: AtomicU64 = AtomicU64::new(0);
 
+#[derive(Clone, Default)]
+struct PrewarmCancel {
+    cancelled: Arc<AtomicBool>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl PrewarmCancel {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        if self.is_cancelled() {
+            return;
+        }
+        let notified = self.notify.notified();
+        if self.is_cancelled() {
+            return;
+        }
+        notified.await;
+    }
+}
+
+enum StageRpcOutcome<T> {
+    Completed(Result<T, ProviderError>),
+    CancelledTimedOut,
+}
+
+/// Awaits an in-flight staging JSON-RPC call without abruptly aborting mid-frame.
+/// If cooperative cancellation fires while an RPC response is pending, gives the in-flight
+/// response a short grace window so the shared stdio stream stays synchronized; if it still
+/// does not finish, returns `CancelledTimedOut` so the caller marks `stdio_healthy = false`
+/// and resets the pooled client cleanly.
+async fn await_stage_rpc<T, Fut>(
+    fut: Fut,
+    cancel: &PrewarmCancel,
+    grace: Duration,
+) -> StageRpcOutcome<T>
+where
+    Fut: std::future::Future<Output = Result<T, ProviderError>>,
+{
+    tokio::pin!(fut);
+    tokio::select! {
+        biased;
+        res = &mut fut => StageRpcOutcome::Completed(res),
+        _ = cancel.cancelled() => {
+            match tokio::time::timeout(grace, &mut fut).await {
+                Ok(res) => StageRpcOutcome::Completed(res),
+                Err(_) => StageRpcOutcome::CancelledTimedOut,
+            }
+        }
+    }
+}
+
 struct InFlightPrewarm {
     binary: PathBuf,
     desired_model: Option<String>,
     generation: u64,
+    cancel: PrewarmCancel,
     join: tokio::task::JoinHandle<()>,
 }
 
@@ -1285,16 +1398,19 @@ pub fn prewarm_antigravity_session_background(binary: PathBuf, preferred_model: 
             }
             return;
         }
-        let previous = state.in_flight.take().map(|active| active.join);
+        let previous = state.in_flight.take().map(|active| active.cancel);
         state.generation = state.generation.wrapping_add(1);
         let generation = state.generation;
         let task_binary = binary.clone();
         let task_model = preferred_model.clone();
+        let cancel = PrewarmCancel::new();
+        let task_cancel = cancel.clone();
         let join = handle.spawn(async move {
             let _guard = PrewarmGuard(generation);
             let mut slot = warm_acp_pool().lock().await;
             if SHUTDOWN_EPOCH.load(Ordering::Acquire) != shutdown_epoch
                 || !is_prewarm_generation_current(generation)
+                || task_cancel.is_cancelled()
             {
                 return;
             }
@@ -1307,14 +1423,17 @@ pub fn prewarm_antigravity_session_background(binary: PathBuf, preferred_model: 
                     }
                     let staged = tokio::time::timeout(
                         ACP_STAGE_TIMEOUT,
-                        existing.stage_ready_session(desired.as_deref()),
+                        existing.stage_ready_session(desired.as_deref(), &task_cancel),
                     )
                     .await;
                     if matches!(staged, Ok(Ok(())))
                         && SHUTDOWN_EPOCH.load(Ordering::Acquire) == shutdown_epoch
+                        && existing.stdio_healthy
+                        && existing.is_alive()
                     {
                         *slot = Some(existing);
-                    } else if SHUTDOWN_EPOCH.load(Ordering::Acquire) == shutdown_epoch
+                    } else if matches!(staged, Ok(Err(_)))
+                        && SHUTDOWN_EPOCH.load(Ordering::Acquire) == shutdown_epoch
                         && existing.stdio_healthy
                         && existing.is_alive()
                         && existing.last_session.is_some()
@@ -1322,28 +1441,44 @@ pub fn prewarm_antigravity_session_background(binary: PathBuf, preferred_model: 
                         existing.ready_session = None;
                         *slot = Some(existing);
                     } else {
-                        existing.shutdown().await;
+                        existing.shutdown_detached();
                     }
                     return;
                 }
-                existing.shutdown().await;
+                existing.shutdown_detached();
             }
-            let spawned = tokio::time::timeout(ACP_PREWARM_TIMEOUT, async {
-                let mut client = WarmAcpClient::spawn(&task_binary).await?;
+            let spawned = tokio::select! {
+                biased;
+                _ = task_cancel.cancelled() => None,
+                res = tokio::time::timeout(ACP_PREWARM_TIMEOUT, WarmAcpClient::spawn(&task_binary)) => Some(res),
+            };
+            if let Some(Ok(Ok(mut client))) = spawned {
+                if SHUTDOWN_EPOCH.load(Ordering::Acquire) != shutdown_epoch {
+                    client.shutdown_detached();
+                    return;
+                }
+                if task_cancel.is_cancelled() {
+                    if client.stdio_healthy && client.is_alive() {
+                        *slot = Some(client);
+                    } else {
+                        client.shutdown_detached();
+                    }
+                    return;
+                }
                 let latest_desired = current_desired_model(generation, desired.as_deref());
-                client
-                    .stage_ready_session(latest_desired.as_deref())
-                    .await?;
-                Ok::<WarmAcpClient, ProviderError>(client)
-            })
-            .await;
-            if let Ok(Ok(client)) = spawned {
+                let staged = tokio::time::timeout(
+                    ACP_STAGE_TIMEOUT,
+                    client.stage_ready_session(latest_desired.as_deref(), &task_cancel),
+                )
+                .await;
                 if SHUTDOWN_EPOCH.load(Ordering::Acquire) == shutdown_epoch
-                    && is_prewarm_generation_current(generation)
+                    && matches!(staged, Ok(Ok(())))
+                    && client.stdio_healthy
+                    && client.is_alive()
                 {
                     *slot = Some(client);
                 } else {
-                    client.shutdown().await;
+                    client.shutdown_detached();
                 }
             }
         });
@@ -1351,13 +1486,14 @@ pub fn prewarm_antigravity_session_background(binary: PathBuf, preferred_model: 
             binary,
             desired_model: preferred_model,
             generation,
+            cancel,
             join,
         });
         previous
     };
 
     if let Some(previous) = replaced {
-        previous.abort();
+        previous.cancel();
     }
 }
 
@@ -1389,22 +1525,30 @@ fn schedule_post_turn_stage(binary: PathBuf, model: String, expected_turn_epoch:
     let generation = state.generation;
     let task_binary = binary.clone();
     let task_model = model.clone();
+    let cancel = PrewarmCancel::new();
+    let task_cancel = cancel.clone();
     let join = handle.spawn(async move {
         let _guard = PrewarmGuard(generation);
         // Check before sleeping so an already-superseded turn exits immediately.
         if SHUTDOWN_EPOCH.load(Ordering::Acquire) != shutdown_epoch
             || TURN_EPOCH.load(Ordering::Acquire) != expected_turn_epoch
             || !is_prewarm_generation_current(generation)
+            || task_cancel.is_cancelled()
         {
             return;
         }
         // Debounce so back-to-back multi-step Round 2+ turns claim `last_session` without
         // stalling on an unused `ready_session` staging RPC.
-        tokio::time::sleep(ACP_POST_TURN_STAGE_DEBOUNCE).await;
+        tokio::select! {
+            biased;
+            _ = task_cancel.cancelled() => return,
+            _ = tokio::time::sleep(ACP_POST_TURN_STAGE_DEBOUNCE) => {}
+        }
 
         if SHUTDOWN_EPOCH.load(Ordering::Acquire) != shutdown_epoch
             || TURN_EPOCH.load(Ordering::Acquire) != expected_turn_epoch
             || !is_prewarm_generation_current(generation)
+            || task_cancel.is_cancelled()
         {
             return;
         }
@@ -1417,6 +1561,7 @@ fn schedule_post_turn_stage(binary: PathBuf, model: String, expected_turn_epoch:
         if SHUTDOWN_EPOCH.load(Ordering::Acquire) != shutdown_epoch
             || TURN_EPOCH.load(Ordering::Acquire) != expected_turn_epoch
             || !is_prewarm_generation_current(generation)
+            || task_cancel.is_cancelled()
         {
             return;
         }
@@ -1426,7 +1571,7 @@ fn schedule_post_turn_stage(binary: PathBuf, model: String, expected_turn_epoch:
         };
 
         if client.binary != task_binary || !client.is_alive() {
-            client.shutdown().await;
+            client.shutdown_detached();
             return;
         }
 
@@ -1438,23 +1583,28 @@ fn schedule_post_turn_stage(binary: PathBuf, model: String, expected_turn_epoch:
 
         let staged = tokio::time::timeout(
             ACP_STAGE_TIMEOUT,
-            client.stage_ready_session(desired.as_deref()),
+            client.stage_ready_session(desired.as_deref(), &task_cancel),
         )
         .await;
 
-        if matches!(staged, Ok(Ok(()))) && SHUTDOWN_EPOCH.load(Ordering::Acquire) == shutdown_epoch
+        if matches!(staged, Ok(Ok(())))
+            && SHUTDOWN_EPOCH.load(Ordering::Acquire) == shutdown_epoch
+            && client.stdio_healthy
+            && client.is_alive()
         {
             *slot = Some(client);
-        } else if SHUTDOWN_EPOCH.load(Ordering::Acquire) == shutdown_epoch
+        } else if matches!(staged, Ok(Err(_)))
+            && SHUTDOWN_EPOCH.load(Ordering::Acquire) == shutdown_epoch
             && client.stdio_healthy
             && client.is_alive()
             && client.last_session.is_some()
         {
-            // Never tear down a healthy active `last_session` KV-cache on staging timeout/error.
+            // Never tear down a healthy active `last_session` KV-cache on a non-desync error.
             client.ready_session = None;
             *slot = Some(client);
         } else {
-            client.shutdown().await;
+            // Outer timeout or cancelled/unhealthy stdio: reset slot cleanly and detach teardown.
+            client.shutdown_detached();
         }
     });
 
@@ -1462,6 +1612,7 @@ fn schedule_post_turn_stage(binary: PathBuf, model: String, expected_turn_epoch:
         binary,
         desired_model: Some(model),
         generation,
+        cancel,
         join,
     });
 }
@@ -1474,11 +1625,18 @@ pub async fn shutdown_warm_antigravity_pool() {
     let in_flight = {
         let mut state = prewarm_state().lock().unwrap_or_else(|e| e.into_inner());
         state.generation = state.generation.wrapping_add(1);
-        state.in_flight.take().map(|active| active.join)
+        state.in_flight.take()
     };
-    if let Some(join) = in_flight {
-        join.abort();
-        let _ = join.await;
+    if let Some(active) = in_flight {
+        active.cancel.cancel();
+        let mut join = active.join;
+        if tokio::time::timeout(ACP_CANCEL_GRACE_TIMEOUT, &mut join)
+            .await
+            .is_err()
+        {
+            join.abort();
+            let _ = join.await;
+        }
     }
     let mut slot = warm_acp_pool().lock().await;
     if let Some(client) = slot.take() {
@@ -1566,15 +1724,15 @@ where
 
     let turn_epoch = TURN_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
 
-    // Abort any in-flight idle prewarm immediately so a real user turn NEVER waits behind a
-    // slow background spawn/stage lock.
+    // Cooperatively cancel any in-flight idle prewarm/staging task instead of calling
+    // `join.abort()` mid-RPC, preventing warm-worker destruction or shared stdio desync.
     let stale_prewarm = {
         let mut state = prewarm_state().lock().unwrap_or_else(|e| e.into_inner());
         state.generation = state.generation.wrapping_add(1);
-        state.in_flight.take().map(|f| f.join)
+        state.in_flight.take().map(|f| f.cancel)
     };
-    if let Some(join) = stale_prewarm {
-        join.abort();
+    if let Some(cancel) = stale_prewarm {
+        cancel.cancel();
     }
 
     let start = Instant::now();
@@ -1587,7 +1745,7 @@ where
                     reused_client = true;
                     existing
                 } else {
-                    existing.shutdown().await;
+                    existing.shutdown_detached();
                     WarmAcpClient::spawn(binary).await?
                 }
             }
@@ -1640,13 +1798,13 @@ where
                                 Ok((res, needs_stage))
                             }
                             Err(retry_err) => {
-                                client.shutdown().await;
+                                client.shutdown_detached();
                                 Err(retry_err)
                             }
                         };
                     }
 
-                    client.shutdown().await;
+                    client.shutdown_detached();
                     // If a reused worker or reused session failed with a transport error,
                     // transparently respawn and fall back to a fresh session once.
                     if reused_client || used_reused_session {
@@ -1671,7 +1829,7 @@ where
                                 Ok((res, needs_stage))
                             }
                             Err(retry_err) => {
-                                fresh.shutdown().await;
+                                fresh.shutdown_detached();
                                 Err(retry_err)
                             }
                         }
@@ -1685,7 +1843,7 @@ where
                     *slot = Some(client);
                     Err(first_err)
                 } else {
-                    client.shutdown().await;
+                    client.shutdown_detached();
                     Err(first_err)
                 }
             }
@@ -1700,7 +1858,7 @@ where
             if let Ok(mut slot) = warm_acp_pool().try_lock()
                 && let Some(hung) = slot.take()
             {
-                hung.shutdown().await;
+                hung.shutdown_detached();
             }
             return Err(ProviderError::Transport("Antigravity CLI timed out".into()));
         }
@@ -2415,6 +2573,50 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
                 .is_none()
         );
         shutdown_warm_antigravity_pool().await;
+    }
+
+    #[tokio::test]
+    async fn post_turn_debounce_and_cooperative_stage_cancellation_preserve_or_reset_cleanly() {
+        assert_eq!(ACP_POST_TURN_STAGE_DEBOUNCE, Duration::from_millis(200));
+
+        // 1. Pre-cancelled token wakes immediately without blocking.
+        let already_cancelled = PrewarmCancel::new();
+        already_cancelled.cancel();
+        assert!(already_cancelled.is_cancelled());
+        tokio::time::timeout(Duration::from_millis(50), already_cancelled.cancelled())
+            .await
+            .expect("pre-cancelled token should resolve immediately");
+
+        // 2. An in-flight RPC that finishes within the grace window completes cleanly instead of
+        //    being abruptly aborted mid-frame.
+        let cancel_ok = PrewarmCancel::new();
+        let trigger_ok = cancel_ok.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            trigger_ok.cancel();
+        });
+        let outcome = await_stage_rpc(
+            async {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                Ok::<u32, ProviderError>(42)
+            },
+            &cancel_ok,
+            Duration::from_millis(200),
+        )
+        .await;
+        assert!(matches!(outcome, StageRpcOutcome::Completed(Ok(42))));
+
+        // 3. A stalled RPC that exceeds the grace window after cancellation reports
+        //    CancelledTimedOut so the caller marks stdio unhealthy and resets the pool slot.
+        let cancel_stuck = PrewarmCancel::new();
+        cancel_stuck.cancel();
+        let outcome_stuck = await_stage_rpc(
+            async { std::future::pending::<Result<u32, ProviderError>>().await },
+            &cancel_stuck,
+            Duration::from_millis(20),
+        )
+        .await;
+        assert!(matches!(outcome_stuck, StageRpcOutcome::CancelledTimedOut));
     }
 
     #[tokio::test]

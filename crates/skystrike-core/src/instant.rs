@@ -1017,6 +1017,873 @@ pub fn split_leading_live_clause(
     Some((cmd, remainder.to_owned()))
 }
 
+// ---------------------------------------------------------------------------
+// ALT-2: Zero-LLM Semantic UI Target Matcher (<1 ms over hot UIA elements)
+// ---------------------------------------------------------------------------
+
+/// Intent verb for zero-LLM semantic UI element targeting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiTargetVerb {
+    /// Read-only visual callout/circle (`DrawCircle` / `PointAt`); never clicks.
+    Point,
+    /// Direct single-target safe click (destructive/password labels fail closed).
+    Click,
+}
+
+/// Parsed semantic UI target query from a spoken utterance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiTargetQuery {
+    pub verb: UiTargetVerb,
+    pub target_phrase: String,
+    pub confirm_followup: bool,
+}
+
+/// High-confidence resolved UI element ready for HUD highlight or safe click.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedUiTarget {
+    pub verb: UiTargetVerb,
+    pub element: crate::UiElement,
+    pub score: f32,
+    pub margin: f32,
+    pub caption: String,
+}
+
+/// Minimum top-1 confidence score required to accept a zero-LLM UI target match.
+const UI_TARGET_MIN_SCORE: f32 = 0.72;
+/// Minimum score gap over top-2 candidate required to avoid ambiguous matches.
+const UI_TARGET_MIN_MARGIN: f32 = 0.14;
+
+/// Labels that `UiTargetVerb::Click` must NEVER auto-match so they always flow
+/// through normal SafetyGate / LLM confirmation. `UiTargetVerb::Point` may circle them.
+const DESTRUCTIVE_CLICK_TERMS: &[&str] = &[
+    "delete",
+    "remove",
+    "send",
+    "submit",
+    "buy",
+    "purchase",
+    "pay",
+    "format",
+    "shutdown",
+    "shut down",
+    "uninstall",
+    "erase",
+    "clear all",
+    "sign out",
+    "log out",
+    "logout",
+];
+
+struct UiTargetPatterns {
+    confirm_click: Regex,
+    point_query: Regex,
+    press_button: Regex,
+    click_query: Regex,
+}
+
+fn ui_target_patterns() -> &'static UiTargetPatterns {
+    static PATS: OnceLock<UiTargetPatterns> = OnceLock::new();
+    PATS.get_or_init(|| {
+        let rx = |pat: &str| Regex::new(pat).expect("valid static ui target regex pattern");
+        UiTargetPatterns {
+            confirm_click: rx(
+                r"(?i)^(?:(?:yes|yeah|yep)[,\s]+)?(?:(?:click|tap)\s+(?:it|that\s+one|that)|that\s+one)$|^(?:yes|yeah|yep)$",
+            ),
+            point_query: rx(
+                r"(?i)^(?:do\s+you\s+see\s+that|you\s+see\s+that|see\s+that|where\s+is\s+(?:the\s+)?|where's\s+(?:the\s+)?|show\s+me\s+(?:the\s+)?|circle\s+(?:the\s+)?|highlight\s+(?:the\s+)?|point\s+to\s+(?:the\s+)?|point\s+at\s+(?:the\s+)?)(.+)$",
+            ),
+            press_button: rx(r"(?i)^press\s+the\s+(.+?)\s+button$"),
+            click_query: rx(r"(?i)^(?:click\s+on|click|tap\s+on|tap)\s+(?:the\s+)?(.+)$"),
+        }
+    })
+}
+
+/// Returns `true` when `transcript` is a short affirmative follow-up intended
+/// to confirm a pending deictic `"This one?"` circle (e.g. `"yes"`, `"yeah"`,
+/// `"yep"`, `"that one"`, `"click it"`, `"yes click it"`, `"click that one"`).
+///
+/// Kept separate from [`parse_ui_target_query`] so bare affirmatives never
+/// interfere with normal turns when no deictic target is pending.
+pub fn is_deictic_confirm_click(transcript: &str) -> bool {
+    let raw = transcript.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let clean = strip_polite(raw, patterns());
+    if clean.is_empty() {
+        return false;
+    }
+    ui_target_patterns().confirm_click.is_match(&clean)
+}
+
+fn is_rejected_target_phrase(phrase: &str, verb: UiTargetVerb) -> bool {
+    let trimmed = phrase.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return true;
+    }
+    let norm = normalize_ui_text(trimmed);
+    if norm.is_empty() {
+        return true;
+    }
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if words.is_empty() {
+        return true;
+    }
+    // Reject compound/multi-step sentences.
+    if words
+        .iter()
+        .any(|w| matches!(*w, "and" | "then" | "type" | "after"))
+    {
+        return true;
+    }
+    if verb == UiTargetVerb::Click {
+        // Reject generic pronouns / deictic placeholders.
+        if matches!(
+            norm.as_str(),
+            "it" | "that"
+                | "this"
+                | "here"
+                | "there"
+                | "that one"
+                | "this one"
+                | "one"
+                | "me"
+                | "them"
+                | "something"
+                | "anything"
+        ) {
+            return true;
+        }
+        // Reject numeric badge references such as "click 5", "click #5", "click number 5".
+        if words.iter().all(|w| w.bytes().all(|b| b.is_ascii_digit())) {
+            return true;
+        }
+        if words.len() == 2
+            && matches!(words[0], "number" | "badge" | "item" | "no")
+            && words[1].bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn strip_leading_article(phrase: &str) -> &str {
+    let trimmed = phrase.trim();
+    for prefix in ["the ", "that ", "this ", "a ", "an "] {
+        if trimmed.len() >= prefix.len() && trimmed[..prefix.len()].eq_ignore_ascii_case(prefix) {
+            return trimmed[prefix.len()..].trim();
+        }
+    }
+    trimmed
+}
+
+/// Parses natural pointing/highlighting or single-target click utterances into a
+/// [`UiTargetQuery`] for zero-LLM element resolution.
+///
+/// Bare deictic confirmations (`"yes"`, `"click it"`, `"that one"`) intentionally
+/// return `None` here; check [`is_deictic_confirm_click`] only when a `"This one?"`
+/// circle is already pending.
+pub fn parse_ui_target_query(transcript: &str) -> Option<UiTargetQuery> {
+    let raw = transcript.trim();
+    if raw.is_empty() {
+        return None;
+    }
+    let clean = strip_polite(raw, patterns());
+    if clean.is_empty() {
+        return None;
+    }
+    let pats = ui_target_patterns();
+
+    if let Some(caps) = try_captures(&pats.point_query, &clean)
+        && let Some(sp) = caps.get_group(1)
+    {
+        let phrase = strip_leading_article(&clean[sp.range()]);
+        if !is_rejected_target_phrase(phrase, UiTargetVerb::Point) {
+            return Some(UiTargetQuery {
+                verb: UiTargetVerb::Point,
+                target_phrase: phrase.to_owned(),
+                confirm_followup: false,
+            });
+        }
+        return None;
+    }
+
+    if let Some(caps) = try_captures(&pats.press_button, &clean)
+        && let Some(sp) = caps.get_group(1)
+    {
+        let phrase = clean[sp.range()].trim();
+        if !is_rejected_target_phrase(phrase, UiTargetVerb::Click) {
+            return Some(UiTargetQuery {
+                verb: UiTargetVerb::Click,
+                target_phrase: phrase.to_owned(),
+                confirm_followup: false,
+            });
+        }
+        return None;
+    }
+
+    if let Some(caps) = try_captures(&pats.click_query, &clean)
+        && let Some(sp) = caps.get_group(1)
+    {
+        let phrase = clean[sp.range()].trim();
+        if !is_rejected_target_phrase(phrase, UiTargetVerb::Click) {
+            return Some(UiTargetQuery {
+                verb: UiTargetVerb::Click,
+                target_phrase: phrase.to_owned(),
+                confirm_followup: false,
+            });
+        }
+        return None;
+    }
+
+    None
+}
+
+fn normalize_ui_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    for c in input.chars() {
+        if c.is_alphanumeric() {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        } else if !prev_space {
+            out.push(' ');
+            prev_space = true;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn is_destructive_label(text: &str) -> bool {
+    let norm = normalize_ui_text(text);
+    if norm.is_empty() {
+        return false;
+    }
+    let padded = format!(" {norm} ");
+    DESTRUCTIVE_CLICK_TERMS.iter().any(|term| {
+        let needle = format!(" {term} ");
+        padded.contains(&needle)
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RoleClass {
+    Any,
+    Input,
+    Interactive,
+}
+
+struct SynonymSpec {
+    role_class: RoleClass,
+    is_search_bar: bool,
+    strict_input_role: bool,
+    aliases: &'static [&'static str],
+    keywords: &'static [&'static str],
+}
+
+const SYNONYMS: &[SynonymSpec] = &[
+    SynonymSpec {
+        role_class: RoleClass::Input,
+        is_search_bar: true,
+        strict_input_role: true,
+        aliases: &[
+            "search bar",
+            "search box",
+            "search field",
+            "search input",
+            "address bar",
+            "url bar",
+            "location bar",
+            "omnibox",
+            "address and search bar",
+        ],
+        keywords: &[
+            "search", "address", "url", "find", "query", "omnibox", "location",
+        ],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Input,
+        is_search_bar: true,
+        strict_input_role: false,
+        aliases: &["search"],
+        keywords: &["search", "address", "url", "find", "query"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &[
+            "back",
+            "back button",
+            "go back",
+            "navigate back",
+            "previous page",
+        ],
+        keywords: &["back"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &[
+            "forward",
+            "forward button",
+            "go forward",
+            "navigate forward",
+            "next page",
+        ],
+        keywords: &["forward"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &[
+            "refresh",
+            "reload",
+            "refresh button",
+            "reload button",
+            "reload page",
+            "reload this page",
+            "refresh page",
+        ],
+        keywords: &["refresh", "reload"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &["close", "close button", "dismiss", "exit"],
+        keywords: &["close"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &["minimize", "minimize button", "minimise"],
+        keywords: &["minimize", "minimise"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &["maximize", "maximize button", "maximise"],
+        keywords: &["maximize", "maximise"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &["new tab", "new tab button", "open new tab", "add tab"],
+        keywords: &["new tab"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &[
+            "settings",
+            "settings button",
+            "preferences",
+            "gear",
+            "options",
+        ],
+        keywords: &["settings", "preferences", "options"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &[
+            "menu",
+            "menu button",
+            "more options",
+            "more actions",
+            "hamburger",
+        ],
+        keywords: &["menu", "more options", "more actions"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &["send", "send button", "send message"],
+        keywords: &["send"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &["play", "play button", "play video", "play music"],
+        keywords: &["play"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &["pause", "pause button", "pause video", "pause music"],
+        keywords: &["pause"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &["mute", "mute button", "toggle mute", "unmute"],
+        keywords: &["mute", "unmute"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &["share", "share button", "share this"],
+        keywords: &["share"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &[
+            "bookmarks",
+            "bookmark",
+            "bookmarks button",
+            "favorites",
+            "favourites",
+        ],
+        keywords: &[
+            "bookmark",
+            "bookmarks",
+            "favorite",
+            "favorites",
+            "favourites",
+        ],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &["extensions", "extension", "extensions button", "add ons"],
+        keywords: &["extension", "extensions"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &[
+            "profile",
+            "profile button",
+            "account",
+            "avatar",
+            "your profile",
+        ],
+        keywords: &["profile", "account", "avatar"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &[
+            "downloads",
+            "download",
+            "downloads button",
+            "show downloads",
+        ],
+        keywords: &["download", "downloads"],
+    },
+    SynonymSpec {
+        role_class: RoleClass::Interactive,
+        is_search_bar: false,
+        strict_input_role: false,
+        aliases: &["history", "history button", "browsing history"],
+        keywords: &["history"],
+    },
+];
+
+fn strip_role_suffix(norm: &str) -> (&str, RoleClass) {
+    for (suffix, role) in [
+        (" button", RoleClass::Interactive),
+        (" btn", RoleClass::Interactive),
+        (" icon", RoleClass::Interactive),
+        (" link", RoleClass::Interactive),
+        (" tab", RoleClass::Interactive),
+        (" menu item", RoleClass::Interactive),
+        (" item", RoleClass::Interactive),
+        (" box", RoleClass::Input),
+        (" field", RoleClass::Input),
+        (" input", RoleClass::Input),
+        (" bar", RoleClass::Input),
+    ] {
+        if let Some(stem) = norm.strip_suffix(suffix) {
+            let trimmed = stem.trim();
+            if !trimmed.is_empty() {
+                return (trimmed, role);
+            }
+        }
+    }
+    (norm, RoleClass::Any)
+}
+
+fn find_synonym(norm: &str, core: &str) -> Option<&'static SynonymSpec> {
+    SYNONYMS.iter().find(|spec| {
+        spec.aliases
+            .iter()
+            .any(|alias| *alias == norm || *alias == core)
+    })
+}
+
+fn is_input_role(control_type: &str) -> bool {
+    let lower = control_type.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "edit" | "combobox" | "combo box" | "searchbox" | "search box"
+    )
+}
+
+fn is_chrome_interactive_role(control_type: &str) -> bool {
+    let lower = control_type.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "button" | "menuitem" | "menu item" | "tabitem" | "tab item" | "hyperlink" | "link"
+    )
+}
+
+fn is_general_interactive_role(control_type: &str) -> bool {
+    is_input_role(control_type)
+        || is_chrome_interactive_role(control_type)
+        || matches!(
+            control_type.trim().to_ascii_lowercase().as_str(),
+            "checkbox" | "radiobutton" | "listitem" | "treeitem" | "splitbutton" | "togglebutton"
+        )
+}
+
+fn contains_whole_phrase(haystack_padded: &str, phrase: &str) -> bool {
+    if phrase.is_empty() {
+        return false;
+    }
+    let needle = format!(" {phrase} ");
+    haystack_padded.contains(&needle)
+}
+
+fn score_element_candidate(
+    el: &crate::UiElement,
+    query_norm: &str,
+    query_core: &str,
+    query_tokens: &[&str],
+    role_hint: RoleClass,
+    synonym: Option<&SynonymSpec>,
+    top_band_bottom: i32,
+) -> f32 {
+    let elem_norm = normalize_ui_text(&el.name);
+    let elem_core = strip_role_suffix(&elem_norm).0;
+    let elem_tokens: Vec<&str> = elem_norm.split_whitespace().collect();
+    let elem_padded = if elem_norm.is_empty() {
+        String::new()
+    } else {
+        format!(" {elem_norm} ")
+    };
+
+    let elem_is_input = is_input_role(&el.control_type);
+    let elem_is_chrome = is_chrome_interactive_role(&el.control_type);
+    let elem_is_interactive = is_general_interactive_role(&el.control_type);
+    let in_top_band = el.bounds[1] <= top_band_bottom;
+
+    let mut name_score = 0.0_f32;
+    let mut matched_by_synonym = false;
+
+    if !elem_norm.is_empty() {
+        if elem_norm == query_norm {
+            name_score = 0.76;
+        } else if !query_core.is_empty() && elem_core == query_core {
+            name_score = 0.75;
+        } else if let Some(spec) = synonym
+            && spec
+                .aliases
+                .iter()
+                .any(|alias| *alias == elem_norm || *alias == elem_core)
+        {
+            name_score = 0.73;
+            matched_by_synonym = true;
+        } else if !query_core.is_empty() && contains_whole_phrase(&elem_padded, query_core) {
+            let mut matched_count = query_core.split_whitespace().count();
+            if let Some(spec) = synonym {
+                let extra = elem_tokens
+                    .iter()
+                    .filter(|t| {
+                        !query_core.split_whitespace().any(|q| q == **t)
+                            && spec.keywords.contains(t)
+                    })
+                    .count();
+                matched_count += extra;
+            }
+            let ratio = (matched_count as f32 / elem_tokens.len().max(1) as f32).min(1.0);
+            name_score = 0.50 + 0.18 * ratio;
+        } else if let Some(spec) = synonym {
+            let alias_hit = spec
+                .aliases
+                .iter()
+                .filter(|alias| contains_whole_phrase(&elem_padded, alias))
+                .max_by_key(|a| a.len());
+            if let Some(alias) = alias_hit {
+                let ratio = (alias.split_whitespace().count() as f32
+                    / elem_tokens.len().max(1) as f32)
+                    .min(1.0);
+                name_score = 0.50 + 0.18 * ratio;
+                matched_by_synonym = true;
+            } else {
+                let kw_hits = spec
+                    .keywords
+                    .iter()
+                    .filter(|kw| contains_whole_phrase(&elem_padded, kw))
+                    .count();
+                if kw_hits > 0 {
+                    let ratio = (kw_hits as f32 / elem_tokens.len().max(1) as f32).min(1.0);
+                    name_score = if spec.is_search_bar && elem_is_input {
+                        0.48 + 0.10 * ratio
+                    } else {
+                        0.46 + 0.10 * ratio
+                    };
+                    matched_by_synonym = true;
+                }
+            }
+        }
+
+        if name_score == 0.0
+            && elem_norm.len() >= 3
+            && !query_core.is_empty()
+            && contains_whole_phrase(&format!(" {query_core} "), &elem_norm)
+        {
+            let ratio = (elem_tokens.len() as f32 / query_tokens.len().max(1) as f32).min(1.0);
+            name_score = 0.42 + 0.16 * ratio;
+        }
+
+        if name_score == 0.0 && !query_tokens.is_empty() && !elem_tokens.is_empty() {
+            let inter = query_tokens
+                .iter()
+                .filter(|qt| elem_tokens.iter().any(|et| et == *qt))
+                .count();
+            if inter > 0 {
+                let union = query_tokens.len() + elem_tokens.len() - inter;
+                let jaccard = inter as f32 / union.max(1) as f32;
+                let q_cov = inter as f32 / query_tokens.len().max(1) as f32;
+                name_score = 0.26 * jaccard + 0.28 * q_cov;
+            } else if elem_norm.contains(query_core) && query_core.len() >= 3 {
+                let ratio = (query_core.len() as f32 / elem_norm.len().max(1) as f32).min(1.0);
+                name_score = 0.36 + 0.14 * ratio;
+            }
+        }
+    } else if let Some(spec) = synonym
+        && spec.is_search_bar
+        && elem_is_input
+        && in_top_band
+    {
+        // Unnamed top-band Edit/ComboBox/SearchBox can match a browser search/address bar query.
+        name_score = 0.48;
+        matched_by_synonym = true;
+    }
+
+    if name_score <= 0.0 {
+        return 0.0;
+    }
+
+    let role_bonus = if let Some(spec) = synonym {
+        match spec.role_class {
+            RoleClass::Input => {
+                if elem_is_input {
+                    0.16
+                } else if spec.strict_input_role {
+                    -0.18
+                } else {
+                    0.0
+                }
+            }
+            RoleClass::Interactive => {
+                if elem_is_chrome {
+                    0.16
+                } else if elem_is_interactive && !matched_by_synonym {
+                    0.10
+                } else {
+                    0.0
+                }
+            }
+            RoleClass::Any => {
+                if elem_is_interactive {
+                    0.12
+                } else {
+                    0.0
+                }
+            }
+        }
+    } else {
+        match role_hint {
+            RoleClass::Input => {
+                if elem_is_input {
+                    0.16
+                } else {
+                    -0.12
+                }
+            }
+            RoleClass::Interactive => {
+                if elem_is_chrome {
+                    0.16
+                } else if elem_is_interactive {
+                    0.08
+                } else {
+                    0.0
+                }
+            }
+            RoleClass::Any => {
+                if elem_is_interactive {
+                    0.12
+                } else {
+                    0.0
+                }
+            }
+        }
+    };
+
+    let top_bar_prior = if synonym.is_some_and(|s| s.is_search_bar) && elem_is_input && in_top_band
+    {
+        0.08
+    } else {
+        0.0
+    };
+
+    (name_score + role_bonus + top_bar_prior).max(0.0)
+}
+
+fn format_target_caption(verb: UiTargetVerb, el: &crate::UiElement) -> String {
+    let raw_name = el.name.trim();
+    let short_name = if raw_name.chars().count() > 40 {
+        let mut s: String = raw_name.chars().take(37).collect();
+        s.push_str("...");
+        s
+    } else {
+        raw_name.to_owned()
+    };
+    match verb {
+        UiTargetVerb::Point => {
+            if short_name.is_empty() {
+                "This one?".into()
+            } else {
+                format!("This one? ({short_name})")
+            }
+        }
+        UiTargetVerb::Click => {
+            if short_name.is_empty() {
+                "Click".into()
+            } else {
+                short_name
+            }
+        }
+    }
+}
+
+/// Resolves a [`UiTargetQuery`] against hot UIA `elements` using zero-LLM fuzzy
+/// scoring, universal role synonyms, and a fail-closed confidence/margin gate.
+///
+/// Requires `top1_score >= 0.72` AND `(top1_score - top2_score) >= 0.14` (unless
+/// only one candidate scored above zero). For [`UiTargetVerb::Click`], password
+/// elements and destructive labels always return `None`.
+pub fn resolve_ui_target_from_elements(
+    query: &UiTargetQuery,
+    elements: &[crate::UiElement],
+) -> Option<ResolvedUiTarget> {
+    if query.confirm_followup {
+        return None;
+    }
+    let query_norm = normalize_ui_text(&query.target_phrase);
+    if query_norm.is_empty() {
+        return None;
+    }
+    // Fail closed if the click query itself names a destructive action.
+    if query.verb == UiTargetVerb::Click && is_destructive_label(&query_norm) {
+        return None;
+    }
+
+    let (query_core, role_hint) = strip_role_suffix(&query_norm);
+    let query_tokens: Vec<&str> = query_core.split_whitespace().collect();
+    let synonym = find_synonym(&query_norm, query_core);
+
+    let eligible: Vec<&crate::UiElement> = elements
+        .iter()
+        .filter(|el| {
+            let w = el.bounds[2].saturating_sub(el.bounds[0]);
+            let h = el.bounds[3].saturating_sub(el.bounds[1]);
+            el.is_enabled
+                && w > 0
+                && h > 0
+                && (query.verb != UiTargetVerb::Click || !el.is_password)
+        })
+        .collect();
+    if eligible.is_empty() {
+        return None;
+    }
+
+    let min_top = eligible.iter().map(|e| e.bounds[1]).min().unwrap_or(0);
+    let max_bottom = eligible
+        .iter()
+        .map(|e| e.bounds[3])
+        .max()
+        .unwrap_or(min_top);
+    let span = max_bottom.saturating_sub(min_top).max(600);
+    let top_band_bottom = min_top.saturating_add(((span as i64 * 18) / 100).min(200) as i32);
+
+    let mut scored: Vec<(f32, &crate::UiElement)> = eligible
+        .into_iter()
+        .filter_map(|el| {
+            let score = score_element_candidate(
+                el,
+                &query_norm,
+                query_core,
+                &query_tokens,
+                role_hint,
+                synonym,
+                top_band_bottom,
+            );
+            (score > 0.0).then_some((score, el))
+        })
+        .collect();
+
+    if scored.is_empty() {
+        return None;
+    }
+
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (top1_raw, top1_el) = scored[0];
+    let top1_score = top1_raw.min(1.0);
+    let margin = if scored.len() > 1 {
+        top1_raw - scored[1].0
+    } else {
+        top1_score
+    };
+
+    if top1_score < UI_TARGET_MIN_SCORE {
+        return None;
+    }
+    if scored.len() > 1 && margin < UI_TARGET_MIN_MARGIN {
+        return None;
+    }
+    // Check destructive label on the winning element AFTER ranking so a destructive
+    // winner never falls through to a weaker non-destructive sibling.
+    if query.verb == UiTargetVerb::Click && is_destructive_label(&top1_el.name) {
+        return None;
+    }
+
+    let caption = format_target_caption(query.verb, top1_el);
+    Some(ResolvedUiTarget {
+        verb: query.verb,
+        element: top1_el.clone(),
+        score: top1_score,
+        margin,
+        caption,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2169,5 +3036,250 @@ mod tests {
         ] {
             assert_eq!(split_leading_live_clause(blocked, &ctx), None, "{blocked}");
         }
+    }
+
+    fn make_el(name: &str, control_type: &str, bounds: [i32; 4]) -> crate::UiElement {
+        crate::UiElement {
+            runtime_id: vec![],
+            name: name.into(),
+            control_type: control_type.into(),
+            bounds,
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        }
+    }
+
+    #[test]
+    fn parses_point_and_click_ui_target_queries() {
+        for (phrase, expected_target) in [
+            ("hey you see that search bar?", "search bar"),
+            ("do you see that search bar?", "search bar"),
+            ("see that refresh button?", "refresh button"),
+            ("where is the settings button?", "settings button"),
+            ("where's the address bar?", "address bar"),
+            ("show me the bookmarks button", "bookmarks button"),
+            ("circle the search bar", "search bar"),
+            ("highlight the back button", "back button"),
+            ("point to the new tab button", "new tab button"),
+            ("point at the mute button", "mute button"),
+        ] {
+            assert_eq!(
+                parse_ui_target_query(phrase),
+                Some(UiTargetQuery {
+                    verb: UiTargetVerb::Point,
+                    target_phrase: expected_target.into(),
+                    confirm_followup: false,
+                }),
+                "{phrase}"
+            );
+        }
+
+        for (phrase, expected_target) in [
+            ("click the settings button", "settings button"),
+            ("click on the back button", "back button"),
+            ("click refresh", "refresh"),
+            ("tap downloads", "downloads"),
+            ("press the Settings button", "Settings"),
+        ] {
+            assert_eq!(
+                parse_ui_target_query(phrase),
+                Some(UiTargetQuery {
+                    verb: UiTargetVerb::Click,
+                    target_phrase: expected_target.into(),
+                    confirm_followup: false,
+                }),
+                "{phrase}"
+            );
+        }
+
+        // Reject compound sentences, pronouns, number badges, and bare confirm follow-ups.
+        for rejected in [
+            "",
+            "click it",
+            "click that",
+            "click here",
+            "click that one",
+            "click 5",
+            "click #4",
+            "click number 3",
+            "click the settings button and scroll down",
+            "click search then type hello",
+            "click refresh after it loads",
+            "press enter",
+            "yes",
+            "yeah",
+            "yep",
+            "that one",
+            "yes click it",
+            "you see that?",
+        ] {
+            assert_eq!(parse_ui_target_query(rejected), None, "{rejected}");
+        }
+    }
+
+    #[test]
+    fn recognizes_deictic_confirm_click_followups() {
+        for ok in [
+            "yes",
+            "Yes.",
+            "yeah",
+            "yep!",
+            "that one",
+            "click it",
+            "yes click it",
+            "yes, click it!",
+            "click that one",
+            "hey, yeah",
+            "yes please",
+        ] {
+            assert!(is_deictic_confirm_click(ok), "{ok}");
+        }
+        for nope in [
+            "",
+            "no",
+            "nope",
+            "cancel",
+            "maybe",
+            "not that one",
+            "yes delete it",
+            "click the settings button",
+            "yes and scroll down",
+        ] {
+            assert!(!is_deictic_confirm_click(nope), "{nope}");
+        }
+    }
+
+    #[test]
+    fn resolves_search_bar_and_role_synonyms_over_hot_uia() {
+        let browser_elements = vec![
+            make_el("Back", "Button", [12, 48, 44, 80]),
+            make_el("Forward", "Button", [48, 48, 80, 80]),
+            make_el("Reload", "Button", [84, 48, 116, 80]),
+            make_el("Address and search bar", "Edit", [130, 48, 920, 80]),
+            make_el("Search", "Button", [924, 48, 960, 80]),
+            make_el("Settings", "Button", [970, 48, 1002, 80]),
+            make_el("Search comments", "Edit", [130, 680, 600, 720]),
+        ];
+
+        let q = parse_ui_target_query("hey you see that search bar?").unwrap();
+        let resolved = resolve_ui_target_from_elements(&q, &browser_elements).expect("search bar");
+        assert_eq!(resolved.verb, UiTargetVerb::Point);
+        assert_eq!(resolved.element.name, "Address and search bar");
+        assert!(resolved.score >= 0.72, "score={}", resolved.score);
+        assert!(resolved.margin >= 0.14, "margin={}", resolved.margin);
+
+        let q = parse_ui_target_query("circle the search bar").unwrap();
+        let resolved = resolve_ui_target_from_elements(&q, &browser_elements).expect("circle");
+        assert_eq!(resolved.element.name, "Address and search bar");
+
+        let q = parse_ui_target_query("click the settings button").unwrap();
+        let resolved = resolve_ui_target_from_elements(&q, &browser_elements).expect("settings");
+        assert_eq!(resolved.verb, UiTargetVerb::Click);
+        assert_eq!(resolved.element.name, "Settings");
+        assert!(resolved.score >= 0.72);
+        assert!(resolved.margin >= 0.14);
+
+        let q = parse_ui_target_query("click refresh").unwrap();
+        let resolved = resolve_ui_target_from_elements(&q, &browser_elements).expect("refresh");
+        assert_eq!(resolved.element.name, "Reload");
+    }
+
+    #[test]
+    fn fails_closed_on_destructive_clicks_ambiguity_passwords_and_disabled() {
+        let elements = vec![
+            make_el("Delete", "Button", [100, 100, 180, 132]),
+            make_el("Delete draft", "Button", [200, 100, 300, 132]),
+            make_el("Buy Now", "Button", [320, 100, 420, 132]),
+            make_el("Sign out", "MenuItem", [440, 100, 520, 132]),
+            make_el("Display settings", "Button", [540, 100, 680, 132]),
+            make_el("Open", "Button", [100, 200, 160, 232]),
+            make_el("Open", "Button", [200, 200, 260, 232]),
+            crate::UiElement {
+                runtime_id: vec![],
+                name: "Secret".into(),
+                control_type: "Edit".into(),
+                bounds: [100, 300, 260, 332],
+                is_enabled: true,
+                is_password: true,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            },
+            crate::UiElement {
+                runtime_id: vec![],
+                name: "DisabledBtn".into(),
+                control_type: "Button".into(),
+                bounds: [100, 400, 200, 432],
+                is_enabled: false,
+                is_password: false,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            },
+            make_el("ZeroBounds", "Button", [100, 500, 100, 532]),
+        ];
+
+        // Destructive Click queries must abstain (return None).
+        for cmd in ["click delete", "click the buy now button", "click sign out"] {
+            let q = parse_ui_target_query(cmd).unwrap();
+            assert_eq!(
+                resolve_ui_target_from_elements(&q, &elements),
+                None,
+                "{cmd}"
+            );
+        }
+
+        // Point CAN circle destructive targets safely.
+        let q = parse_ui_target_query("circle the delete button").unwrap();
+        let resolved = resolve_ui_target_from_elements(&q, &elements).expect("circle delete");
+        assert_eq!(resolved.verb, UiTargetVerb::Point);
+        assert_eq!(resolved.element.name, "Delete");
+
+        // "Display settings" must NOT falsely trip the "pay" destructive rule.
+        let q = parse_ui_target_query("click display settings").unwrap();
+        assert_eq!(
+            resolve_ui_target_from_elements(&q, &elements)
+                .expect("display settings")
+                .element
+                .name,
+            "Display settings"
+        );
+
+        // Duplicate/ambiguous buttons must abstain (margin < 0.14).
+        let q = parse_ui_target_query("click open").unwrap();
+        assert_eq!(resolve_ui_target_from_elements(&q, &elements), None);
+
+        // Password fields are blocked for Click, allowed for Point.
+        let q_click = parse_ui_target_query("click secret").unwrap();
+        assert_eq!(resolve_ui_target_from_elements(&q_click, &elements), None);
+        let q_point = parse_ui_target_query("circle secret").unwrap();
+        assert_eq!(
+            resolve_ui_target_from_elements(&q_point, &elements)
+                .expect("point secret")
+                .element
+                .name,
+            "Secret"
+        );
+
+        // Disabled and zero-bounds elements are never matched.
+        for cmd in ["circle disabledbtn", "circle zerobounds"] {
+            let q = parse_ui_target_query(cmd).unwrap();
+            assert_eq!(
+                resolve_ui_target_from_elements(&q, &elements),
+                None,
+                "{cmd}"
+            );
+        }
+
+        // confirm_followup query never resolves against elements directly.
+        let follow = UiTargetQuery {
+            verb: UiTargetVerb::Click,
+            target_phrase: String::new(),
+            confirm_followup: true,
+        };
+        assert_eq!(resolve_ui_target_from_elements(&follow, &elements), None);
     }
 }

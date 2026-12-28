@@ -16,12 +16,12 @@ use crate::VoiceError;
 use crate::echo::{PlaybackMatch, TranscriptEcho};
 use crate::wasapi::WasapiRenderStream;
 
-const SHORT_REPLY_MAX_WORDS: usize = 10;
-const SHORT_REPLY_MAX_CHARS: usize = 64;
-const COMMA_SPLIT_MIN_WORDS: usize = 6;
+const SHORT_REPLY_MAX_WORDS: usize = 5;
+const SHORT_REPLY_MAX_CHARS: usize = 36;
+const COMMA_SPLIT_MIN_WORDS: usize = 4;
 const COMMA_SPLIT_MIN_CHARS: usize = 32;
-/// Brief natural breath pause (`80 ms`) inserted before streamed KittenTTS clauses #2..N.
-const STREAM_INTER_CLAUSE_GAP_MS: u64 = 80;
+/// Brief natural breath pause (`25 ms`) inserted before streamed KittenTTS clauses #2..N.
+const STREAM_INTER_CLAUSE_GAP_MS: u64 = 25;
 
 fn has_spoken_content(s: &str) -> bool {
     s.chars().any(char::is_alphanumeric)
@@ -49,11 +49,11 @@ fn ends_with_abbreviation(s: &str) -> bool {
 /// Splits multi-sentence or long assistant replies into natural spoken clauses for low-latency
 /// streaming synthesis.
 ///
-/// - Short replies (`<= 10` words AND `<= 64` chars) are returned unchanged as a single clause
+/// - Short replies (`<= 5` words AND `<= 36` chars) are returned unchanged as a single clause
 ///   with zero split overhead.
 /// - Breaks on sentence terminators (`. `, `! `, `? `), newlines, `; `, and `: ` (preserving
 ///   common abbreviations, decimals, version numbers, times, and paths).
-/// - Breaks on `, ` once the accumulated clause already has `>= 6` words and `>= 32` chars.
+/// - Breaks on `, ` once the accumulated clause already has `>= 4` words and `>= 32` chars.
 /// - Never emits empty or punctuation-only fragments.
 pub fn split_tts_clauses(text: &str) -> Vec<String> {
     let trimmed = text.trim();
@@ -207,6 +207,12 @@ pub fn synthesize_text_to_pcm16(
     }
 
     if let Some(id) = preferred_voice_id.filter(|id| crate::kitten_tts::is_kitten_voice_id(id)) {
+        if let Some((pcm, rate)) = crate::kitten_tts::lookup_cached_tts_clip(id, trimmed)
+            && rate > 0
+            && !pcm.is_empty()
+        {
+            return Ok((rate, pcm));
+        }
         match crate::kitten_tts::synthesize_pcm16_with_voice(trimmed, id, 1.0) {
             Ok((rate, pcm, _metrics)) if !pcm.is_empty() => return Ok((rate, pcm)),
             Ok(_) => return Ok((crate::kitten_tts::KITTEN_SAMPLE_RATE_HZ, Vec::new())),
@@ -515,7 +521,24 @@ fn speak_reply_blocking(
     // Clause-level streaming synthesis for KittenTTS when >= 2 clauses:
     // synthesize clause #1 and enqueue immediately for ~150-250 ms TTFA, then
     // synthesize & enqueue clauses #2..N while clause #1 is already playing.
+    // Check the 0 ms RAM static clip bank FIRST to bypass ONNX synthesis and inter-clause gaps.
     if let Some(kitten_id) = voice.filter(|id| crate::kitten_tts::is_kitten_voice_id(id)) {
+        if let Some((pcm, rate)) = crate::kitten_tts::lookup_cached_tts_clip(kitten_id, &text)
+            && rate > 0
+            && !pcm.is_empty()
+        {
+            if is_cancelled() {
+                return Err(interrupted_err());
+            }
+            let played = render
+                .upgrade()
+                .and_then(|stream| stream.enqueue_reply(rate, &pcm, generation))
+                .ok_or_else(interrupted_err)?;
+            record_echo(&text);
+            played.recv().map_err(|_| interrupted_err())?;
+            return record_final(text).then_some(()).ok_or_else(interrupted_err);
+        }
+
         let clauses = split_tts_clauses(&text);
         if clauses.len() >= 2 {
             let mut record_echo = Some(record_echo);
@@ -524,6 +547,13 @@ fn speak_reply_blocking(
                 &clauses,
                 &is_cancelled,
                 |clause| {
+                    if let Some((pcm, rate)) =
+                        crate::kitten_tts::lookup_cached_tts_clip(kitten_id, clause)
+                        && rate > 0
+                        && !pcm.is_empty()
+                    {
+                        return Ok((rate, pcm));
+                    }
                     crate::kitten_tts::synthesize_pcm16_with_voice(clause, kitten_id, 1.0)
                         .map(|(rate, pcm, _metrics)| (rate, pcm))
                 },
@@ -715,8 +745,16 @@ mod tests {
         let short_two = "Done. Clicked the export button.";
         assert_eq!(split_tts_clauses(short_two), vec![short_two]);
 
-        let boundary = "One two three four five six seven eight nine ten.";
-        assert_eq!(split_tts_clauses(boundary), vec![boundary]);
+        // Single sentence without internal terminators stays intact even past 5 words.
+        let single_sentence = "One two three four five six seven eight nine ten.";
+        assert_eq!(split_tts_clauses(single_sentence), vec![single_sentence]);
+
+        // Multi-sentence replies exceeding 5 words / 36 chars stream by clause.
+        let six_words = "Done. Now opening Google Chrome today.";
+        assert_eq!(
+            split_tts_clauses(six_words),
+            vec!["Done.", "Now opening Google Chrome today."]
+        );
     }
 
     #[test]
@@ -766,7 +804,7 @@ mod tests {
         let clause_words: Vec<&str> = clauses.iter().flat_map(|c| c.split_whitespace()).collect();
         assert_eq!(clause_words, original_words);
 
-        // Short leading comma (< 6 words / < 32 chars) must NOT split early.
+        // Short leading comma (< 4 words / < 32 chars) must NOT split early.
         let short_lead =
             "Yes, I am opening your browser window right now so you can review the latest report.";
         assert_eq!(split_tts_clauses(short_lead), vec![short_lead]);
@@ -834,9 +872,9 @@ mod tests {
         assert_eq!(events[2], format!("synth:{}", clauses[1]));
         assert_eq!(events[3], "enqueue:first=false");
         assert_eq!(enqueued_lens[0], 240);
-        // Clauses #2..N carry the 80 ms inter-clause breath gap (1_920 samples @ 24 kHz).
-        assert_eq!(enqueued_lens[1], 1_920 + 240);
-        assert_eq!(enqueued_lens[2], 1_920 + 240);
+        // Clauses #2..N carry the 25 ms inter-clause breath gap (600 samples @ 24 kHz).
+        assert_eq!(enqueued_lens[1], 600 + 240);
+        assert_eq!(enqueued_lens[2], 600 + 240);
         let now_s = speaker.now_secs();
         assert!(
             te.lock()

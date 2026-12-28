@@ -167,6 +167,7 @@ impl OverlayAnnotation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayAction {
     None,
+    ToggleTalkClicked,
     StopClicked,
     ConfirmClicked,
     /// A hit alone never submits a turn.
@@ -219,14 +220,18 @@ impl HitRect {
         x >= self.left && x < self.right && y >= self.top && y < self.bottom
     }
 
+    pub fn offset(self, dx: i32, dy: i32) -> Self {
+        Self {
+            left: self.left + dx,
+            top: self.top + dy,
+            right: self.right + dx,
+            bottom: self.bottom + dy,
+        }
+    }
+
     #[cfg(windows)]
     fn translated(self, x: i32, y: i32) -> Self {
-        Self {
-            left: self.left + x,
-            top: self.top + y,
-            right: self.right + x,
-            bottom: self.bottom + y,
-        }
+        self.offset(x, y)
     }
 
     #[cfg(any(windows, test))]
@@ -259,8 +264,8 @@ pub fn primary_monitor_bounds() -> (i32, i32, u32, u32) {
 
 /// Resolves the primary monitor rect `(x, y, width, height)` in overlay-local coordinates.
 /// When the overlay spans the Windows virtual desktop (including multi-monitor negative origins),
-/// anchors cleanly to the primary monitor; in headless custom-sized render tests, falls back to
-/// the overlay canvas bounds `(0, 0, frame_width, frame_height)`.
+/// anchors cleanly to the primary monitor; in headless custom-sized render tests at `(0, 0)` that
+/// fit within the primary monitor, preserves exact canvas bounds `(0, 0, frame_width, frame_height)`.
 pub fn primary_monitor_rect_in_frame(
     origin_x: i32,
     origin_y: i32,
@@ -268,22 +273,41 @@ pub fn primary_monitor_rect_in_frame(
     frame_height: u32,
 ) -> (f32, f32, f32, f32) {
     let (px, py, pw, ph) = primary_monitor_bounds();
-    let fx_end = i64::from(origin_x) + i64::from(frame_width);
-    let fy_end = i64::from(origin_y) + i64::from(frame_height);
-    if pw > 0
-        && ph > 0
-        && i64::from(origin_x) <= i64::from(px)
-        && i64::from(origin_y) <= i64::from(py)
-        && fx_end >= i64::from(px) + i64::from(pw)
-        && fy_end >= i64::from(py) + i64::from(ph)
-    {
-        return (
-            (px - origin_x) as f32,
-            (py - origin_y) as f32,
-            pw as f32,
-            ph as f32,
-        );
+    if pw == 0 || ph == 0 {
+        return (0.0, 0.0, frame_width as f32, frame_height as f32);
     }
+    let fx0 = i64::from(origin_x);
+    let fy0 = i64::from(origin_y);
+    let fx1 = fx0 + i64::from(frame_width);
+    let fy1 = fy0 + i64::from(frame_height);
+    let px0 = i64::from(px);
+    let py0 = i64::from(py);
+    let px1 = px0 + i64::from(pw);
+    let py1 = py0 + i64::from(ph);
+
+    // Full containment: primary monitor sits wholly inside the virtual-desktop overlay frame.
+    if fx0 <= px0 && fy0 <= py0 && fx1 >= px1 && fy1 >= py1 {
+        return ((px0 - fx0) as f32, (py0 - fy0) as f32, pw as f32, ph as f32);
+    }
+
+    // Headless single-monitor canvas at `(0, 0)` smaller than or equal to the primary monitor:
+    // preserve exact canvas dimensions so legacy tests match pixel-for-pixel.
+    if origin_x == 0 && origin_y == 0 && frame_width <= pw && frame_height <= ph {
+        return (0.0, 0.0, frame_width as f32, frame_height as f32);
+    }
+
+    // Partial overlap (e.g., dual-monitor negative-origin or multi-monitor test canvas on a
+    // differently sized host display): anchor cleanly to the intersected primary-monitor region.
+    let ix0 = fx0.max(px0);
+    let iy0 = fy0.max(py0);
+    let ix1 = fx1.min(px1);
+    let iy1 = fy1.min(py1);
+    let iw = ix1 - ix0;
+    let ih = iy1 - iy0;
+    if iw >= 320 && ih >= 200 {
+        return ((ix0 - fx0) as f32, (iy0 - fy0) as f32, iw as f32, ih as f32);
+    }
+
     (0.0, 0.0, frame_width as f32, frame_height as f32)
 }
 
@@ -404,6 +428,27 @@ impl PillLayout {
         })
     }
 
+    /// Anchors the floating control pill cleanly inside `monitor_rect` (`(mon_x, mon_y, mon_w, mon_h)`
+    /// in overlay-local coordinates), preventing dual-monitor virtual desktops from splitting the
+    /// pill across monitor bezels while preserving exact `(0, 0, width, height)` behavior.
+    pub fn compute_in_monitor(
+        monitor_rect: (f32, f32, f32, f32),
+        show_confirm: bool,
+        confirmation_context: Option<&str>,
+    ) -> Option<Self> {
+        let (mon_x, mon_y, mon_w, _mon_h) = monitor_rect;
+        let mw = mon_w.round().max(0.0) as u32;
+        let mut pill = Self::compute_with_context(mw, show_confirm, confirmation_context)?;
+        let dx = mon_x.round() as i32;
+        let dy = mon_y.round() as i32;
+        if dx != 0 || dy != 0 {
+            pill.container = pill.container.offset(dx, dy);
+            pill.stop_button = pill.stop_button.offset(dx, dy);
+            pill.confirm_button = pill.confirm_button.map(|r| r.offset(dx, dy));
+        }
+        Some(pill)
+    }
+
     /// Only the Stop button captures pointer input (`HTCLIENT`); the physical-F8 confirmation
     /// indicator intentionally returns `OverlayAction::None` (`HTTRANSPARENT`) so mouse clicks
     /// pass through and never silently fail.
@@ -413,6 +458,371 @@ impl PillLayout {
         }
         OverlayAction::None
     }
+}
+
+/// Attached sleek translucent reply drawer rendered directly below the unified top bar when
+/// SkyStrike's live reply is too long for a single row. Strictly click-through (`HTTRANSPARENT`).
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplyDrawerLayout {
+    pub rect: HitRect,
+    pub lines: Vec<String>,
+    pub alpha: f32,
+}
+
+/// Layout geometry for the unified always-on-top interactive top-of-monitor bar on the primary
+/// monitor (`y = mon_y + 14`), combining Talk/Pause + optional Stop/F8 controls with the live
+/// status dot, phase label, queue badge, inline reply snippet, and optional multi-line reply drawer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnifiedTopBarLayout {
+    pub container: HitRect,
+    pub talk_button: HitRect,
+    pub stop_button: Option<HitRect>,
+    pub confirm_button: Option<HitRect>,
+    pub controls_divider_x: f32,
+    pub status_dot_center: (f32, f32),
+    pub phase_label: String,
+    pub phase_x: f32,
+    pub queue_pill: Option<(f32, f32, String)>,
+    pub reply_divider_x: Option<f32>,
+    pub inline_reply: String,
+    pub inline_reply_x: f32,
+    pub inline_reply_alpha: f32,
+    pub reply_drawer: Option<ReplyDrawerLayout>,
+}
+
+impl UnifiedTopBarLayout {
+    /// Only the Talk/Pause button (`ToggleTalkClicked`) and optional Stop button (`StopClicked`)
+    /// capture pointer input (`HTCLIENT`). The physical-F8 confirmation indicator, status/queue
+    /// badges, inline reply text, and attached multi-line reply drawer strictly return
+    /// `OverlayAction::None` (`HTTRANSPARENT`).
+    pub fn hit_test(&self, x: i32, y: i32) -> OverlayAction {
+        if self.talk_button.contains(x, y) {
+            return OverlayAction::ToggleTalkClicked;
+        }
+        if let Some(stop) = self.stop_button
+            && stop.contains(x, y)
+        {
+            return OverlayAction::StopClicked;
+        }
+        OverlayAction::None
+    }
+}
+
+const UNIFIED_INLINE_REPLY_MAX_CHARS: usize = 56;
+const UNIFIED_DRAWER_MAX_LINES: usize = 3;
+
+fn resolve_top_bar_phase_label(
+    banner: Option<(&OverlayCaptionBanner, f32)>,
+    listening: bool,
+    active: bool,
+    status_label: &str,
+) -> String {
+    if let Some((b, opacity)) = banner
+        && (b.active || opacity > 0.002)
+    {
+        let hdr = normalize_single_line(&b.header);
+        if !hdr.is_empty() && !hdr.eq_ignore_ascii_case("skystrike") {
+            return hdr;
+        }
+    }
+    let upper = status_label.trim().to_ascii_uppercase();
+    match upper.as_str() {
+        "VERIFYING" | "VERIFY" => String::from("Verifying"),
+        "THINKING" | "PLANNING" => String::from("Thinking"),
+        "WORKING" | "RUN" | "RUNNING" | "ACTING" => String::from("Working"),
+        "LISTENING" => String::from("Listening"),
+        "SPEAKING" => String::from("Speaking"),
+        "CONFIRM" => String::from("Confirm"),
+        _ if listening => String::from("Listening"),
+        _ if active => String::from("Working"),
+        _ => String::from("Ready"),
+    }
+}
+
+/// Word-wraps `text` into at most `max_lines` crisp lines fitting within `max_width` pixels
+/// according to [`measure_vector_text`], appending `"..."` on the final line if clipped.
+pub fn wrap_vector_text(
+    text: &str,
+    font_size: f32,
+    max_width: f32,
+    max_lines: usize,
+) -> Vec<String> {
+    let clean = normalize_single_line(text);
+    if clean.is_empty() || max_width <= 16.0 || max_lines == 0 {
+        return Vec::new();
+    }
+    let words: Vec<&str> = clean.split_whitespace().collect();
+    if words.is_empty() {
+        return Vec::new();
+    }
+
+    let mut lines: Vec<String> = Vec::with_capacity(max_lines);
+    let mut idx = 0usize;
+    while idx < words.len() && lines.len() < max_lines {
+        let is_last = lines.len() + 1 == max_lines;
+        if is_last {
+            let remainder = words[idx..].join(" ");
+            let fitted = truncate_vector_text(&remainder, font_size, max_width);
+            if !fitted.is_empty() {
+                lines.push(fitted);
+            }
+            break;
+        }
+
+        let mut line = String::new();
+        while idx < words.len() {
+            let word = words[idx];
+            if line.is_empty() {
+                if measure_vector_text(word, font_size) <= max_width {
+                    line.push_str(word);
+                    idx += 1;
+                } else {
+                    let fitted = truncate_vector_text(word, font_size, max_width);
+                    if !fitted.is_empty() {
+                        line = fitted;
+                    }
+                    idx += 1;
+                    break;
+                }
+            } else {
+                let candidate = format!("{line} {word}");
+                if measure_vector_text(&candidate, font_size) <= max_width {
+                    line = candidate;
+                    idx += 1;
+                } else {
+                    break;
+                }
+            }
+        }
+        if !line.is_empty() {
+            lines.push(line);
+        }
+    }
+    lines
+}
+
+/// Computes the unified always-on-top interactive top-of-monitor bar layout anchored at
+/// `y = mon_y + 14` on the primary monitor (`monitor_rect`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_unified_top_bar_layout(
+    monitor_rect: (f32, f32, f32, f32),
+    listening: bool,
+    active: bool,
+    show_pill: bool,
+    show_confirm: bool,
+    confirmation_context: Option<&str>,
+    status_label: &str,
+    caption_banner: Option<(&OverlayCaptionBanner, f64)>,
+) -> Option<UnifiedTopBarLayout> {
+    let (mon_x, mon_y, mon_w, mon_h) = monitor_rect;
+    if mon_w < 220.0 || mon_h < 60.0 {
+        return None;
+    }
+
+    let top = mon_y.round() as i32 + 14;
+    let height = 38;
+    let btn_top = top + 5;
+    let btn_bottom = top + height - 5;
+
+    let max_bar_w = if show_confirm {
+        (mon_w - 24.0).clamp(220.0, 1180.0)
+    } else {
+        (mon_w - 32.0).clamp(220.0, 1040.0)
+    };
+
+    let banner_with_alpha = caption_banner.map(|(b, age_s)| (b, caption_banner_opacity(b, age_s)));
+    let banner_alpha = banner_with_alpha.map_or(0.0, |(_, a)| a);
+    let body_raw = banner_with_alpha
+        .filter(|(_, a)| *a > 0.002)
+        .map(|(b, _)| normalize_single_line(&b.text))
+        .unwrap_or_default();
+
+    let pad_l = 6.0_f32;
+    let pad_r = 14.0_f32;
+    let btn_gap = 6.0_f32;
+    let talk_w = 88.0_f32;
+    let show_stop = active || show_pill;
+    let stop_w = 114.0_f32;
+
+    let mut cursor = pad_l;
+    let talk_rel = (cursor, cursor + talk_w);
+    cursor += talk_w;
+
+    let stop_rel = if show_stop {
+        cursor += btn_gap;
+        let start = cursor;
+        cursor += stop_w;
+        Some((start, cursor))
+    } else {
+        None
+    };
+
+    let confirm_rel = if show_confirm {
+        cursor += btn_gap;
+        let min_status_tail = 88.0_f32;
+        let max_confirm_cap = confirm_width(mon_w.round().max(0.0) as u32) as f32;
+        let avail_confirm_w =
+            (max_bar_w - cursor - min_status_tail).clamp(100.0, max_confirm_cap.max(100.0)) as i32;
+        let max_chars = ((avail_confirm_w - 20) / 7).max(8) as usize;
+        let label = format_confirm_indicator_label(confirmation_context, max_chars);
+        let confirm_w = (label.chars().count() as i32 * 7 + 20).clamp(100, avail_confirm_w) as f32;
+        let start = cursor;
+        cursor += confirm_w;
+        Some((start, cursor))
+    } else {
+        None
+    };
+
+    // Hairline separator between interactive buttons and live status/reply readout
+    cursor += 10.0;
+    let controls_divider_rel = cursor;
+    cursor += 1.5 + 10.0;
+
+    let dot_cx_rel = cursor + 3.5;
+    cursor += 13.5;
+
+    let phase_fs = 12.6_f32;
+    let queue_fs = 11.0_f32;
+    let body_fs = 12.6_f32;
+
+    let phase_raw = resolve_top_bar_phase_label(banner_with_alpha, listening, active, status_label);
+    let max_phase_w = (max_bar_w - cursor - pad_r).clamp(48.0, 140.0);
+    let phase_label = truncate_vector_text(&phase_raw, phase_fs, max_phase_w);
+    let phase_x_rel = cursor;
+    cursor += measure_vector_text(&phase_label, phase_fs);
+
+    let queue_label = banner_with_alpha
+        .filter(|(b, a)| b.queue_count > 0 && (b.active || *a > 0.002))
+        .map(|(b, _)| format!("Queue · {}", b.queue_count));
+    let queue_rel = if let Some(lbl) = queue_label {
+        let qw = measure_vector_text(&lbl, queue_fs) + 16.0;
+        if cursor + 9.0 + qw + pad_r <= max_bar_w {
+            cursor += 9.0;
+            let qx = cursor;
+            cursor += qw;
+            Some((qx, qw, lbl))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut reply_divider_rel = None;
+    let mut inline_reply_x_rel = cursor;
+    let mut inline_reply = String::new();
+    let mut needs_drawer = false;
+
+    if !body_raw.is_empty() && banner_alpha > 0.002 {
+        let divider_gap = 10.0_f32;
+        let remaining_inline = max_bar_w - (cursor + divider_gap * 2.0 + 1.5 + pad_r);
+        let full_body_w = measure_vector_text(&body_raw, body_fs);
+        if body_raw.chars().count() <= UNIFIED_INLINE_REPLY_MAX_CHARS
+            && full_body_w <= remaining_inline
+            && remaining_inline >= 48.0
+        {
+            cursor += divider_gap;
+            reply_divider_rel = Some(cursor);
+            cursor += 1.5 + divider_gap;
+            inline_reply_x_rel = cursor;
+            cursor += full_body_w;
+            inline_reply = body_raw.clone();
+        } else {
+            needs_drawer = true;
+        }
+    }
+
+    let bar_w = (cursor + pad_r).clamp(180.0, max_bar_w);
+    let left_f = (mon_x + (mon_w - bar_w) * 0.5).clamp(
+        mon_x + 12.0,
+        (mon_x + mon_w - bar_w - 12.0).max(mon_x + 12.0),
+    );
+    let left = left_f.round() as i32;
+    let bar_w_i = bar_w.round() as i32;
+
+    let container = HitRect {
+        left,
+        top,
+        right: left + bar_w_i,
+        bottom: top + height,
+    };
+    let talk_button = HitRect {
+        left: left + talk_rel.0.round() as i32,
+        top: btn_top,
+        right: left + talk_rel.1.round() as i32,
+        bottom: btn_bottom,
+    };
+    let stop_button = stop_rel.map(|(l, r)| HitRect {
+        left: left + l.round() as i32,
+        top: btn_top,
+        right: left + r.round() as i32,
+        bottom: btn_bottom,
+    });
+    let confirm_button = confirm_rel.map(|(l, r)| HitRect {
+        left: left + l.round() as i32,
+        top: btn_top,
+        right: left + r.round() as i32,
+        bottom: btn_bottom,
+    });
+
+    let reply_drawer = if needs_drawer && banner_alpha > 0.002 {
+        let drawer_fs = 12.4_f32;
+        let max_drawer_w = (mon_w - 48.0).clamp(240.0, 740.0);
+        let pad_x = 18.0_f32;
+        let accent_pad = 8.0_f32;
+        let text_max_w = (max_drawer_w - pad_x * 2.0 - accent_pad).max(120.0);
+        let lines = wrap_vector_text(&body_raw, drawer_fs, text_max_w, UNIFIED_DRAWER_MAX_LINES);
+        if lines.is_empty() {
+            None
+        } else {
+            let widest_line = lines
+                .iter()
+                .map(|l| measure_vector_text(l, drawer_fs))
+                .fold(0.0_f32, f32::max);
+            let min_drawer_w = bar_w.min(max_drawer_w).min(380.0);
+            let drawer_w =
+                (widest_line + pad_x * 2.0 + accent_pad).clamp(min_drawer_w, max_drawer_w);
+            let line_h = 18.0_f32;
+            let drawer_h = (lines.len() as f32 * line_h + 18.0).round() as i32;
+            let drawer_top = container.bottom + 6;
+            let center_x = (container.left + container.right) as f32 * 0.5;
+            let drawer_left_f = (center_x - drawer_w * 0.5).clamp(
+                mon_x + 16.0,
+                (mon_x + mon_w - drawer_w - 16.0).max(mon_x + 16.0),
+            );
+            let drawer_left = drawer_left_f.round() as i32;
+            let drawer_w_i = drawer_w.round() as i32;
+            Some(ReplyDrawerLayout {
+                rect: HitRect {
+                    left: drawer_left,
+                    top: drawer_top,
+                    right: drawer_left + drawer_w_i,
+                    bottom: drawer_top + drawer_h,
+                },
+                lines,
+                alpha: banner_alpha,
+            })
+        }
+    } else {
+        None
+    };
+
+    Some(UnifiedTopBarLayout {
+        container,
+        talk_button,
+        stop_button,
+        confirm_button,
+        controls_divider_x: left as f32 + controls_divider_rel,
+        status_dot_center: (left as f32 + dot_cx_rel, top as f32 + height as f32 * 0.5),
+        phase_label,
+        phase_x: left as f32 + phase_x_rel,
+        queue_pill: queue_rel.map(|(qx, qw, lbl)| (left as f32 + qx, qw, lbl)),
+        reply_divider_x: reply_divider_rel.map(|dx| left as f32 + dx),
+        inline_reply,
+        inline_reply_x: left as f32 + inline_reply_x_rel,
+        inline_reply_alpha: banner_alpha,
+        reply_drawer,
+    })
 }
 
 /// Hit-tests clickable regions (`WM_NCHITTEST` `HTCLIENT` vs `HTTRANSPARENT`) in overlay-local
@@ -454,15 +864,30 @@ pub fn hit_test_scene(
     x: i32,
     y: i32,
 ) -> OverlayAction {
-    if show_pill
-        && let Some(pill) =
-            PillLayout::compute_with_context(frame_width, show_confirm, confirmation_context)
-    {
-        let action = pill.hit_test(x, y);
-        if action != OverlayAction::None {
-            return action;
+    if show_pill {
+        let monitor_rect =
+            primary_monitor_rect_in_frame(origin_x, origin_y, frame_width, frame_height);
+        if let Some(pill) =
+            PillLayout::compute_in_monitor(monitor_rect, show_confirm, confirmation_context)
+        {
+            let action = pill.hit_test(x, y);
+            if action != OverlayAction::None {
+                return action;
+            }
         }
     }
+    hit_test_badges(frame_width, frame_height, origin_x, origin_y, badges, x, y)
+}
+
+fn hit_test_badges(
+    frame_width: u32,
+    frame_height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    badges: &[NumberBadge],
+    x: i32,
+    y: i32,
+) -> OverlayAction {
     for badge in badges {
         let Some([bx, by, bw, bh]) =
             badge_rect_in_frame(badge, origin_x, origin_y, frame_width, frame_height)
@@ -480,6 +905,74 @@ pub fn hit_test_scene(
         }
     }
     OverlayAction::None
+}
+
+/// Hit-tests clickable regions for a full [`OverlaySceneState`] at `now_instant` (supporting both
+/// the unified always-on-top interactive top bar and the legacy Stop/F8 pill + UIA badges).
+pub fn hit_test_scene_state_at(
+    state: &OverlaySceneState,
+    now_instant: Instant,
+    x: i32,
+    y: i32,
+) -> OverlayAction {
+    if state.top_bar_always_visible {
+        let monitor_rect = primary_monitor_rect_in_frame(
+            state.origin_x,
+            state.origin_y,
+            state.width,
+            state.height,
+        );
+        let banner = state.caption_banner.as_ref().map(|(b, updated_at)| {
+            (
+                b,
+                now_instant
+                    .saturating_duration_since(*updated_at)
+                    .as_secs_f64(),
+            )
+        });
+        if let Some(top_bar) = compute_unified_top_bar_layout(
+            monitor_rect,
+            state.top_bar_listening,
+            state.top_bar_active,
+            state.show_pill,
+            state.show_confirm,
+            state.confirmation_context.as_deref(),
+            &state.status_label,
+            banner,
+        ) {
+            let action = top_bar.hit_test(x, y);
+            if action != OverlayAction::None {
+                return action;
+            }
+        }
+        return hit_test_badges(
+            state.width,
+            state.height,
+            state.origin_x,
+            state.origin_y,
+            &state.badges,
+            x,
+            y,
+        );
+    }
+
+    hit_test_scene(
+        state.width,
+        state.height,
+        state.origin_x,
+        state.origin_y,
+        state.show_pill,
+        state.show_confirm,
+        state.confirmation_context.as_deref(),
+        &state.badges,
+        x,
+        y,
+    )
+}
+
+/// Hit-tests clickable regions for a full [`OverlaySceneState`] at `Instant::now()`.
+pub fn hit_test_scene_state(state: &OverlaySceneState, x: i32, y: i32) -> OverlayAction {
+    hit_test_scene_state_at(state, Instant::now(), x, y)
 }
 
 fn badge_rect_in_frame(
@@ -644,14 +1137,105 @@ pub fn render_scene_pixmap(
         draw_number_badge(&mut pixmap, badge, origin_x, origin_y, width, height);
     }
 
-    if show_pill
-        && let Some(pill) =
-            PillLayout::compute_with_context(width, show_confirm, confirmation_context)
-    {
-        draw_control_pill(&mut pixmap, pill, confirmation_context, active_status);
+    if show_pill {
+        let monitor_rect = primary_monitor_rect_in_frame(origin_x, origin_y, width, height);
+        if let Some(pill) =
+            PillLayout::compute_in_monitor(monitor_rect, show_confirm, confirmation_context)
+        {
+            draw_control_pill(&mut pixmap, pill, confirmation_context, active_status);
+        }
     }
 
     Some(pixmap)
+}
+
+/// Clears and renders the complete live overlay frame (including the unified always-on-top
+/// interactive top-of-monitor bar when `top_bar_always_visible` is `true`) into an existing
+/// reusable `Pixmap`, returning the rendered [`UnifiedTopBarLayout`] when active so hit-testing
+/// matches presented pixels 1:1.
+#[allow(clippy::too_many_arguments)]
+pub fn render_full_scene_with_top_bar_into(
+    pixmap: &mut Pixmap,
+    origin_x: i32,
+    origin_y: i32,
+    annotations: &[OverlayAnnotation],
+    timed_annotations: &[TimedAnnotation],
+    badges: &[NumberBadge],
+    buddy: &BuddyState,
+    caption_banner: Option<(&OverlayCaptionBanner, f64)>,
+    top_bar_always_visible: bool,
+    top_bar_listening: bool,
+    top_bar_active: bool,
+    show_pill: bool,
+    show_confirm: bool,
+    confirmation_context: Option<&str>,
+    active_status: &str,
+    now_s: f64,
+) -> Option<UnifiedTopBarLayout> {
+    let width = pixmap.width();
+    let height = pixmap.height();
+    pixmap.data_mut().fill(0);
+
+    for ann in annotations {
+        draw_annotation(pixmap, ann, origin_x, origin_y);
+    }
+
+    render_timed_annotations(pixmap, timed_annotations, (origin_x, origin_y), now_s);
+
+    for badge in badges {
+        draw_number_badge(pixmap, badge, origin_x, origin_y, width, height);
+    }
+
+    render_buddy(pixmap, buddy, (origin_x, origin_y), now_s);
+
+    let monitor_rect = primary_monitor_rect_in_frame(origin_x, origin_y, width, height);
+    if top_bar_always_visible {
+        if let Some(layout) = compute_unified_top_bar_layout(
+            monitor_rect,
+            top_bar_listening,
+            top_bar_active,
+            show_pill,
+            show_confirm,
+            confirmation_context,
+            active_status,
+            caption_banner,
+        ) {
+            let banner_active = caption_banner.is_some_and(|(b, _)| b.active);
+            draw_unified_top_bar(
+                pixmap,
+                &layout,
+                top_bar_listening,
+                top_bar_active || show_pill || banner_active,
+                confirmation_context,
+                banner_active,
+            );
+            return Some(layout);
+        }
+        return None;
+    }
+
+    let active_pill = if show_pill {
+        PillLayout::compute_in_monitor(monitor_rect, show_confirm, confirmation_context)
+    } else {
+        None
+    };
+    if let Some(pill) = active_pill {
+        draw_control_pill(pixmap, pill, confirmation_context, active_status);
+    }
+
+    if let Some((banner, age_s)) = caption_banner {
+        let opacity = caption_banner_opacity(banner, age_s);
+        if opacity > 0.002 {
+            draw_caption_banner_in_monitor(
+                pixmap,
+                monitor_rect,
+                banner,
+                opacity,
+                active_pill.map(|p| p.container),
+            );
+        }
+    }
+    None
 }
 
 /// Clears and renders the complete live overlay frame into an existing reusable `Pixmap`,
@@ -672,44 +1256,24 @@ pub fn render_full_scene_into(
     active_status: &str,
     now_s: f64,
 ) {
-    let width = pixmap.width();
-    let height = pixmap.height();
-    pixmap.data_mut().fill(0);
-
-    for ann in annotations {
-        draw_annotation(pixmap, ann, origin_x, origin_y);
-    }
-
-    render_timed_annotations(pixmap, timed_annotations, (origin_x, origin_y), now_s);
-
-    for badge in badges {
-        draw_number_badge(pixmap, badge, origin_x, origin_y, width, height);
-    }
-
-    render_buddy(pixmap, buddy, (origin_x, origin_y), now_s);
-
-    let active_pill = if show_pill {
-        PillLayout::compute_with_context(width, show_confirm, confirmation_context)
-    } else {
-        None
-    };
-    if let Some(pill) = active_pill {
-        draw_control_pill(pixmap, pill, confirmation_context, active_status);
-    }
-
-    if let Some((banner, age_s)) = caption_banner {
-        let opacity = caption_banner_opacity(banner, age_s);
-        if opacity > 0.002 {
-            let monitor_rect = primary_monitor_rect_in_frame(origin_x, origin_y, width, height);
-            draw_caption_banner_in_monitor(
-                pixmap,
-                monitor_rect,
-                banner,
-                opacity,
-                active_pill.map(|p| p.container),
-            );
-        }
-    }
+    let _ = render_full_scene_with_top_bar_into(
+        pixmap,
+        origin_x,
+        origin_y,
+        annotations,
+        timed_annotations,
+        badges,
+        buddy,
+        caption_banner,
+        false,
+        false,
+        false,
+        show_pill,
+        show_confirm,
+        confirmation_context,
+        active_status,
+        now_s,
+    );
 }
 
 /// Renders the complete live overlay frame including static annotations, animated timed
@@ -785,6 +1349,52 @@ pub fn render_full_scene_with_caption_pixmap(
         badges,
         buddy,
         caption_banner,
+        show_pill,
+        show_confirm,
+        confirmation_context,
+        active_status,
+        now_s,
+    );
+    Some(pixmap)
+}
+
+/// Renders a complete live overlay frame with the unified always-on-top interactive top bar
+/// enabled into a fresh premultiplied RGBA `Pixmap`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_full_scene_with_top_bar_pixmap(
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    annotations: &[OverlayAnnotation],
+    timed_annotations: &[TimedAnnotation],
+    badges: &[NumberBadge],
+    buddy: &BuddyState,
+    caption_banner: Option<(&OverlayCaptionBanner, f64)>,
+    top_bar_listening: bool,
+    top_bar_active: bool,
+    show_pill: bool,
+    show_confirm: bool,
+    confirmation_context: Option<&str>,
+    active_status: &str,
+    now_s: f64,
+) -> Option<Pixmap> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut pixmap = Pixmap::new(width, height)?;
+    render_full_scene_with_top_bar_into(
+        &mut pixmap,
+        origin_x,
+        origin_y,
+        annotations,
+        timed_annotations,
+        badges,
+        buddy,
+        caption_banner,
+        true,
+        top_bar_listening,
+        top_bar_active,
         show_pill,
         show_confirm,
         confirmation_context,
@@ -1512,6 +2122,365 @@ fn draw_caption_banner_in_monitor(
     }
 }
 
+fn draw_unified_top_bar(
+    pixmap: &mut Pixmap,
+    layout: &UnifiedTopBarLayout,
+    listening: bool,
+    active: bool,
+    confirmation_context: Option<&str>,
+    banner_active: bool,
+) {
+    let x = layout.container.left as f32;
+    let y = layout.container.top as f32;
+    let w = (layout.container.right - layout.container.left) as f32;
+    let h = (layout.container.bottom - layout.container.top) as f32;
+    let radius = h * 0.5;
+
+    // 1. Soft dark drop shadow for crisp separation on bright or dark desktops
+    if let Some(shadow) = rounded_rect_path(x - 1.5, y + 3.0, w + 3.0, h + 1.5, radius + 1.5) {
+        let sp = paint_rgba([0x04, 0x06, 0x0A, 0x82]);
+        pixmap.fill_path(&shadow, &sp, FillRule::Winding, Transform::identity(), None);
+    }
+
+    // 2. Unified obsidian-glass top bar body + upper glass sheen + phase-aware rim border
+    if let Some(shell) = rounded_rect_path(x, y, w, h, radius) {
+        let bg = paint_rgba([0x0D, 0x10, 0x17, 0xF0]);
+        pixmap.fill_path(&shell, &bg, FillRule::Winding, Transform::identity(), None);
+
+        if let Some(sheen) = rounded_rect_path(x + 2.5, y + 1.5, w - 5.0, h * 0.44, radius * 0.55) {
+            let sheen_paint = paint_rgba([0xFF, 0xFF, 0xFF, 0x12]);
+            pixmap.fill_path(
+                &sheen,
+                &sheen_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+
+        let border_color = if listening {
+            [0xF5, 0x9E, 0x0B, 0xC8]
+        } else if active {
+            [0xF9, 0x73, 0x16, 0xC8]
+        } else {
+            [0x64, 0x74, 0x8B, 0xA8]
+        };
+        let border = paint_rgba(border_color);
+        let stroke = Stroke {
+            width: 1.35,
+            ..Default::default()
+        };
+        pixmap.stroke_path(&shell, &border, &stroke, Transform::identity(), None);
+    }
+
+    // 3. Left interactive TALK / PAUSE pill button (HTCLIENT -> ToggleTalkClicked)
+    {
+        let bx = layout.talk_button.left as f32;
+        let by = layout.talk_button.top as f32;
+        let bw = (layout.talk_button.right - layout.talk_button.left) as f32;
+        let bh = (layout.talk_button.bottom - layout.talk_button.top) as f32;
+        let br = bh * 0.5;
+        let (glow_col, fill_col, label) = if listening {
+            ([0xF5, 0x9E, 0x0B, 0x44], [0xF5, 0x9E, 0x0B, 0xF8], "PAUSE")
+        } else {
+            ([0xF9, 0x73, 0x16, 0x46], [0xF9, 0x73, 0x16, 0xF8], "TALK")
+        };
+        if let Some(glow) = rounded_rect_path(bx - 1.5, by - 1.0, bw + 3.0, bh + 2.0, br + 1.0) {
+            let gp = paint_rgba(glow_col);
+            pixmap.fill_path(&glow, &gp, FillRule::Winding, Transform::identity(), None);
+        }
+        if let Some(btn) = rounded_rect_path(bx, by, bw, bh, br) {
+            let fp = paint_rgba(fill_col);
+            pixmap.fill_path(&btn, &fp, FillRule::Winding, Transform::identity(), None);
+            if let Some(hi) = rounded_rect_path(bx + 2.0, by + 1.2, bw - 4.0, bh * 0.42, br * 0.6) {
+                let hp = paint_rgba([0xFF, 0xFF, 0xFF, 0x26]);
+                pixmap.fill_path(&hi, &hp, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+
+        let ink = [0x0B, 0x0D, 0x11, 0xFF];
+        let ink_paint = paint_rgba(ink);
+        let cy = by + bh * 0.5;
+        let label_fs = 11.6_f32;
+        let label_w = measure_vector_text(label, label_fs);
+        let icon_w = 9.0_f32;
+        let icon_gap = 6.0_f32;
+        let content_x = bx + (bw - (icon_w + icon_gap + label_w)) * 0.5;
+
+        if listening {
+            // Two crisp vertical pause bars
+            if let Some(bar1) = rounded_rect_path(content_x, cy - 4.8, 2.8, 9.6, 1.0) {
+                pixmap.fill_path(
+                    &bar1,
+                    &ink_paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+            if let Some(bar2) = rounded_rect_path(content_x + 5.6, cy - 4.8, 2.8, 9.6, 1.0) {
+                pixmap.fill_path(
+                    &bar2,
+                    &ink_paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+        } else {
+            // Crisp play triangle icon
+            let mut tri = PathBuilder::new();
+            tri.move_to(content_x + 0.5, cy - 4.8);
+            tri.line_to(content_x + 8.8, cy);
+            tri.line_to(content_x + 0.5, cy + 4.8);
+            tri.close();
+            if let Some(path) = tri.finish() {
+                pixmap.fill_path(
+                    &path,
+                    &ink_paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+            }
+        }
+
+        draw_vector_text(
+            pixmap,
+            label,
+            content_x + icon_w + icon_gap,
+            by + (bh - label_fs) * 0.5 + 0.4,
+            label_fs,
+            ink,
+        );
+    }
+
+    // 4. Optional crimson STOP ESCx2 pill button (HTCLIENT -> StopClicked)
+    if let Some(stop) = layout.stop_button {
+        let sx = stop.left as f32;
+        let sy = stop.top as f32;
+        let sw = (stop.right - stop.left) as f32;
+        let sh = (stop.bottom - stop.top) as f32;
+        let sr = sh * 0.5;
+        if let Some(spath) = rounded_rect_path(sx, sy, sw, sh, sr) {
+            let sp = paint_rgba([0xDC, 0x26, 0x26, 0xF6]);
+            pixmap.fill_path(&spath, &sp, FillRule::Winding, Transform::identity(), None);
+            if let Some(hi) = rounded_rect_path(sx + 2.0, sy + 1.2, sw - 4.0, sh * 0.4, sr * 0.6) {
+                let hp = paint_rgba([0xFF, 0xFF, 0xFF, 0x18]);
+                pixmap.fill_path(&hi, &hp, FillRule::Winding, Transform::identity(), None);
+            }
+            let sb = paint_rgba([0xF8, 0x71, 0x71, 0x88]);
+            let stroke = Stroke {
+                width: 1.0,
+                ..Default::default()
+            };
+            pixmap.stroke_path(&spath, &sb, &stroke, Transform::identity(), None);
+        }
+        let stop_label = "STOP ESCx2";
+        let stop_fs = 11.2_f32;
+        let stop_tw = measure_vector_text(stop_label, stop_fs);
+        draw_vector_text(
+            pixmap,
+            stop_label,
+            sx + (sw - stop_tw) * 0.5,
+            sy + (sh - stop_fs) * 0.5 + 0.4,
+            stop_fs,
+            [0xFF, 0xFF, 0xFF, 0xFF],
+        );
+    }
+
+    // 5. Optional orange non-clickable PRESS F8 confirmation badge (HTTRANSPARENT)
+    if let Some(confirm) = layout.confirm_button {
+        let cx = confirm.left as f32;
+        let cy = confirm.top as f32;
+        let cw = (confirm.right - confirm.left) as f32;
+        let ch = (confirm.bottom - confirm.top) as f32;
+        if let Some(cpath) = rounded_rect_path(cx, cy, cw, ch, ch * 0.5) {
+            let cp = paint_rgba([0xF9, 0x73, 0x16, 0xF8]);
+            pixmap.fill_path(&cpath, &cp, FillRule::Winding, Transform::identity(), None);
+            let max_chars = ((confirm.right - confirm.left - 20) / 7).max(8) as usize;
+            let label = format_confirm_indicator_label(confirmation_context, max_chars);
+            draw_bitmap_text(
+                pixmap,
+                &label,
+                confirm.left + 10,
+                confirm.top + ((confirm.bottom - confirm.top - 7) / 2).max(1),
+                [0x0B, 0x0D, 0x11, 0xFF],
+            );
+        }
+    }
+
+    // 6. Hairline divider between interactive controls and live status/reply readout
+    {
+        let mut pb = PathBuilder::new();
+        pb.move_to(layout.controls_divider_x, y + 9.0);
+        pb.line_to(layout.controls_divider_x, y + h - 9.0);
+        if let Some(line) = pb.finish() {
+            let dp = paint_rgba([0xFF, 0xFF, 0xFF, 0x2E]);
+            let ds = Stroke {
+                width: 1.2,
+                line_cap: LineCap::Round,
+                ..Default::default()
+            };
+            pixmap.stroke_path(&line, &dp, &ds, Transform::identity(), None);
+        }
+    }
+
+    // 7. Phase status dot + phase label
+    {
+        let (dot_cx, dot_cy) = layout.status_dot_center;
+        let dot_col = if listening {
+            [0xF5, 0x9E, 0x0B, 0xFF]
+        } else if active {
+            companion::STRIKE_ORANGE
+        } else {
+            [0x34, 0xD3, 0x99, 0xF0]
+        };
+        if let Some(glow) = PathBuilder::from_circle(dot_cx, dot_cy, 6.2) {
+            let gp = paint_rgba([dot_col[0], dot_col[1], dot_col[2], 0x48]);
+            pixmap.fill_path(&glow, &gp, FillRule::Winding, Transform::identity(), None);
+        }
+        if let Some(dot) = PathBuilder::from_circle(dot_cx, dot_cy, 3.5) {
+            let dp = paint_rgba(dot_col);
+            pixmap.fill_path(&dot, &dp, FillRule::Winding, Transform::identity(), None);
+        }
+
+        let phase_fs = 12.6_f32;
+        draw_vector_text(
+            pixmap,
+            &layout.phase_label,
+            layout.phase_x,
+            y + (h - phase_fs) * 0.5 + 0.5,
+            phase_fs,
+            [0xF8, 0xFA, 0xFC, 0xFF],
+        );
+    }
+
+    // 8. Optional Queue · N badge
+    if let Some((qx, qw, q_label)) = &layout.queue_pill {
+        let qh = 22.0_f32;
+        let qy = y + (h - qh) * 0.5;
+        if let Some(qpath) = rounded_rect_path(*qx, qy, *qw, qh, qh * 0.5) {
+            let qbg = paint_rgba([0xF9, 0x73, 0x16, 0x38]);
+            pixmap.fill_path(&qpath, &qbg, FillRule::Winding, Transform::identity(), None);
+            let qborder = paint_rgba([0xF9, 0x73, 0x16, 0xCC]);
+            let qstroke = Stroke {
+                width: 1.0,
+                ..Default::default()
+            };
+            pixmap.stroke_path(&qpath, &qborder, &qstroke, Transform::identity(), None);
+        }
+        let qfs = 11.0_f32;
+        draw_vector_text(
+            pixmap,
+            q_label,
+            *qx + 8.0,
+            qy + (qh - qfs) * 0.5 + 0.5,
+            qfs,
+            [0xFF, 0xED, 0xD5, 0xFF],
+        );
+    }
+
+    // 9. Optional inline reply hairline divider + short live SkyStrike reply text
+    if let Some(dx) = layout.reply_divider_x
+        && layout.inline_reply_alpha > 0.002
+    {
+        let mut pb = PathBuilder::new();
+        pb.move_to(dx, y + 9.5);
+        pb.line_to(dx, y + h - 9.5);
+        if let Some(line) = pb.finish() {
+            let dp = paint_scaled([0xFF, 0xFF, 0xFF, 0x34], layout.inline_reply_alpha);
+            let ds = Stroke {
+                width: 1.2,
+                line_cap: LineCap::Round,
+                ..Default::default()
+            };
+            pixmap.stroke_path(&line, &dp, &ds, Transform::identity(), None);
+        }
+    }
+    if !layout.inline_reply.is_empty() && layout.inline_reply_alpha > 0.002 {
+        let body_fs = 12.6_f32;
+        draw_vector_text(
+            pixmap,
+            &layout.inline_reply,
+            layout.inline_reply_x,
+            y + (h - body_fs) * 0.5 + 0.5,
+            body_fs,
+            scale_alpha([0xE5, 0xE9, 0xF0, 0xFF], layout.inline_reply_alpha),
+        );
+    }
+
+    // 10. Optional attached sleek multi-line reply drawer directly below (strictly HTTRANSPARENT)
+    if let Some(drawer) = &layout.reply_drawer
+        && drawer.alpha > 0.002
+    {
+        draw_reply_drawer(pixmap, drawer, banner_active);
+    }
+}
+
+fn draw_reply_drawer(pixmap: &mut Pixmap, drawer: &ReplyDrawerLayout, active: bool) {
+    let alpha = drawer.alpha;
+    let x = drawer.rect.left as f32;
+    let y = drawer.rect.top as f32;
+    let w = (drawer.rect.right - drawer.rect.left) as f32;
+    let h = (drawer.rect.bottom - drawer.rect.top) as f32;
+    let radius = 14.0_f32.min(h * 0.45);
+
+    if let Some(shadow) = rounded_rect_path(x - 1.5, y + 2.5, w + 3.0, h + 1.5, radius + 1.5) {
+        let sp = paint_scaled([0x04, 0x06, 0x0A, 0x6E], alpha);
+        pixmap.fill_path(&shadow, &sp, FillRule::Winding, Transform::identity(), None);
+    }
+
+    if let Some(panel) = rounded_rect_path(x, y, w, h, radius) {
+        let bg = paint_scaled([0x0D, 0x10, 0x17, 0xE8], alpha);
+        pixmap.fill_path(&panel, &bg, FillRule::Winding, Transform::identity(), None);
+
+        if let Some(sheen) = rounded_rect_path(
+            x + 2.0,
+            y + 1.5,
+            w - 4.0,
+            (h * 0.32).min(18.0),
+            radius * 0.6,
+        ) {
+            let sheen_paint = paint_scaled([0xFF, 0xFF, 0xFF, 0x0D], alpha);
+            pixmap.fill_path(
+                &sheen,
+                &sheen_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+
+        let border_col = if active {
+            [0xF9, 0x73, 0x16, 0x99]
+        } else {
+            [0x64, 0x74, 0x8B, 0x8C]
+        };
+        let border = paint_scaled(border_col, alpha);
+        let stroke = Stroke {
+            width: 1.2,
+            ..Default::default()
+        };
+        pixmap.stroke_path(&panel, &border, &stroke, Transform::identity(), None);
+    }
+
+    // Subtle left Strike Orange accent rail inside the reply drawer
+    if let Some(rail) = rounded_rect_path(x + 10.0, y + 9.0, 2.4, (h - 18.0).max(8.0), 1.2) {
+        let rp = paint_scaled([0xF9, 0x73, 0x16, 0xD8], alpha);
+        pixmap.fill_path(&rail, &rp, FillRule::Winding, Transform::identity(), None);
+    }
+
+    let drawer_fs = 12.4_f32;
+    let line_h = 18.0_f32;
+    let text_x = x + 20.0;
+    let text_col = scale_alpha([0xE5, 0xE9, 0xF0, 0xFF], alpha);
+    for (idx, line) in drawer.lines.iter().enumerate() {
+        let line_y = y + 9.0 + idx as f32 * line_h + (line_h - drawer_fs) * 0.5;
+        draw_vector_text(pixmap, line, text_x, line_y, drawer_fs, text_col);
+    }
+}
+
 const QUESTION_MARK: [u8; 7] = [0x0e, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04];
 
 // Drag labels are checked before UIA whitespace is normalized to spaces.
@@ -1648,6 +2617,9 @@ pub struct OverlaySceneState {
     pub badge_targets: Vec<BadgeTarget>,
     pub buddy: BuddyState,
     pub caption_banner: Option<(OverlayCaptionBanner, Instant)>,
+    pub top_bar_always_visible: bool,
+    pub top_bar_listening: bool,
+    pub top_bar_active: bool,
     pub show_pill: bool,
     pub show_confirm: bool,
     pub prompt_id: Option<u64>,
@@ -1669,6 +2641,9 @@ impl Default for OverlaySceneState {
             badge_targets: Vec::new(),
             buddy: BuddyState::default(),
             caption_banner: None,
+            top_bar_always_visible: false,
+            top_bar_listening: false,
+            top_bar_active: false,
             show_pill: false,
             show_confirm: false,
             prompt_id: None,
@@ -1686,15 +2661,31 @@ impl OverlaySceneState {
         if !self.show_pill || !self.show_confirm || context.trim().is_empty() {
             return None;
         }
-        let pill = PillLayout::compute_with_context(self.width, true, Some(context))?;
-        let button = pill.confirm_button?;
+        let monitor_rect =
+            primary_monitor_rect_in_frame(self.origin_x, self.origin_y, self.width, self.height);
+        let (container, button) = if self.top_bar_always_visible {
+            let layout = compute_unified_top_bar_layout(
+                monitor_rect,
+                self.top_bar_listening,
+                self.top_bar_active,
+                self.show_pill,
+                true,
+                Some(context),
+                &self.status_label,
+                self.caption_banner.as_ref().map(|(b, _)| (b, 0.0)),
+            )?;
+            (layout.container, layout.confirm_button?)
+        } else {
+            let pill = PillLayout::compute_in_monitor(monitor_rect, true, Some(context))?;
+            (pill.container, pill.confirm_button?)
+        };
         let limit = ((button.right - button.left - 20) / 7) as usize;
         let label = format_confirm_indicator_label(Some(context), limit);
-        (pill.container.left >= 0
-            && pill.container.right <= self.width as i32
-            && pill.container.bottom <= self.height as i32
+        (container.left >= 0
+            && container.right <= self.width as i32
+            && container.bottom <= self.height as i32
             && label == format!("{CONFIRM_PREFIX} · {context}"))
-        .then_some((id, pill.container))
+        .then_some((id, container))
     }
 
     fn badge_generation(&self) -> Option<u64> {
@@ -1770,11 +2761,15 @@ impl OverlaySceneState {
     }
 }
 
+type ActionWaker = Arc<dyn Fn() + Send + Sync>;
+
 /// Handle to a running or headless SkyStrike per-monitor click-through layered overlay session.
 pub struct OverlaySession {
     state: Arc<Mutex<OverlaySceneState>>,
     displayed: Arc<Mutex<OverlaySceneState>>,
     actions: Arc<Mutex<Vec<OverlayAction>>>,
+    action_waker: Arc<Mutex<Option<ActionWaker>>>,
+    has_action_waker: AtomicBool,
     shutdown: Arc<AtomicBool>,
     redraw_count: Arc<AtomicU64>,
     started_at: Instant,
@@ -1798,6 +2793,7 @@ impl OverlaySession {
             ..Default::default()
         }));
         let actions = Arc::new(Mutex::new(Vec::new()));
+        let action_waker: Arc<Mutex<Option<ActionWaker>>> = Arc::new(Mutex::new(None));
         let displayed = Arc::new(Mutex::new(OverlaySceneState::default()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let redraw_count = Arc::new(AtomicU64::new(0));
@@ -1810,11 +2806,14 @@ impl OverlaySession {
                 let s = Arc::clone(&state);
                 let shown = Arc::clone(&displayed);
                 let a = Arc::clone(&actions);
+                let waker = Arc::clone(&action_waker);
                 let stop = Arc::clone(&shutdown);
                 let h = Arc::clone(&redraw_hwnd);
                 let done = Arc::clone(&worker_done);
                 Some(std::thread::spawn(move || {
-                    win_layered::run_layered_overlay_thread(s, shown, a, stop, h, started_at);
+                    win_layered::run_layered_overlay_thread(
+                        s, shown, a, waker, stop, h, started_at,
+                    );
                     done.store(true, Ordering::Release);
                 }))
             } else {
@@ -1824,6 +2823,8 @@ impl OverlaySession {
                 state,
                 displayed,
                 actions,
+                action_waker,
+                has_action_waker: AtomicBool::new(false),
                 shutdown,
                 redraw_count,
                 started_at,
@@ -1840,6 +2841,8 @@ impl OverlaySession {
                 state,
                 displayed,
                 actions,
+                action_waker,
+                has_action_waker: AtomicBool::new(false),
                 shutdown,
                 redraw_count,
                 started_at,
@@ -1918,16 +2921,39 @@ impl OverlaySession {
                 return false;
             }
             let scene = self.displayed.lock();
-            if scene.show_pill
-                && let Some(pill) = PillLayout::compute_with_context(
-                    scene.width,
+            let monitor_rect = primary_monitor_rect_in_frame(
+                scene.origin_x,
+                scene.origin_y,
+                scene.width,
+                scene.height,
+            );
+            let top_container = if scene.top_bar_always_visible {
+                compute_unified_top_bar_layout(
+                    monitor_rect,
+                    scene.top_bar_listening,
+                    scene.top_bar_active,
+                    scene.show_pill,
+                    scene.show_confirm,
+                    scene.confirmation_context.as_deref(),
+                    &scene.status_label,
+                    scene.caption_banner.as_ref().map(|(b, _)| (b, 0.0)),
+                )
+                .map(|l| l.container)
+            } else if scene.show_pill {
+                PillLayout::compute_in_monitor(
+                    monitor_rect,
                     scene.show_confirm,
                     scene.confirmation_context.as_deref(),
                 )
+                .map(|p| p.container)
+            } else {
+                None
+            };
+            if let Some(container) = top_container
                 && banner.obscured_by(
                     true,
                     false,
-                    Some(pill.container.translated(scene.origin_x, scene.origin_y)),
+                    Some(container.translated(scene.origin_x, scene.origin_y)),
                 )
             {
                 return false;
@@ -2075,6 +3101,51 @@ impl OverlaySession {
         self.notify_redraw();
     }
 
+    /// Configures the unified always-on-top interactive top-of-monitor control bar on the primary
+    /// monitor. When `always_visible` is `true`, keeps the Talk/Pause + status bar visible even
+    /// after `StopAll` while skipping redundant redraws when unchanged.
+    pub fn set_top_bar_controls(&self, always_visible: bool, listening: bool, active: bool) {
+        let mut state = self.state.lock();
+        if state.top_bar_always_visible == always_visible
+            && state.top_bar_listening == listening
+            && state.top_bar_active == active
+        {
+            return;
+        }
+        state.top_bar_always_visible = always_visible;
+        state.top_bar_listening = listening;
+        state.top_bar_active = active;
+        drop(state);
+        self.notify_redraw();
+    }
+
+    /// Returns `(always_visible, listening, active)` for the unified top-of-monitor bar.
+    pub fn top_bar_controls(&self) -> (bool, bool, bool) {
+        let st = self.state.lock();
+        (
+            st.top_bar_always_visible,
+            st.top_bar_listening,
+            st.top_bar_active,
+        )
+    }
+
+    /// Installs a one-time wake callback invoked immediately whenever the native overlay queues
+    /// a user click (`ToggleTalkClicked`, `StopClicked`, `BadgeClicked`), waking an idle UI loop
+    /// with 0% idle polling CPU.
+    pub fn set_action_waker_if_unset<F>(&self, waker: F)
+    where
+        F: Fn() + Send + Sync + 'static,
+    {
+        if self.has_action_waker.load(Ordering::Acquire) {
+            return;
+        }
+        let mut guard = self.action_waker.lock();
+        if guard.is_none() {
+            *guard = Some(Arc::new(waker));
+            self.has_action_waker.store(true, Ordering::Release);
+        }
+    }
+
     /// Updates the always-on-top top-of-monitor live caption & reply banner.
     /// Skips redundant redraws when the banner contents are unchanged so faded banners never
     /// reset their auto-fade timer when callers resync identical state.
@@ -2183,6 +3254,9 @@ impl OverlaySession {
         let now_s = self.now_s();
         let now_instant = Instant::now();
         let st = self.state.lock();
+        if st.width == 0 || st.height == 0 {
+            return None;
+        }
         let banner = st.caption_banner.as_ref().map(|(b, updated_at)| {
             (
                 b,
@@ -2191,9 +3265,9 @@ impl OverlaySession {
                     .as_secs_f64(),
             )
         });
-        render_full_scene_with_caption_pixmap(
-            st.width,
-            st.height,
+        let mut pixmap = Pixmap::new(st.width, st.height)?;
+        render_full_scene_with_top_bar_into(
+            &mut pixmap,
             st.origin_x,
             st.origin_y,
             &st.annotations,
@@ -2201,12 +3275,16 @@ impl OverlaySession {
             &st.badges,
             &st.buddy,
             banner,
+            st.top_bar_always_visible,
+            st.top_bar_listening,
+            st.top_bar_active,
             st.show_pill,
             st.show_confirm,
             st.confirmation_context.as_deref(),
             &st.status_label,
             now_s,
-        )
+        );
+        Some(pixmap)
     }
 
     #[cfg(test)]
@@ -2385,8 +3463,10 @@ mod win_layered {
 
     struct HostContext {
         state: Arc<Mutex<OverlaySceneState>>,
+        rendered_top_bar: Mutex<Option<UnifiedTopBarLayout>>,
         pressed_badge: Mutex<Option<BadgeTarget>>,
         actions: Arc<Mutex<Vec<OverlayAction>>>,
+        action_waker: Arc<Mutex<Option<ActionWaker>>>,
     }
 
     struct DibSurface {
@@ -2477,6 +3557,43 @@ mod win_layered {
         (((val >> 16) & 0xffff) as u16) as i16 as i32
     }
 
+    fn hit_test_presented(
+        st: &OverlaySceneState,
+        rendered_top_bar: Option<&UnifiedTopBarLayout>,
+        local_x: i32,
+        local_y: i32,
+    ) -> OverlayAction {
+        if st.top_bar_always_visible {
+            if let Some(bar) = rendered_top_bar {
+                let action = bar.hit_test(local_x, local_y);
+                if action != OverlayAction::None {
+                    return action;
+                }
+            }
+            return hit_test_badges(
+                st.width,
+                st.height,
+                st.origin_x,
+                st.origin_y,
+                &st.badges,
+                local_x,
+                local_y,
+            );
+        }
+        hit_test_scene(
+            st.width,
+            st.height,
+            st.origin_x,
+            st.origin_y,
+            st.show_pill,
+            st.show_confirm,
+            st.confirmation_context.as_deref(),
+            &st.badges,
+            local_x,
+            local_y,
+        )
+    }
+
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -2489,20 +3606,11 @@ mod win_layered {
                 if !ctx_ptr.is_null() {
                     let ctx = unsafe { &*ctx_ptr };
                     let st = ctx.state.lock();
+                    let top_bar = ctx.rendered_top_bar.lock();
                     let local_x = signed_lo_word(lparam.0 as usize).saturating_sub(st.origin_x);
                     let local_y = signed_hi_word(lparam.0 as usize).saturating_sub(st.origin_y);
-                    if hit_test_scene(
-                        st.width,
-                        st.height,
-                        st.origin_x,
-                        st.origin_y,
-                        st.show_pill,
-                        st.show_confirm,
-                        st.confirmation_context.as_deref(),
-                        &st.badges,
-                        local_x,
-                        local_y,
-                    ) != OverlayAction::None
+                    if hit_test_presented(&st, top_bar.as_ref(), local_x, local_y)
+                        != OverlayAction::None
                     {
                         return LRESULT(HTCLIENT as isize);
                     }
@@ -2523,18 +3631,8 @@ mod win_layered {
                     let down = msg == WM_LBUTTONDOWN;
                     let (action, capture) = {
                         let st = ctx.state.lock();
-                        let hit = hit_test_scene(
-                            st.width,
-                            st.height,
-                            st.origin_x,
-                            st.origin_y,
-                            st.show_pill,
-                            st.show_confirm,
-                            st.confirmation_context.as_deref(),
-                            &st.badges,
-                            local_x,
-                            local_y,
-                        );
+                        let top_bar = ctx.rendered_top_bar.lock();
+                        let hit = hit_test_presented(&st, top_bar.as_ref(), local_x, local_y);
                         let mut pressed = ctx.pressed_badge.lock();
                         let action =
                             handle_overlay_button(&mut pressed, down, hit, &st.badge_targets);
@@ -2552,6 +3650,10 @@ mod win_layered {
                     }
                     if action != OverlayAction::None {
                         ctx.actions.lock().push(action);
+                        let waker = ctx.action_waker.lock().clone();
+                        if let Some(wake) = waker {
+                            wake();
+                        }
                         return LRESULT(0);
                     }
                 }
@@ -2584,6 +3686,7 @@ mod win_layered {
         state: Arc<Mutex<OverlaySceneState>>,
         displayed: Arc<Mutex<OverlaySceneState>>,
         actions: Arc<Mutex<Vec<OverlayAction>>>,
+        action_waker: Arc<Mutex<Option<ActionWaker>>>,
         shutdown: Arc<AtomicBool>,
         redraw_hwnd: Arc<Mutex<Option<isize>>>,
         started_at: Instant,
@@ -2639,8 +3742,10 @@ mod win_layered {
         // can publish another scene while a redraw is still in the queue.
         let host = Box::new(HostContext {
             state: Arc::clone(&displayed),
+            rendered_top_bar: Mutex::new(None),
             pressed_badge: Mutex::new(None),
             actions,
+            action_waker,
         });
         let host_ptr = std::ptr::from_ref(host.as_ref());
         unsafe {
@@ -2821,7 +3926,7 @@ mod win_layered {
                     .as_secs_f64(),
             )
         });
-        render_full_scene_into(
+        let rendered_top_bar = render_full_scene_with_top_bar_into(
             frame_pixmap,
             offset_x,
             offset_y,
@@ -2830,6 +3935,9 @@ mod win_layered {
             &st.badges,
             &st.buddy,
             banner_with_age,
+            st.top_bar_always_visible,
+            st.top_bar_listening,
+            st.top_bar_active,
             st.show_pill,
             st.show_confirm,
             st.confirmation_context.as_deref(),
@@ -2840,12 +3948,14 @@ mod win_layered {
         let rgba = frame_pixmap.data();
         // A control can change even if the rendered badge pixels do not.
         // Never revive a cancelled press when an old scene reappears.
-        let presented = |scene: OverlaySceneState| {
+        let presented = |scene: OverlaySceneState, top_bar: Option<UnifiedTopBarLayout>| {
             let cancelled = {
                 let mut displayed = host.state.lock();
+                let mut shown_top_bar = host.rendered_top_bar.lock();
                 let cancelled =
                     cancel_stale_press(&mut host.pressed_badge.lock(), &scene.badge_targets);
                 *displayed = scene;
+                *shown_top_bar = top_bar;
                 cancelled
             };
             if cancelled && unsafe { GetCapture() } == hwnd {
@@ -2862,7 +3972,7 @@ mod win_layered {
         };
         let (top_row, bottom_row, dirty_rect) = match band {
             DirtyBand::Identical => {
-                presented(st);
+                presented(st, rendered_top_bar);
                 return next_timer_ms;
             }
             DirtyBand::Full => (0, dib.height, None),
@@ -2928,7 +4038,7 @@ mod win_layered {
                 };
                 if UpdateLayeredWindowIndirect(hwnd, &info).as_bool() {
                     sync_prev_band(prev_rgba, has_prev_rgba);
-                    presented(st);
+                    presented(st, rendered_top_bar);
                     return next_timer_ms;
                 }
             }
@@ -2946,7 +4056,7 @@ mod win_layered {
             .is_ok()
             {
                 sync_prev_band(prev_rgba, has_prev_rgba);
-                presented(st);
+                presented(st, rendered_top_bar);
             } else {
                 *has_prev_rgba = false;
             }
@@ -3867,5 +4977,363 @@ mod tests {
                 .all(|px| px[3] == 0),
             "reusable pixmap must clear cleanly to transparent when scene empties"
         );
+    }
+
+    #[test]
+    fn unified_top_bar_hit_tests_talk_and_stop_while_f8_status_and_drawer_stay_click_through() {
+        let ctx = Some("Notepad · Delete");
+        let long_banner = OverlayCaptionBanner {
+            header: "Working".into(),
+            text: "Opening the selected browser tab, scrolling to the pricing table, and highlighting the annual enterprise plan for you right now.".into(),
+            queue_count: 2,
+            active: true,
+        };
+        let mon = (0.0, 0.0, 1280.0, 720.0);
+        let layout = compute_unified_top_bar_layout(
+            mon,
+            false, // !listening -> TALK
+            true,  // active -> STOP ESCx2 shown
+            true,
+            true,
+            ctx,
+            "WORKING",
+            Some((&long_banner, 0.0)),
+        )
+        .expect("unified top bar layout");
+
+        assert_eq!(
+            layout.container.top, 14,
+            "top bar must anchor at y = mon_y + 14"
+        );
+        assert_eq!(layout.phase_label, "Working");
+        assert!(layout.queue_pill.is_some(), "expected Queue · 2 pill");
+
+        // (a) Left interactive TALK button returns ToggleTalkClicked (HTCLIENT)
+        let talk_cx = (layout.talk_button.left + layout.talk_button.right) / 2;
+        let talk_cy = (layout.talk_button.top + layout.talk_button.bottom) / 2;
+        assert_eq!(
+            layout.hit_test(talk_cx, talk_cy),
+            OverlayAction::ToggleTalkClicked
+        );
+        let mut pressed = None;
+        assert_eq!(
+            handle_overlay_button(&mut pressed, true, OverlayAction::ToggleTalkClicked, &[]),
+            OverlayAction::ToggleTalkClicked
+        );
+        assert_eq!(
+            handle_overlay_button(&mut pressed, false, OverlayAction::ToggleTalkClicked, &[]),
+            OverlayAction::None
+        );
+
+        // (b) Crimson STOP ESCx2 sits right beside TALK/PAUSE and returns StopClicked (HTCLIENT)
+        let stop = layout.stop_button.expect("stop button when active");
+        assert!(
+            stop.left > layout.talk_button.right && stop.left - layout.talk_button.right <= 10,
+            "STOP must sit right beside TALK: talk_right={}, stop_left={}",
+            layout.talk_button.right,
+            stop.left
+        );
+        let stop_cx = (stop.left + stop.right) / 2;
+        let stop_cy = (stop.top + stop.bottom) / 2;
+        assert_eq!(
+            layout.hit_test(stop_cx, stop_cy),
+            OverlayAction::StopClicked
+        );
+
+        // (c) Physical-F8 indicator, status/phase readout, and attached reply drawer are strictly HTTRANSPARENT
+        let confirm = layout
+            .confirm_button
+            .expect("confirm button when show_confirm");
+        assert_eq!(
+            layout.hit_test(
+                (confirm.left + confirm.right) / 2,
+                (confirm.top + confirm.bottom) / 2
+            ),
+            OverlayAction::None,
+            "PRESS F8 indicator must stay HTTRANSPARENT"
+        );
+        assert_eq!(
+            layout.hit_test(
+                layout.phase_x as i32 + 12,
+                (layout.container.top + layout.container.bottom) / 2
+            ),
+            OverlayAction::None,
+            "status/phase area must stay HTTRANSPARENT"
+        );
+        let drawer = layout
+            .reply_drawer
+            .as_ref()
+            .expect("long reply (> 56 chars) must produce an attached reply drawer");
+        assert!(
+            (2..=3).contains(&drawer.lines.len()),
+            "expected 2..=3 wrapped drawer lines, got {:?}",
+            drawer.lines
+        );
+        assert_eq!(
+            layout.hit_test(
+                (drawer.rect.left + drawer.rect.right) / 2,
+                (drawer.rect.top + drawer.rect.bottom) / 2
+            ),
+            OverlayAction::None,
+            "attached reply drawer must stay strictly HTTRANSPARENT"
+        );
+
+        // Also verify full OverlaySceneState hit-testing with Pause state (`listening = true`)
+        let state = OverlaySceneState {
+            width: 1280,
+            height: 720,
+            top_bar_always_visible: true,
+            top_bar_listening: true,
+            top_bar_active: false,
+            show_pill: false,
+            show_confirm: false,
+            caption_banner: Some((
+                OverlayCaptionBanner {
+                    header: "Listening".into(),
+                    text: "Heard: open settings".into(),
+                    queue_count: 0,
+                    active: true,
+                },
+                Instant::now(),
+            )),
+            ..Default::default()
+        };
+        let listening_layout = compute_unified_top_bar_layout(
+            mon,
+            true,
+            false,
+            false,
+            false,
+            None,
+            "READY",
+            state.caption_banner.as_ref().map(|(b, _)| (b, 0.0)),
+        )
+        .unwrap();
+        assert_eq!(listening_layout.phase_label, "Listening");
+        assert!(
+            listening_layout.stop_button.is_none(),
+            "STOP hides when idle and show_pill == false"
+        );
+        assert_eq!(listening_layout.inline_reply, "Heard: open settings");
+        assert!(listening_layout.reply_drawer.is_none());
+        assert_eq!(
+            hit_test_scene_state(
+                &state,
+                (listening_layout.talk_button.left + listening_layout.talk_button.right) / 2,
+                (listening_layout.talk_button.top + listening_layout.talk_button.bottom) / 2,
+            ),
+            OverlayAction::ToggleTalkClicked
+        );
+        assert_eq!(
+            hit_test_scene_state(
+                &state,
+                listening_layout.inline_reply_x as i32 + 16,
+                (listening_layout.container.top + listening_layout.container.bottom) / 2,
+            ),
+            OverlayAction::None,
+            "inline reply text must remain strictly HTTRANSPARENT"
+        );
+    }
+
+    #[test]
+    fn dual_monitor_negative_origin_anchors_pill_and_unified_top_bar_on_primary_monitor() {
+        let origin_x = -1920;
+        let origin_y = -120;
+        let width = 3840;
+        let height = 1200;
+
+        let monitor_rect = primary_monitor_rect_in_frame(origin_x, origin_y, width, height);
+        assert!(
+            (monitor_rect.0 - 1920.0).abs() < 1.0 && (monitor_rect.1 - 120.0).abs() < 1.0,
+            "expected primary monitor local origin at (1920, 120), got {monitor_rect:?}"
+        );
+        assert!(
+            monitor_rect.2 >= 1200.0 && monitor_rect.2 <= 1920.0,
+            "expected primary monitor width <= 1920, got {monitor_rect:?}"
+        );
+
+        let mon_left = monitor_rect.0 as i32;
+        let mon_right = (monitor_rect.0 + monitor_rect.2) as i32;
+        let mon_top = monitor_rect.1 as i32;
+        let mon_mid_x = (mon_left + mon_right) / 2;
+
+        // Legacy PillLayout anchored inside primary monitor (not split across x = 1920 seam!)
+        let pill = PillLayout::compute_in_monitor(monitor_rect, false, None).unwrap();
+        assert_eq!(pill.container.top, mon_top + 14);
+        assert!(
+            pill.container.left >= mon_left && pill.container.right <= mon_right,
+            "PillLayout must stay inside primary monitor [{mon_left}..{mon_right}), got {:?}",
+            pill.container
+        );
+        assert!(
+            (((pill.container.left + pill.container.right) / 2) - mon_mid_x).abs() <= 2,
+            "PillLayout must be centered on primary monitor"
+        );
+        assert_eq!(
+            hit_test_scene(
+                width,
+                height,
+                origin_x,
+                origin_y,
+                true,
+                false,
+                None,
+                &[],
+                (pill.stop_button.left + pill.stop_button.right) / 2,
+                (pill.stop_button.top + pill.stop_button.bottom) / 2,
+            ),
+            OverlayAction::StopClicked
+        );
+
+        // Unified top bar anchored cleanly at y = mon_y + 14 on the primary monitor
+        let bar = compute_unified_top_bar_layout(
+            monitor_rect,
+            false,
+            true,
+            true,
+            false,
+            None,
+            "WORKING",
+            None,
+        )
+        .unwrap();
+        assert_eq!(bar.container.top, mon_top + 14);
+        assert!(
+            bar.container.left >= mon_left && bar.container.right <= mon_right,
+            "UnifiedTopBarLayout must stay inside primary monitor [{mon_left}..{mon_right}), got {:?}",
+            bar.container
+        );
+        assert!(
+            (((bar.container.left + bar.container.right) / 2) - mon_mid_x).abs() <= 2,
+            "UnifiedTopBarLayout must be centered on primary monitor"
+        );
+    }
+
+    #[test]
+    fn unified_top_bar_renders_multiline_drawer_and_stays_visible_after_reply_fades() {
+        let settled_long_banner = OverlayCaptionBanner {
+            header: "SkyStrike".into(),
+            text: "Done! I updated the spreadsheet totals, formatted the currency column, and highlighted the three highest-growth quarters in green so you can review them immediately.".into(),
+            queue_count: 0,
+            active: false,
+        };
+
+        // At age 0.0 s: both unified top bar AND attached multi-line reply drawer render cleanly.
+        let layout_fresh = compute_unified_top_bar_layout(
+            (0.0, 0.0, 1280.0, 720.0),
+            false,
+            false,
+            false,
+            false,
+            None,
+            "READY",
+            Some((&settled_long_banner, 0.0)),
+        )
+        .unwrap();
+        let drawer = layout_fresh
+            .reply_drawer
+            .as_ref()
+            .expect("multi-line reply drawer must appear for >56-char reply");
+        assert!(drawer.lines.len() >= 2 && drawer.lines.len() <= 3);
+        assert!(drawer.rect.top >= layout_fresh.container.bottom + 4);
+        let bar_center = (layout_fresh.container.left + layout_fresh.container.right) / 2;
+        let drawer_center = (drawer.rect.left + drawer.rect.right) / 2;
+        assert!(
+            (bar_center - drawer_center).abs() <= 2,
+            "drawer must be centered under top bar: bar_center={bar_center}, drawer_center={drawer_center}"
+        );
+
+        let pix_fresh = render_full_scene_with_top_bar_pixmap(
+            1280,
+            720,
+            0,
+            0,
+            &[],
+            &[],
+            &[],
+            &BuddyState::default(),
+            Some((&settled_long_banner, 0.0)),
+            false,
+            false,
+            false,
+            false,
+            None,
+            "READY",
+            0.0,
+        )
+        .unwrap();
+        let drawer_lit: usize = (drawer.rect.top as usize..drawer.rect.bottom as usize)
+            .flat_map(|y| {
+                (drawer.rect.left as usize..drawer.rect.right as usize)
+                    .map(move |x| (y * 1280 + x) * 4)
+            })
+            .filter(|&idx| pix_fresh.data()[idx + 3] > 0)
+            .count();
+        assert!(
+            drawer_lit > 2000,
+            "expected rendered reply drawer pixels, got {drawer_lit}"
+        );
+
+        // After CAPTION_BANNER_LIFETIME_S (e.g. 8.0 s, post-StopAll idle):
+        // reply drawer gently fades out completely, while unified top bar controls STAY VISIBLE!
+        let pix_expired = render_full_scene_with_top_bar_pixmap(
+            1280,
+            720,
+            0,
+            0,
+            &[],
+            &[],
+            &[],
+            &BuddyState::default(),
+            Some((&settled_long_banner, CAPTION_BANNER_LIFETIME_S + 1.0)),
+            false,
+            false,
+            false,
+            false,
+            None,
+            "READY",
+            0.0,
+        )
+        .unwrap();
+        let top_bar_lit: usize = (12..56)
+            .flat_map(|y| (0..1280).map(move |x| (y * 1280 + x) * 4))
+            .filter(|&idx| pix_expired.data()[idx + 3] > 0)
+            .count();
+        assert!(
+            top_bar_lit > 2500,
+            "unified top bar must never hide/fade after StopAll when always_visible == true; got {top_bar_lit}"
+        );
+        let drawer_after_fade: usize = (drawer.rect.top as usize..drawer.rect.bottom as usize)
+            .flat_map(|y| {
+                (drawer.rect.left as usize..drawer.rect.right as usize)
+                    .map(move |x| (y * 1280 + x) * 4)
+            })
+            .filter(|&idx| pix_expired.data()[idx + 3] > 0)
+            .count();
+        assert_eq!(
+            drawer_after_fade, 0,
+            "inactive reply drawer must fade cleanly to 0 pixels after CAPTION_BANNER_LIFETIME_S"
+        );
+
+        // Verify OverlaySession::set_top_bar_controls equality guard + render_snapshot
+        let session = OverlaySession::start(960, 540, false);
+        assert_eq!(session.top_bar_controls(), (false, false, false));
+        session.set_top_bar_controls(true, false, false);
+        assert_eq!(session.redraw_count(), 1);
+        assert_eq!(session.top_bar_controls(), (true, false, false));
+        session.set_top_bar_controls(true, false, false);
+        assert_eq!(
+            session.redraw_count(),
+            1,
+            "identical set_top_bar_controls must skip redundant redraw"
+        );
+        session.set_top_bar_controls(true, true, false);
+        assert_eq!(session.redraw_count(), 2);
+        let snap = session.render_snapshot().expect("snapshot with top bar");
+        let snap_top_lit: usize = (12..56)
+            .flat_map(|y| (0..960).map(move |x| (y * 960 + x) * 4))
+            .filter(|&idx| snap.data()[idx + 3] > 0)
+            .count();
+        assert!(snap_top_lit > 2500);
     }
 }

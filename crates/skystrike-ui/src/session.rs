@@ -17,16 +17,18 @@ use skystrike_core::{
     ActionCommand, AgentMode, CoordinateSpace, MediaAction, MouseButton, SYSTEM_AUTOMATION_PROMPT,
     SnapDirection, UiElement, VISUAL_VERIFIER_PROMPT, VerifierVerdict, WindowIdentity,
     instant::{
-        InstantContext, is_cursor_click, is_fast_shortcut_safe, is_stop_command, match_instant,
-        split_leading_live_clause,
+        InstantContext, UiTargetVerb, is_cursor_click, is_deictic_confirm_click,
+        is_fast_shortcut_safe, is_stop_command, match_instant, parse_ui_target_query,
+        resolve_ui_target_from_elements, split_leading_live_clause,
     },
     numbers::{
         BADGE_HELP, BadgeTarget, NumberCommand, NumbersIndex, parse_number_command,
         resolve_numbered_target,
     },
     parser::{
-        IncrementalActionParser, PlannerResponse, parse_action_line, parse_planner_response,
-        parse_planner_response_in_space, parse_verifier_verdict,
+        IncrementalActionParser, PlannerResponse, TaskTier, classify_task_tier, parse_action_line,
+        parse_planner_response, parse_planner_response_in_space, parse_verifier_verdict,
+        system_prompt_for_tier,
     },
     safety::{self, ActionTargets, PermissionMode, SafetyDecision, SafetyGate},
 };
@@ -1629,7 +1631,7 @@ enum Event {
     Heard(u64, Result<TranscriptionOutput, String>),
     EarlyHeard(u64, Result<TranscriptionOutput, String>),
     PartialLiveHeard(u64, Result<TranscriptionOutput, String>),
-    PreCapturedVision(Option<DesktopVisionCapture>),
+    PreCapturedVision(Option<(DesktopVisionCapture, Option<Box<VisionFingerprint>>)>),
     LiveBridge(u64, LiveBridgeEvent),
     LiveBridgeFrame(u64, DesktopVisionCapture),
     Playback(u64, Option<u64>, bool, Result<(), String>),
@@ -1670,7 +1672,11 @@ struct Audio {
     shortcut_pause_reached_gen: Option<u64>,
     vad_silence_active: bool,
     vad_silence_ms: u32,
-    pre_captured_vision: Option<(Instant, DesktopVisionCapture)>,
+    pre_captured_vision: Option<(
+        Instant,
+        DesktopVisionCapture,
+        Option<Box<VisionFingerprint>>,
+    )>,
     pre_capture_in_flight: bool,
     playback: u64,
     speech_task: Option<AbortHandle>,
@@ -1699,6 +1705,11 @@ impl Audio {
         speaker.set_muted(s.tts_muted);
         if s.kitten_tts_installed {
             skystrike_voice::kitten_tts::prewarm_background(s.models_root.clone());
+            if let Some(voice) = s.selected_voice_id.as_deref()
+                && voice.starts_with("kitten:")
+            {
+                skystrike_voice::kitten_tts::prewarm_common_kitten_clips(voice);
+            }
         }
         let recognizer = Arc::new(parking_lot::Mutex::new(LocalMultiEngineRecognizer::new(
             SpeechEngineConfig {
@@ -2007,7 +2018,9 @@ impl Desktop {
                 self.first_request = Some(request);
             }
         }
-        let capture = uia.latest_live_snapshot();
+        let capture = uia
+            .latest_hot_snapshot_fast()
+            .unwrap_or_else(|| uia.latest_live_snapshot());
         let refresh_ok = uia.last_refresh_error().is_none();
         self.apply_capture(s, &capture, refresh_ok) || changed
     }
@@ -2130,6 +2143,8 @@ struct Session {
     round_saw_done: bool,
     round_saw_ask_user: bool,
     turn_ever_mutated: bool,
+    turn_task_tier: TaskTier,
+    pending_deictic_target: Option<(Instant, UiElement, Option<WindowIdentity>)>,
     work_verified_ok: bool,
     verify_attempts: u8,
     pending_done_summary: Option<String>,
@@ -2212,6 +2227,8 @@ impl Session {
             round_saw_done: false,
             round_saw_ask_user: false,
             turn_ever_mutated: false,
+            turn_task_tier: TaskTier::FastUi,
+            pending_deictic_target: None,
             work_verified_ok: false,
             verify_attempts: 0,
             pending_done_summary: None,
@@ -4094,6 +4111,15 @@ impl Session {
                         self.turn_ever_mutated = true;
                         if matches!(
                             cmd,
+                            ActionCommand::Drag { .. }
+                                | ActionCommand::Stroke { .. }
+                                | ActionCommand::Zoom { .. }
+                                | ActionCommand::SetPlan { .. }
+                        ) {
+                            self.turn_task_tier = TaskTier::DeepCreative;
+                        }
+                        if matches!(
+                            cmd,
                             ActionCommand::Drag { .. } | ActionCommand::Stroke { .. }
                         ) {
                             self.round_had_canvas_mutation = true;
@@ -4404,8 +4430,8 @@ impl Session {
             }
             Event::PreCapturedVision(cap) => {
                 self.audio.pre_capture_in_flight = false;
-                if let Some(cap) = cap {
-                    self.audio.pre_captured_vision = Some((Instant::now(), cap));
+                if let Some((cap, fp)) = cap {
+                    self.audio.pre_captured_vision = Some((Instant::now(), cap, fp));
                 }
             }
             Event::LiveBridge(bridge_gen, ev) if bridge_gen == self.live_bridge_gen => {
@@ -4992,7 +5018,10 @@ impl Session {
             self.audio.pre_capture_in_flight = true;
             let tx = self.events.clone();
             rt.spawn_blocking(move || {
-                let cap = capture_desktop_vision(1024, 72).ok();
+                let rect = primary_or_cursor_monitor_rect();
+                let cap = capture_desktop_vision_with_fingerprint(rect, 1280, 76)
+                    .ok()
+                    .map(|(c, fp)| (c, fp.map(Box::new)));
                 let _ = tx.send(Event::PreCapturedVision(cap));
             });
         }
@@ -5069,6 +5098,9 @@ impl Session {
                         self.interrupt_speech();
                         self.s.speaking = false;
                     }
+                    // Speculative pre-capture on SpeechStart so canonical 1280px vision +
+                    // baseline fingerprint are already hot in RAM before speech even ends.
+                    self.maybe_pre_capture_vision();
                 }
                 VadSignal::PartialIntentTrigger { pcm_so_far, .. } => {
                     if !self.s.safe_check
@@ -5754,6 +5786,12 @@ impl Session {
         if let Some(cmd) = instant {
             self.s.turn_log[0].latency.fast_path = true;
             self.plan.push_back(cmd);
+        } else if let Some(cmd) = self.try_resolve_deictic_confirm(text) {
+            self.s.turn_log[0].latency.fast_path = true;
+            self.s.turn_log[0].path_summary = "Instant UI confirm (<15 ms)".into();
+            self.plan.push_back(cmd);
+        } else if self.try_dispatch_instant_ui_target(text) {
+            return;
         } else if let Some(plan) = parse_direct_commands(text) {
             self.s.turn_log[0].path_summary = "Direct local command".into();
             self.plan = plan;
@@ -5762,6 +5800,79 @@ impl Session {
             return;
         }
         self.advance();
+    }
+
+    fn try_resolve_deictic_confirm(&mut self, text: &str) -> Option<ActionCommand> {
+        if !is_deictic_confirm_click(text) {
+            return None;
+        }
+        let (pointed_at, el, pointed_origin) = self.pending_deictic_target.take()?;
+        if pointed_at.elapsed() > Duration::from_secs(25) {
+            return None;
+        }
+        if pointed_origin.is_some() && self.origin.is_some() && pointed_origin != self.origin {
+            return None;
+        }
+        let (cx, cy) = el.center();
+        Some(ActionCommand::Click {
+            x: cx,
+            y: cy,
+            button: MouseButton::Left,
+            count: 1,
+        })
+    }
+
+    fn try_dispatch_instant_ui_target(&mut self, text: &str) -> bool {
+        let Some(query) = parse_ui_target_query(text) else {
+            return false;
+        };
+        let Some(resolved) = resolve_ui_target_from_elements(&query, &self.s.latest_ui_elements)
+        else {
+            return false;
+        };
+        let el = resolved.element;
+        let (cx, cy) = el.center();
+        match resolved.verb {
+            UiTargetVerb::Point => {
+                let bw = (el.bounds[2] - el.bounds[0]).max(16) as f32;
+                let bh = (el.bounds[3] - el.bounds[1]).max(16) as f32;
+                let radius = (bw.hypot(bh) * 0.52).clamp(24.0, 96.0);
+                let ann = OverlayAnnotation::strike_circle(
+                    format!("hot-uia-{}", self.turn),
+                    cx as f32,
+                    cy as f32,
+                    radius,
+                )
+                .with_label("This one?");
+                self.s.pending_annotations.clear();
+                self.s.pending_annotations.push(ann.clone());
+                self.show_timed_annotations(vec![ann], DEFAULT_ANNOTATION_DURATION_S);
+                self.fly_buddy_to(cx as f32, cy as f32, Some("This one?".into()));
+                self.pending_deictic_target = Some((Instant::now(), el, self.origin));
+                if let Some(entry) = self.s.turn_log.front_mut() {
+                    entry.latency.fast_path = true;
+                    entry.path_summary = "Instant UI map (<15 ms)".into();
+                }
+                self.spoken_reply_override = Some("This one?".into());
+                self.finish(format!("{} — This one?", resolved.caption), true);
+                true
+            }
+            UiTargetVerb::Click => {
+                self.pending_deictic_target = None;
+                if let Some(entry) = self.s.turn_log.front_mut() {
+                    entry.latency.fast_path = true;
+                    entry.path_summary = "Instant UI click (<15 ms)".into();
+                }
+                self.plan.push_back(ActionCommand::Click {
+                    x: cx,
+                    y: cy,
+                    button: MouseButton::Left,
+                    count: 1,
+                });
+                self.advance();
+                true
+            }
+        }
     }
 
     fn action_policy(&self, cmd: &ActionCommand) -> SafetyDecision {
@@ -5963,9 +6074,30 @@ impl Session {
         self.s.provider_notice = None;
         if self.round == 0 {
             self.round = 1;
+            let fg_app = self
+                .desktop
+                .target
+                .as_ref()
+                .map(|t| t.process_name.as_str());
+            self.turn_task_tier = classify_task_tier(text, fg_app);
+        }
+        if self.no_change_streak >= 1 || !self.s.active_plan_steps.is_empty() {
+            self.turn_task_tier = TaskTier::DeepCreative;
         }
         let round = self.round;
-        let name = model.model_id.clone().unwrap_or_default();
+        let task_tier = self.turn_task_tier;
+        let base_name = model.model_id.clone().unwrap_or_default();
+        let name =
+            if self.live && route == ProviderRoute::AntigravityCli && task_tier == TaskTier::FastUi
+            {
+                antigravity_fast_model_for_tier(&base_name, task_tier)
+            } else {
+                base_name
+            };
+        if self.live && task_tier == TaskTier::FastUi {
+            model.reasoning_effort = ReasoningEffort::Low;
+        }
+        let system_prompt = system_prompt_for_tier(task_tier);
         let path = format!("{} / {name}", provider_name(route));
         self.model_turn = true;
         self.s.turn_log[0].path_summary = path;
@@ -6025,8 +6157,8 @@ impl Session {
             self.audio
                 .pre_captured_vision
                 .take()
-                .filter(|(captured_at, _)| captured_at.elapsed() < Duration::from_millis(1_500))
-                .map(|(_, cap)| cap)
+                .filter(|(captured_at, _, _)| captured_at.elapsed() < Duration::from_millis(1_800))
+                .map(|(_, cap, fp)| (cap, fp))
         } else {
             None
         };
@@ -6104,10 +6236,10 @@ impl Session {
                                 true,
                             );
                         }
-                        if let Some(cap) = pre_captured
+                        if let Some((cap, fp)) = pre_captured
                             && cap.monitor_rect == resolved.1
                         {
-                            return (ctx_str, Some(cap), None, false);
+                            return (ctx_str, Some(cap), fp.map(|b| *b), false);
                         }
                         match capture_desktop_vision_with_fingerprint(resolved.1, 1280, 76) {
                             Ok((cap, fp)) => (ctx_str, Some(cap), fp, false),
@@ -6215,8 +6347,9 @@ impl Session {
                     if let Some(bin) = subscription_binary(route) {
                         match route {
                             ProviderRoute::AntigravityCli => {
-                                let delta_input = build_antigravity_prompt(
+                                let delta_input = build_antigravity_prompt_for_tier(
                                     round,
+                                    task_tier,
                                     &request_text,
                                     &prior_steps,
                                     monitor_line.as_deref(),
@@ -6225,8 +6358,9 @@ impl Session {
                                     &history,
                                 );
                                 let full_input = if round > 1 {
-                                    build_antigravity_full_prompt(
+                                    build_antigravity_full_prompt_for_tier(
                                         round,
+                                        task_tier,
                                         &request_text,
                                         &prior_steps,
                                         monitor_line.as_deref(),
@@ -6251,7 +6385,7 @@ impl Session {
                                 .await
                             }
                             ProviderRoute::ClaudeCode => {
-                                let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
+                                let mut input = system_prompt.to_owned();
                                 for message in &history {
                                     input.push_str(&format!(
                                         "\n{}: {}",
@@ -6270,7 +6404,7 @@ impl Session {
                                 .await
                             }
                             ProviderRoute::GeminiCli => {
-                                let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
+                                let mut input = system_prompt.to_owned();
                                 for message in &history {
                                     input.push_str(&format!(
                                         "\n{}: {}",
@@ -6282,7 +6416,7 @@ impl Session {
                                 run_hardened_gemini_turn(&bin, &name, &input).await
                             }
                             _ => {
-                                let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
+                                let mut input = system_prompt.to_owned();
                                 for message in &history {
                                     input.push_str(&format!(
                                         "\n{}: {}",
@@ -6314,7 +6448,7 @@ impl Session {
                             model.base_url.as_deref(),
                             key.as_deref(),
                             &name,
-                            SYSTEM_AUTOMATION_PROMPT,
+                            system_prompt,
                             &history,
                             &prompt,
                             vision.as_ref(),
@@ -7087,9 +7221,15 @@ impl Session {
             self.plan_with_model(&request);
             return;
         }
+        let requires_deep_critic = self.turn_task_tier == TaskTier::DeepCreative
+            || self.round_had_canvas_mutation
+            || self.round > 1
+            || self.no_change_streak > 0
+            || !self.s.active_plan_steps.is_empty();
         if self.model_turn
             && self.live
             && self.turn_ever_mutated
+            && requires_deep_critic
             && !self.work_verified_ok
             && !self.round_saw_ask_user
             && self.verify_attempts < MAX_VERIFY_RETRIES
@@ -7903,8 +8043,22 @@ fn format_step_for_planner(cmd: &ActionCommand, vision: Option<VisionGeometry>) 
     }
 }
 
-pub(crate) fn build_antigravity_full_prompt(
+pub(crate) fn antigravity_fast_model_for_tier(model_id: &str, tier: TaskTier) -> String {
+    if tier != TaskTier::FastUi {
+        return model_id.to_owned();
+    }
+    match model_id {
+        "gemini-helium-medium" | "gemini-helium-high" => "gemini-helium-low".to_owned(),
+        "gemini-4-neon-medium" | "gemini-4-neon-high" => "gemini-4-neon-low".to_owned(),
+        "gemini-4-hydrogen-medium" | "gemini-4-hydrogen-high" => "gemini-4-hydrogen-low".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_antigravity_full_prompt_for_tier(
     round: u8,
+    tier: TaskTier,
     request_text: &str,
     prior_steps: &[String],
     monitor_line: Option<&str>,
@@ -7912,7 +8066,7 @@ pub(crate) fn build_antigravity_full_prompt(
     ui_controls: &str,
     history: &[ChatMessage],
 ) -> String {
-    let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
+    let mut input = system_prompt_for_tier(tier).to_owned();
     for message in history {
         input.push_str(&format!("\n{}: {}", message.role, message.content));
     }
@@ -7934,8 +8088,32 @@ pub(crate) fn build_antigravity_full_prompt(
     input
 }
 
-pub(crate) fn build_antigravity_prompt(
+#[cfg(test)]
+pub(crate) fn build_antigravity_full_prompt(
     round: u8,
+    request_text: &str,
+    prior_steps: &[String],
+    monitor_line: Option<&str>,
+    foreground_summary: Option<&str>,
+    ui_controls: &str,
+    history: &[ChatMessage],
+) -> String {
+    build_antigravity_full_prompt_for_tier(
+        round,
+        TaskTier::DeepCreative,
+        request_text,
+        prior_steps,
+        monitor_line,
+        foreground_summary,
+        ui_controls,
+        history,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_antigravity_prompt_for_tier(
+    round: u8,
+    tier: TaskTier,
     request_text: &str,
     prior_steps: &[String],
     monitor_line: Option<&str>,
@@ -7962,8 +8140,31 @@ pub(crate) fn build_antigravity_prompt(
         delta.push_str(ui_controls);
         return delta;
     }
-    build_antigravity_full_prompt(
+    build_antigravity_full_prompt_for_tier(
         round,
+        tier,
+        request_text,
+        prior_steps,
+        monitor_line,
+        foreground_summary,
+        ui_controls,
+        history,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn build_antigravity_prompt(
+    round: u8,
+    request_text: &str,
+    prior_steps: &[String],
+    monitor_line: Option<&str>,
+    foreground_summary: Option<&str>,
+    ui_controls: &str,
+    history: &[ChatMessage],
+) -> String {
+    build_antigravity_prompt_for_tier(
+        round,
+        TaskTier::DeepCreative,
         request_text,
         prior_steps,
         monitor_line,
@@ -13566,5 +13767,83 @@ mod tests {
             &click_send,
             std::slice::from_ref(&delete_btn),
         ));
+    }
+
+    #[test]
+    fn hot_uia_deictic_point_circles_instantly_and_yes_followup_clicks_without_llm() {
+        let mut session = actor();
+        session.s.mode = AgentMode::Drive;
+        session.s.latest_ui_elements = vec![
+            UiElement {
+                runtime_id: vec![1, 10],
+                name: "Address and search bar".into(),
+                control_type: "Edit".into(),
+                bounds: [260, 48, 920, 82],
+                is_enabled: true,
+                is_password: false,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            },
+            UiElement {
+                runtime_id: vec![1, 11],
+                name: "Settings".into(),
+                control_type: "Button".into(),
+                bounds: [1840, 48, 1890, 82],
+                is_enabled: true,
+                is_password: false,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            },
+        ];
+
+        session.s.turn_log.push_front(SessionTurnRecord {
+            id: 1,
+            transcript: "hey you see that search bar?".into(),
+            action_summary: String::new(),
+            path_summary: "Instant local command".into(),
+            commands_executed: 0,
+            latency: TurnLatencyMetrics::default(),
+            spoken_reply: None,
+            speech: SpeechState::Muted,
+            served_model: None,
+            attribution_line: String::new(),
+        });
+
+        assert!(session.try_dispatch_instant_ui_target("hey you see that search bar?"));
+        assert!(!session.model_turn);
+        assert!(session.pending_deictic_target.is_some());
+        assert_eq!(session.s.pending_annotations.len(), 1);
+        assert_eq!(
+            session.s.pending_annotations[0].label.as_deref(),
+            Some("This one?")
+        );
+        assert_eq!(
+            session.s.turn_log[0].path_summary,
+            "Instant UI map (<15 ms)"
+        );
+
+        let cmd = session
+            .try_resolve_deictic_confirm("yeah click it")
+            .expect("affirmative followup must resolve to click");
+        assert!(matches!(
+            cmd,
+            ActionCommand::Click {
+                x: 590,
+                y: 65,
+                button: MouseButton::Left,
+                ..
+            }
+        ));
+
+        assert_eq!(
+            antigravity_fast_model_for_tier("gemini-helium-medium", TaskTier::FastUi),
+            "gemini-helium-low"
+        );
+        assert_eq!(
+            antigravity_fast_model_for_tier("gemini-helium-medium", TaskTier::DeepCreative),
+            "gemini-helium-medium"
+        );
     }
 }

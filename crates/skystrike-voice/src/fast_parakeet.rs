@@ -16,9 +16,10 @@ use ort::value::TensorRef;
 use crate::VoiceError;
 use crate::models::{ensure_ort_for_root, ensure_ort_initialized, resolve_onnxruntime_dylib};
 
-/// Leading silence prepended to non-empty `16 kHz` audio (`250 ms` = `4_000` samples)
-/// so the first spoken syllable is never clipped by the mel-filterbank / subsampler.
-pub const LEADING_SILENCE_SAMPLES: usize = 4_000;
+/// Leading silence prepended to non-empty `16 kHz` audio (`64 ms` = `1_024` samples)
+/// so the first spoken syllable is never clipped while avoiding excess dead zeros
+/// on top of VAD's existing 100-200 ms pre-roll.
+pub const LEADING_SILENCE_SAMPLES: usize = 1_024;
 
 /// Maximum non-blank symbols emitted on the same encoder frame when TDT predicts
 /// duration `0`, preventing infinite decode loops on degenerate inputs.
@@ -52,13 +53,7 @@ impl ParakeetThreadConfig {
         } else {
             cores
         };
-        let decoder_intra = if cores < 1 {
-            1
-        } else if cores > 2 {
-            2
-        } else {
-            cores
-        };
+        let decoder_intra = 1;
         Self {
             preprocessor_intra: 1,
             encoder_intra,
@@ -287,7 +282,7 @@ pub fn tdt_greedy_step(
     })
 }
 
-/// Writes `LEADING_SILENCE_SAMPLES` (`250 ms`) of leading zeros followed by `samples`
+/// Writes `LEADING_SILENCE_SAMPLES` (`64 ms`) of leading zeros followed by `samples`
 /// into `out`. Returns `false` when `samples` is empty so inference is skipped.
 pub(crate) fn prepare_padded_waveform(samples: &[f32], out: &mut Vec<f32>) -> bool {
     out.clear();
@@ -498,7 +493,7 @@ impl FastParakeetV3 {
     /// Transcribes `16 kHz` normalized `[-1.0, 1.0]` mono `f32` speech samples.
     ///
     /// Empty slices return `Ok(String::new())` immediately without invoking ONNX Runtime.
-    /// Non-empty audio is automatically prepended with 250 ms (`4_000` samples) of zero silence.
+    /// Non-empty audio is automatically prepended with 64 ms (`1_024` samples) of zero silence.
     pub fn transcribe_samples(&mut self, samples_16k: &[f32]) -> Result<String, VoiceError> {
         let Self {
             preprocessor,
@@ -748,7 +743,8 @@ mod tests {
 
     #[test]
     fn thread_config_clamps_hybrid_and_low_core_counts() {
-        // Low core counts: preprocessor=1, encoder clamped to [4, 8], decoder in [1, 2].
+        // Low core counts: preprocessor=1, encoder clamped to [4, 8], decoder pinned to 1
+        // to avoid thread-pool barrier overhead on tiny per-step LSTM/joint evaluations.
         assert_eq!(
             ParakeetThreadConfig::for_cores(0),
             ParakeetThreadConfig {
@@ -772,7 +768,7 @@ mod tests {
             ParakeetThreadConfig {
                 preprocessor_intra: 1,
                 encoder_intra: 4,
-                decoder_intra: 2,
+                decoder_intra: 1,
                 inter_threads: 1,
             }
         );
@@ -781,17 +777,17 @@ mod tests {
             ParakeetThreadConfig {
                 preprocessor_intra: 1,
                 encoder_intra: 6,
-                decoder_intra: 2,
+                decoder_intra: 1,
                 inter_threads: 1,
             }
         );
-        // 24-core hybrid Intel P+E CPU: encoder capped at 8 P-cores, decoder at 2, preproc at 1.
+        // 24-core hybrid Intel P+E CPU: encoder capped at 8 P-cores, decoder pinned to 1, preproc at 1.
         assert_eq!(
             ParakeetThreadConfig::for_cores(24),
             ParakeetThreadConfig {
                 preprocessor_intra: 1,
                 encoder_intra: 8,
-                decoder_intra: 2,
+                decoder_intra: 1,
                 inter_threads: 1,
             }
         );
@@ -799,7 +795,7 @@ mod tests {
         let detected = ParakeetThreadConfig::detect();
         assert_eq!(detected.preprocessor_intra, 1);
         assert!((4..=8).contains(&detected.encoder_intra));
-        assert!((1..=2).contains(&detected.decoder_intra));
+        assert_eq!(detected.decoder_intra, 1);
         assert_eq!(detected.inter_threads, 1);
     }
 

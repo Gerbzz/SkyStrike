@@ -1,5 +1,5 @@
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use skyproto::shm::{UiaShmArena, UiaSnapshot};
@@ -10,8 +10,10 @@ use crate::WinError;
 
 /// Hard watchdog timeout (`1,100 ms`) for the Job-Object-supervised `--uia-worker`.
 pub const UIA_WATCHDOG_TIMEOUT_MS: u64 = 1100;
-/// Burst coalesce debounce (`40 ms`) for `SetWinEventHook` speculative UIA prefetching.
-pub const WINEVENT_DEBOUNCE_MS: u64 = 40;
+/// Burst coalesce debounce (`18 ms`) for `SetWinEventHook` speculative UIA prefetching.
+pub const WINEVENT_DEBOUNCE_MS: u64 = 18;
+/// Default freshness window (`2,000 ms`) for hot in-RAM UIA snapshots.
+pub const HOT_SNAPSHOT_MAX_AGE_MS: u64 = 2_000;
 /// Maximum UIA nodes per prefetch snapshot.
 pub const MAX_UIA_ELEMENTS: usize = 512;
 /// Maximum tree traversal depth.
@@ -503,7 +505,7 @@ pub fn refocus_target_window(hwnd: isize) -> Result<(), WinError> {
                 if Instant::now() >= deadline {
                     break;
                 }
-                std::thread::sleep(Duration::from_millis(10));
+                std::thread::sleep(Duration::from_millis(2));
             }
 
             if !IsWindow(Some(h)).as_bool() {
@@ -739,7 +741,7 @@ pub fn from_compact_nodes(nodes: &[UiaCompactNode]) -> Vec<UiElement> {
     nodes.iter().map(from_compact_node).collect()
 }
 
-/// Coalesces rapid WinEvent triggers inside a `40 ms` debounce window.
+/// Coalesces rapid WinEvent triggers inside an `18 ms` debounce window.
 #[derive(Debug)]
 pub struct WinEventDebouncer {
     window: Duration,
@@ -769,6 +771,15 @@ impl WinEventDebouncer {
         }
         false
     }
+
+    pub fn clear(&mut self) {
+        self.pending_since = None;
+    }
+
+    pub fn remaining(&self, now: Instant) -> Option<Duration> {
+        self.pending_since
+            .map(|t| self.window.saturating_sub(now.duration_since(t)))
+    }
 }
 
 struct BackgroundRefreshHandle {
@@ -790,11 +801,40 @@ enum CaptureScope {
     Suspended,
 }
 
+#[derive(Default)]
+enum HotCacheState {
+    #[default]
+    Empty,
+    Invalidated,
+    Warm(UiaSnapshot),
+}
+
+fn is_snapshot_fresh(snap: &UiaSnapshot, max_age_ms: u64) -> bool {
+    snap.generation != 0
+        && (snap.capture_epoch_ms == 0
+            || epoch_ms()
+                .checked_sub(snap.capture_epoch_ms)
+                .is_some_and(|age| age <= max_age_ms))
+}
+
+fn clone_snapshot(snap: &UiaSnapshot) -> UiaSnapshot {
+    UiaSnapshot {
+        generation: snap.generation,
+        hwnd: snap.hwnd,
+        pid: snap.pid,
+        creation_time_100ns: snap.creation_time_100ns,
+        request_id: snap.request_id,
+        capture_epoch_ms: snap.capture_epoch_ms,
+        nodes: snap.nodes.clone(),
+    }
+}
+
 /// Shared state for speculative WinEvent-driven UIA graph prefetching and non-blocking live
 /// background UIA snapshots.
 pub struct UiaPrefetchSupervisor {
     shm_name: String,
     arena: Arc<UiaShmArena>,
+    hot_cache: Arc<RwLock<HotCacheState>>,
     dirty_events: Arc<AtomicU64>,
     running: Arc<AtomicBool>,
     private: Arc<Mutex<CaptureScope>>,
@@ -819,6 +859,7 @@ impl UiaPrefetchSupervisor {
         Ok(Self {
             shm_name,
             arena: Arc::new(arena),
+            hot_cache: Arc::new(RwLock::new(HotCacheState::Empty)),
             dirty_events: Arc::new(AtomicU64::new(0)),
             running: Arc::new(AtomicBool::new(true)),
             private: Arc::default(),
@@ -856,6 +897,41 @@ impl UiaPrefetchSupervisor {
         self.arena.read_snapshot().unwrap_or_default()
     }
 
+    /// Returns the latest already-warmed in-RAM snapshot in `<0.1 ms` via shared `RwLock`
+    /// with zero postcard deserialization and without blocking on IPC or UIA tree crawls,
+    /// provided it is fresh within [`HOT_SNAPSHOT_MAX_AGE_MS`].
+    pub fn latest_hot_snapshot_fast(&self) -> Option<UiaSnapshot> {
+        self.latest_hot_snapshot_within(HOT_SNAPSHOT_MAX_AGE_MS)
+    }
+
+    /// Same as [`Self::latest_hot_snapshot_fast`] with a caller-specified freshness ceiling.
+    pub fn latest_hot_snapshot_within(&self, max_age_ms: u64) -> Option<UiaSnapshot> {
+        if *self.private.lock().unwrap_or_else(|e| e.into_inner()) == CaptureScope::Suspended {
+            return None;
+        }
+        {
+            let guard = self.hot_cache.read().unwrap_or_else(|e| e.into_inner());
+            match &*guard {
+                HotCacheState::Warm(snap) => {
+                    return is_snapshot_fresh(snap, max_age_ms).then(|| clone_snapshot(snap));
+                }
+                HotCacheState::Invalidated => return None,
+                HotCacheState::Empty => {}
+            }
+        }
+        let snap = self.arena.read_snapshot().ok()?;
+        if snap.generation == 0 {
+            return None;
+        }
+        let fresh = is_snapshot_fresh(&snap, max_age_ms);
+        if let Ok(mut guard) = self.hot_cache.write()
+            && matches!(*guard, HotCacheState::Empty)
+        {
+            *guard = HotCacheState::Warm(clone_snapshot(&snap));
+        }
+        fresh.then_some(snap)
+    }
+
     /// Focus from the same UIA cache acquisition. Never substitute another generation.
     pub fn focused_element(s: &UiaSnapshot) -> Option<UiElement> {
         if s.generation == 0 {
@@ -885,9 +961,22 @@ impl UiaPrefetchSupervisor {
     /// Publishes elements directly into the inactive SHM slot and flips active pointer.
     pub fn publish_snapshot(&self, hwnd: i64, elements: &[UiElement]) -> Result<u64, String> {
         let compact = to_compact_nodes(elements);
-        self.arena
+        let generation = self
+            .arena
             .publish_nodes(hwnd, &compact)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        if let Ok(mut hot) = self.hot_cache.write() {
+            *hot = HotCacheState::Warm(UiaSnapshot {
+                generation,
+                hwnd,
+                pid: 0,
+                creation_time_100ns: 0,
+                request_id: 0,
+                capture_epoch_ms: 0,
+                nodes: compact,
+            });
+        }
+        Ok(generation)
     }
 
     pub fn bump_dirty_event(&self) -> u64 {
@@ -926,12 +1015,18 @@ impl UiaPrefetchSupervisor {
         let target = binding.as_ref().map(|b| b.hwnd);
         *self.private.lock().unwrap_or_else(|e| e.into_inner()) =
             binding.map_or(CaptureScope::Foreground, CaptureScope::Private);
+        if let Ok(mut hot) = self.hot_cache.write() {
+            *hot = HotCacheState::Invalidated;
+        }
         self.request_fresh_snapshot_for_nonblocking(target);
     }
 
     /// A private target without a live binding must never fall back to the foreground.
     pub fn suspend_capture(&self) {
         *self.private.lock().unwrap_or_else(|e| e.into_inner()) = CaptureScope::Suspended;
+        if let Ok(mut hot) = self.hot_cache.write() {
+            *hot = HotCacheState::Invalidated;
+        }
         self.request_fresh_snapshot_for_nonblocking(None);
     }
 
@@ -981,6 +1076,8 @@ impl UiaPrefetchSupervisor {
 
         #[cfg(windows)]
         let bg_arena = Arc::clone(&self.arena);
+        #[cfg(windows)]
+        let bg_hot_cache = Arc::clone(&self.hot_cache);
         let running = Arc::clone(&self.running);
         let dirty_events = Arc::clone(&self.dirty_events);
         let private = Arc::clone(&self.private);
@@ -1001,15 +1098,20 @@ impl UiaPrefetchSupervisor {
                 let mut seen_global = GLOBAL_WINEVENT_SEQ.load(Ordering::Relaxed);
                 let mut seen_req = 0u64;
                 let mut last_snap_hwnd: isize = 0;
+                let mut last_raw_fg_hwnd: isize = 0;
+                let mut cached_polled: Option<ForegroundTarget> = None;
                 #[cfg(windows)]
                 let mut bg_worker: Option<WinSupervisedWorker> = None;
 
                 while running.load(Ordering::Acquire) {
+                    let seen_wake_seq = *wake_lock.0.lock().unwrap_or_else(|e| e.into_inner());
                     let now = Instant::now();
+                    let mut winevent_fired = false;
                     let cur_dirty = dirty_events.load(Ordering::Acquire);
                     if cur_dirty != seen_dirty {
                         seen_dirty = cur_dirty;
                         debouncer.mark_dirty(now);
+                        winevent_fired = true;
                     }
                     #[cfg(windows)]
                     {
@@ -1017,31 +1119,61 @@ impl UiaPrefetchSupervisor {
                         if cur_global != seen_global {
                             seen_global = cur_global;
                             debouncer.mark_dirty(now);
+                            winevent_fired = true;
                         }
-                    }
-
-                    let binding = private.lock().unwrap_or_else(|e| e.into_inner()).clone();
-                    let polled = if binding == CaptureScope::Foreground {
-                        tracker.poll()
-                    } else {
-                        None
-                    };
-                    let polled_hwnd = polled.as_ref().map(|fg| fg.hwnd);
-                    if let Some(fg) = polled
-                        && let Ok(mut g) = last_target.lock()
-                    {
-                        *g = Some(fg);
                     }
 
                     let (cur_req, requested_hwnd) =
                         *pending_request.lock().unwrap_or_else(|e| e.into_inner());
                     let explicit_req = cur_req != seen_req;
+
+                    let binding = private.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                    let polled = if binding == CaptureScope::Foreground {
+                        #[cfg(windows)]
+                        let cur_raw_fg_hwnd = unsafe {
+                            windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow().0
+                                as isize
+                        };
+                        #[cfg(not(windows))]
+                        let cur_raw_fg_hwnd = 0isize;
+
+                        let cached_invalid = cached_polled
+                            .as_ref()
+                            .is_some_and(|fg| !is_window_handle_valid(fg.hwnd));
+                        let need_poll = cur_raw_fg_hwnd != last_raw_fg_hwnd
+                            || winevent_fired
+                            || explicit_req
+                            || cached_invalid
+                            || (last_raw_fg_hwnd == 0 && cached_polled.is_none());
+
+                        if need_poll {
+                            last_raw_fg_hwnd = cur_raw_fg_hwnd;
+                            let fresh = tracker.poll();
+                            cached_polled = fresh.clone();
+                            fresh
+                        } else {
+                            cached_polled.clone()
+                        }
+                    } else {
+                        last_raw_fg_hwnd = 0;
+                        cached_polled = None;
+                        None
+                    };
+                    let polled_hwnd = polled.as_ref().map(|fg| fg.hwnd);
+                    if let Some(fg) = polled
+                        && let Ok(mut g) = last_target.lock()
+                        && g.as_ref() != Some(&fg)
+                    {
+                        *g = Some(fg);
+                    }
+
                     let fg_changed =
                         polled_hwnd.is_some_and(|hwnd| hwnd != 0 && hwnd != last_snap_hwnd);
                     let should_snap = explicit_req || fg_changed || debouncer.should_flush(now);
 
                     if should_snap {
                         seen_req = cur_req;
+                        debouncer.clear();
                         let request_id = if explicit_req { cur_req } else { 0 };
                         let target_hwnd = if binding == CaptureScope::Suspended {
                             None
@@ -1063,7 +1195,7 @@ impl UiaPrefetchSupervisor {
                                     request_id,
                                     Some(&worker_exe),
                                 )
-                                .and_then(|s| {
+                                .and_then(|mut s| {
                                     if !running.load(Ordering::Acquire) {
                                         return Err("UIA refresh stopped".into());
                                     }
@@ -1071,7 +1203,12 @@ impl UiaPrefetchSupervisor {
                                     if *scope != binding {
                                         return Err("UIA capture scope changed".into());
                                     }
-                                    publish_capture(&bg_arena, &s)
+                                    let generation = publish_capture(&bg_arena, &s)?;
+                                    s.generation = generation;
+                                    if let Ok(mut hot) = bg_hot_cache.write() {
+                                        *hot = HotCacheState::Warm(s);
+                                    }
+                                    Ok(generation)
                                 });
                                 if let Ok(mut err_g) = last_refresh_error.lock() {
                                     *err_g = snap_res.err();
@@ -1088,9 +1225,17 @@ impl UiaPrefetchSupervisor {
                         break;
                     }
 
-                    let (lock, cv) = &*wake_lock;
-                    if let Ok(guard) = lock.lock() {
-                        let _ = cv.wait_timeout(guard, Duration::from_millis(35));
+                    let wait_dur = debouncer
+                        .remaining(Instant::now())
+                        .unwrap_or_else(|| Duration::from_millis(35));
+                    if !wait_dur.is_zero() {
+                        let (lock, cv) = &*wake_lock;
+                        if let Ok(guard) = lock.lock()
+                            && *guard == seen_wake_seq
+                            && running.load(Ordering::Acquire)
+                        {
+                            let _ = cv.wait_timeout(guard, wait_dur);
+                        }
                     }
                 }
 
@@ -1121,6 +1266,9 @@ impl UiaPrefetchSupervisor {
         let tid = self.bg_refresh.as_ref().map(|bg| bg.winevent_tid.clone());
         Arc::new(move || {
             running.store(false, Ordering::Release);
+            if let Ok(mut seq) = wake.0.lock() {
+                *seq = seq.wrapping_add(1);
+            }
             wake.1.notify_all();
             #[cfg(windows)]
             if let Some(tid) = tid
@@ -1193,11 +1341,14 @@ impl UiaPrefetchSupervisor {
     ) -> Result<skyproto::shm::UiaSnapshot, String> {
         let mut snap = supervised_capture(&mut self.worker, target, next_request_id(), None)?;
         snap.generation = publish_capture(&self.arena, &snap)?;
+        if let Ok(mut hot) = self.hot_cache.write() {
+            *hot = HotCacheState::Warm(clone_snapshot(&snap));
+        }
         Ok(snap)
     }
 
     /// Starts the `SetWinEventHook(WINEVENT_OUTOFCONTEXT)` background pump watching foreground,
-    /// focus, menu-popup, and selection changes with `40 ms` coalescing.
+    /// focus, menu-popup, selection, location, and name changes with `18 ms` coalescing.
     #[cfg(windows)]
     pub fn start_winevent_hook_pump(&self) -> Result<std::thread::JoinHandle<()>, String> {
         let tid = Arc::new(AtomicU32::new(0));
@@ -1214,23 +1365,30 @@ impl UiaPrefetchSupervisor {
         use windows::Win32::System::Threading::GetCurrentThreadId;
         use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
         use windows::Win32::UI::WindowsAndMessaging::{
-            DispatchMessageW, EVENT_OBJECT_FOCUS, EVENT_OBJECT_SELECTION, EVENT_SYSTEM_FOREGROUND,
-            EVENT_SYSTEM_MENUPOPUPSTART, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW,
-            TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+            DispatchMessageW, EVENT_OBJECT_FOCUS, EVENT_OBJECT_LOCATIONCHANGE,
+            EVENT_OBJECT_NAMECHANGE, EVENT_OBJECT_SELECTION, EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_MENUPOPUPSTART, GetMessageW, MSG, OBJID_CARET, OBJID_CURSOR, PM_NOREMOVE,
+            PeekMessageW, TranslateMessage, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
         };
 
         let running = Arc::clone(&self.running);
         let dirty_events = Arc::clone(&self.dirty_events);
+        let wake_lock = Arc::clone(&self.wake_lock);
 
         unsafe extern "system" fn win_event_cb(
             _hook: windows::Win32::UI::Accessibility::HWINEVENTHOOK,
-            _event: u32,
+            event: u32,
             _hwnd: windows::Win32::Foundation::HWND,
-            _id_object: i32,
+            id_object: i32,
             _id_child: i32,
             _thread: u32,
             _time: u32,
         ) {
+            if event == EVENT_OBJECT_LOCATIONCHANGE
+                && (id_object == OBJID_CURSOR.0 || id_object == OBJID_CARET.0)
+            {
+                return;
+            }
             GLOBAL_WINEVENT_SEQ.fetch_add(1, Ordering::Relaxed);
         }
 
@@ -1259,6 +1417,15 @@ impl UiaPrefetchSupervisor {
                     0,
                     WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
                 );
+                let h3 = SetWinEventHook(
+                    EVENT_OBJECT_LOCATIONCHANGE,
+                    EVENT_OBJECT_NAMECHANGE,
+                    None,
+                    Some(win_event_cb),
+                    0,
+                    0,
+                    WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+                );
                 let mut last_seen = GLOBAL_WINEVENT_SEQ.load(Ordering::Relaxed);
                 while running.load(Ordering::Acquire) && GetMessageW(&mut msg, None, 0, 0).as_bool()
                 {
@@ -1266,8 +1433,13 @@ impl UiaPrefetchSupervisor {
                     DispatchMessageW(&msg);
                     let cur = GLOBAL_WINEVENT_SEQ.load(Ordering::Relaxed);
                     if cur != last_seen {
-                        dirty_events.fetch_add(cur.wrapping_sub(last_seen), Ordering::Relaxed);
+                        dirty_events.fetch_add(cur.wrapping_sub(last_seen), Ordering::AcqRel);
                         last_seen = cur;
+                        let (lock, cv) = &*wake_lock;
+                        if let Ok(mut seq) = lock.lock() {
+                            *seq = seq.wrapping_add(1);
+                            cv.notify_all();
+                        }
                     }
                 }
                 if !h1.is_invalid() {
@@ -1275,6 +1447,9 @@ impl UiaPrefetchSupervisor {
                 }
                 if !h2.is_invalid() {
                     let _ = UnhookWinEvent(h2);
+                }
+                if !h3.is_invalid() {
+                    let _ = UnhookWinEvent(h3);
                 }
                 finished_out.store(true, Ordering::Release);
             })
@@ -1560,6 +1735,7 @@ fn cache_request(
             UIA_IsEnabledPropertyId,
             UIA_IsOffscreenPropertyId,
             UIA_IsPasswordPropertyId,
+            UIA_RuntimeIdPropertyId,
         ] {
             request.AddProperty(property)?;
         }
@@ -1630,12 +1806,70 @@ pub fn capture_uia_elements_for_hwnd(hwnd: isize) -> Result<Vec<UiElement>, WinE
     }
 }
 
+/// Reads a one-dimensional `SAFEARRAY` of signed 32-bit integers without taking ownership.
+#[cfg(windows)]
+unsafe fn read_i32_safearray(ptr: *mut windows::Win32::System::Com::SAFEARRAY) -> Option<Vec<i32>> {
+    use windows::Win32::System::Ole::*;
+    if ptr.is_null() {
+        return None;
+    }
+    unsafe {
+        if SafeArrayGetDim(ptr) != 1 || SafeArrayGetElemsize(ptr) != 4 {
+            return None;
+        }
+        let lo = SafeArrayGetLBound(ptr, 1).ok()?;
+        let hi = SafeArrayGetUBound(ptr, 1).ok()?;
+        let span = hi.checked_sub(lo)?;
+        if !(0..256).contains(&span) {
+            return None;
+        }
+        let mut out = Vec::with_capacity((span as usize) + 1);
+        for index in lo..=hi {
+            let mut value = 0i32;
+            SafeArrayGetElement(ptr, &index, (&raw mut value).cast()).ok()?;
+            out.push(value);
+        }
+        Some(out)
+    }
+}
+
+/// Reads `UIA_RuntimeIdPropertyId` from the element's cached property bag (eliminating a live
+/// cross-process COM RPC per node), falling back to `GetRuntimeId()` only if cached retrieval
+/// fails or is unavailable.
+#[cfg(windows)]
+fn cached_runtime_id(
+    el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
+) -> Option<Vec<i32>> {
+    use windows::Win32::System::Variant::{VT_ARRAY, VT_BYREF, VT_I4};
+    use windows::Win32::UI::Accessibility::UIA_RuntimeIdPropertyId;
+
+    if let Ok(var) = unsafe { el.GetCachedPropertyValue(UIA_RuntimeIdPropertyId) } {
+        let vt = var.vt();
+        let ptr = if vt == (VT_ARRAY | VT_I4) {
+            unsafe { var.Anonymous.Anonymous.Anonymous.parray }
+        } else if vt == (VT_ARRAY | VT_I4 | VT_BYREF) {
+            let pp = unsafe { var.Anonymous.Anonymous.Anonymous.pparray };
+            if pp.is_null() {
+                std::ptr::null_mut()
+            } else {
+                unsafe { *pp }
+            }
+        } else {
+            std::ptr::null_mut()
+        };
+        if let Some(ids) = unsafe { read_i32_safearray(ptr) } {
+            return Some(ids);
+        }
+    }
+    runtime_id(el)
+}
+
 /// GetRuntimeId transfers ownership of a one-dimensional SAFEARRAY of signed ints.
 #[cfg(windows)]
 pub(crate) fn runtime_id(
     el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
 ) -> Option<Vec<i32>> {
-    use windows::Win32::System::{Com::SAFEARRAY, Ole::*};
+    use windows::Win32::System::{Com::SAFEARRAY, Ole::SafeArrayDestroy};
     struct OwnedArray(*mut SAFEARRAY);
     impl Drop for OwnedArray {
         fn drop(&mut self) {
@@ -1650,22 +1884,7 @@ pub(crate) fn runtime_id(
             return None;
         }
         let array = OwnedArray(ptr);
-        if SafeArrayGetDim(array.0) != 1 || SafeArrayGetElemsize(array.0) != 4 {
-            return None;
-        }
-        let lo = SafeArrayGetLBound(array.0, 1).ok()?;
-        let hi = SafeArrayGetUBound(array.0, 1).ok()?;
-        let span = hi.checked_sub(lo)?;
-        if !(0..256).contains(&span) {
-            return None;
-        }
-        let mut out = Vec::with_capacity((span as usize) + 1);
-        for index in lo..=hi {
-            let mut value = 0i32;
-            SafeArrayGetElement(array.0, &index, (&raw mut value).cast()).ok()?;
-            out.push(value);
-        }
-        Some(out)
+        read_i32_safearray(array.0)
     }
 }
 
@@ -1790,7 +2009,7 @@ unsafe fn walk_cached_uia_element(
                 .and_then(expanded_state)
         };
         out.push(UiElement {
-            runtime_id: runtime_id(el).unwrap_or_default(),
+            runtime_id: cached_runtime_id(el).unwrap_or_default(),
             name,
             control_type: ct.to_string(),
             bounds,
@@ -2058,14 +2277,101 @@ mod tests {
     }
 
     #[test]
-    fn debouncer_coalesces_burst_inside_40ms_window() {
+    fn debouncer_coalesces_burst_inside_18ms_window() {
+        assert_eq!(WINEVENT_DEBOUNCE_MS, 18);
         let mut d = WinEventDebouncer::new(WINEVENT_DEBOUNCE_MS);
         let t0 = Instant::now();
+        assert!(d.remaining(t0).is_none());
         d.mark_dirty(t0);
-        assert!(!d.should_flush(t0 + Duration::from_millis(20)));
-        d.mark_dirty(t0 + Duration::from_millis(25));
-        assert!(d.should_flush(t0 + Duration::from_millis(45)));
-        assert!(!d.should_flush(t0 + Duration::from_millis(50)));
+        assert_eq!(
+            d.remaining(t0 + Duration::from_millis(8)),
+            Some(Duration::from_millis(10))
+        );
+        assert!(!d.should_flush(t0 + Duration::from_millis(10)));
+        d.mark_dirty(t0 + Duration::from_millis(12));
+        assert!(d.should_flush(t0 + Duration::from_millis(20)));
+        assert!(!d.should_flush(t0 + Duration::from_millis(25)));
+        d.mark_dirty(t0 + Duration::from_millis(30));
+        d.clear();
+        assert!(d.remaining(t0 + Duration::from_millis(30)).is_none());
+        assert!(!d.should_flush(t0 + Duration::from_millis(100)));
+    }
+
+    #[test]
+    fn hot_snapshot_fast_serves_in_ram_cache_and_enforces_freshness_and_suspension() {
+        let sup = UiaPrefetchSupervisor::new(format!(
+            "Local\\SkyStrikeHotFastTest-{}",
+            std::process::id()
+        ))
+        .unwrap();
+        assert!(sup.latest_hot_snapshot_fast().is_none());
+
+        let elements = vec![UiElement {
+            runtime_id: vec![42, 1],
+            name: "Run".into(),
+            control_type: "Button".into(),
+            bounds: [10, 20, 100, 50],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        }];
+        let generation = sup.publish_snapshot(0xCAFE, &elements).unwrap();
+        let fast = sup.latest_hot_snapshot_fast().expect("warm cache hit");
+        assert_eq!(fast.generation, generation);
+        assert_eq!(fast.hwnd, 0xCAFE);
+        assert_eq!(fast.nodes.len(), 1);
+        assert_eq!(fast.nodes[0].name, "Run");
+
+        // Fresh real-timestamp snapshot is returned; stale snapshot returns None.
+        let fresh_ts = epoch_ms();
+        *sup.hot_cache.write().unwrap() = HotCacheState::Warm(UiaSnapshot {
+            generation: 2,
+            hwnd: 0xCAFE,
+            pid: 99,
+            creation_time_100ns: 123,
+            request_id: 7,
+            capture_epoch_ms: fresh_ts,
+            nodes: fast.nodes.clone(),
+        });
+        assert_eq!(
+            sup.latest_hot_snapshot_fast().map(|s| s.generation),
+            Some(2)
+        );
+
+        let stale_ts = fresh_ts.saturating_sub(HOT_SNAPSHOT_MAX_AGE_MS + 500);
+        *sup.hot_cache.write().unwrap() = HotCacheState::Warm(UiaSnapshot {
+            generation: 3,
+            hwnd: 0xCAFE,
+            pid: 99,
+            creation_time_100ns: 123,
+            request_id: 8,
+            capture_epoch_ms: stale_ts,
+            nodes: fast.nodes,
+        });
+        assert!(sup.latest_hot_snapshot_fast().is_none());
+        assert_eq!(
+            sup.latest_hot_snapshot_within(HOT_SNAPSHOT_MAX_AGE_MS + 10_000)
+                .map(|s| s.generation),
+            Some(3)
+        );
+
+        // Suspending capture fails closed and does not leak prior snapshots.
+        sup.suspend_capture();
+        assert!(sup.latest_hot_snapshot_fast().is_none());
+    }
+
+    #[test]
+    fn bump_dirty_event_notifies_wake_sequence_immediately() {
+        let sup =
+            UiaPrefetchSupervisor::new(format!("Local\\SkyStrikeWakeTest-{}", std::process::id()))
+                .unwrap();
+        let before = *sup.wake_lock.0.lock().unwrap();
+        let dirty = sup.bump_dirty_event();
+        let after = *sup.wake_lock.0.lock().unwrap();
+        assert_eq!(dirty, 1);
+        assert_eq!(after, before.wrapping_add(1));
     }
 
     #[test]

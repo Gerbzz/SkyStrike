@@ -393,6 +393,20 @@ fn build_wgpu_options() -> eframe::WgpuConfiguration {
     wgpu_options
 }
 
+fn should_run_startup_warmup(is_capture: bool) -> bool {
+    !is_capture
+}
+
+fn spawn_startup_warmup(is_capture: bool) {
+    if !should_run_startup_warmup(is_capture) {
+        return;
+    }
+    std::thread::spawn(|| {
+        warmup_instant_grammar();
+        let _ = skystrike_voice::models::ensure_ort_initialized();
+    });
+}
+
 fn run_gui_with_renderer(
     renderer: eframe::Renderer,
     width: f32,
@@ -486,12 +500,8 @@ fn main() -> eframe::Result {
             enable_overlay,
             preferred_renderer,
         } => {
-            warmup_instant_grammar();
             let capture_path_for_log = capture_out.clone();
             let is_capture = capture_out.is_some();
-            if !is_capture {
-                let _ = skystrike_voice::models::ensure_ort_initialized();
-            }
             let config = HudLaunchConfig {
                 capture_out,
                 private_target,
@@ -503,6 +513,11 @@ fn main() -> eframe::Result {
                 enable_hooks: !is_capture,
                 auto_setup_voice: !is_capture,
             };
+
+            // Warm instant grammar and ONNX Runtime off the UI thread right before
+            // `eframe::run_native` (and skip both in `--capture` mode) so the GUI window
+            // and Top Bar open immediately on launch.
+            spawn_startup_warmup(is_capture);
 
             if let Some(renderer) = preferred_renderer {
                 return run_gui_with_renderer(renderer, width, height, config);
@@ -731,6 +746,12 @@ mod tests {
         // Help/version flags fail argument parsing before any single-instance lock is touched.
         assert!(parse_args(["skystrike.exe", "--help"].map(String::from)).is_err());
         assert!(parse_args(["skystrike.exe", "--version"].map(String::from)).is_err());
+    }
+
+    #[test]
+    fn startup_warmup_runs_for_live_gui_and_skips_capture_mode() {
+        assert!(should_run_startup_warmup(false));
+        assert!(!should_run_startup_warmup(true));
     }
 
     #[cfg(windows)]

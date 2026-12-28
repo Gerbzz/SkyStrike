@@ -1535,9 +1535,10 @@ impl WinInputInjector {
                 .bind_before_move(hwnd, x, y, approved, self.baselines[0].as_deref())
                 .await
                 .map_err(WinError::Os)?;
+            let surface_policy = target.surface_policy;
             let mut guard = PointerGuard::save(self).map_err(WinError::Os)?;
             self.move_pointer(hwnd, x, y).map_err(WinError::Os)?;
-            self.sleep_hover_settle(hwnd, x, y, CLICK_HOVER_SETTLE_MS)
+            self.sleep_hover_settle(hwnd, x, y, surface_policy.hover_settle_ms())
                 .await
                 .map_err(WinError::Os)?;
             verified_presses(
@@ -1548,9 +1549,13 @@ impl WinInputInjector {
                     // Never confine the user's pointer while waiting on a provider.
                     guard.clip(x, y)?;
                     self.check_cursor(hwnd, Some((x, y)))?;
-                    send_held_click_with(button, receipt, crate::hooks::send_inputs, || {
-                        self.sleep_hold_sync(CLICK_HOLD_MS)
-                    })?;
+                    dispatch_click_for_policy_with(
+                        surface_policy,
+                        button,
+                        receipt,
+                        crate::hooks::send_inputs,
+                        |ms| self.sleep_hold_sync(ms),
+                    )?;
                     guard.unclip()
                 },
             )
@@ -2132,6 +2137,29 @@ enum SurfacePixelPolicy {
     /// controls): still enforces unoccluded HWND, unchanged UIA hit, and non-redacted live capture,
     /// while tolerating 3D animation and hover-glow/tooltip pixel deltas.
     LivelyGameCanvas,
+}
+
+#[cfg(windows)]
+impl SurfacePixelPolicy {
+    /// Hover settle delay (ms) after pointer movement before clicking.
+    /// Strictly gated to `LivelyGameCanvas` (DirectX/Vulkan games like Path of Exile 2) so
+    /// standard desktop/Chrome/Electron/Win32 UIA clicks execute with 0 ms hover settle.
+    const fn hover_settle_ms(self) -> u64 {
+        match self {
+            Self::LivelyGameCanvas => CLICK_HOVER_SETTLE_MS,
+            Self::StrictExact => 0,
+        }
+    }
+
+    /// Synthetic button hold delay (ms) between mouse-down and mouse-up.
+    /// Strictly gated to `LivelyGameCanvas` (DirectX/Vulkan games) so standard desktop/UIA
+    /// clicks dispatch an atomic down+up pair with 0 ms synthetic hold.
+    const fn hold_ms(self) -> u64 {
+        match self {
+            Self::LivelyGameCanvas => CLICK_HOLD_MS,
+            Self::StrictExact => 0,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -2825,6 +2853,26 @@ pub fn send_held_click_with(
             }
             Err(reason) => Err(format!("{reason}; emergency release also blocked")),
         }
+    }
+}
+
+/// Dispatches a click using the timing policy required by `policy`:
+/// - `LivelyGameCanvas`: separate down/up edges held for `CLICK_HOLD_MS` (20 ms) so frame-polled
+///   DirectX/Vulkan games reliably observe the pressed state.
+/// - `StrictExact`: immediate atomic down+up click with 0 ms synthetic hold for desktop/UIA targets.
+#[cfg(windows)]
+fn dispatch_click_for_policy_with(
+    policy: SurfacePixelPolicy,
+    button: MouseButton,
+    receipt: &AtomicU8,
+    send: impl FnMut(&[INPUT]) -> usize,
+    sleep_hold: impl FnOnce(u64) -> Result<(), String>,
+) -> Result<(), String> {
+    let hold_ms = policy.hold_ms();
+    if hold_ms > 0 {
+        send_held_click_with(button, receipt, send, || sleep_hold(hold_ms))
+    } else {
+        send_click_with(button, receipt, send)
     }
 }
 
@@ -6509,6 +6557,66 @@ mod tests {
         assert_eq!(CLICK_HOLD_MS, 20);
         #[cfg(windows)]
         assert_eq!(LIVELY_SURFACE_PROBE_MS, 12);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn click_hover_settle_and_hold_are_gated_strictly_to_lively_game_canvas() {
+        assert_eq!(SurfacePixelPolicy::StrictExact.hover_settle_ms(), 0);
+        assert_eq!(SurfacePixelPolicy::StrictExact.hold_ms(), 0);
+        assert_eq!(
+            SurfacePixelPolicy::LivelyGameCanvas.hover_settle_ms(),
+            CLICK_HOVER_SETTLE_MS
+        );
+        assert_eq!(
+            SurfacePixelPolicy::LivelyGameCanvas.hold_ms(),
+            CLICK_HOLD_MS
+        );
+
+        // Standard desktop/Chrome/Electron/Win32 UIA (`StrictExact`): 0 ms synthetic hold,
+        // single atomic [down, up] SendInput call, sleep_hold never invoked.
+        let desktop_receipt = AtomicU8::new(0);
+        let mut desktop_batches = Vec::new();
+        let mut desktop_hold_called = false;
+        dispatch_click_for_policy_with(
+            SurfacePixelPolicy::StrictExact,
+            MouseButton::Left,
+            &desktop_receipt,
+            |events| {
+                desktop_batches.push(events.len());
+                events.len()
+            },
+            |_| {
+                desktop_hold_called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(desktop_receipt.load(Ordering::Acquire), 1);
+        assert_eq!(desktop_batches, vec![2]);
+        assert!(!desktop_hold_called);
+
+        // DirectX/Vulkan game (`LivelyGameCanvas`): separate down + 20 ms hold + up.
+        let game_receipt = AtomicU8::new(0);
+        let mut game_batches = Vec::new();
+        let mut game_hold_ms = None;
+        dispatch_click_for_policy_with(
+            SurfacePixelPolicy::LivelyGameCanvas,
+            MouseButton::Left,
+            &game_receipt,
+            |events| {
+                game_batches.push(events.len());
+                events.len()
+            },
+            |ms| {
+                game_hold_ms = Some(ms);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(game_receipt.load(Ordering::Acquire), 1);
+        assert_eq!(game_batches, vec![1, 1]);
+        assert_eq!(game_hold_ms, Some(CLICK_HOLD_MS));
     }
 
     #[tokio::test]
