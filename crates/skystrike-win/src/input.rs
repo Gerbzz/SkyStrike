@@ -3597,6 +3597,257 @@ pub const MOUSE_BORROW_MAX_HAND_DELTA_PX: i64 = 200;
 
 /// Returns `[left, top, right, bottom]` in physical Win32 virtual-screen pixels for the monitor
 /// currently containing the mouse cursor, falling back to the primary monitor.
+/// Physical display descriptor returned by [`enumerate_monitors_and_windows`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorDescriptor {
+    /// 1-based user-facing display index (primary monitor first, then left-to-right).
+    pub index: u8,
+    pub rect: [i32; 4],
+    pub is_primary: bool,
+    pub summary: String,
+}
+
+/// Visible desktop window annotated with its 1-based monitor index and physical monitor bounds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopWindowEntry {
+    pub hwnd: isize,
+    pub title: String,
+    pub process_name: String,
+    pub monitor_index: u8,
+    pub monitor_rect: [i32; 4],
+    pub is_active: bool,
+}
+
+/// Enumerates all connected physical displays and visible top-level windows across every monitor,
+/// mapping each window to its 1-based display index so planners never argue about apps on another monitor.
+pub fn enumerate_monitors_and_windows(
+    exclude_pid: u32,
+    active_hwnd: Option<isize>,
+) -> (Vec<MonitorDescriptor>, Vec<DesktopWindowEntry>) {
+    let displays = crate::ff_win_displays::list_displays().unwrap_or_default();
+    let monitors: Vec<MonitorDescriptor> = if displays.is_empty() {
+        let r = primary_or_cursor_monitor_rect();
+        let w = (i64::from(r[2]) - i64::from(r[0])).max(1);
+        let h = (i64::from(r[3]) - i64::from(r[1])).max(1);
+        vec![MonitorDescriptor {
+            index: 1,
+            rect: r,
+            is_primary: true,
+            summary: format!("{w}x{h} (main)"),
+        }]
+    } else {
+        displays
+            .iter()
+            .enumerate()
+            .map(|(i, d)| MonitorDescriptor {
+                index: (i + 1).min(u8::MAX as usize) as u8,
+                rect: d.bounds_px,
+                is_primary: d.is_main,
+                summary: d.summary(),
+            })
+            .collect()
+    };
+
+    let monitor_for_bounds = |bounds: [i32; 4]| -> (u8, [i32; 4]) {
+        let cx = ((i64::from(bounds[0]) + i64::from(bounds[2])) / 2) as i32;
+        let cy = ((i64::from(bounds[1]) + i64::from(bounds[3])) / 2) as i32;
+        if let Some(m) = monitors
+            .iter()
+            .find(|m| cx >= m.rect[0] && cx < m.rect[2] && cy >= m.rect[1] && cy < m.rect[3])
+        {
+            return (m.index, m.rect);
+        }
+        let first = &monitors[0];
+        (first.index, first.rect)
+    };
+
+    let mut windows = Vec::new();
+    #[cfg(windows)]
+    {
+        for (hwnd, info) in crate::ff_win_monitor::windows() {
+            if info.owner.pid == exclude_pid || windows.len() >= 18 {
+                continue;
+            }
+            let title = crate::ff_win_monitor::title(hwnd);
+            let title = title.trim();
+            if title.is_empty() {
+                continue;
+            }
+            let proc_path = crate::ff_win_monitor::image_path(info.owner.pid).unwrap_or_default();
+            let process_name = std::path::Path::new(&proc_path)
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_owned();
+            let bounds = [
+                info.rect[0].round() as i32,
+                info.rect[1].round() as i32,
+                (info.rect[0] + info.rect[2]).round() as i32,
+                (info.rect[1] + info.rect[3]).round() as i32,
+            ];
+            let (monitor_index, monitor_rect) = monitor_for_bounds(bounds);
+            windows.push(DesktopWindowEntry {
+                hwnd,
+                title: title.to_owned(),
+                process_name,
+                monitor_index,
+                monitor_rect,
+                is_active: active_hwnd == Some(hwnd),
+            });
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exclude_pid, active_hwnd, monitor_for_bounds);
+    }
+
+    (monitors, windows)
+}
+
+/// Resolves which display `(monitor_index, monitor_rect, matched_window_title)` best matches
+/// a user's spoken/typed request across multi-monitor setups so SkyStrike inspects Monitor 2
+/// automatically even when the user's cursor sits on Monitor 1.
+pub fn resolve_monitor_rect_for_request(
+    request: &str,
+    monitors: &[MonitorDescriptor],
+    windows: &[DesktopWindowEntry],
+    active_hwnd: Option<isize>,
+) -> Option<(u8, [i32; 4], Option<String>)> {
+    if monitors.is_empty() {
+        return None;
+    }
+    let lower = request.to_ascii_lowercase();
+
+    // 1. Explicit monitor reference ("monitor 2", "display 1", "second monitor", "other monitor",
+    //    "left monitor", "right monitor", "primary monitor").
+    for idx in 1..=monitors.len().min(8) {
+        let n = idx as u8;
+        let ordinal = match n {
+            1 => "first",
+            2 => "second",
+            3 => "third",
+            4 => "fourth",
+            _ => "",
+        };
+        let explicit = lower.contains(&format!("monitor {n}"))
+            || lower.contains(&format!("display {n}"))
+            || lower.contains(&format!("screen {n}"))
+            || (!ordinal.is_empty()
+                && (lower.contains(&format!("{ordinal} monitor"))
+                    || lower.contains(&format!("{ordinal} display"))
+                    || lower.contains(&format!("{ordinal} screen"))));
+        if explicit && let Some(m) = monitors.iter().find(|m| m.index == n) {
+            return Some((m.index, m.rect, None));
+        }
+    }
+    if monitors.len() >= 2 {
+        if lower.contains("other monitor")
+            || lower.contains("other screen")
+            || lower.contains("other display")
+        {
+            let active_mon = active_hwnd
+                .and_then(|h| windows.iter().find(|w| w.hwnd == h))
+                .map(|w| w.monitor_index)
+                .unwrap_or(1);
+            if let Some(other) = monitors.iter().find(|m| m.index != active_mon) {
+                return Some((other.index, other.rect, None));
+            }
+        }
+        if (lower.contains("left monitor") || lower.contains("left screen"))
+            && let Some(leftmost) = monitors.iter().min_by_key(|m| m.rect[0])
+        {
+            return Some((leftmost.index, leftmost.rect, None));
+        }
+        if (lower.contains("right monitor") || lower.contains("right screen"))
+            && let Some(rightmost) = monitors.iter().max_by_key(|m| m.rect[0])
+        {
+            return Some((rightmost.index, rightmost.rect, None));
+        }
+    }
+    if (lower.contains("primary monitor") || lower.contains("main monitor"))
+        && let Some(primary) = monitors.iter().find(|m| m.is_primary)
+    {
+        return Some((primary.index, primary.rect, None));
+    }
+
+    // 2. Mention of an open visible window/app on ANY monitor (e.g. "blender", "paint", "discord",
+    //    "chrome", "path of exile", "spotify") automatically switches vision to that app's monitor.
+    let req_tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| s.len() >= 3)
+        .collect();
+    if !req_tokens.is_empty() {
+        let mut best: Option<(usize, &DesktopWindowEntry)> = None;
+        for w in windows {
+            let stem = w
+                .process_name
+                .trim()
+                .to_ascii_lowercase()
+                .strip_suffix(".exe")
+                .unwrap_or("")
+                .to_owned();
+            let title_low = w.title.to_ascii_lowercase();
+            let mut score = 0usize;
+            if (stem.len() >= 3 && req_tokens.iter().any(|&tok| tok == stem))
+                || (stem == "mspaint" && req_tokens.contains(&"paint"))
+            {
+                score += 10;
+            } else if stem == "chrome"
+                && (req_tokens.contains(&"chrome") || req_tokens.contains(&"google"))
+            {
+                score += 8;
+            }
+            for &tok in &req_tokens {
+                if matches!(
+                    tok,
+                    "the"
+                        | "and"
+                        | "for"
+                        | "with"
+                        | "this"
+                        | "that"
+                        | "make"
+                        | "draw"
+                        | "open"
+                        | "click"
+                        | "highlight"
+                        | "show"
+                        | "monitor"
+                        | "screen"
+                        | "window"
+                        | "app"
+                ) {
+                    continue;
+                }
+                if title_low
+                    .split(|c: char| !c.is_ascii_alphanumeric())
+                    .any(|wt| wt == tok)
+                {
+                    score += 4;
+                }
+            }
+            if score > 0 && best.is_none_or(|(best_score, _)| score > best_score) {
+                best = Some((score, w));
+            }
+        }
+        if let Some((_, win)) = best {
+            return Some((win.monitor_index, win.monitor_rect, Some(win.title.clone())));
+        }
+    }
+
+    // 3. Fall back to active target window's monitor, else primary monitor.
+    if let Some(h) = active_hwnd
+        && let Some(win) = windows.iter().find(|w| w.hwnd == h)
+    {
+        return Some((win.monitor_index, win.monitor_rect, Some(win.title.clone())));
+    }
+    let primary = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .unwrap_or(&monitors[0]);
+    Some((primary.index, primary.rect, None))
+}
+
 pub fn monitor_rect_for_window(hwnd: Option<isize>) -> [i32; 4] {
     #[cfg(windows)]
     {
@@ -6358,6 +6609,69 @@ mod tests {
         assert!(traced.contains(&(200, 100)));
         assert!(traced.contains(&(200, 140)));
         assert_eq!(traced.last().copied(), Some((100, 140)));
+
+        // 5. Multi-monitor request resolver picks Monitor 2 when user names an app on Monitor 2
+        //    or asks for "monitor 2" / "other monitor", even while active window is on Monitor 1.
+        let monitors = vec![
+            MonitorDescriptor {
+                index: 1,
+                rect: [0, 0, 2560, 1440],
+                is_primary: true,
+                summary: "2560x1440 (main)".into(),
+            },
+            MonitorDescriptor {
+                index: 2,
+                rect: [2560, 0, 5120, 1440],
+                is_primary: false,
+                summary: "2560x1440".into(),
+            },
+        ];
+        let windows = vec![
+            DesktopWindowEntry {
+                hwnd: 101,
+                title: "Antigravity".into(),
+                process_name: "Antigravity.exe".into(),
+                monitor_index: 1,
+                monitor_rect: [0, 0, 2560, 1440],
+                is_active: true,
+            },
+            DesktopWindowEntry {
+                hwnd: 202,
+                title: "Blender".into(),
+                process_name: "blender.exe".into(),
+                monitor_index: 2,
+                monitor_rect: [2560, 0, 5120, 1440],
+                is_active: false,
+            },
+        ];
+        let explicit_mon1 = resolve_monitor_rect_for_request(
+            "highlight monitor 1 ui on blender",
+            &monitors,
+            &windows,
+            Some(202),
+        )
+        .unwrap();
+        assert_eq!(explicit_mon1.0, 1);
+        assert_eq!(explicit_mon1.1, [0, 0, 2560, 1440]);
+
+        let app_on_mon2 = resolve_monitor_rect_for_request(
+            "make a baseball bat in blender",
+            &monitors,
+            &windows,
+            Some(101),
+        )
+        .unwrap();
+        assert_eq!(app_on_mon2.0, 2);
+        assert_eq!(app_on_mon2.1, [2560, 0, 5120, 1440]);
+
+        let other_mon = resolve_monitor_rect_for_request(
+            "click the button on the other monitor",
+            &monitors,
+            &windows,
+            Some(101),
+        )
+        .unwrap();
+        assert_eq!(other_mon.0, 2);
     }
 
     #[tokio::test]

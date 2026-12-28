@@ -25,6 +25,7 @@ struct InstantPatterns {
     polite_prefix: Regex,
     polite_suffix: Regex,
     scroll: Regex,
+    scroll_edge: Regex,
     page_scroll: Regex,
     page_key: Regex,
     another_page: Regex,
@@ -32,6 +33,8 @@ struct InstantPatterns {
     tab_nav: Regex,
     tab_num: Regex,
     window_cmd: Regex,
+    monitor_cmd: Regex,
+    volume_pct: Regex,
     zoom: Regex,
     click: Regex,
     press_chord: Regex,
@@ -56,7 +59,10 @@ fn patterns() -> &'static InstantPatterns {
                 r"(?i)(?:[,\s]+(?:please|for\s+me|right\s+now|now|real\s+quick|quickly|thanks|thank\s+you|buddy))+[.!?]*$",
             ),
             scroll: rx(
-                r"(?i)^(?:scroll|desplazar|desplaza|faire\s+défiler|scrollen)\s+(up|down|arriba|abajo|haut|bas|hoch|runter)(?:\s+(?:(a\s+(?:little(?:\s+bit)?|bit))|(a\s+lot)|(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?))?$",
+                r"(?i)^(?:(?:slowly|gently|slightly|quickly|fast)\s+)?(?:(?:keep\s+)?scrolling|scroll|desplazar|desplaza|faire\s+défiler|scrollen)\s+(?:way\s+|all\s+the\s+way\s+)?(up|down|left|right|arriba|abajo|haut|bas|hoch|runter)(?:\s+(?:(slowly|slow|gently|slightly|a\s+tiny\s+bit|tiny\s+bit|a\s+little\s+slowly)|(a\s+(?:little(?:\s+bit)?|bit)|more)|(a\s+lot|a\s+bunch|fast|quickly|far|way\s+(?:down|up))|(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?))?$",
+            ),
+            scroll_edge: rx(
+                r"(?i)^(?:(?:scroll|go|jump|move)\s+(?:all\s+the\s+way\s+)?(?:to\s+(?:the\s+)?)?(top|bottom)(?:\s+of\s+(?:the\s+)?(?:page|screen|list|document))?|(?:scroll)\s+all\s+the\s+way\s+(up|down))$",
             ),
             page_scroll: rx(
                 r"(?i)^(?:scroll|go|move)\s+(up|down)\s+(?:by\s+)?(?:(half)\s+(?:a\s+|of\s+a\s+)?|(a|one|two|three|four|five|\d{1,2})\s+(?:full\s+|whole\s+|entire\s+)?)(?:page|screen)s?$",
@@ -67,14 +73,20 @@ fn patterns() -> &'static InstantPatterns {
                 r"(?i)^(?:(again|once\s+more|one\s+more\s+time|keep\s+going|keep\s+scrolling|scroll\s+more|otra\s+vez|encore)|((?:a\s+)?(?:little|tiny|bit)(?:\s+bit)?\s+more|un\s+poco\s+m[aá]s))$",
             ),
             tab_nav: rx(
-                r"(?i)^(?:(?:open(?:\s+up)?|go\s+to|switch\s+to)\s+)?(?:a\s+|the\s+)?(?:(reopen)(?:\s+(?:the\s+|my\s+)?(?:last\s+)?closed)?|(next|previous|prev|new)|(close)(?:\s+(?:this|the))?)\s+(?:browser\s+)?tab$|^nueva\s+pesta[nñ]a$|^n[aä]chster\s+tab$|^nouvel\s+onglet$",
+                r"(?i)^(?:(?:open(?:\s+up)?|go\s+to|switch\s+to)\s+)?(?:a\s+|the\s+)?(?:(reopen)(?:\s+(?:the\s+|my\s+)?(?:last\s+)?closed)?|(next|previous|prev|last|new)|(close)(?:\s+(?:this|the|current))?)\s+(?:browser\s+)?tab$|^nueva\s+pesta[nñ]a$|^n[aä]chster\s+tab$|^nouvel\s+onglet$",
             ),
             tab_num: rx(r"(?i)^(?:(?:go|switch)\s+to\s+)?tab\s+([1-9])$"),
             window_cmd: rx(
-                r"(?i)^(?:(minimize|maximize)(?:\s+(?:the|this|active|current))?\s+window|(switch)\s+windows?|snap(?:\s+(?:the|this))?\s+window\s+(left|right))$",
+                r"(?i)^(?:(minimize|maximize)(?:\s+(?:(?:the|this|active|current)\s+window|it|window))?|(switch)\s+windows?|snap(?:\s+(?:the|this))?(?:\s+window)?\s+(left|right))$",
+            ),
+            monitor_cmd: rx(
+                r"(?i)^(?:(?:switch|go|move|look)\s+(?:to|at)\s+)?(?:monitor|display|screen)\s+([1-8]|one|two|three|four)$",
+            ),
+            volume_pct: rx(
+                r"(?i)^(?:set\s+(?:the\s+)?)?(?:turn\s+)?volume\s+(?:to\s+)?(\d{1,3})\s*(?:%|percent)?$",
             ),
             zoom: rx(
-                r"(?i)^zoom\s+(in|out|reset)$|^reset\s+zoom$|^acercar$|^alejar$|^heranzoomen$|^herauszoomen$",
+                r"(?i)^zoom\s+(in|out|reset)(?:\s+(?:a\s+(?:little(?:\s+bit)?|bit)|slightly))?$|^reset\s+zoom$|^actual\s+size$|^acercar$|^alejar$|^heranzoomen$|^herauszoomen$",
             ),
             click: rx(r"(?i)^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$"),
             press_chord: rx(r"(?i)^(?:press|hit|hotkey)\s+([a-z0-9_+ -]{1,40})$"),
@@ -83,15 +95,15 @@ fn patterns() -> &'static InstantPatterns {
                 r"(?i)^(?:(search\s+youtube\s+for|youtube)|(google|search\s+google\s+for|look\s+up|search\s+the\s+web\s+for))\s+(.+)$",
             ),
             open_cmd: rx(
-                r"(?i)^(?:open(?:\s+up)?|launch|switch\s+to|abrir|ouvrir|[oö]ffnen)\s+(?:the\s+|my\s+)?([a-z0-9 ._'&/-]{1,60})$",
+                r"(?i)^(?:open(?:\s+up)?|launch|switch\s+to|focus(?:\s+on)?|bring\s+up|abrir|ouvrir|[oö]ffnen)\s+(?:the\s+|my\s+)?([a-z0-9 ._'&/-]{1,60})$",
             ),
             stop: rx(
                 r"(?i)^(?:stop|cancel|abort|never\s*mind|halt|wait|freeze|shut\s+up|quiet|parar|detener|arr[eê]ter|stopp|停止|やめて)$",
             ),
-            undo: rx(r"(?i)^(?:undo(?:\s+(?:that|it|this))?|deshac(?:er|e)|annuler|r[uü]ckg[aä]ngig|元に戻す)$"),
+            undo: rx(r"(?i)^(?:undo(?:\s+(?:that|it|this|last))?|deshac(?:er|e)|annuler|r[uü]ckg[aä]ngig|元に戻す)$"),
             redo: rx(r"(?i)^(?:redo(?:\s+(?:that|it|this))?|rehacer|r[eé]tablir|wiederherstellen)$"),
             shortcut: rx(
-                r"(?i)^(?P<kind>find|find\s+text|search|find\s+(?:on|in)\s+(?:this\s+|the\s+)?page|go\s+back|back|go\s+forward|hard\s+(?:reload|refresh)(?:\s+(?:the\s+)?page)?|reload|refresh(?:\s+page)?|(?:(?:focus|select)\s+)?(?:the\s+)?address\s+bar|copy(?:\s+that)?|paste(?:\s+it)?|cut(?:\s+that)?|select\s+all|save(?:\s+file)?|(?:mute|unmute)(?:\s+(?:the\s+)?(?:volume|audio|sound))?|volume\s+(?:up|down)|(?:turn|bump)\s+(?:(?:the\s+)?volume\s+(?:up|down)|(?:up|down)\s+(?:the\s+)?volume)|(?:increase|raise|decrease|lower)\s+(?:the\s+)?volume|play(?:[\s/-]+pause)?|pause|next\s+(?:track|song)|(?:previous|prev)\s+(?:track|song))$",
+                r"(?i)^(?P<kind>find|find\s+text|search|find\s+(?:on|in)\s+(?:this\s+|the\s+)?page|go\s+back|back|go\s+forward|forward|hard\s+(?:reload|refresh)(?:\s+(?:the\s+)?page)?|reload(?:\s+page)?|refresh(?:\s+(?:the\s+)?page)?|(?:(?:focus|select)\s+)?(?:the\s+)?address\s+bar|copy(?:\s+(?:that|this|it))?|paste(?:\s+(?:it|that|here))?|cut(?:\s+(?:that|this|it))?|select\s+(?:all|everything)|save(?:\s+(?:file|this|it))?|(?:open\s+)?new\s+window|(?:open\s+)?(?:incognito|private\s+window)|(?:open\s+)?(?:browser\s+)?history|(?:open\s+)?downloads|bookmark(?:\s+(?:this|page|this\s+page))?|(?:toggle\s+|exit\s+)?full\s*screen|(?:mute|unmute)(?:\s+(?:the\s+)?(?:volume|audio|sound))?|volume\s+(?:up|down)|louder|quieter|turn\s+it\s+(?:up|down)|(?:turn|bump)\s+(?:(?:the\s+)?volume\s+(?:up|down)|(?:up|down)\s+(?:the\s+)?volume)|(?:increase|raise|decrease|lower)\s+(?:the\s+)?volume|play(?:\s+(?:music|video))?|play[\s/-]+pause|pause(?:\s+(?:the\s+)?(?:video|music))?|resume(?:\s+(?:the\s+)?(?:video|music))?|(?:next|skip)\s+(?:track|song|video)|skip|(?:previous|prev|last)\s+(?:track|song)|escape|backspace)$",
             ),
         }
     })
@@ -307,7 +319,9 @@ pub fn is_fast_shortcut_safe(text: &str, cmd: &ActionCommand) -> bool {
         ActionCommand::Scroll { .. }
         | ActionCommand::WindowSnap { .. }
         | ActionCommand::MediaKey { .. }
+        | ActionCommand::SetVolume { .. }
         | ActionCommand::ToggleMute
+        | ActionCommand::SwitchMonitor { .. }
         | ActionCommand::LaunchApp { .. }
         | ActionCommand::OpenUrl { .. }
         | ActionCommand::FocusWindow { .. }
@@ -321,6 +335,11 @@ pub fn is_fast_shortcut_safe(text: &str, cmd: &ActionCommand) -> bool {
                     | "ctrl+t"
                     | "ctrl+w"
                     | "ctrl+shift+t"
+                    | "ctrl+n"
+                    | "ctrl+shift+n"
+                    | "ctrl+h"
+                    | "ctrl+j"
+                    | "ctrl+d"
                     | "ctrl+1"
                     | "ctrl+2"
                     | "ctrl+3"
@@ -332,6 +351,9 @@ pub fn is_fast_shortcut_safe(text: &str, cmd: &ActionCommand) -> bool {
                     | "ctrl+9"
                     | "pageup"
                     | "pagedown"
+                    | "home"
+                    | "end"
+                    | "f11"
                     | "alt+tab"
                     | "ctrl+z"
                     | "ctrl+y"
@@ -406,20 +428,52 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         });
     }
 
+    if let Some(caps) = try_captures(&pats.scroll_edge, &clean) {
+        let dir = caps
+            .get_group(1)
+            .or_else(|| caps.get_group(2))
+            .map(|sp| clean[sp.range()].to_ascii_lowercase())?;
+        return Some(ActionCommand::Press {
+            combo: if matches!(dir.as_str(), "top" | "up") {
+                "home".into()
+            } else {
+                "end".into()
+            },
+        });
+    }
+
     if let Some(caps) = try_captures(&pats.scroll, &clean) {
         let dir = caps
             .get_group(1)
             .map(|sp| clean[sp.range()].to_ascii_lowercase())?;
-        let notches = if caps.get_group(2).is_some() {
-            2
+        let lower_clean = clean.to_ascii_lowercase();
+        let leading_slow = lower_clean.starts_with("slowly ")
+            || lower_clean.starts_with("gently ")
+            || lower_clean.starts_with("slightly ");
+        let leading_fast = lower_clean.starts_with("quickly ")
+            || lower_clean.starts_with("fast ")
+            || lower_clean.contains(" way ");
+        let notches = if caps.get_group(2).is_some() || leading_slow {
+            1
         } else if caps.get_group(3).is_some() {
+            2
+        } else if caps.get_group(4).is_some() || leading_fast {
             8
         } else {
-            caps.get_group(4)
+            caps.get_group(5)
                 .and_then(|sp| clean[sp.range()].parse::<i32>().ok())
                 .unwrap_or(DEFAULT_NOTCHES)
                 .clamp(1, MAX_NOTCHES)
         };
+        if matches!(dir.as_str(), "left" | "right") {
+            let sign = if dir == "right" { 1 } else { -1 };
+            return Some(ActionCommand::Scroll {
+                x: None,
+                y: None,
+                dx: sign * notches * NOTCH_DELTA,
+                dy: 0,
+            });
+        }
         let sign = match dir.as_str() {
             "up" | "arriba" | "haut" | "hoch" => 1,
             _ => -1,
@@ -430,6 +484,29 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
             dx: 0,
             dy: sign * notches * NOTCH_DELTA,
         });
+    }
+
+    if let Some(caps) = try_captures(&pats.volume_pct, &clean)
+        && let Some(sp) = caps.get_group(1)
+        && let Ok(pct) = clean[sp.range()].parse::<u8>()
+        && pct <= 100
+    {
+        return Some(ActionCommand::SetVolume { percent: pct });
+    }
+
+    if let Some(caps) = try_captures(&pats.monitor_cmd, &clean)
+        && let Some(sp) = caps.get_group(1)
+    {
+        let idx = match clean[sp.range()].to_ascii_lowercase().as_str() {
+            "one" => 1,
+            "two" => 2,
+            "three" => 3,
+            "four" => 4,
+            n => n.parse::<u8>().unwrap_or(1),
+        };
+        if (1..=8).contains(&idx) {
+            return Some(ActionCommand::SwitchMonitor { index: idx });
+        }
     }
 
     if let Some(caps) = try_captures(&pats.page_scroll, &clean) {
@@ -514,7 +591,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         } else if let Some(sp) = caps.get_group(2) {
             match clean[sp.range()].to_ascii_lowercase().as_str() {
                 "next" => "ctrl+tab",
-                "previous" | "prev" => "ctrl+shift+tab",
+                "previous" | "prev" | "last" => "ctrl+shift+tab",
                 "new" => "ctrl+t",
                 _ => "ctrl+tab",
             }
@@ -569,7 +646,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
                 "out" => "ctrl+minus",
                 _ => "ctrl+0",
             }
-        } else if lower.contains("reset") {
+        } else if lower.contains("reset") || lower.contains("actual size") {
             "ctrl+0"
         } else if lower.contains("acercar") || lower.contains("heranzoomen") {
             "ctrl+equal"
@@ -705,7 +782,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
                 combo: "ctrl+x".into(),
             });
         }
-        if matches!(words.as_slice(), ["select", "all"]) {
+        if words.contains(&"select") && words.iter().any(|w| matches!(*w, "all" | "everything")) {
             return Some(ActionCommand::Press {
                 combo: "ctrl+a".into(),
             });
@@ -713,6 +790,46 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         if words.first() == Some(&"save") {
             return Some(ActionCommand::Press {
                 combo: "ctrl+s".into(),
+            });
+        }
+        if words.contains(&"incognito") || words.contains(&"private") {
+            return is_browser(ctx.active_app.as_deref()).then(|| ActionCommand::Press {
+                combo: "ctrl+shift+n".into(),
+            });
+        }
+        if words.ends_with(&["new", "window"]) {
+            return Some(ActionCommand::Press {
+                combo: "ctrl+n".into(),
+            });
+        }
+        if words.contains(&"history") {
+            return is_browser(ctx.active_app.as_deref()).then(|| ActionCommand::Press {
+                combo: "ctrl+h".into(),
+            });
+        }
+        if words.contains(&"downloads") {
+            return is_browser(ctx.active_app.as_deref()).then(|| ActionCommand::Press {
+                combo: "ctrl+j".into(),
+            });
+        }
+        if words.first() == Some(&"bookmark") {
+            return is_browser(ctx.active_app.as_deref()).then(|| ActionCommand::Press {
+                combo: "ctrl+d".into(),
+            });
+        }
+        if lower.contains("fullscreen") || lower.contains("full screen") {
+            return Some(ActionCommand::Press {
+                combo: "f11".into(),
+            });
+        }
+        if words.as_slice() == ["escape"] {
+            return Some(ActionCommand::Press {
+                combo: "esc".into(),
+            });
+        }
+        if words.as_slice() == ["backspace"] {
+            return Some(ActionCommand::Press {
+                combo: "backspace".into(),
             });
         }
         if words.first() == Some(&"mute") {
@@ -725,10 +842,14 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
                 action: MediaAction::Unmute,
             });
         }
-        if words.contains(&"volume") {
+        if words.contains(&"volume")
+            || words.as_slice() == ["louder"]
+            || words.as_slice() == ["quieter"]
+            || lower.starts_with("turn it ")
+        {
             let combo = if words
                 .iter()
-                .any(|w| matches!(*w, "up" | "increase" | "raise"))
+                .any(|w| matches!(*w, "up" | "increase" | "raise" | "louder"))
             {
                 "volume_up"
             } else {
@@ -739,19 +860,19 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
             });
         }
         if matches!(
-            words.as_slice(),
-            ["play"] | ["pause"] | ["play", "pause"] | ["play-pause"] | ["play/pause"]
+            words.first(),
+            Some(&"play" | &"pause" | &"resume" | &"play-pause" | &"play/pause")
         ) {
             return Some(ActionCommand::MediaKey {
                 action: MediaAction::PlayPause,
             });
         }
-        if matches!(words.as_slice(), ["next", "track" | "song"]) {
+        if matches!(words.first(), Some(&"next" | &"skip")) {
             return Some(ActionCommand::MediaKey {
                 action: MediaAction::Next,
             });
         }
-        if matches!(words.as_slice(), ["previous" | "prev", "track" | "song"]) {
+        if matches!(words.first(), Some(&"previous" | &"prev" | &"last")) {
             return Some(ActionCommand::MediaKey {
                 action: MediaAction::Prev,
             });
@@ -773,11 +894,8 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
                 .split_whitespace()
                 .any(|w| disallowed.contains(&w.to_ascii_lowercase().as_str()))
         {
-            if clean
-                .split_whitespace()
-                .next()?
-                .eq_ignore_ascii_case("switch")
-            {
+            let lead = clean.split_whitespace().next()?.to_ascii_lowercase();
+            if matches!(lead.as_str(), "switch" | "focus" | "bring") {
                 return Some(ActionCommand::FocusWindow {
                     title: target.into(),
                 });
@@ -785,13 +903,32 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
             return match lower.as_str() {
                 "youtube" => validated_open_url("https://www.youtube.com".into()),
                 "gmail" | "mail" => validated_open_url("https://mail.google.com".into()),
+                "google docs" | "docs" => validated_open_url("https://docs.google.com".into()),
+                "google drive" | "drive" => validated_open_url("https://drive.google.com".into()),
+                "google sheets" | "sheets" => {
+                    validated_open_url("https://sheets.google.com".into())
+                }
+                "google calendar" | "calendar" => {
+                    validated_open_url("https://calendar.google.com".into())
+                }
+                "google maps" | "maps" => validated_open_url("https://maps.google.com".into()),
+                "gemini" => validated_open_url("https://gemini.google.com".into()),
                 "github" => validated_open_url("https://github.com".into()),
                 "reddit" => validated_open_url("https://www.reddit.com".into()),
                 "twitch" => validated_open_url("https://www.twitch.tv".into()),
                 "twitter" | "x" => validated_open_url("https://x.com".into()),
                 "chatgpt" => validated_open_url("https://chatgpt.com".into()),
+                "claude" => validated_open_url("https://claude.ai".into()),
+                "notion" => validated_open_url("https://www.notion.so".into()),
+                "figma" => validated_open_url("https://www.figma.com".into()),
                 "amazon" => validated_open_url("https://www.amazon.com".into()),
                 "netflix" => validated_open_url("https://www.netflix.com".into()),
+                "linkedin" => validated_open_url("https://www.linkedin.com".into()),
+                "instagram" => validated_open_url("https://www.instagram.com".into()),
+                "facebook" => validated_open_url("https://www.facebook.com".into()),
+                "tiktok" => validated_open_url("https://www.tiktok.com".into()),
+                "wikipedia" => validated_open_url("https://en.wikipedia.org".into()),
+                "whatsapp" => validated_open_url("https://web.whatsapp.com".into()),
                 _ => {
                     if let Some(url) = bare_domain_url(&lower) {
                         return Some(ActionCommand::OpenUrl { url });
@@ -1816,12 +1953,20 @@ mod tests {
     fn matches_natural_scroll_and_tab_phrasing() {
         let ctx = InstantContext::default();
         for (phrase, expected_dy) in [
+            ("scroll down slowly", -120),
+            ("slowly scroll down", -120),
+            ("scroll up slowly", 120),
+            ("scroll down gently", -120),
+            ("scroll down slightly", -120),
+            ("scroll down a tiny bit", -120),
             ("scroll down a little", -240),
             ("scroll down a bit", -240),
             ("scroll down a little bit", -240),
             ("scroll up a little", 240),
             ("scroll up a bit", 240),
             ("scroll down a lot", -960),
+            ("scroll down fast", -960),
+            ("scroll way down", -960),
             ("scroll up a lot", 960),
             ("scroll down", -360),
         ] {
@@ -1836,6 +1981,66 @@ mod tests {
                 "{phrase}"
             );
         }
+
+        assert_eq!(
+            match_instant("scroll left slowly", &ctx),
+            Some(ActionCommand::Scroll {
+                x: None,
+                y: None,
+                dx: -120,
+                dy: 0
+            })
+        );
+        assert_eq!(
+            match_instant("scroll to the bottom", &ctx),
+            Some(ActionCommand::Press {
+                combo: "end".into()
+            })
+        );
+        assert_eq!(
+            match_instant("scroll all the way up", &ctx),
+            Some(ActionCommand::Press {
+                combo: "home".into()
+            })
+        );
+        assert_eq!(
+            match_instant("set volume to 50%", &ctx),
+            Some(ActionCommand::SetVolume { percent: 50 })
+        );
+        assert_eq!(
+            match_instant("maximize", &ctx),
+            Some(ActionCommand::WindowSnap {
+                direction: SnapDirection::Maximize
+            })
+        );
+        assert_eq!(
+            match_instant("focus blender", &ctx),
+            Some(ActionCommand::FocusWindow {
+                title: "blender".into()
+            })
+        );
+        assert_eq!(
+            match_instant("switch to monitor 2", &ctx),
+            Some(ActionCommand::SwitchMonitor { index: 2 })
+        );
+        assert_eq!(
+            match_instant("louder", &ctx),
+            Some(ActionCommand::Press {
+                combo: "volume_up".into()
+            })
+        );
+        assert_eq!(
+            match_instant("pause the video", &ctx),
+            Some(ActionCommand::MediaKey {
+                action: MediaAction::PlayPause
+            })
+        );
+        assert_eq!(
+            match_instant("fullscreen", &ctx),
+            Some(ActionCommand::Press {
+                combo: "f11".into()
+            })
+        );
 
         for phrase in ["close tab", "close this tab", "close the tab"] {
             assert_eq!(

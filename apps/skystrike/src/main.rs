@@ -433,6 +433,11 @@ fn write_capture_error_log(capture_path: &std::path::Path, msg: &str) {
 }
 
 fn main() -> eframe::Result {
+    // Establish Per-Monitor DPI Awareness v2 before ANY Win32 monitor, capture, or layered
+    // overlay geometry query so multi-monitor highlights and clicks stay 1:1 physical-pixel exact.
+    #[cfg(windows)]
+    let _ = skystrike_win::ff_win_displays::ensure_dpi_aware();
+
     let cmd = match parse_args(std::env::args()) {
         Ok(c) => c,
         Err(e) => {

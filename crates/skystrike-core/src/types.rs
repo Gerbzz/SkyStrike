@@ -241,6 +241,18 @@ pub enum ActionCommand {
     Look {
         reason: String,
     },
+    /// Declares an explicit multi-step checklist (`1..=12` items) for complex/big tasks.
+    SetPlan {
+        steps: Vec<String>,
+    },
+    /// Marks 1-based checklist step `step` completed.
+    CompletePlanStep {
+        step: usize,
+    },
+    /// Switches active desktop vision capture to 1-based display `index` without moving the user's hand.
+    SwitchMonitor {
+        index: u8,
+    },
     Say {
         text: String,
     },

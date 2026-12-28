@@ -327,6 +327,9 @@ impl SafetyGate {
                 | ActionCommand::Done { .. }
                 | ActionCommand::Wait { .. }
                 | ActionCommand::Look { .. }
+                | ActionCommand::SetPlan { .. }
+                | ActionCommand::CompletePlanStep { .. }
+                | ActionCommand::SwitchMonitor { .. }
                 | ActionCommand::Zoom { .. }
                 | ActionCommand::Say { .. }
                 | ActionCommand::DrawArrow { .. }

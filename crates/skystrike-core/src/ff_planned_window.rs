@@ -829,6 +829,9 @@ pub fn keeps_window_action(cmd: &ActionCommand, platform: Platform) -> bool {
         | ActionCommand::Done { .. }
         | ActionCommand::Zoom { .. }
         | ActionCommand::Look { .. }
+        | ActionCommand::SetPlan { .. }
+        | ActionCommand::CompletePlanStep { .. }
+        | ActionCommand::SwitchMonitor { .. }
         | ActionCommand::ClipboardRead
         | ActionCommand::ExpectWindow { .. }
         | ActionCommand::ExpectText { .. }
@@ -915,6 +918,9 @@ pub const fn is_mutating_action(cmd: &ActionCommand) -> bool {
         | ActionCommand::Wait { .. }
         | ActionCommand::Zoom { .. }
         | ActionCommand::Look { .. }
+        | ActionCommand::SetPlan { .. }
+        | ActionCommand::CompletePlanStep { .. }
+        | ActionCommand::SwitchMonitor { .. }
         | ActionCommand::Say { .. }
         | ActionCommand::DrawArrow { .. }
         | ActionCommand::DrawCircle { .. }
