@@ -227,6 +227,26 @@ pub fn parse_key_combo(combo: &str) -> Result<Vec<u16>, String> {
             "equal" | "equals" | "=" | "plus" => 0xBB,
             "minus" | "hyphen" | "-" => 0xBD,
             "period" | "dot" | "." => 0xBE,
+            "slash" | "/" => 0xBF,
+            "comma" | "," => 0xBC,
+            "semicolon" | ";" => 0xBA,
+            "bracketleft" | "[" => 0xDB,
+            "bracketright" | "]" => 0xDD,
+            "grave" | "backtick" | "~" | "`" => 0xC0,
+            "backslash" | "\\" => 0xDC,
+            "quote" | "'" => 0xDE,
+            "printscreen" | "print_screen" | "prtsc" | "prtscr" | "snapshot" => 0x2C,
+            "numpad0" => 0x60,
+            "numpad1" => 0x61,
+            "numpad2" => 0x62,
+            "numpad3" => 0x63,
+            "numpad4" => 0x64,
+            "numpad5" => 0x65,
+            "numpad6" => 0x66,
+            "numpad7" => 0x67,
+            "numpad8" => 0x68,
+            "numpad9" => 0x69,
+            "numpad_decimal" => 0x6E,
             "volume_up" => 0xAF,
             "volume_down" => 0xAE,
             "volume_mute" | "mute" => 0xAD,
@@ -665,17 +685,7 @@ impl WinInputInjector {
                     return self.send_vk_combo(&[0xAD], None).map_err(WinError::Os);
                 }
                 ActionCommand::Press { combo }
-                    if matches!(
-                        combo.to_ascii_lowercase().as_str(),
-                        "volume_up"
-                            | "volume_down"
-                            | "volume_mute"
-                            | "mute"
-                            | "media_play_pause"
-                            | "media_stop"
-                            | "media_next"
-                            | "media_prev"
-                    ) =>
+                    if skystrike_core::parser::is_global_os_press_combo(combo) =>
                 {
                     let keys = parse_key_combo(combo).map_err(WinError::Os)?;
                     return self.send_vk_combo(&keys, None).map_err(WinError::Os);
@@ -1976,6 +1986,19 @@ fn select_press_dispatch<'a>(
         return Err("Typing requires an enabled, non-password text control".into());
     }
     match focused_element.and_then(|el| safety::verified_focus(el, ui_elements)) {
+        Some(el)
+            if allow_canvas_input
+                && matches!(
+                    el.control_type.as_str(),
+                    "Window" | "Pane" | "Custom" | "Group"
+                ) =>
+        {
+            // OpenGL/Vulkan/DirectX/canvas apps (Blender, Paint, games, browser viewports)
+            // focus the top-level Window/Pane container whose title may update dynamically
+            // (e.g. "Blender" -> "Blender*" after the first edit). Route to ForegroundCanvas
+            // while still verifying foreground HWND ownership and password/privacy guards.
+            Ok(PressDispatch::ForegroundCanvas)
+        }
         Some(el) => Ok(PressDispatch::VerifiedUia(el)),
         None if !allow_canvas_input => Err("A uniquely verified keyboard focus is required".into()),
         None => Ok(PressDispatch::ForegroundCanvas),
@@ -2811,7 +2834,7 @@ fn dispatch_exact_control(
 ) -> Result<(), String> {
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
-        IUIAutomationInvokePattern, IUIAutomationValuePattern, TreeScope_Descendants,
+        IUIAutomationInvokePattern, IUIAutomationValuePattern, TreeScope_Subtree,
         UIA_InvokePatternId, UIA_NamePropertyId, UIA_ValuePatternId,
     };
     use windows::core::BSTR;
@@ -2824,9 +2847,7 @@ fn dispatch_exact_control(
                 &VARIANT::from(BSTR::from(&approved.name)),
             )
             .map_err(error)?;
-        let matches = root
-            .FindAll(TreeScope_Descendants, &condition)
-            .map_err(error)?;
+        let matches = root.FindAll(TreeScope_Subtree, &condition).map_err(error)?;
         let verify = |el: &IUIAutomationElement| -> Result<bool, String> {
             let name = el.CurrentName().map_err(error)?.to_string();
             let role =
@@ -7191,5 +7212,51 @@ mod tests {
         // A discrete web/Electron button inside a Document surface is already verified by
         // its stable `runtime_id` and must not fail clicks when CSS `:hover` brightens pixels.
         assert!(!needs_patch(&hit, None).unwrap());
+    }
+
+    #[test]
+    fn blender_root_window_press_routes_to_foreground_canvas_and_screenshot_keys_parse() {
+        let blender_root = UiElement {
+            runtime_id: vec![42, 777],
+            name: "Blender".into(),
+            control_type: "Window".into(),
+            bounds: [0, 0, 2560, 1440],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        // With interactive_canvas_input enabled (live Drive mode), pressing hotkeys on a root
+        // Window/Pane container (Blender OpenGL/Vulkan viewport) routes to ForegroundCanvas so
+        // dynamic title updates ("Blender" -> "Blender*") never fail with stale-control errors.
+        assert_eq!(
+            select_press_dispatch(
+                Some(&blender_root),
+                std::slice::from_ref(&blender_root),
+                true,
+            )
+            .unwrap(),
+            PressDispatch::ForegroundCanvas
+        );
+        // With interactive_canvas_input disabled (strict default), it keeps VerifiedUia.
+        assert_eq!(
+            select_press_dispatch(
+                Some(&blender_root),
+                std::slice::from_ref(&blender_root),
+                false,
+            )
+            .unwrap(),
+            PressDispatch::VerifiedUia(&blender_root)
+        );
+        // Screenshot & Blender viewport keys parse to exact Win32 VK codes.
+        assert_eq!(parse_key_combo("printscreen").unwrap(), vec![0x2C]);
+        assert_eq!(
+            parse_key_combo("win+shift+s").unwrap(),
+            vec![0x5B, 0x10, b'S' as u16]
+        );
+        assert_eq!(parse_key_combo("numpad1").unwrap(), vec![0x61]);
+        assert_eq!(parse_key_combo("numpad7").unwrap(), vec![0x67]);
+        assert_eq!(parse_key_combo("/").unwrap(), vec![0xBF]);
     }
 }

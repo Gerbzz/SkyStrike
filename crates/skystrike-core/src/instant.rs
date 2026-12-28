@@ -103,7 +103,7 @@ fn patterns() -> &'static InstantPatterns {
             undo: rx(r"(?i)^(?:undo(?:\s+(?:that|it|this|last))?|deshac(?:er|e)|annuler|r[uü]ckg[aä]ngig|元に戻す)$"),
             redo: rx(r"(?i)^(?:redo(?:\s+(?:that|it|this))?|rehacer|r[eé]tablir|wiederherstellen)$"),
             shortcut: rx(
-                r"(?i)^(?P<kind>find|find\s+text|search|find\s+(?:on|in)\s+(?:this\s+|the\s+)?page|go\s+back|back|go\s+forward|forward|hard\s+(?:reload|refresh)(?:\s+(?:the\s+)?page)?|reload(?:\s+page)?|refresh(?:\s+(?:the\s+)?page)?|(?:(?:focus|select)\s+)?(?:the\s+)?address\s+bar|copy(?:\s+(?:that|this|it))?|paste(?:\s+(?:it|that|here))?|cut(?:\s+(?:that|this|it))?|select\s+(?:all|everything)|save(?:\s+(?:file|this|it))?|(?:open\s+)?new\s+window|(?:open\s+)?(?:incognito|private\s+window)|(?:open\s+)?(?:browser\s+)?history|(?:open\s+)?downloads|bookmark(?:\s+(?:this|page|this\s+page))?|(?:toggle\s+|exit\s+)?full\s*screen|(?:mute|unmute)(?:\s+(?:the\s+)?(?:volume|audio|sound))?|volume\s+(?:up|down)|louder|quieter|turn\s+it\s+(?:up|down)|(?:turn|bump)\s+(?:(?:the\s+)?volume\s+(?:up|down)|(?:up|down)\s+(?:the\s+)?volume)|(?:increase|raise|decrease|lower)\s+(?:the\s+)?volume|play(?:\s+(?:music|video))?|play[\s/-]+pause|pause(?:\s+(?:the\s+)?(?:video|music))?|resume(?:\s+(?:the\s+)?(?:video|music))?|(?:next|skip)\s+(?:track|song|video)|skip|(?:previous|prev|last)\s+(?:track|song)|escape|backspace)$",
+                r"(?i)^(?P<kind>find|find\s+text|search|find\s+(?:on|in)\s+(?:this\s+|the\s+)?page|go\s+back|back|go\s+forward|forward|hard\s+(?:reload|refresh)(?:\s+(?:the\s+)?page)?|reload(?:\s+page)?|refresh(?:\s+(?:the\s+)?page)?|(?:(?:focus|select)\s+)?(?:the\s+)?address\s+bar|copy(?:\s+(?:that|this|it))?|paste(?:\s+(?:it|that|here))?|cut(?:\s+(?:that|this|it))?|select\s+(?:all|everything)|save(?:\s+(?:file|this|it))?|(?:open\s+)?new\s+window|(?:open\s+)?(?:incognito|private\s+window)|(?:open\s+)?(?:browser\s+)?history|(?:open\s+)?downloads|bookmark(?:\s+(?:this|page|this\s+page))?|(?:toggle\s+|exit\s+)?full\s*screen|(?:take\s+(?:a\s+)?)?screenshot|(?:open\s+)?snipping\s+tool|(?:mute|unmute)(?:\s+(?:the\s+)?(?:volume|audio|sound))?|volume\s+(?:up|down)|louder|quieter|turn\s+it\s+(?:up|down)|(?:turn|bump)\s+(?:(?:the\s+)?volume\s+(?:up|down)|(?:up|down)\s+(?:the\s+)?volume)|(?:increase|raise|decrease|lower)\s+(?:the\s+)?volume|play(?:\s+(?:music|video))?|play[\s/-]+pause|pause(?:\s+(?:the\s+)?(?:video|music))?|resume(?:\s+(?:the\s+)?(?:video|music))?|(?:next|skip)\s+(?:track|song|video)|skip|(?:previous|prev|last)\s+(?:track|song)|escape|backspace)$",
             ),
         }
     })
@@ -866,6 +866,11 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         if lower.contains("fullscreen") || lower.contains("full screen") {
             return Some(ActionCommand::Press {
                 combo: "f11".into(),
+            });
+        }
+        if lower.contains("screenshot") || lower.contains("snipping tool") {
+            return Some(ActionCommand::Press {
+                combo: "win+shift+s".into(),
             });
         }
         if words.as_slice() == ["escape"] {

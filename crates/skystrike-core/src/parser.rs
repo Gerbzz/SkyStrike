@@ -243,8 +243,46 @@ pub fn canonical_key_name(key: &str) -> String {
         "arrowup" => "up".into(),
         "arrowdown" => "down".into(),
         "spacebar" => "space".into(),
+        "print_screen" | "prtsc" | "prtscr" | "prntscrn" | "snapshot" => "printscreen".into(),
+        "num0" | "kp0" | "numpad_0" => "numpad0".into(),
+        "num1" | "kp1" | "numpad_1" => "numpad1".into(),
+        "num2" | "kp2" | "numpad_2" => "numpad2".into(),
+        "num3" | "kp3" | "numpad_3" => "numpad3".into(),
+        "num4" | "kp4" | "numpad_4" => "numpad4".into(),
+        "num5" | "kp5" | "numpad_5" => "numpad5".into(),
+        "num6" | "kp6" | "numpad_6" => "numpad6".into(),
+        "num7" | "kp7" | "numpad_7" => "numpad7".into(),
+        "num8" | "kp8" | "numpad_8" => "numpad8".into(),
+        "num9" | "kp9" | "numpad_9" => "numpad9".into(),
+        "kp_period" | "numpad_period" | "numpad." => "numpad_decimal".into(),
         _ => lower,
     }
+}
+
+/// Returns `true` for OS-global hardware/screenshot shortcuts (volume, media, Snipping Tool,
+/// PrintScreen) that operate globally on Windows without requiring a focused third-party UIA
+/// control.
+pub fn is_global_os_press_combo(combo: &str) -> bool {
+    let Ok(normalized) = normalize_combo(combo) else {
+        return false;
+    };
+    let mut parts: Vec<&str> = normalized.split('+').collect();
+    parts.sort_unstable();
+    matches!(
+        parts.as_slice(),
+        ["volume_up"]
+            | ["volume_down"]
+            | ["volume_mute"]
+            | ["mute"]
+            | ["media_play_pause"]
+            | ["media_stop"]
+            | ["media_next"]
+            | ["media_prev"]
+            | ["printscreen"]
+            | ["printscreen", "win"]
+            | ["alt", "printscreen"]
+            | ["s", "shift", "win"]
+    )
 }
 
 /// Normalizes a `+`-separated key chord (e.g. `control+shift+return` -> `ctrl+shift+enter`).
@@ -312,6 +350,36 @@ fn supported_key(token: &str) -> bool {
                 | "period"
                 | "dot"
                 | "."
+                | "slash"
+                | "/"
+                | "comma"
+                | ","
+                | "semicolon"
+                | ";"
+                | "bracketleft"
+                | "["
+                | "bracketright"
+                | "]"
+                | "grave"
+                | "backtick"
+                | "~"
+                | "`"
+                | "backslash"
+                | "\\"
+                | "quote"
+                | "'"
+                | "printscreen"
+                | "numpad0"
+                | "numpad1"
+                | "numpad2"
+                | "numpad3"
+                | "numpad4"
+                | "numpad5"
+                | "numpad6"
+                | "numpad7"
+                | "numpad8"
+                | "numpad9"
+                | "numpad_decimal"
                 | "volume_up"
                 | "volume_down"
                 | "volume_mute"
@@ -2583,5 +2651,35 @@ mod tests {
                 ]
             );
         }
+    }
+
+    #[test]
+    fn blender_and_global_screenshot_keys_normalize_and_classify_cleanly() {
+        for (raw, expected) in [
+            ("PrtSc", "printscreen"),
+            ("Win+Print_Screen", "win+printscreen"),
+            ("Shift+Win+S", "shift+win+s"),
+            ("Alt+Snapshot", "alt+printscreen"),
+            ("num1", "numpad1"),
+            ("kp7", "numpad7"),
+            ("numpad_decimal", "numpad_decimal"),
+            ("shift+a", "shift+a"),
+            ("/", "/"),
+            (",", ","),
+            ("grave", "grave"),
+            ("backtick", "backtick"),
+            ("~", "~"),
+        ] {
+            assert_eq!(normalize_combo(raw).unwrap(), expected, "raw={raw}");
+        }
+        assert!(is_global_os_press_combo("win+shift+s"));
+        assert!(is_global_os_press_combo("Shift+Win+S"));
+        assert!(is_global_os_press_combo("printscreen"));
+        assert!(is_global_os_press_combo("win+prtsc"));
+        assert!(is_global_os_press_combo("alt+printscreen"));
+        assert!(is_global_os_press_combo("volume_up"));
+        assert!(!is_global_os_press_combo("shift+a"));
+        assert!(!is_global_os_press_combo("alt+f4"));
+        assert!(!is_global_os_press_combo("ctrl+s"));
     }
 }

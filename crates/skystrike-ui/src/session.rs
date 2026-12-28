@@ -1904,17 +1904,7 @@ fn independent(cmd: &ActionCommand) -> bool {
         | CompletePlanStep { .. }
         | SwitchMonitor { .. }
         | Zoom { .. } => true,
-        Press { combo } => matches!(
-            combo.to_ascii_lowercase().as_str(),
-            "volume_up"
-                | "volume_down"
-                | "volume_mute"
-                | "mute"
-                | "media_play_pause"
-                | "media_stop"
-                | "media_next"
-                | "media_prev"
-        ),
+        Press { combo } => skystrike_core::parser::is_global_os_press_combo(combo),
         _ => false,
     }
 }
