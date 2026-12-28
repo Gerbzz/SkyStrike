@@ -23,6 +23,7 @@
 //! `"type a reply to Anna"`, `"find Jev on this page"`) returns `None` so it falls
 //! through to the LLM planner.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
@@ -516,7 +517,15 @@ pub fn is_browser(app: Option<&str>) -> bool {
     let Some(app) = app else {
         return false;
     };
-    let lower = app.trim().to_lowercase();
+    let trimmed = app.trim();
+    let lower: Cow<'_, str> = if trimmed
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(trimmed.to_lowercase())
+    };
     let name = lower.strip_suffix(".exe").unwrap_or(&lower).trim();
     BROWSER_NAMES.binary_search(&name).is_ok() || patterns().browser_family.is_match(name)
 }
@@ -526,7 +535,10 @@ pub fn is_browser(app: Option<&str>) -> bool {
 /// Dictation engines and some keyboards emit decomposed sequences (e.g. `a` + U+0301 for `á`,
 /// `n` + U+0303 for `ñ`). Only the lowercased shortcut-matching copy is normalized; typed text
 /// is never modified.
-fn normalize_nfc_for_shortcuts(input: &str) -> String {
+fn normalize_nfc_for_shortcuts(input: &str) -> Cow<'_, str> {
+    if input.is_ascii() {
+        return Cow::Borrowed(input);
+    }
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(base) = chars.next() {
@@ -572,7 +584,7 @@ fn normalize_nfc_for_shortcuts(input: &str) -> String {
             out.push(base);
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Checks Python-equivalent `str.isprintable()` semantics (ASCII space allowed; control,
@@ -653,11 +665,19 @@ fn open_name(rest: &str, pats: &Patterns) -> Option<String> {
     {
         return None;
     }
-    let lower = name.to_lowercase();
-    if matches!(
-        lower.as_str(),
-        "tab" | "window" | "it" | "this" | "that" | "up" | "a new tab" | "new tab"
-    ) {
+    if [
+        "tab",
+        "window",
+        "it",
+        "this",
+        "that",
+        "up",
+        "a new tab",
+        "new tab",
+    ]
+    .iter()
+    .any(|&w| name.eq_ignore_ascii_case(w))
+    {
         return None;
     }
     Some(name.to_owned())
@@ -680,6 +700,7 @@ fn home_folder(home: &Path, name: &str) -> Option<String> {
     }
     let root = std::fs::canonicalize(home).ok()?;
     let read_dir = std::fs::read_dir(home).ok()?;
+    let name_is_ascii = name.is_ascii();
     let mut entries: Vec<(String, std::path::PathBuf)> = Vec::new();
     for entry in read_dir {
         let Ok(entry) = entry else {
@@ -689,13 +710,20 @@ fn home_folder(home: &Path, name: &str) -> Option<String> {
         let Some(entry_name) = os_name.to_str() else {
             continue;
         };
+        let matches = if name_is_ascii && entry_name.is_ascii() {
+            entry_name.eq_ignore_ascii_case(name)
+        } else {
+            entry_name.to_lowercase() == name_cf
+        };
+        if !matches {
+            continue;
+        }
         entries.push((entry_name.to_owned(), entry.path()));
     }
     // Exact spelling first when a case-sensitive disk holds both "Projects" and "projects".
     entries.sort_by(|(a, _), (b, _)| (a != name, a.as_str()).cmp(&(b != name, b.as_str())));
     for (entry_name, path) in entries {
-        if entry_name.to_lowercase() == name_cf
-            && path.is_dir()
+        if path.is_dir()
             && let Ok(resolved) = std::fs::canonicalize(&path)
             && resolved.starts_with(&root)
         {
@@ -711,6 +739,7 @@ fn home_folder(home: &Path, name: &str) -> Option<String> {
 
 const CANONICAL_KEYS: &[&str] = &[
     "'",
+    "+",
     ",",
     "-",
     ".",
@@ -731,7 +760,6 @@ const CANONICAL_KEYS: &[&str] = &[
     "\\",
     "]",
     "`",
-    "+",
     "a",
     "b",
     "c",
@@ -835,22 +863,31 @@ fn key_alias(k: &str) -> Option<&'static str> {
 }
 
 fn is_canonical_key(k: &str) -> bool {
-    CANONICAL_KEYS.contains(&k)
+    CANONICAL_KEYS.binary_search(&k).is_ok()
 }
 
 /// Normalizes a single key name for `platform`, returning its canonical Quartz key identifier.
 pub fn normalize_key_for_platform(name: &str, platform: Platform) -> Option<String> {
-    let k = name.trim().to_lowercase();
-    if k.is_empty() {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    if k.chars().count() == 1 && is_canonical_key(&k) {
-        return Some(k);
+    let k: Cow<'_, str> = if trimmed
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase())
+    {
+        Cow::Borrowed(trimmed)
+    } else {
+        Cow::Owned(trimmed.to_lowercase())
+    };
+    let k_str: &str = &k;
+    if k_str.len() == 1 && is_canonical_key(k_str) {
+        return Some(k.into_owned());
     }
-    if platform == Platform::Windows && k == "delete" {
+    if platform == Platform::Windows && k_str == "delete" {
         return Some("forwarddelete".to_owned());
     }
-    let resolved = key_alias(&k).unwrap_or(&k);
+    let resolved = key_alias(k_str).unwrap_or(k_str);
     if is_canonical_key(resolved) {
         Some(resolved.to_owned())
     } else {
@@ -869,7 +906,11 @@ pub fn parse_combo_for_platform(combo: &str, platform: Platform) -> Option<Vec<S
     if text.is_empty() || text == "+" {
         return None;
     }
-    let compact = text.replace(' ', "");
+    let compact: Cow<'_, str> = if text.contains(' ') {
+        Cow::Owned(text.replace(' ', ""))
+    } else {
+        Cow::Borrowed(text)
+    };
     let mut parts: Vec<&str> = compact.split('+').collect();
     // "cmd++" means cmd and "+"; treat empty trailing split parts as literal "+".
     if parts.len() >= 2 && parts.last() == Some(&"") && text.ends_with("++") {
@@ -907,27 +948,34 @@ pub fn instant_link(name: &str) -> Option<String> {
         Some((d, p)) => (d, Some(p)),
         None => (host, None),
     };
-    let domain_low = domain.to_ascii_lowercase();
-    let dot_count = domain_low.bytes().filter(|&b| b == b'.').count();
-    let mut local = (domain_low.starts_with("com.")
-        || domain_low.starts_with("org.")
-        || domain_low.starts_with("net.")
-        || domain_low.starts_with("io."))
-        && dot_count >= 2;
-    local |= [".app", ".exe", ".txt", ".md", ".pdf", ".docx", ".xlsx"]
-        .iter()
-        .any(|ext| domain_low.ends_with(ext));
-    local |= matches!(domain_low.as_str(), "zoom.us" | "draw.io" | "battle.net");
+    if domain.contains('.') {
+        let domain_low_cow: Cow<'_, str> = if domain.bytes().any(|b| b.is_ascii_uppercase()) {
+            Cow::Owned(domain.to_ascii_lowercase())
+        } else {
+            Cow::Borrowed(domain)
+        };
+        let domain_low: &str = &domain_low_cow;
+        let dot_count = domain_low.bytes().filter(|&b| b == b'.').count();
+        let mut local = (domain_low.starts_with("com.")
+            || domain_low.starts_with("org.")
+            || domain_low.starts_with("net.")
+            || domain_low.starts_with("io."))
+            && dot_count >= 2;
+        local |= [".app", ".exe", ".txt", ".md", ".pdf", ".docx", ".xlsx"]
+            .iter()
+            .any(|ext| domain_low.ends_with(ext));
+        local |= matches!(domain_low, "zoom.us" | "draw.io" | "battle.net");
 
-    let real = domain_low
-        .rsplit_once('.')
-        .is_some_and(|(_, tld)| is_real_tld(tld));
-    let port_ok = match port {
-        None | Some("") => true,
-        Some(p) => p.bytes().all(|b| b.is_ascii_digit()),
-    };
-    if !local && real && pats.domain.is_match(domain) && port_ok {
-        return Some(format!("https://{name}"));
+        let real = domain_low
+            .rsplit_once('.')
+            .is_some_and(|(_, tld)| is_real_tld(tld));
+        let port_ok = match port {
+            None | Some("") => true,
+            Some(p) => p.bytes().all(|b| b.is_ascii_digit()),
+        };
+        if !local && real && pats.domain.is_match(domain) && port_ok {
+            return Some(format!("https://{name}"));
+        }
     }
     if pats.scheme.is_match(name) {
         return Some(name.to_owned());
@@ -959,8 +1007,11 @@ pub fn link_error(name: &str) -> Option<&'static str> {
         return None;
     }
     let (scheme_raw, after_colon) = name.split_once(':')?;
-    let scheme = scheme_raw.to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "http" | "https" | "mailto") {
+    let is_mailto = scheme_raw.eq_ignore_ascii_case("mailto");
+    if !is_mailto
+        && !scheme_raw.eq_ignore_ascii_case("http")
+        && !scheme_raw.eq_ignore_ascii_case("https")
+    {
         return Some(LINK_REFUSED_MSG);
     }
     if has_invalid_url_chars_or_escapes(name) {
@@ -971,7 +1022,7 @@ pub fn link_error(name: &str) -> Option<&'static str> {
         return Some(INVALID_URL_MSG);
     }
 
-    if scheme == "mailto" {
+    if is_mailto {
         if after_colon.starts_with("//") || name.contains('#') {
             return Some(INVALID_URL_MSG);
         }
@@ -989,8 +1040,7 @@ pub fn link_error(name: &str) -> Option<&'static str> {
                 let Some((k, _)) = field.split_once('=') else {
                     return Some(INVALID_URL_MSG);
                 };
-                let key_low = k.to_ascii_lowercase();
-                if !matches!(key_low.as_str(), "subject" | "body") {
+                if !k.eq_ignore_ascii_case("subject") && !k.eq_ignore_ascii_case("body") {
                     return Some(INVALID_URL_MSG);
                 }
             }
@@ -1078,7 +1128,10 @@ fn hex_val(b: u8) -> Option<u8> {
     }
 }
 
-fn percent_unquote_lossy(s: &str) -> String {
+fn percent_unquote_lossy(s: &str) -> Cow<'_, str> {
+    if !s.contains('%') {
+        return Cow::Borrowed(s);
+    }
     let bytes = s.as_bytes();
     let mut raw = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -1094,7 +1147,7 @@ fn percent_unquote_lossy(s: &str) -> String {
         raw.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&raw).into_owned()
+    Cow::Owned(String::from_utf8_lossy(&raw).into_owned())
 }
 
 /// Double-quotes `text` using the exact escapes expected by Freefall's line command parser.
@@ -1131,55 +1184,70 @@ pub fn match_intent(text: &str, opts: &MatchOptions<'_>) -> Option<Intent> {
 
     // Strip polite wrappers before trimming sentence punctuation: a trailing `.` or `!`
     // may belong to a URL or quoted payload.
-    let mut request = strip_leading_match(&pats.polite, text.trim()).to_owned();
-    if let Some(m) = pats.please_suffix.find(&request) {
+    let mut request = strip_leading_match(&pats.polite, text.trim());
+    if let Some(m) = pats.please_suffix.find(request) {
         let prefix = request[..m.start()].trim_end();
-        request = prefix.strip_suffix(',').unwrap_or(prefix).to_owned();
+        request = prefix.strip_suffix(',').unwrap_or(prefix);
     }
 
     // Check `open <url/host>` before stripping trailing sentence punctuation.
-    let mut caps = pats.open_full.create_captures();
-    pats.open_full.captures(&request, &mut caps);
-    if caps.is_match()
-        && let Some(sp) = caps.get_group(1)
+    if request
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"open"))
     {
-        let rest = &request[sp.range()];
-        let quoted = extract_quoted(rest);
-        if quoted.is_some() || !rest.chars().any(char::is_whitespace) {
-            let target = match quoted {
-                Some(q) if !q.is_empty() => q,
-                _ => rest,
-            };
-            let mut link = instant_link(target);
-            // Dictated sentences often end with a period: "Open Amazon.com."
-            // Retry an unquoted bare host without one trailing period when it resolves to
-            // an https:// link with a real IANA TLD.
-            if quoted.is_none()
-                && rest.ends_with('.')
-                && !rest.chars().any(|c| matches!(c, '/' | '#' | '?'))
-                && link.as_deref().is_none_or(|l| !l.starts_with("https://"))
-                && let Some(retry) = instant_link(&rest[..rest.len() - 1])
-                && retry.starts_with("https://")
-            {
-                link = Some(retry);
-            }
-            if let Some(link) = link {
-                return Some(Intent::open(link, false));
+        let mut caps = pats.open_full.create_captures();
+        pats.open_full.captures(request, &mut caps);
+        if caps.is_match()
+            && let Some(sp) = caps.get_group(1)
+        {
+            let rest = &request[sp.range()];
+            let quoted = extract_quoted(rest);
+            if quoted.is_some() || !rest.chars().any(char::is_whitespace) {
+                let target = match quoted {
+                    Some(q) if !q.is_empty() => q,
+                    _ => rest,
+                };
+                let mut link = instant_link(target);
+                // Dictated sentences often end with a period: "Open Amazon.com."
+                // Retry an unquoted bare host without one trailing period when it resolves to
+                // an https:// link with a real IANA TLD.
+                if quoted.is_none()
+                    && rest.ends_with('.')
+                    && !rest.chars().any(|c| matches!(c, '/' | '#' | '?'))
+                    && link.as_deref().is_none_or(|l| !l.starts_with("https://"))
+                    && let Some(retry) = instant_link(&rest[..rest.len() - 1])
+                    && retry.starts_with("https://")
+                {
+                    link = Some(retry);
+                }
+                if let Some(link) = link {
+                    return Some(Intent::open(link, false));
+                }
             }
         }
     }
 
-    let replaced = request.replace('’', "'");
+    let replaced: Cow<'_, str> = if request.contains('’') {
+        Cow::Owned(request.replace('’', "'"))
+    } else {
+        Cow::Borrowed(request)
+    };
     let s = replaced.trim_end_matches([' ', '.', '!']).trim();
     if s.is_empty() {
         return None;
     }
-    let low = s.to_lowercase();
+    let low_cow: Cow<'_, str> = if s.bytes().all(|b| b.is_ascii() && !b.is_ascii_uppercase()) {
+        Cow::Borrowed(s)
+    } else {
+        Cow::Owned(s.to_lowercase())
+    };
+    let low: &str = &low_cow;
 
     // Split the verb on any Unicode whitespace run (tabs, NBSP, spaces).
     let (verb, rest) = match s.find(char::is_whitespace) {
-        Some(idx) => (s[..idx].to_lowercase(), s[idx..].trim()),
-        None => (s.to_lowercase(), ""),
+        Some(idx) => (&s[..idx], s[idx..].trim()),
+        None => (s, ""),
     };
 
     // Quoted words are literal text to act on, never a shortcut ("search 'undo'").
@@ -1187,7 +1255,7 @@ pub fn match_intent(text: &str, opts: &MatchOptions<'_>) -> Option<Intent> {
         .chars()
         .any(|c| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '«' | '»'))
     {
-        let nfc = normalize_nfc_for_shortcuts(&low);
+        let nfc = normalize_nfc_for_shortcuts(low);
         let candidate = nfc.trim_start_matches(['¡', '¿']).trim();
         if let Some(m) = pats.shortcuts.find(candidate)
             && let Some(kind) = ShortcutKind::from_pattern_index(m.pattern().as_usize())
@@ -1200,7 +1268,7 @@ pub fn match_intent(text: &str, opts: &MatchOptions<'_>) -> Option<Intent> {
         }
     }
 
-    if verb == "type" && !rest.is_empty() {
+    if verb.eq_ignore_ascii_case("type") && !rest.is_empty() {
         let body = if let Some(q) = extract_quoted(rest) {
             q
         } else {
@@ -1220,7 +1288,7 @@ pub fn match_intent(text: &str, opts: &MatchOptions<'_>) -> Option<Intent> {
         return Some(Intent::type_text(body));
     }
 
-    if verb == "open" && !rest.is_empty() {
+    if verb.eq_ignore_ascii_case("open") && !rest.is_empty() {
         let name = open_name(rest, pats)?;
         // "open my Projects folder" -> "~/Projects" when that directory exists under `home`.
         let said = strip_leading_match(&pats.strip_the_my_prefix, rest).trim();
@@ -1237,78 +1305,89 @@ pub fn match_intent(text: &str, opts: &MatchOptions<'_>) -> Option<Intent> {
 
     // "switch to Safari": app switching mapped to `open` with `switch = true`.
     // Tabs, windows, modes, and similar non-app targets stay on the planner path.
-    let mut switch_caps = pats.switch.create_captures();
-    pats.switch.captures(s, &mut switch_caps);
-    if switch_caps.is_match() && !pats.tab.is_match(&low) {
-        let raw_target = &s[switch_caps.get_group(1)?.range()];
-        let name = open_name(raw_target, pats)?;
-        let has_disallowed_word = name
-            .to_lowercase()
-            .split_whitespace()
-            .any(|w| NOT_AN_APP.binary_search(&w).is_ok());
-        if !name.contains('.') && !name.contains('/') && !has_disallowed_word {
-            return Some(Intent::open(name, true));
-        }
-        return None;
-    }
-
-    let mut scroll_caps = pats.scroll.create_captures();
-    pats.scroll.captures(&low, &mut scroll_caps);
-    if scroll_caps.is_match() {
-        let dir = &low[scroll_caps.get_group(1)?.range()];
-        let sign = if dir == "down" { 1 } else { -1 };
-        let notches = if let Some(sp) = scroll_caps.get_group(2) {
-            let n = low[sp.range()].parse::<i32>().ok()?;
-            if !(1..=MAX_NOTCHES).contains(&n) {
-                return None;
+    if verb.eq_ignore_ascii_case("switch") && !pats.tab.is_match(low) {
+        let mut switch_caps = pats.switch.create_captures();
+        pats.switch.captures(s, &mut switch_caps);
+        if switch_caps.is_match() {
+            let raw_target = &s[switch_caps.get_group(1)?.range()];
+            let name = open_name(raw_target, pats)?;
+            let has_disallowed_word = name
+                .to_lowercase()
+                .split_whitespace()
+                .any(|w| NOT_AN_APP.binary_search(&w).is_ok());
+            if !name.contains('.') && !name.contains('/') && !has_disallowed_word {
+                return Some(Intent::open(name, true));
             }
-            n
-        } else if let Some(sp) = scroll_caps.get_group(3) {
-            let word = &low[sp.range()];
-            if word.contains("lot") {
-                8
-            } else if word == "more" {
-                DEFAULT_NOTCHES
-            } else {
-                1
-            }
-        } else {
-            DEFAULT_NOTCHES
-        };
-        return Some(Intent::scroll_px(0, sign * notches * NOTCH_PX));
-    }
-
-    let mut page_caps = pats.page_scroll.create_captures();
-    pats.page_scroll.captures(&low, &mut page_caps);
-    if page_caps.is_match() {
-        let dir = &low[page_caps.get_group(1)?.range()];
-        let sign = if dir == "down" { 1.0 } else { -1.0 };
-        if page_caps.get_group(2).is_some() {
-            return Some(Intent::scroll_pages(sign * 0.5));
-        }
-        let raw_num = &low[page_caps.get_group(3)?.range()];
-        let n = match raw_num {
-            "a" | "one" | "1" => 1,
-            "two" => 2,
-            "three" => 3,
-            "four" => 4,
-            "five" => 5,
-            other => other.parse::<i32>().ok()?,
-        };
-        if !(1..=MAX_PAGES).contains(&n) {
             return None;
         }
-        return Some(Intent::scroll_pages(sign * f64::from(n)));
     }
 
-    let mut page_key_caps = pats.page_key.create_captures();
-    pats.page_key.captures(&low, &mut page_key_caps);
-    if page_key_caps.is_match() {
-        let dir = &low[page_key_caps.get_group(1)?.range()];
-        return Some(Intent::scroll_pages(if dir == "down" { 1.0 } else { -1.0 }));
+    if verb.eq_ignore_ascii_case("scroll") {
+        let mut scroll_caps = pats.scroll.create_captures();
+        pats.scroll.captures(low, &mut scroll_caps);
+        if scroll_caps.is_match() {
+            let dir = &low[scroll_caps.get_group(1)?.range()];
+            let sign = if dir == "down" { 1 } else { -1 };
+            let notches = if let Some(sp) = scroll_caps.get_group(2) {
+                let n = low[sp.range()].parse::<i32>().ok()?;
+                if !(1..=MAX_NOTCHES).contains(&n) {
+                    return None;
+                }
+                n
+            } else if let Some(sp) = scroll_caps.get_group(3) {
+                let word = &low[sp.range()];
+                if word.contains("lot") {
+                    8
+                } else if word == "more" {
+                    DEFAULT_NOTCHES
+                } else {
+                    1
+                }
+            } else {
+                DEFAULT_NOTCHES
+            };
+            return Some(Intent::scroll_px(0, sign * notches * NOTCH_PX));
+        }
     }
 
-    if pats.another_page.is_match(&low) {
+    if verb.eq_ignore_ascii_case("scroll")
+        || verb.eq_ignore_ascii_case("go")
+        || verb.eq_ignore_ascii_case("move")
+    {
+        let mut page_caps = pats.page_scroll.create_captures();
+        pats.page_scroll.captures(low, &mut page_caps);
+        if page_caps.is_match() {
+            let dir = &low[page_caps.get_group(1)?.range()];
+            let sign = if dir == "down" { 1.0 } else { -1.0 };
+            if page_caps.get_group(2).is_some() {
+                return Some(Intent::scroll_pages(sign * 0.5));
+            }
+            let raw_num = &low[page_caps.get_group(3)?.range()];
+            let n = match raw_num {
+                "a" | "one" | "1" => 1,
+                "two" => 2,
+                "three" => 3,
+                "four" => 4,
+                "five" => 5,
+                other => other.parse::<i32>().ok()?,
+            };
+            if !(1..=MAX_PAGES).contains(&n) {
+                return None;
+            }
+            return Some(Intent::scroll_pages(sign * f64::from(n)));
+        }
+    }
+
+    if verb.eq_ignore_ascii_case("page") {
+        let mut page_key_caps = pats.page_key.create_captures();
+        pats.page_key.captures(low, &mut page_key_caps);
+        if page_key_caps.is_match() {
+            let dir = &low[page_key_caps.get_group(1)?.range()];
+            return Some(Intent::scroll_pages(if dir == "down" { 1.0 } else { -1.0 }));
+        }
+    }
+
+    if pats.another_page.is_match(low) {
         if let (Some((t, dx, dy)), Some(now)) = (opts.last_scroll, opts.now) {
             let dt = now - t;
             if (0.0..=REPEAT_WINDOW_S).contains(&dt) && (dx != 0 || dy != 0) {
@@ -1321,65 +1400,78 @@ pub fn match_intent(text: &str, opts: &MatchOptions<'_>) -> Option<Intent> {
         return Some(Intent::scroll_pages(1.0));
     }
 
-    let mut tab_caps = pats.tab.create_captures();
-    pats.tab.captures(&low, &mut tab_caps);
-    if tab_caps.is_match() {
-        let dir = &low[tab_caps.get_group(1)?.range()];
-        return if dir == "next" {
-            Some(Intent::press(["control", "tab"]))
-        } else {
-            Some(Intent::press(["control", "shift", "tab"]))
-        };
+    if low.ends_with("tab") {
+        let mut tab_caps = pats.tab.create_captures();
+        pats.tab.captures(low, &mut tab_caps);
+        if tab_caps.is_match() {
+            let dir = &low[tab_caps.get_group(1)?.range()];
+            return if dir == "next" {
+                Some(Intent::press(["control", "tab"]))
+            } else {
+                Some(Intent::press(["control", "shift", "tab"]))
+            };
+        }
     }
 
-    let mut zoom_caps = pats.zoom.create_captures();
-    pats.zoom.captures(&low, &mut zoom_caps);
-    if zoom_caps.is_match() {
-        let dir = &low[zoom_caps.get_group(1)?.range()];
-        let modifier = if platform == Platform::MacOs {
-            "cmd"
-        } else {
-            "control"
-        };
-        let key = if dir == "in" { "=" } else { "-" };
-        return Some(Intent::press([modifier, key]));
+    if verb.eq_ignore_ascii_case("zoom") {
+        let mut zoom_caps = pats.zoom.create_captures();
+        pats.zoom.captures(low, &mut zoom_caps);
+        if zoom_caps.is_match() {
+            let dir = &low[zoom_caps.get_group(1)?.range()];
+            let modifier = if platform == Platform::MacOs {
+                "cmd"
+            } else {
+                "control"
+            };
+            let key = if dir == "in" { "=" } else { "-" };
+            return Some(Intent::press([modifier, key]));
+        }
     }
 
-    if verb == "press" && !rest.is_empty() {
+    if verb.eq_ignore_ascii_case("press") && !rest.is_empty() {
         let chord = strip_leading_match(&pats.strip_the_prefix, rest);
         let chord = strip_trailing_match(&pats.strip_key_suffix, chord).trim();
-        let replaced_plus = chord.replace('+', " ");
-        let words: Vec<&str> = replaced_plus.split_whitespace().collect();
-        if words.is_empty() || words.len() > 5 {
+        let mut keys = Vec::with_capacity(5);
+        for word in chord
+            .split(|c: char| c == '+' || c.is_whitespace())
+            .filter(|w| !w.is_empty())
+        {
+            if keys.len() == 5 {
+                return None;
+            }
+            keys.push(normalize_key_for_platform(word, platform)?);
+        }
+        if keys.is_empty() {
             return None;
         }
-        let keys = parse_combo_for_platform(&words.join("+"), platform)?;
         return Some(Intent::press(keys));
     }
 
-    let mut click_caps = pats.click.create_captures();
-    pats.click.captures(&low, &mut click_caps);
-    if click_caps.is_match() {
-        return match click_caps.get_group(1).map(|sp| &low[sp.range()]) {
-            Some("double") => Some(Intent::click(ClickButton::Left, 2)),
-            Some("right") => Some(Intent::click(ClickButton::Right, 1)),
-            _ => Some(Intent::click(ClickButton::Left, 1)),
-        };
+    if low.contains("click") {
+        let mut click_caps = pats.click.create_captures();
+        pats.click.captures(low, &mut click_caps);
+        if click_caps.is_match() {
+            return match click_caps.get_group(1).map(|sp| &low[sp.range()]) {
+                Some("double") => Some(Intent::click(ClickButton::Left, 2)),
+                Some("right") => Some(Intent::click(ClickButton::Right, 1)),
+                _ => Some(Intent::click(ClickButton::Left, 1)),
+            };
+        }
     }
 
-    let mut repeat_caps = pats.repeat.create_captures();
-    pats.repeat.captures(&low, &mut repeat_caps);
-    if repeat_caps.is_match()
-        && let (Some((t, dx, dy)), Some(now)) = (opts.last_scroll, opts.now)
-    {
+    if let (Some((t, dx, dy)), Some(now)) = (opts.last_scroll, opts.now) {
         let dt = now - t;
         if (0.0..=REPEAT_WINDOW_S).contains(&dt) && (dx != 0 || dy != 0) {
-            let scale = if repeat_caps.get_group(2).is_some() {
-                0.5
-            } else {
-                1.0
-            };
-            return Some(Intent::repeat(dx, dy, scale));
+            let mut repeat_caps = pats.repeat.create_captures();
+            pats.repeat.captures(low, &mut repeat_caps);
+            if repeat_caps.is_match() {
+                let scale = if repeat_caps.get_group(2).is_some() {
+                    0.5
+                } else {
+                    1.0
+                };
+                return Some(Intent::repeat(dx, dy, scale));
+            }
         }
     }
 

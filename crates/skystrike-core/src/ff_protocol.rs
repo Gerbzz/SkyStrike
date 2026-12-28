@@ -203,8 +203,7 @@ pub mod live_providers {
         let Some(vendor) = s.split(':').next() else {
             return APP_DEFAULT;
         };
-        let lower = vendor.to_ascii_lowercase();
-        if APP_VENDORS.contains(&lower.as_str()) {
+        if APP_VENDORS.iter().any(|v| v.eq_ignore_ascii_case(vendor)) {
             s
         } else {
             APP_DEFAULT
@@ -779,28 +778,39 @@ impl<'a> JsonParser<'a> {
         if self.pos + 4 > self.bytes.len() {
             return Err(self.err("incomplete \\u escape"));
         }
-        let slice = &self.bytes[self.pos..self.pos + 4];
-        if !slice.iter().all(|b| b.is_ascii_hexdigit()) {
-            return Err(self.err("invalid hex in \\u escape"));
+        let mut val: u16 = 0;
+        for &b in &self.bytes[self.pos..self.pos + 4] {
+            let digit = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'f' => b - b'a' + 10,
+                b'A'..=b'F' => b - b'A' + 10,
+                _ => return Err(self.err("invalid hex in \\u escape")),
+            };
+            val = (val << 4) | u16::from(digit);
         }
-        let s = std::str::from_utf8(slice).map_err(|_| self.err("invalid hex in \\u escape"))?;
-        let val = u16::from_str_radix(s, 16).map_err(|_| self.err("invalid hex in \\u escape"))?;
         self.pos += 4;
         Ok(val)
     }
 
     fn parse_string(&mut self) -> Result<String, ProtocolError> {
         self.expect_byte(b'"')?;
-        let mut out = String::new();
+        let mut out: Option<String> = None;
         let mut chunk_start = self.pos;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
-                out.push_str(&self.src[chunk_start..self.pos]);
+                let tail = &self.src[chunk_start..self.pos];
                 self.pos += 1;
-                return Ok(out);
+                return Ok(match out {
+                    Some(mut buf) => {
+                        buf.push_str(tail);
+                        buf
+                    }
+                    None => tail.to_string(),
+                });
             }
             if b == b'\\' {
+                let out = out.get_or_insert_with(String::new);
                 out.push_str(&self.src[chunk_start..self.pos]);
                 self.pos += 1;
                 let esc = self
@@ -912,21 +922,36 @@ impl<'a> JsonParser<'a> {
 
 fn write_json_string(s: &str, out: &mut String) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\x08' => out.push_str("\\b"),
-            '\x0c' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
+    let bytes = s.as_bytes();
+    let mut chunk_start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            c if c < 0x20 => {
+                if chunk_start < i {
+                    out.push_str(&s[chunk_start..i]);
+                }
                 use fmt::Write;
-                let _ = write!(out, "\\u{:04x}", c as u32);
+                let _ = write!(out, "\\u{c:04x}");
+                chunk_start = i + 1;
+                continue;
             }
-            c => out.push(c),
+            _ => continue,
+        };
+        if chunk_start < i {
+            out.push_str(&s[chunk_start..i]);
         }
+        out.push_str(esc);
+        chunk_start = i + 1;
+    }
+    if chunk_start < bytes.len() {
+        out.push_str(&s[chunk_start..]);
     }
     out.push('"');
 }
@@ -2197,11 +2222,12 @@ impl DrawEvent {
 
     /// Build a [`DrawEvent`] matching `Protocol.swift`: empty `ids` becomes
     /// `None`, otherwise truncated to [`Self::MAX_IDS`].
-    pub fn new(kind: DrawKind, ids: Vec<String>, by_user: bool) -> Self {
+    pub fn new(kind: DrawKind, mut ids: Vec<String>, by_user: bool) -> Self {
         let ids = if ids.is_empty() {
             None
         } else {
-            Some(ids.into_iter().take(Self::MAX_IDS).collect())
+            ids.truncate(Self::MAX_IDS);
+            Some(ids)
         };
         Self {
             kind,

@@ -18,7 +18,7 @@
 //!   one-shot plan [`correction`], inline screenshot SHA-256 deduplication ([`frame_hash`]),
 //!   wait-after-transition frame replay, and local voice shortcut/speech segmentation.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::path::Path;
@@ -338,12 +338,22 @@ pub fn too_old(user_agent: Option<&str>) -> bool {
     (major, minor) < OLDEST_CODEX_VERSION
 }
 
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Returns `true` when an error message indicates ChatGPT refused the model due to an older Codex CLI.
 pub fn is_refused_model(reason: &str) -> bool {
-    let lower = reason.to_ascii_lowercase();
-    lower.contains("model_not_found")
-        || lower.contains("not supported when using codex")
-        || lower.contains("newer version of codex")
+    contains_ignore_ascii_case(reason, "model_not_found")
+        || contains_ignore_ascii_case(reason, "not supported when using codex")
+        || contains_ignore_ascii_case(reason, "newer version of codex")
 }
 
 /// Captures OpenSky provider settings and strips all provider / `*_API_KEY` environment variables
@@ -358,17 +368,15 @@ pub fn strip_provider_environment(env: &mut BTreeMap<String, String>) -> BTreeMa
             captured.insert(key.to_string(), val.clone());
         }
     }
-    let to_remove: Vec<String> = env
-        .keys()
-        .filter(|name| {
-            let upper = name.to_ascii_uppercase();
-            KNOWN_PROVIDER_ENV_KEYS.contains(&upper.as_str()) || upper.ends_with("_API_KEY")
-        })
-        .cloned()
-        .collect();
-    for key in to_remove {
-        env.remove(&key);
-    }
+    env.retain(|name, _| {
+        let is_known = KNOWN_PROVIDER_ENV_KEYS
+            .iter()
+            .any(|k| name.eq_ignore_ascii_case(k));
+        let bytes = name.as_bytes();
+        let is_api_key =
+            bytes.len() >= 8 && bytes[bytes.len() - 8..].eq_ignore_ascii_case(b"_API_KEY");
+        !is_known && !is_api_key
+    });
     captured
 }
 
@@ -382,8 +390,9 @@ pub fn proxy_variables(
         return BTreeMap::new();
     };
     let has_manual_proxy = env.keys().any(|name| {
-        let lower = name.to_ascii_lowercase();
-        matches!(lower.as_str(), "http_proxy" | "https_proxy" | "all_proxy")
+        name.eq_ignore_ascii_case("http_proxy")
+            || name.eq_ignore_ascii_case("https_proxy")
+            || name.eq_ignore_ascii_case("all_proxy")
     });
     if has_manual_proxy {
         return BTreeMap::new();
@@ -429,18 +438,12 @@ pub fn sha256_hex(data: &[u8]) -> String {
     ];
 
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9 + 63) & !63);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0);
-    }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
+    let (chunks, rem) = data.as_chunks::<64>();
 
     let mut w = [0u32; 64];
-    for chunk in padded.as_chunks::<64>().0 {
+    let mut compress = |chunk: &[u8; 64]| {
         for (i, word) in chunk.as_chunks::<4>().0.iter().enumerate() {
-            w[i] = u32::from_be_bytes([word[0], word[1], word[2], word[3]]);
+            w[i] = u32::from_be_bytes(*word);
         }
         for i in 16..64 {
             let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -482,6 +485,20 @@ pub fn sha256_hex(data: &[u8]) -> String {
         h[5] = h[5].wrapping_add(f);
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
+    };
+
+    for chunk in chunks {
+        compress(chunk);
+    }
+
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let tail_blocks = if rem.len() < 56 { 1 } else { 2 };
+    let len_offset = tail_blocks * 64 - 8;
+    tail[len_offset..len_offset + 8].copy_from_slice(&bit_len.to_be_bytes());
+    for chunk in tail[..tail_blocks * 64].as_chunks::<64>().0 {
+        compress(chunk);
     }
 
     let mut out = String::with_capacity(64);
@@ -567,7 +584,7 @@ pub fn codex_models(data: &Value) -> Vec<CodexModel> {
     let Some(items) = data.as_array() else {
         return Vec::new();
     };
-    let mut models = Vec::new();
+    let mut models = Vec::with_capacity(items.len());
     for item in items {
         let Some(obj) = item.as_object() else {
             continue;
@@ -584,11 +601,18 @@ pub fn codex_models(data: &Value) -> Vec<CodexModel> {
         let Some(modalities) = obj.get("inputModalities").and_then(Value::as_array) else {
             continue;
         };
-        let has_image = modalities.iter().any(|m| m.as_str() == Some("image"));
+        let mut has_image = false;
+        let mut audio = false;
+        for m in modalities {
+            match m.as_str() {
+                Some("image") => has_image = true,
+                Some("audio") => audio = true,
+                _ => {}
+            }
+        }
         if !has_image {
             continue;
         }
-        let audio = modalities.iter().any(|m| m.as_str() == Some("audio"));
         let preferred = obj.get("isDefault").and_then(Value::as_bool) == Some(true);
         let tiers = obj
             .get("serviceTiers")
@@ -713,7 +737,8 @@ fn join_platform_path(platform: Platform, parts: &[&str]) -> String {
     } else {
         '/'
     };
-    let mut out = String::new();
+    let total_len: usize = parts.iter().map(|p| p.len() + 1).sum();
+    let mut out = String::with_capacity(total_len);
     for part in parts {
         if part.is_empty() {
             continue;
@@ -721,9 +746,10 @@ fn join_platform_path(platform: Platform, parts: &[&str]) -> String {
         if out.is_empty() {
             out.push_str(part);
         } else {
-            let trimmed_out = out.trim_end_matches(['/', '\\']);
-            let trimmed_part = part.trim_start_matches(['/', '\\']);
-            out = format!("{trimmed_out}{sep}{trimmed_part}");
+            let trimmed_len = out.trim_end_matches(['/', '\\']).len();
+            out.truncate(trimmed_len);
+            out.push(sep);
+            out.push_str(part.trim_start_matches(['/', '\\']));
         }
     }
     out
@@ -1373,12 +1399,20 @@ pub fn correction(
 /// Builds the Codex `dynamicTools` entry for OpenSky's `desktop` tool.
 pub fn codex_desktop_tool(control_refs: bool, supports_zoom: bool, platform: Platform) -> Value {
     let zoom_doc = if supports_zoom { ZOOM_INSTRUCTIONS } else { "" };
-    let tool = desktop_tool_schema(control_refs, zoom_doc, platform);
+    let mut tool = desktop_tool_schema(control_refs, zoom_doc, platform);
+    let (name, description, parameters) = match tool.as_object_mut() {
+        Some(obj) => (
+            obj.remove("name").unwrap_or(Value::Null),
+            obj.remove("description").unwrap_or(Value::Null),
+            obj.remove("parameters").unwrap_or(Value::Null),
+        ),
+        None => (Value::Null, Value::Null, Value::Null),
+    };
     json!({
         "type": "function",
-        "name": tool["name"],
-        "description": tool["description"],
-        "inputSchema": tool["parameters"],
+        "name": name,
+        "description": description,
+        "inputSchema": parameters,
     })
 }
 
@@ -1555,10 +1589,11 @@ pub fn wave_data_uri(pcm16: &[u8], rate: u32) -> String {
     let mut wav = Vec::with_capacity(44 + pcm16.len());
     wav.extend_from_slice(&header);
     wav.extend_from_slice(pcm16);
-    format!(
-        "data:audio/wav;base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(wav)
-    )
+    const PREFIX: &str = "data:audio/wav;base64,";
+    let mut out = String::with_capacity(PREFIX.len() + wav.len().div_ceil(3) * 4);
+    out.push_str(PREFIX);
+    base64::engine::general_purpose::STANDARD.encode_string(&wav, &mut out);
+    out
 }
 
 const AUDIBLE_POWER: f64 = 380.0 * 380.0;
@@ -1595,7 +1630,9 @@ pub enum SpeechEvent {
 
 #[derive(Debug, Clone)]
 struct RoomNoise {
-    levels: Vec<f64>,
+    levels: [f64; 150],
+    count: usize,
+    head: usize,
     floor: f64,
     limit: f64,
 }
@@ -1603,7 +1640,9 @@ struct RoomNoise {
 impl Default for RoomNoise {
     fn default() -> Self {
         Self {
-            levels: Vec::new(),
+            levels: [0.0; 150],
+            count: 0,
+            head: 0,
             floor: 0.0,
             limit: AUDIBLE_POWER,
         }
@@ -1613,12 +1652,15 @@ impl Default for RoomNoise {
 impl RoomNoise {
     fn loud(&mut self, data: &[u8], limit_peaks: bool) -> bool {
         let level = pcm16_power(data, f64::INFINITY);
-        self.levels.push(level);
-        if self.levels.len() > 150 {
-            self.levels.remove(0);
-            let mut sorted = self.levels.clone();
-            sorted.sort_by(|a, b| a.total_cmp(b));
-            self.floor = sorted[7];
+        if self.count < 150 {
+            self.levels[self.count] = level;
+            self.count += 1;
+        } else {
+            self.levels[self.head] = level;
+            self.head = (self.head + 1) % 150;
+            let mut scratch = self.levels;
+            let (_, &mut seventh, _) = scratch.select_nth_unstable_by(7, f64::total_cmp);
+            self.floor = seventh;
             let clear_speech = (4096.0 * 4096.0_f64).max(self.floor * 1.7 * 1.7);
             self.limit = AUDIBLE_POWER.max((self.floor * 9.0).min(clear_speech));
         }
@@ -1639,7 +1681,7 @@ pub struct SpeechSegmenter {
     rate: u32,
     local_transcription: bool,
     pub pause_blocks: usize,
-    parts: Vec<Vec<u8>>,
+    parts: VecDeque<Vec<u8>>,
     active: bool,
     loud: usize,
     quiet: usize,
@@ -1659,7 +1701,7 @@ impl SpeechSegmenter {
             } else {
                 STANDARD_PAUSE_BLOCKS
             },
-            parts: Vec::new(),
+            parts: VecDeque::new(),
             active: false,
             loud: 0,
             quiet: 0,
@@ -1688,12 +1730,20 @@ impl SpeechSegmenter {
 
     fn settle(&mut self) {
         self.limit = self.room.limit;
-        let clear: Vec<bool> = self
-            .parts
-            .iter()
-            .map(|p| pcm16_power(p, f64::INFINITY) > self.room.floor * 4.0)
-            .collect();
-        let first = clear.windows(2).position(|w| w[0] && w[1]);
+        let threshold = self.room.floor * 4.0;
+        let mut first = None;
+        let mut prev_clear = false;
+        let mut clear_count = 0usize;
+        for (i, p) in self.parts.iter().enumerate() {
+            let is_clear = pcm16_power(p, f64::INFINITY) > threshold;
+            if is_clear {
+                clear_count += 1;
+                if prev_clear && first.is_none() {
+                    first = Some(i - 1);
+                }
+            }
+            prev_clear = is_clear;
+        }
         match first {
             None => {
                 if self.parts.len() > 14 {
@@ -1707,7 +1757,7 @@ impl SpeechSegmenter {
                 if start > 0 {
                     self.parts.drain(..start);
                 }
-                self.sound = clear.into_iter().filter(|&b| b).count();
+                self.sound = clear_count;
             }
         }
     }
@@ -1722,7 +1772,7 @@ impl SpeechSegmenter {
         let loud = self
             .room
             .loud(bytes, !self.active && self.local_transcription);
-        self.parts.push(bytes.to_vec());
+        self.parts.push_back(bytes.to_vec());
 
         if self.overflow {
             if self.parts.len() > 14 {
@@ -1740,7 +1790,7 @@ impl SpeechSegmenter {
 
         if !self.active {
             if self.parts.len() > 14 {
-                self.parts.remove(0);
+                self.parts.pop_front();
             }
             self.loud = if loud { self.loud + 1 } else { 0 };
             if self.loud >= ONSET_BLOCKS {
@@ -1817,17 +1867,23 @@ pub fn is_navigation(step: &Value) -> bool {
 }
 
 fn strip_spoken_prefixes(input: &str) -> String {
-    let mut text = input
+    let trimmed = input
         .trim()
         .trim_end_matches(['.', '!', '?', '。', '！', '？'])
-        .trim()
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+        .trim();
+    let mut normalized = String::with_capacity(trimmed.len());
+    for (i, word) in trimmed.split_whitespace().enumerate() {
+        if i > 0 {
+            normalized.push(' ');
+        }
+        for ch in word.chars() {
+            normalized.push(ch.to_ascii_lowercase());
+        }
+    }
+    let mut s = normalized.as_str();
     for prefix in ["hey opensky ", "hey, opensky ", "opensky ", "open sky "] {
-        if let Some(rest) = text.strip_prefix(prefix) {
-            text = rest.trim().to_string();
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
             break;
         }
     }
@@ -1838,18 +1894,22 @@ fn strip_spoken_prefixes(input: &str) -> String {
         "could you ",
         "please ",
     ] {
-        if let Some(rest) = text.strip_prefix(prefix) {
-            text = rest.trim().to_string();
+        if let Some(rest) = s.strip_prefix(prefix) {
+            s = rest.trim();
             break;
         }
     }
-    if let Some(rest) = text
+    if let Some(rest) = s
         .strip_suffix(", please")
-        .or_else(|| text.strip_suffix(" please"))
+        .or_else(|| s.strip_suffix(" please"))
     {
-        text = rest.trim().to_string();
+        s = rest.trim();
     }
-    text
+    if s.len() == normalized.len() {
+        normalized
+    } else {
+        s.to_string()
+    }
 }
 
 /// Matches built-in local voice commands (scroll, navigation shortcuts, app open, screenshot)
@@ -2252,14 +2312,14 @@ impl CodexServer {
                         if read_shared.closed.load(Ordering::SeqCst) {
                             break;
                         }
-                        let Ok(val) = serde_json::from_str::<Value>(&line) else {
+                        let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&line)
+                        else {
                             continue;
                         };
-                        let Some(obj) = val.as_object() else {
-                            continue;
-                        };
-                        if let Some(method) = obj.get("method").and_then(Value::as_str)
-                            && !method.is_empty()
+                        if let Some(method) = obj
+                            .get("method")
+                            .and_then(Value::as_str)
+                            .filter(|m| !m.is_empty())
                         {
                             let id = obj.get("id").and_then(RpcId::from_value);
                             if let Some(ref req_id) = id
@@ -2271,12 +2331,9 @@ impl CodexServer {
                                 }));
                                 continue;
                             }
-                            let params = obj.get("params").cloned().unwrap_or(Value::Null);
-                            let _ = event_tx.send(CodexServerEvent {
-                                id,
-                                method: method.to_string(),
-                                params,
-                            });
+                            let method = method.to_string();
+                            let params = obj.remove("params").unwrap_or(Value::Null);
+                            let _ = event_tx.send(CodexServerEvent { id, method, params });
                         } else if let Some(id) = obj.get("id").and_then(Value::as_u64) {
                             let waiter = read_shared
                                 .pending
@@ -2292,7 +2349,7 @@ impl CodexServer {
                                         .unwrap_or("Codex request failed.");
                                     let _ = tx.send(Err(CodexError::Rpc(message.to_string())));
                                 } else {
-                                    let result = obj.get("result").cloned().unwrap_or(Value::Null);
+                                    let result = obj.remove("result").unwrap_or(Value::Null);
                                     let _ = tx.send(Ok(result));
                                 }
                             }
@@ -3449,7 +3506,7 @@ impl<T: CodexTransport + 'static, H: CodexHost> CodexSubscription<T, H> {
             let unchanged = shot.prompt.is_empty() && hash.is_some() && hash == active.last_frame;
             let repeat_for_wait = unchanged && active.frame_changed && all_wait;
 
-            let mut lines = Vec::new();
+            let mut lines = Vec::with_capacity(4);
             let summary = result_text
                 .as_deref()
                 .filter(|s| !s.is_empty())
@@ -3472,10 +3529,11 @@ impl<T: CodexTransport + 'static, H: CodexHost> CodexSubscription<T, H> {
                 lines.push(shot.hint);
             }
 
-            let mut content_items = vec![json!({
+            let mut content_items = Vec::with_capacity(2);
+            content_items.push(json!({
                 "type": "inputText",
                 "text": lines.join("\n"),
-            })];
+            }));
             if !unchanged || repeat_for_wait {
                 content_items.push(json!({
                     "type": "inputImage",

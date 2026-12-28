@@ -501,13 +501,17 @@ fn resample_subrect_bilinear(
             let w10 = fx * inv_fy;
             let w01 = inv_fx * fy;
             let w11 = fx * fy;
-            let dst_off = dx * 4;
+            let p00 = &row0[x0_off..x0_off + 4];
+            let p10 = &row0[x1_off..x1_off + 4];
+            let p01 = &row1[x0_off..x0_off + 4];
+            let p11 = &row1[x1_off..x1_off + 4];
+            let dst_px = &mut dst_row[dx * 4..dx * 4 + 4];
             for c in 0..4 {
-                let v = u32::from(row0[x0_off + c]) * w00
-                    + u32::from(row0[x1_off + c]) * w10
-                    + u32::from(row1[x0_off + c]) * w01
-                    + u32::from(row1[x1_off + c]) * w11;
-                dst_row[dst_off + c] = ((v + FP_HALF_SQ) >> (FP_SHIFT * 2)) as u8;
+                let v = u32::from(p00[c]) * w00
+                    + u32::from(p10[c]) * w10
+                    + u32::from(p01[c]) * w01
+                    + u32::from(p11[c]) * w11;
+                dst_px[c] = ((v + FP_HALF_SQ) >> (FP_SHIFT * 2)) as u8;
             }
         }
     }
@@ -820,18 +824,28 @@ pub struct DisplayKeyInfo {
 impl DisplayKeyInfo {
     /// Formats the canonical OpenSky display key `id/scale/rotation/x/y/width/height`.
     pub fn display_key(&self) -> String {
-        let scale = if self.scale_factor_milli.is_multiple_of(1000) {
-            format!("{}", self.scale_factor_milli / 1000)
+        use std::fmt::Write;
+        let mut out = String::with_capacity(40);
+        let _ = write!(out, "{}/", self.id);
+        if self.scale_factor_milli.is_multiple_of(1000) {
+            let _ = write!(out, "{}", self.scale_factor_milli / 1000);
         } else {
-            format!("{:.3}", f64::from(self.scale_factor_milli) / 1000.0)
-                .trim_end_matches('0')
-                .trim_end_matches('.')
-                .to_string()
-        };
-        format!(
-            "{}/{}/{}/{}/{}/{}/{}",
-            self.id, scale, self.rotation_deg, self.x, self.y, self.width, self.height
-        )
+            let whole = self.scale_factor_milli / 1000;
+            let frac = self.scale_factor_milli % 1000;
+            if frac.is_multiple_of(100) {
+                let _ = write!(out, "{whole}.{}", frac / 100);
+            } else if frac.is_multiple_of(10) {
+                let _ = write!(out, "{whole}.{:02}", frac / 10);
+            } else {
+                let _ = write!(out, "{whole}.{frac:03}");
+            }
+        }
+        let _ = write!(
+            out,
+            "/{}/{}/{}/{}/{}",
+            self.rotation_deg, self.x, self.y, self.width, self.height
+        );
+        out
     }
 }
 
@@ -1047,7 +1061,7 @@ pub fn patch_matches_region(
     let Some(place) = place_of(old.width, old.height, click_point, area) else {
         return false;
     };
-    if old.bgra == current.bgra {
+    if place.width == old.width && place.height == old.height && old.bgra == current.bgra {
         return true;
     }
 
@@ -1075,9 +1089,12 @@ pub fn patch_matches_region(
     for row in 0..place.height {
         let fy = place.y + row;
         let row_base = (fy as usize) * stride;
+        let own_x = own
+            .filter(|r| fy >= r.y && fy < r.y.saturating_add(r.height))
+            .map(|r| (r.x, r.x.saturating_add(r.width)));
         for col in 0..place.width {
             let fx = place.x + col;
-            if own.is_some_and(|own_rect| own_rect.contains_point(fx, fy)) {
+            if own_x.is_some_and(|(x0, x1)| fx >= x0 && fx < x1) {
                 continue;
             }
             let idx = row_base + (fx as usize) * 4;
@@ -1136,9 +1153,12 @@ pub fn small_change(
     for row in 0..place.height {
         let fy = place.y + row;
         let row_base = (fy as usize) * stride;
+        let own_x = own
+            .filter(|r| fy >= r.y && fy < r.y.saturating_add(r.height))
+            .map(|r| (r.x, r.x.saturating_add(r.width)));
         for col in 0..place.width {
             let fx = place.x + col;
-            if own.is_some_and(|own_rect| own_rect.contains_point(fx, fy)) {
+            if own_x.is_some_and(|(x0, x1)| fx >= x0 && fx < x1) {
                 continue;
             }
             let idx = row_base + (fx as usize) * 4;
@@ -1508,31 +1528,32 @@ impl MovementTracker {
 
         let first = self.first.take().unwrap_or_default();
         let second = self.second.take().unwrap_or_default();
-        let px_count = (state.place.width as usize) * (state.place.height as usize);
 
         let mut any = 0usize;
         let mut all = 0usize;
         let mut own = 0usize;
         let pw = state.place.width as usize;
+        let ph = state.place.height as usize;
+        let block_px = MOVEMENT_BLOCK_PX as usize;
 
-        for i in 0..px_count {
-            let off = i * 4;
-            let gap = pixel_l1_rgb(&first[off..off + 4], &second[off..off + 4])
-                .max(pixel_l1_rgb(&second[off..off + 4], &now[off..off + 4]));
-            if gap > 0 {
-                any += 1;
-            }
-            if gap <= MOVEMENT_NOISE_FLOOR {
-                continue;
-            }
-            let col = i % pw;
-            let row = i / pw;
-            let b_idx = (row / MOVEMENT_BLOCK_PX as usize) * state.blocks_per_row
-                + (col / MOVEMENT_BLOCK_PX as usize);
-            state.moved_blocks[b_idx] = true;
-            all += 1;
-            if state.in_spot[i] {
-                own += 1;
+        let mut i = 0usize;
+        for row in 0..ph {
+            let row_block_base = (row / block_px) * state.blocks_per_row;
+            for col in 0..pw {
+                let off = i * 4;
+                let gap = pixel_l1_rgb(&first[off..off + 4], &second[off..off + 4])
+                    .max(pixel_l1_rgb(&second[off..off + 4], &now[off..off + 4]));
+                if gap > 0 {
+                    any += 1;
+                }
+                if gap > MOVEMENT_NOISE_FLOOR {
+                    state.moved_blocks[row_block_base + (col / block_px)] = true;
+                    all += 1;
+                    if state.in_spot[i] {
+                        own += 1;
+                    }
+                }
+                i += 1;
             }
         }
 
@@ -1678,10 +1699,11 @@ pub fn compare_scroll(
     };
     let [cx, cy_i32] = pixel(MilliPoint::new(query.x, query.y));
     let cy = cy_i32 as isize;
-    let mut arrows = Vec::with_capacity(2);
-    arrows.push([cx, cy_i32]);
+    let mut arrows = [[cx, cy_i32]; 2];
+    let mut arrow_len = 1usize;
     if let Some(mouse) = query.mouse.filter(|m| m.x.is_finite() && m.y.is_finite()) {
-        arrows.push(pixel(mouse));
+        arrows[arrow_len] = pixel(mouse);
+        arrow_len += 1;
     }
 
     let w_usize = width as usize;
@@ -1785,8 +1807,9 @@ pub fn compare_scroll(
                   row: isize,
                   change: i32,
                   pane_top: isize,
-                  pane_bottom: isize|
-     -> Option<Vec<isize>> {
+                  pane_bottom: isize,
+                  fits: &mut Vec<isize>|
+     -> bool {
         let moved_row = (change as f64) >= (points as f64) * 2.2;
         let limit = ((points as f64) * 1.3).max(if moved_row {
             (change as f64) * 0.4
@@ -1796,7 +1819,7 @@ pub fn compare_scroll(
         let min_dist = if moved_row { 2 } else { 4 };
         let start_other = pane_top.max(row - farthest);
         let end_other = pane_bottom.min(row + farthest + 1);
-        let mut fits = Vec::new();
+        fits.clear();
         let row_u = row as usize;
         for other in start_other..end_other {
             if fits.len() > COMMON {
@@ -1811,11 +1834,7 @@ pub fn compare_scroll(
                 }
             }
         }
-        if fits.len() > COMMON {
-            None
-        } else {
-            Some(fits)
-        }
+        fits.len() <= COMMON
     };
 
     let worth = |from: &SampledColumn, row: usize, fits_len: usize| -> f64 {
@@ -1828,18 +1847,22 @@ pub fn compare_scroll(
         total: f64,
     }
 
-    let look = |left: usize, bit: u32, acc: &mut ScrollAcc| -> bool {
+    let mut fits_buf: Vec<isize> = Vec::with_capacity(COMMON + 1);
+    let look = |left: usize, bit: u32, acc: &mut ScrollAcc, fits: &mut Vec<isize>| -> bool {
         let col_before = sample_column(before, left);
         let col_after = sample_column(after, left);
         let mut changed: Vec<(isize, i32)> = Vec::new();
         let mut ends = [acc.top, acc.bottom];
         let left_i32 = left as i32;
         let right_i32 = (left + wide) as i32;
-        let covers: Vec<[i32; 2]> = arrows
-            .iter()
-            .copied()
-            .filter(|&[ax, _]| left_i32 <= ax + CURSOR_RIGHT && right_i32 > ax - CURSOR_LEFT)
-            .collect();
+        let mut covers = [[0i32; 2]; 2];
+        let mut cover_len = 0usize;
+        for &arrow in &arrows[..arrow_len] {
+            if left_i32 <= arrow[0] + CURSOR_RIGHT && right_i32 > arrow[0] - CURSOR_LEFT {
+                covers[cover_len] = arrow;
+                cover_len += 1;
+            }
+        }
 
         let mut stayed = 0.0_f64;
         let mut around = 0.0_f64;
@@ -1852,7 +1875,7 @@ pub fn compare_scroll(
             let mut i = 0usize;
             while (row - cy).abs() <= radius && row >= acc.top && row < acc.bottom {
                 let row_i32 = row as i32;
-                let under_cursor = covers
+                let under_cursor = covers[..cover_len]
                     .iter()
                     .any(|&[_, ay]| row_i32 >= ay - CURSOR_ABOVE && row_i32 <= ay + CURSOR_BELOW);
                 if under_cursor {
@@ -1873,12 +1896,17 @@ pub fn compare_scroll(
                     i += 1;
                     continue;
                 }
-                let fits = if i % 2 != 0 {
-                    None
-                } else {
-                    places(&col_after, &col_before, row, change, acc.top, acc.bottom)
-                };
-                if let Some(fits) = fits {
+                let has_fits = i.is_multiple_of(2)
+                    && places(
+                        &col_after,
+                        &col_before,
+                        row,
+                        change,
+                        acc.top,
+                        acc.bottom,
+                        fits,
+                    );
+                if has_fits {
                     if edge.is_none() {
                         edge = Some(row);
                     }
@@ -1908,9 +1936,9 @@ pub fn compare_scroll(
                 (&col_after, &col_before, 1_isize, true),
                 (&col_before, &col_after, -1_isize, false),
             ] {
-                let Some(fits) = places(from, to, row, change, acc.top, acc.bottom) else {
+                if !places(from, to, row, change, acc.top, acc.bottom, fits) {
                     continue;
-                };
+                }
                 let weight = worth(from, row_u, fits.len());
                 went += weight;
                 acc.total += weight;
@@ -1919,7 +1947,7 @@ pub fn compare_scroll(
                 } else {
                     acc.then_weights[row_u] += weight;
                 }
-                for shift in fits {
+                for &shift in fits.iter() {
                     let v_idx = (shift * sign + farthest) as usize;
                     acc.votes[v_idx] += weight;
                     acc.columns[v_idx] |= bit;
@@ -2055,7 +2083,7 @@ pub fn compare_scroll(
     let start = (cx - (wide as i32 >> 1))
         .max(0)
         .min((width as i32) - (wide as i32)) as usize;
-    if look(start, 1, &mut acc) {
+    if look(start, 1, &mut acc, &mut fits_buf) {
         return ScrollOutcome::Unchanged;
     }
 
@@ -2093,7 +2121,12 @@ pub fn compare_scroll(
             if open[side] {
                 if left_isize >= 0 && (left_isize as usize) + wide <= w_usize {
                     let bit_shift = (1 + ((2 * step_idx + side) % 30)) as u32;
-                    let stayed = look(left_isize as usize, 1u32 << bit_shift, &mut acc);
+                    let stayed = look(
+                        left_isize as usize,
+                        1u32 << bit_shift,
+                        &mut acc,
+                        &mut fits_buf,
+                    );
                     open[side] = !stayed;
                 } else {
                     open[side] = false;

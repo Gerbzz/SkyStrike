@@ -179,17 +179,12 @@ pub fn voiced_span(pcm: &[u8], rate: u32, threshold_db: f64) -> Result<(f64, f64
     }
 
     let step = (rate as usize / 50).max(1);
-    let mut samples = Vec::with_capacity(total_samples);
-    for pair in pcm.as_chunks::<2>().0 {
-        samples.push(i16::from_le_bytes(*pair));
-    }
-
     let mut first: Option<usize> = None;
     let mut end: usize = 0;
-    for (frame_idx, seg) in samples.chunks(step).enumerate() {
+    for (frame_idx, seg) in pcm.as_chunks::<2>().0.chunks(step).enumerate() {
         let mut acc = 0.0f64;
-        for &s in seg {
-            let x = f64::from(s);
+        for pair in seg {
+            let x = f64::from(i16::from_le_bytes(*pair));
             acc += x * x;
         }
         let rms = (acc / (seg.len() as f64)).sqrt() / 32_768.0;
@@ -224,18 +219,14 @@ pub fn resample_pcm16(pcm: &[u8], src: u32, dst: u32) -> Result<Vec<u8>, AudioEd
     }
 
     let sample_count = pcm.len() / 2;
-    let mut samples = Vec::with_capacity(sample_count);
-    for pair in pcm.as_chunks::<2>().0 {
-        samples.push(i16::from_le_bytes(*pair));
-    }
-
+    let pairs = pcm.as_chunks::<2>().0;
     let out_len = ((sample_count as u128) * (dst as u128) / (src as u128)) as usize;
-    let mut out = vec![0i16; out_len];
+    let mut bytes = Vec::with_capacity(out_len * 2);
 
     if src > dst && src.is_multiple_of(dst) {
         let step = (src / dst) as usize;
-        for (idx, dst_slot) in out.iter_mut().enumerate() {
-            *dst_slot = samples[idx * step];
+        for idx in 0..out_len {
+            bytes.extend_from_slice(&pairs[idx * step]);
         }
     } else if 2 * (src as u64) == 3 * (dst as u64) {
         // Exact 3:2 downsample (e.g. 24 kHz -> 16 kHz): each triple yields its
@@ -243,32 +234,32 @@ pub fn resample_pcm16(pcm: &[u8], src: u32, dst: u32) -> Result<Vec<u8>, AudioEd
         let mut i = 0usize;
         let mut j = 0usize;
         while i < out_len && j + 1 < sample_count {
-            out[i] = samples[j];
+            bytes.extend_from_slice(&pairs[j]);
             if i + 1 < out_len && j + 2 < sample_count {
-                let sum = i32::from(samples[j + 1]) + i32::from(samples[j + 2]);
-                out[i + 1] = (sum / 2) as i16;
+                let s1 = i32::from(i16::from_le_bytes(pairs[j + 1]));
+                let s2 = i32::from(i16::from_le_bytes(pairs[j + 2]));
+                let mid = ((s1 + s2) / 2) as i16;
+                bytes.extend_from_slice(&mid.to_le_bytes());
             }
             i += 2;
             j += 3;
         }
+        bytes.resize(out_len * 2, 0);
     } else {
         let src_f = f64::from(src);
         let dst_f = f64::from(dst);
-        for (i, dst_slot) in out.iter_mut().enumerate() {
+        for i in 0..out_len {
             let pos = (i as f64) * src_f / dst_f;
             let j = pos as usize;
             let frac = pos - (j as f64);
-            let a = samples.get(j).copied().unwrap_or(0);
-            let b = samples.get(j + 1).copied().unwrap_or(a);
+            let a = pairs.get(j).copied().map_or(0, i16::from_le_bytes);
+            let b = pairs.get(j + 1).copied().map_or(a, i16::from_le_bytes);
             let interp = f64::from(a) + (f64::from(b) - f64::from(a)) * frac;
-            *dst_slot = interp.clamp(-32_768.0, 32_767.0) as i16;
+            let s = interp.clamp(-32_768.0, 32_767.0) as i16;
+            bytes.extend_from_slice(&s.to_le_bytes());
         }
     }
 
-    let mut bytes = Vec::with_capacity(out_len * 2);
-    for s in out {
-        bytes.extend_from_slice(&s.to_le_bytes());
-    }
     Ok(bytes)
 }
 
@@ -511,10 +502,19 @@ impl EnergyVad {
         if self.cfg.preroll_chunks == 0 {
             return;
         }
+        let mut recycled = None;
         while self.pre.len() >= self.cfg.preroll_chunks {
-            self.pre.pop_front();
+            recycled = self.pre.pop_front();
         }
-        self.pre.push_back(pcm.to_vec());
+        let buf = match recycled {
+            Some(mut b) => {
+                b.clear();
+                b.extend_from_slice(pcm);
+                b
+            }
+            None => pcm.to_vec(),
+        };
+        self.pre.push_back(buf);
     }
 
     fn update_steady(&mut self, db: f64, voiced: bool, samples: u64) {
@@ -555,12 +555,15 @@ pub enum EarlyMode {
 
 /// Parses and normalizes an `stt_early` setting string.
 pub fn parse_early_mode(value: &str) -> Result<EarlyMode, AudioEdgeError> {
-    let normalized = value.trim().to_ascii_lowercase();
-    match normalized.as_str() {
-        "" | "auto" => Ok(EarlyMode::Auto),
-        "on" => Ok(EarlyMode::On),
-        "off" => Ok(EarlyMode::Off),
-        _ => Err(AudioEdgeError::InvalidEarlyMode(value.to_owned())),
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("auto") {
+        Ok(EarlyMode::Auto)
+    } else if trimmed.eq_ignore_ascii_case("on") {
+        Ok(EarlyMode::On)
+    } else if trimmed.eq_ignore_ascii_case("off") {
+        Ok(EarlyMode::Off)
+    } else {
+        Err(AudioEdgeError::InvalidEarlyMode(value.to_owned()))
     }
 }
 
@@ -702,30 +705,33 @@ impl EarlyWindowGuard {
         audio_so_far: &[u8],
         has_event_loop: bool,
     ) -> EarlyWindowAction {
-        let mut data = Vec::with_capacity(self.rest.len() + chunk.len());
-        data.extend_from_slice(&self.rest);
-        data.extend_from_slice(chunk);
-
         let step = self.window_bytes();
-        let whole = data.len() - (data.len() % step);
-        self.rest = data[whole..].to_vec();
-
         let mut discarded_now = false;
-        for window in data[..whole].chunks_exact(step) {
-            let level = self.classify_window(window);
-            if level == EarlyLevel::Quiet || (level == EarlyLevel::Sound && !self.heard) {
-                self.silent_samples = self.silent_samples.saturating_add((step / 2) as u64);
-                continue;
+        if self.rest.is_empty() {
+            let whole = chunk.len() - (chunk.len() % step);
+            for window in chunk[..whole].chunks_exact(step) {
+                if self.process_window(window, step) {
+                    discarded_now = true;
+                }
             }
-            if level == EarlyLevel::Voice {
-                self.heard = true;
+            if whole < chunk.len() {
+                self.rest.extend_from_slice(&chunk[whole..]);
             }
-            self.silent_samples = 0;
-            if self.valid {
-                self.valid = false;
-                self.stats.discarded += 1;
-                discarded_now = true;
+        } else {
+            let mut data = std::mem::take(&mut self.rest);
+            data.extend_from_slice(chunk);
+            let whole = data.len() - (data.len() % step);
+            for window in data[..whole].chunks_exact(step) {
+                if self.process_window(window, step) {
+                    discarded_now = true;
+                }
             }
+            if whole == data.len() {
+                data.clear();
+            } else {
+                data.drain(..whole);
+            }
+            self.rest = data;
         }
 
         let pause_met = (self.silent_samples as u128) * 1_000
@@ -766,8 +772,10 @@ impl EarlyWindowGuard {
             return None;
         }
         if !self.rest.is_empty() {
-            let tail = self.rest.clone();
-            if self.classify_window(&tail) != EarlyLevel::Quiet {
+            let tail = std::mem::take(&mut self.rest);
+            let level = self.classify_window(&tail);
+            self.rest = tail;
+            if level != EarlyLevel::Quiet {
                 self.stats.discarded += 1;
                 return None;
             }
@@ -790,6 +798,24 @@ impl EarlyWindowGuard {
     fn window_bytes(&self) -> usize {
         let samples = ((self.cfg.rate as u64) * u64::from(EARLY_WINDOW_MS) / 1_000) as usize;
         (samples * 2).max(2)
+    }
+
+    fn process_window(&mut self, window: &[u8], step: usize) -> bool {
+        let level = self.classify_window(window);
+        if level == EarlyLevel::Quiet || (level == EarlyLevel::Sound && !self.heard) {
+            self.silent_samples = self.silent_samples.saturating_add((step / 2) as u64);
+            return false;
+        }
+        if level == EarlyLevel::Voice {
+            self.heard = true;
+        }
+        self.silent_samples = 0;
+        if self.valid {
+            self.valid = false;
+            self.stats.discarded += 1;
+            return true;
+        }
+        false
     }
 
     fn classify_window(&mut self, window: &[u8]) -> EarlyLevel {

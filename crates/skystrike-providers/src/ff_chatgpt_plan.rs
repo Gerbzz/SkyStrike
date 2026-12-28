@@ -279,8 +279,11 @@ pub enum SignInProgress {
 
 /// Classifies the exit code and combined stdout/stderr of `codex login status`.
 pub fn classify_login_status(exit_code: i32, output: &str) -> SignInStatus {
+    if exit_code != 0 {
+        return SignInStatus::SignedOut;
+    }
     let lower = output.to_ascii_lowercase();
-    if exit_code != 0 || lower.contains("not logged in") {
+    if lower.contains("not logged in") {
         return SignInStatus::SignedOut;
     }
     if lower.contains("chatgpt") {
@@ -747,12 +750,16 @@ pub fn codex_executable_names(env: &HashMap<String, String>, windows: bool) -> V
         .filter(|s| !s.is_empty())
         .unwrap_or(".COM;.EXE;.BAT;.CMD");
 
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
+    let mut seen: HashSet<&'static str> = HashSet::with_capacity(WIN_EXECUTABLE_EXTS.len());
+    let mut out = Vec::with_capacity(WIN_EXECUTABLE_EXTS.len());
     for ext in pathext.split(';') {
-        let lower = ext.trim().to_ascii_lowercase();
-        if WIN_EXECUTABLE_EXTS.contains(&lower.as_str()) && seen.insert(lower.clone()) {
-            out.push(format!("codex{lower}"));
+        let trimmed = ext.trim();
+        if let Some(&canonical) = WIN_EXECUTABLE_EXTS
+            .iter()
+            .find(|e| e.eq_ignore_ascii_case(trimmed))
+            && seen.insert(canonical)
+        {
+            out.push(format!("codex{canonical}"));
         }
     }
     out
@@ -796,10 +803,11 @@ where
     let mut out = HashMap::new();
     for (k, v) in env {
         let keep = if windows {
-            let upper = k.to_ascii_uppercase();
-            ENV_KEEP.iter().any(|e| e.eq_ignore_ascii_case(&upper))
-                || WIN_ENV_KEEP.contains(&upper.as_str())
-                || upper.starts_with("LC_")
+            ENV_KEEP.iter().any(|e| e.eq_ignore_ascii_case(k))
+                || WIN_ENV_KEEP.iter().any(|e| e.eq_ignore_ascii_case(k))
+                || k.as_bytes()
+                    .get(..3)
+                    .is_some_and(|p| p.eq_ignore_ascii_case(b"LC_"))
         } else {
             ENV_KEEP.contains(&k.as_str()) || k.starts_with("LC_")
         };
@@ -819,16 +827,12 @@ where
     }
     folders.extend(candidate_directories(home, nvm_bins, env, windows));
     if windows {
-        let sys_root = env
-            .get("SYSTEMROOT")
-            .cloned()
-            .unwrap_or_else(|| r"C:\Windows".to_string());
-        folders.push(PathBuf::from(&sys_root).join("System32"));
-        folders.push(PathBuf::from(&sys_root));
+        let sys_root = env.get("SYSTEMROOT").map_or(r"C:\Windows", String::as_str);
+        folders.push(PathBuf::from(sys_root).join("System32"));
+        folders.push(PathBuf::from(sys_root));
         let prog_files = env
             .get("PROGRAMFILES")
-            .cloned()
-            .unwrap_or_else(|| r"C:\Program Files".to_string());
+            .map_or(r"C:\Program Files", String::as_str);
         folders.push(PathBuf::from(prog_files).join("nodejs"));
     } else {
         for &d in POSIX_SYSTEM_PATH {
@@ -836,11 +840,11 @@ where
         }
     }
 
-    let mut trusted_path: Vec<String> = Vec::new();
+    let mut trusted_path: Vec<String> = Vec::with_capacity(folders.len());
     for folder in folders {
-        let s = folder.to_string_lossy().to_string();
-        if !trusted_path.contains(&s) && is_safe_dir(&folder) {
-            trusted_path.push(s);
+        let s = folder.to_string_lossy();
+        if !trusted_path.iter().any(|p| p == s.as_ref()) && is_safe_dir(&folder) {
+            trusted_path.push(s.into_owned());
         }
     }
     let sep = if windows { ";" } else { ":" };
@@ -1061,10 +1065,9 @@ pub fn build_launch_argv(
     };
 
     let flags = disable_feature_flags(available_features);
-    let mut argv = vec![
-        codex.to_string_lossy().to_string(),
-        "app-server".to_string(),
-    ];
+    let mut argv = Vec::with_capacity(4 + flags.len() + names.len() * 2);
+    argv.push(codex.to_string_lossy().into_owned());
+    argv.push("app-server".to_string());
     argv.extend(flags);
     argv.push("-c".to_string());
     argv.push("web_search=\"disabled\"".to_string());
@@ -1270,17 +1273,30 @@ impl JsonRpcTransport for ProcessTransport {
             return String::new();
         };
         let skip = guard.len().saturating_sub(3);
-        let joined: String = guard
-            .iter()
-            .skip(skip)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(" | ");
+        let mut total_len = 0usize;
+        for (i, line) in guard.iter().skip(skip).enumerate() {
+            if i > 0 {
+                total_len += 3;
+            }
+            total_len += line.len();
+        }
+        let mut joined = String::with_capacity(total_len);
+        for (i, line) in guard.iter().skip(skip).enumerate() {
+            if i > 0 {
+                joined.push_str(" | ");
+            }
+            joined.push_str(line);
+        }
         let char_count = joined.chars().count();
         if char_count <= 400 {
             joined
         } else {
-            joined.chars().skip(char_count - 400).collect()
+            let byte_start = joined
+                .char_indices()
+                .nth(char_count - 400)
+                .map_or(joined.len(), |(idx, _)| idx);
+            joined.drain(..byte_start);
+            joined
         }
     }
 }
@@ -1356,23 +1372,15 @@ impl CodexClient {
         let handle = tokio::spawn(async move {
             while let Some(msg) = transport.recv().await {
                 if msg.get("method").is_some() {
-                    let tid = msg
+                    let tx = msg
                         .get("params")
                         .and_then(Value::as_object)
                         .and_then(|p| p.get("threadId"))
-                        .and_then(Value::as_str);
-                    let routed = if let Some(tid) = tid {
-                        let tx = threads.lock().ok().and_then(|g| g.get(tid).cloned());
-                        if let Some(tx) = tx {
-                            let _ = tx.send(Some(msg.clone()));
-                            true
-                        } else {
-                            false
-                        }
-                    } else {
-                        false
-                    };
-                    if !routed && let Some(id) = msg.get("id").cloned() {
+                        .and_then(Value::as_str)
+                        .and_then(|tid| threads.lock().ok().and_then(|g| g.get(tid).cloned()));
+                    if let Some(tx) = tx {
+                        let _ = tx.send(Some(msg));
+                    } else if let Some(id) = msg.get("id").cloned() {
                         let _ = transport
                             .send(json!({
                                 "id": id,
@@ -1645,11 +1653,13 @@ impl VisionFrame {
 
     /// Encodes the frame as `data:<mime_type>;base64,<payload>`.
     pub fn data_url(&self) -> String {
-        format!(
-            "data:{};base64,{}",
-            self.mime_type,
-            BASE64_STANDARD.encode(&self.bytes)
-        )
+        let b64_len = self.bytes.len().div_ceil(3) * 4;
+        let mut out = String::with_capacity("data:;base64,".len() + self.mime_type.len() + b64_len);
+        out.push_str("data:");
+        out.push_str(&self.mime_type);
+        out.push_str(";base64,");
+        BASE64_STANDARD.encode_string(&self.bytes, &mut out);
+        out
     }
 }
 
@@ -1751,45 +1761,62 @@ pub fn split_lines(raw: &Value) -> Vec<String> {
 /// Images are attached inline as `{"type": "image", "url": "data:..."}` items
 /// before the text element and are never written to disk.
 pub fn build_input(messages: &[ChatMessage], images: &[VisionFrame]) -> (String, Vec<Value>) {
-    let system: String = messages
-        .iter()
-        .filter(|m| m.role == "system" && !m.content.is_empty())
-        .map(|m| m.content.as_str())
-        .collect::<Vec<_>>()
-        .join("\n\n");
+    let mut instructions = String::from(TOOL_PREAMBLE);
+    let mut first_sys = true;
+    let mut convo_count = 0usize;
+    let mut first_convo: Option<&str> = None;
 
-    let convo: Vec<&ChatMessage> = messages
-        .iter()
-        .filter(|m| m.role != "system" && !m.content.is_empty())
-        .collect();
+    for m in messages {
+        if m.content.is_empty() {
+            continue;
+        }
+        if m.role == "system" {
+            if !first_sys {
+                instructions.push_str("\n\n");
+            }
+            instructions.push_str(&m.content);
+            first_sys = false;
+        } else {
+            convo_count += 1;
+            if first_convo.is_none() {
+                first_convo = Some(m.content.as_str());
+            }
+        }
+    }
 
-    let text = if convo.len() == 1 {
-        convo[0].content.clone()
-    } else {
-        convo
-            .iter()
-            .map(|m| format!("[{}]\n{}", m.role, m.content))
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    };
-
-    let mut items: Vec<Value> = images
-        .iter()
-        .map(|f| json!({ "type": "image", "url": f.data_url() }))
-        .collect();
-
-    let final_text = if text.is_empty() {
+    let final_text = if convo_count == 0 {
         "Look at the screen and choose the next commands.".to_string()
+    } else if convo_count == 1 {
+        first_convo.unwrap_or("").to_string()
     } else {
+        let mut text = String::new();
+        let mut first = true;
+        for m in messages {
+            if m.role != "system" && !m.content.is_empty() {
+                if !first {
+                    text.push_str("\n\n");
+                }
+                text.push('[');
+                text.push_str(&m.role);
+                text.push_str("]\n");
+                text.push_str(&m.content);
+                first = false;
+            }
+        }
         text
     };
+
+    let mut items = Vec::with_capacity(images.len() + 1);
+    for f in images {
+        items.push(json!({ "type": "image", "url": f.data_url() }));
+    }
     items.push(json!({
         "type": "text",
         "text": final_text,
         "text_elements": []
     }));
 
-    (format!("{TOOL_PREAMBLE}{system}"), items)
+    (instructions, items)
 }
 
 /// Builds the JSON-RPC `thread/start` parameter payload for an ephemeral,
@@ -2000,13 +2027,15 @@ impl ChatGptPlanProvider {
                             .is_none_or(str::is_empty);
 
                     if tool_matches {
-                        let call_id = params
-                            .get("callId")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
-                        let repeat = !call_id.is_empty() && calls_seen.contains(&call_id);
-                        calls_seen.insert(call_id);
+                        let call_id = params.get("callId").and_then(Value::as_str).unwrap_or("");
+                        let repeat = if call_id.is_empty() {
+                            false
+                        } else if calls_seen.contains(call_id) {
+                            true
+                        } else {
+                            calls_seen.insert(call_id.to_string());
+                            false
+                        };
                         let lines = if repeat {
                             Vec::new()
                         } else {

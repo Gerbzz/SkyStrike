@@ -12,7 +12,7 @@
 //!   the macOS `.dmg` sibling when updating a `.zip` target) and strict 512-bit
 //!   base64 SHA-512 digests before downloading.
 
-use std::collections::HashSet;
+use std::borrow::Cow;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -253,35 +253,31 @@ impl UpdateCandidate {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PlatformTargets {
     primary: String,
-    manual: String,
-    metadata: String,
+    manual: Option<String>,
+    metadata: Cow<'static, str>,
 }
 
 fn platform_targets(version: &str, platform: &str, arch: &str) -> Option<PlatformTargets> {
-    let prefix = format!("{ASSET_PREFIX}{version}-");
     match platform {
         "darwin" | "macos" => Some(PlatformTargets {
-            primary: format!("{prefix}mac-{arch}.zip"),
-            manual: format!("{prefix}mac-{arch}.dmg"),
-            metadata: "latest-mac.yml".to_owned(),
+            primary: format!("{ASSET_PREFIX}{version}-mac-{arch}.zip"),
+            manual: Some(format!("{ASSET_PREFIX}{version}-mac-{arch}.dmg")),
+            metadata: Cow::Borrowed("latest-mac.yml"),
         }),
-        "win32" | "windows" => {
-            let file = format!("{prefix}win-{arch}-Setup.exe");
-            Some(PlatformTargets {
-                manual: file.clone(),
-                primary: file,
-                metadata: "latest.yml".to_owned(),
-            })
-        }
+        "win32" | "windows" => Some(PlatformTargets {
+            primary: format!("{ASSET_PREFIX}{version}-win-{arch}-Setup.exe"),
+            manual: None,
+            metadata: Cow::Borrowed("latest.yml"),
+        }),
         "linux" => {
             let metadata = if arch == "x64" {
-                "latest-linux.yml".to_owned()
+                Cow::Borrowed("latest-linux.yml")
             } else {
-                format!("latest-linux-{arch}.yml")
+                Cow::Owned(format!("latest-linux-{arch}.yml"))
             };
             Some(PlatformTargets {
-                primary: format!("{prefix}linux-{arch}.AppImage"),
-                manual: format!("{prefix}linux-{arch}.tar.gz"),
+                primary: format!("{ASSET_PREFIX}{version}-linux-{arch}.AppImage"),
+                manual: Some(format!("{ASSET_PREFIX}{version}-linux-{arch}.tar.gz")),
                 metadata,
             })
         }
@@ -305,6 +301,9 @@ pub fn find_update(
     arch: &str,
 ) -> Result<Option<UpdateCandidate>, UpdateError> {
     let current_ver = Version::parse(current).map_err(|_| UpdateError::UnexpectedReleaseData)?;
+    if !matches!(platform, "darwin" | "macos" | "win32" | "windows" | "linux") {
+        return Ok(None);
+    }
     let mut best: Option<(Version, UpdateCandidate)> = None;
 
     for release in releases {
@@ -319,25 +318,35 @@ pub fn find_update(
             continue;
         }
 
-        let assets: HashSet<&str> = release
-            .assets
-            .iter()
-            .filter(|a| a.is_uploaded())
-            .map(|a| a.name.as_str())
-            .collect();
-
         let version_str = version.to_string();
         let Some(targets) = platform_targets(&version_str, platform, arch) else {
             continue;
         };
 
-        let has_primary = assets.contains(targets.primary.as_str());
-        let has_manual = assets.contains(targets.manual.as_str());
+        let mut has_primary = false;
+        let mut has_manual = false;
+        let mut has_metadata = false;
+        for asset in &release.assets {
+            if !asset.is_uploaded() {
+                continue;
+            }
+            let name = asset.name.as_str();
+            if name == targets.primary {
+                has_primary = true;
+            } else if targets.manual.as_deref() == Some(name) {
+                has_manual = true;
+            } else if name == targets.metadata.as_ref() {
+                has_metadata = true;
+            }
+            if has_primary && has_metadata {
+                break;
+            }
+        }
         if !has_primary && !has_manual {
             continue;
         }
 
-        let automatic = has_primary && assets.contains(targets.metadata.as_str());
+        let automatic = has_primary && has_metadata;
         best = Some((
             version,
             UpdateCandidate {
@@ -392,20 +401,22 @@ pub fn verify_manifest(info: &UpdateManifest, target: &UpdateCandidate) -> Resul
     if info.version != target.version {
         return Err(UpdateError::ManifestMismatch);
     }
-    if !info.files.iter().any(|f| f.url == target.file) {
-        return Err(UpdateError::ManifestMismatch);
-    }
-    let dmg_sibling = target
-        .file
-        .strip_suffix(".zip")
-        .map(|stem| format!("{stem}.dmg"));
+    let zip_stem = target.file.strip_suffix(".zip");
+    let mut found_target = false;
 
     for file in &info.files {
-        let allowed_url =
-            file.url == target.file || dmg_sibling.as_deref().is_some_and(|dmg| file.url == dmg);
-        if !allowed_url || !is_valid_sha512_base64(&file.sha512) {
+        let is_target = file.url == target.file;
+        let is_dmg_sibling =
+            zip_stem.is_some_and(|stem| file.url.strip_suffix(".dmg") == Some(stem));
+        if (!is_target && !is_dmg_sibling) || !is_valid_sha512_base64(&file.sha512) {
             return Err(UpdateError::ManifestMismatch);
         }
+        if is_target {
+            found_target = true;
+        }
+    }
+    if !found_target {
+        return Err(UpdateError::ManifestMismatch);
     }
     Ok(())
 }
@@ -870,8 +881,8 @@ impl<H: UpdateHost, E: UpdaterEngine> Updates<H, E> {
 
     /// Opens the GitHub Releases page for the currently offered update (or the releases index).
     pub fn open_offered_page(&mut self) -> Result<(), UpdateError> {
-        let offered = self.offer.clone();
-        self.open_release_page(offered.as_ref())
+        let url = self.page_url(self.offer.as_ref());
+        self.host.open_external(&url)
     }
 
     /// Queries the GitHub Releases API and selects the newest compatible release.

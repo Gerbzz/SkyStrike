@@ -427,13 +427,13 @@ impl DrawingStore {
         if self.paused {
             return Err(DrawError::Limit(DRAW_PAUSED_ERROR.to_string()));
         }
-        let item_id = item.id.clone();
+        let item_id = element.as_ref().map(|_| item.id.clone());
         let evicted = self.board.add(item)?;
         for id in &evicted {
             self.forget(id);
         }
-        if let Some(el) = element {
-            self.elements.insert(item_id, el);
+        if let (Some(id), Some(el)) = (item_id, element) {
+            self.elements.insert(id, el);
         }
         self.now = now;
         self.board_revision = self.board_revision.wrapping_add(1);
@@ -478,12 +478,18 @@ impl DrawingStore {
     /// Emits `DrawEventKind::Cleared` only when `by_user` is `true` and at least one
     /// drawing was removed.
     pub fn clear(&mut self, by_user: bool) -> usize {
-        let names: Vec<String> = self
-            .board
-            .items()
-            .iter()
-            .filter_map(|it| it.name().map(str::to_string))
-            .collect();
+        if self.board.items().is_empty() {
+            return 0;
+        }
+        let names: Vec<String> = if by_user {
+            self.board
+                .items()
+                .iter()
+                .filter_map(|it| it.name().map(str::to_string))
+                .collect()
+        } else {
+            Vec::new()
+        };
         let removed = self.board.clear();
         if removed == 0 {
             return 0;
@@ -576,27 +582,25 @@ impl DrawingStore {
         if self.last_moved.is_empty() {
             return;
         }
-        let live: HashSet<String> = self.board.items().iter().map(|it| it.id.clone()).collect();
+        let live: HashSet<&str> = self.board.items().iter().map(|it| it.id.as_str()).collect();
         let mut settled: HashSet<String> = HashSet::new();
-        let mut to_remove: Vec<String> = Vec::new();
-        for (id, &when) in &self.last_moved {
-            if !live.contains(id) || at - when >= Self::SETTLE_SECS {
-                to_remove.push(id.clone());
-                if live.contains(id) {
-                    settled.insert(id.clone());
-                }
+        self.last_moved.retain(|id, &mut when| {
+            if !live.contains(id.as_str()) {
+                return false;
             }
-        }
-        for id in to_remove {
-            self.last_moved.remove(&id);
-        }
+            if at - when >= Self::SETTLE_SECS {
+                settled.insert(id.clone());
+                return false;
+            }
+            true
+        });
         if settled.is_empty() {
             return;
         }
         let mut names = Vec::new();
         let mut has_unnamed = false;
         for it in self.board.items() {
-            if settled.contains(&it.id) {
+            if settled.contains(it.id.as_str()) {
                 if let Some(name) = it.name() {
                     names.push(name.to_string());
                 } else {
@@ -621,10 +625,10 @@ impl DrawingStore {
         let before = self.board.items().len();
         self.board.expire(t);
         if self.board.items().len() != before {
-            let ids: HashSet<String> = self.board.items().iter().map(|it| it.id.clone()).collect();
-            self.elements.retain(|k, _| ids.contains(k));
-            self.card_frames.retain(|k, _| ids.contains(k));
-            self.last_moved.retain(|k, _| ids.contains(k));
+            let ids: HashSet<&str> = self.board.items().iter().map(|it| it.id.as_str()).collect();
+            self.elements.retain(|k, _| ids.contains(k.as_str()));
+            self.card_frames.retain(|k, _| ids.contains(k.as_str()));
+            self.last_moved.retain(|k, _| ids.contains(k.as_str()));
             if let Some(h) = self.hover.as_deref()
                 && !ids.contains(h)
             {
@@ -842,10 +846,7 @@ impl DrawHitTest {
                 continue;
             }
             let b = bounds_for(it.place.anchor);
-            if Self::solids(it, b)
-                .iter()
-                .any(|rect| rect.contains_point(p))
-            {
+            if Self::for_each_solid(it, b, |rect| rect.contains_point(p)) {
                 return Some(DrawHit::Shape(it.id.clone()));
             }
             if Self::hits_stroked_path(it, p) {
@@ -855,12 +856,17 @@ impl DrawHitTest {
         None
     }
 
-    /// Solid clickable rectangles (badges, pills, text blocks) belonging to `item`.
-    pub fn solids(item: &DrawItem, bounds: Option<Rect2D>) -> Vec<Rect2D> {
+    fn for_each_solid(
+        item: &DrawItem,
+        bounds: Option<Rect2D>,
+        mut visit: impl FnMut(Rect2D) -> bool,
+    ) -> bool {
         let a = item.place.anchor;
         match item.spec.shape {
             DrawShape::Step => {
-                let mut out = vec![Rect2D::new(a.x - 13.0, a.y - 13.0, 26.0, 26.0)];
+                if visit(Rect2D::new(a.x - 13.0, a.y - 13.0, 26.0, 26.0)) {
+                    return true;
+                }
                 if let Some(l) = item.spec.text.as_deref()
                     && !l.is_empty()
                 {
@@ -868,46 +874,56 @@ impl DrawHitTest {
                     if item.spec.icon.is_some() {
                         at.x += 9.0;
                     }
-                    out.push(DrawOverlayMetrics::label_rect(
+                    return visit(DrawOverlayMetrics::label_rect(
                         l,
                         item.spec.icon.as_deref(),
                         at,
                     ));
                 }
-                out
+                false
             }
-            DrawShape::Label => vec![DrawOverlayMetrics::label_rect(
+            DrawShape::Label => visit(DrawOverlayMetrics::label_rect(
                 item.spec.text.as_deref().unwrap_or(""),
                 item.spec.icon.as_deref(),
                 a,
-            )],
+            )),
             DrawShape::Text => {
                 let s = DrawOverlayMetrics::text_size(
                     item.spec.text.as_deref().unwrap_or(""),
                     DrawOverlayMetrics::TEXT_FONT_SIZE,
                     1000.0,
                 );
-                vec![Rect2D::new(
+                visit(Rect2D::new(
                     a.x,
                     a.y - s.height / 2.0,
                     s.width + DrawOverlayMetrics::MARK_SPAN,
                     s.height,
-                )]
+                ))
             }
             _ => {
                 if let Some(l) = item.spec.text.as_deref()
                     && !l.is_empty()
                 {
-                    vec![DrawOverlayMetrics::label_rect(
+                    visit(DrawOverlayMetrics::label_rect(
                         l,
                         None,
                         DrawOverlayMetrics::label_anchor(item, bounds),
-                    )]
+                    ))
                 } else {
-                    Vec::new()
+                    false
                 }
             }
         }
+    }
+
+    /// Solid clickable rectangles (badges, pills, text blocks) belonging to `item`.
+    pub fn solids(item: &DrawItem, bounds: Option<Rect2D>) -> Vec<Rect2D> {
+        let mut out = Vec::new();
+        Self::for_each_solid(item, bounds, |rect| {
+            out.push(rect);
+            false
+        });
+        out
     }
 
     /// Tests whether `p` falls inside the round-cap, round-join stroked outline band
@@ -915,6 +931,7 @@ impl DrawHitTest {
     pub fn hits_stroked_path(item: &DrawItem, p: Point2D) -> bool {
         let half_band =
             MIN_STROKE_HIT_BAND_PT.max(DrawOverlayMetrics::line_width(item) + 8.0) * 0.5;
+        let half_band_sq = half_band * half_band;
         match item.spec.shape {
             DrawShape::Box | DrawShape::Highlight => {
                 let r = item.place.rect.standardized();
@@ -922,18 +939,25 @@ impl DrawHitTest {
                 distance_to_rounded_rect_outline(p, r, corner_r) <= half_band
             }
             DrawShape::Circle | DrawShape::Ellipse => {
+                let r = item.place.rect.standardized();
+                if !r
+                    .inset_by(-half_band - 1.0, -half_band - 1.0)
+                    .contains_point(p)
+                {
+                    return false;
+                }
                 let pts = DrawGeometry::ellipse_points(
                     item.place.rect,
                     draw_limits::DEFAULT_ELLIPSE_SEGMENTS,
                 );
-                distance_to_polyline(p, &pts) <= half_band
+                polyline_within_sq(p, &pts, half_band_sq)
             }
             DrawShape::Line => {
                 let (Some(&a), Some(&b)) = (item.place.points.first(), item.place.points.last())
                 else {
                     return false;
                 };
-                distance_to_segment(p, a, b) <= half_band
+                distance_sq_to_segment(p, a, b) <= half_band_sq
             }
             DrawShape::Arrow => {
                 let (Some(&a), Some(&b)) = (item.place.points.first(), item.place.points.last())
@@ -942,9 +966,9 @@ impl DrawHitTest {
                 };
                 if DrawGeometry::arrow_control(a, b, item.spec.straight).is_some() {
                     let pts = DrawGeometry::sample_arrow(a, b, false, 32);
-                    distance_to_polyline(p, &pts) <= half_band
+                    polyline_within_sq(p, &pts, half_band_sq)
                 } else {
-                    distance_to_segment(p, a, b) <= half_band
+                    distance_sq_to_segment(p, a, b) <= half_band_sq
                 }
             }
             DrawShape::Stroke | DrawShape::Pen | DrawShape::Marker => {
@@ -952,11 +976,12 @@ impl DrawHitTest {
                     return false;
                 };
                 if item.place.points.len() == 1 {
-                    return p.distance_to(first) <= half_band;
+                    let dx = p.x - first.x;
+                    let dy = p.y - first.y;
+                    return dx * dx + dy * dy <= half_band_sq;
                 }
                 let segments = Smooth::segments(&item.place.points);
                 let mut prev_anchor = first;
-                let mut min_dist = f64::INFINITY;
                 for seg in segments {
                     const SUBDIVISIONS: usize = 12;
                     let mut last_pt = prev_anchor;
@@ -964,15 +989,14 @@ impl DrawHitTest {
                         let t = (step as f64) / (SUBDIVISIONS as f64);
                         let cur =
                             Smooth::cubic_bezier_point(prev_anchor, seg.c1, seg.c2, seg.end, t);
-                        min_dist = min_dist.min(distance_to_segment(p, last_pt, cur));
-                        if min_dist <= half_band {
+                        if distance_sq_to_segment(p, last_pt, cur) <= half_band_sq {
                             return true;
                         }
                         last_pt = cur;
                     }
                     prev_anchor = seg.end;
                 }
-                min_dist <= half_band
+                false
             }
             DrawShape::Erase
             | DrawShape::Step
@@ -1003,28 +1027,35 @@ fn distance_to_rounded_rect_outline(p: Point2D, rect: Rect2D, corner_radius: f64
     sdf.abs()
 }
 
-/// Shortest Euclidean distance from `p` to line segment `a..=b`.
-fn distance_to_segment(p: Point2D, a: Point2D, b: Point2D) -> f64 {
+/// Squared shortest Euclidean distance from `p` to line segment `a..=b`.
+#[inline]
+fn distance_sq_to_segment(p: Point2D, a: Point2D, b: Point2D) -> f64 {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
     let len_sq = dx * dx + dy * dy;
     if len_sq <= f64::EPSILON {
-        return p.distance_to(a);
+        let px = p.x - a.x;
+        let py = p.y - a.y;
+        return px * px + py * py;
     }
     let t = (((p.x - a.x) * dx + (p.y - a.y) * dy) / len_sq).clamp(0.0, 1.0);
-    let proj = Point2D::new(a.x + t * dx, a.y + t * dy);
-    p.distance_to(proj)
+    let px = p.x - (a.x + t * dx);
+    let py = p.y - (a.y + t * dy);
+    px * px + py * py
 }
 
-/// Shortest Euclidean distance from `p` to a polyline.
-fn distance_to_polyline(p: Point2D, pts: &[Point2D]) -> f64 {
+/// Returns `true` when `p` is within squared distance `max_dist_sq` of a polyline.
+fn polyline_within_sq(p: Point2D, pts: &[Point2D], max_dist_sq: f64) -> bool {
     match pts {
-        [] => f64::INFINITY,
-        [only] => p.distance_to(*only),
+        [] => false,
+        [only] => {
+            let dx = p.x - only.x;
+            let dy = p.y - only.y;
+            dx * dx + dy * dy <= max_dist_sq
+        }
         many => many
             .windows(2)
-            .map(|w| distance_to_segment(p, w[0], w[1]))
-            .fold(f64::INFINITY, f64::min),
+            .any(|w| distance_sq_to_segment(p, w[0], w[1]) <= max_dist_sq),
     }
 }
 
@@ -1434,22 +1465,26 @@ impl DrawOverlayController {
             }
         }
 
-        let mut rects: Vec<ScreenRect> = self
-            .store
-            .card_frames
-            .values()
-            .copied()
-            .map(rect2d_to_screen_rect)
-            .collect();
+        let mut rects: Vec<ScreenRect> = Vec::with_capacity(
+            self.store.card_frames.len() + usize::from(self.store.hover().is_some()) * 3,
+        );
+        rects.extend(
+            self.store
+                .card_frames
+                .values()
+                .copied()
+                .map(rect2d_to_screen_rect),
+        );
         if let Some(h) = self.store.hover()
             && let Some(it) = self.store.items().iter().find(|it| it.id == h)
         {
             rects.push(rect2d_to_screen_rect(DrawOverlayMetrics::close_rect(it)));
             let anchor_bounds = OverlayGeometry::display_for(it.place.anchor, &self.displays)
                 .map(|d| OverlayGeometry::frame(&d));
-            for solid in DrawHitTest::solids(it, anchor_bounds) {
+            DrawHitTest::for_each_solid(it, anchor_bounds, |solid| {
                 rects.push(rect2d_to_screen_rect(solid));
-            }
+                false
+            });
         }
         let taking_clicks_count = rects.len();
         reg.set_taking_clicks(rects, DRAWINGS_SOURCE);
@@ -1526,10 +1561,11 @@ impl DrawOverlayController {
 
     /// Builds the context menu entries for drawing `id` (mirrors `DrawOverlayController.menu`).
     pub fn menu_items_for(&self, id: &str) -> Vec<DrawContextMenuItem> {
-        let mut items = vec![DrawContextMenuItem {
+        let mut items = Vec::with_capacity(3);
+        items.push(DrawContextMenuItem {
             title: "Erase this drawing".to_string(),
             action: DrawContextMenuAction::EraseDrawing(id.to_string()),
-        }];
+        });
         if let Some(window) = self
             .store
             .items()
@@ -1658,13 +1694,7 @@ impl DrawOverlayController {
         }
 
         for (id, frame) in frames {
-            let Some(spec) = self
-                .store
-                .items()
-                .iter()
-                .find(|it| it.id == *id)
-                .map(|it| it.spec.clone())
-            else {
+            let Some(item_idx) = self.store.items().iter().position(|it| it.id == *id) else {
                 continue;
             };
             let Some(f) = *frame else {
@@ -1675,27 +1705,33 @@ impl DrawOverlayController {
                 self.store.dismiss_id(id, false);
                 continue;
             }
-            if let Some(&old) = self.element_frames.get(id)
-                && (old.min_x() - f.min_x()).abs() <= ELEMENT_FRAME_THRESHOLD_PT
-                && (old.min_y() - f.min_y()).abs() <= ELEMENT_FRAME_THRESHOLD_PT
-                && (old.width - f.width).abs() <= ELEMENT_FRAME_THRESHOLD_PT
-                && (old.height - f.height).abs() <= ELEMENT_FRAME_THRESHOLD_PT
-            {
-                continue;
-            }
-            let first = !self.element_frames.contains_key(id);
-            self.element_frames.insert(id.clone(), f);
-            if first {
+            if let Some(old) = self.element_frames.get_mut(id) {
+                if (old.min_x() - f.min_x()).abs() <= ELEMENT_FRAME_THRESHOLD_PT
+                    && (old.min_y() - f.min_y()).abs() <= ELEMENT_FRAME_THRESHOLD_PT
+                    && (old.width - f.width).abs() <= ELEMENT_FRAME_THRESHOLD_PT
+                    && (old.height - f.height).abs() <= ELEMENT_FRAME_THRESHOLD_PT
+                {
+                    continue;
+                }
+                *old = f;
+            } else {
+                self.element_frames.insert(id.clone(), f);
                 continue;
             }
             let display_bounds = self.bounds_for(f.center());
-            if let Some(place) = DrawGeometry::place(&spec, None, Some(f), display_bounds) {
+            if let Some(place) = DrawGeometry::place(
+                &self.store.items()[item_idx].spec,
+                None,
+                Some(f),
+                display_bounds,
+            ) {
                 self.store.set_place(id, place, now);
             }
         }
 
-        let live_ids: HashSet<String> = self.store.items().iter().map(|it| it.id.clone()).collect();
-        self.element_frames.retain(|k, _| live_ids.contains(k));
+        let live_ids: HashSet<&str> = self.store.items().iter().map(|it| it.id.as_str()).collect();
+        self.element_frames
+            .retain(|k, _| live_ids.contains(k.as_str()));
     }
 }
 
@@ -3032,9 +3068,10 @@ impl OverlayController {
         self.stepping = true;
 
         // Pointer movement wakes the 60 Hz spring follow.
-        if (pointer.x - self.last_pointer.x).hypot(pointer.y - self.last_pointer.y)
-            > MOTION_WAKE_THRESHOLD_PT
-        {
+        let wake_threshold_sq = MOTION_WAKE_THRESHOLD_PT * MOTION_WAKE_THRESHOLD_PT;
+        let pdx = pointer.x - self.last_pointer.x;
+        let pdy = pointer.y - self.last_pointer.y;
+        if pdx * pdx + pdy * pdy > wake_threshold_sq {
             self.fast_until = now + FAST_WAKE_DURATION_SECS;
         }
         self.last_pointer = pointer;
@@ -3042,7 +3079,9 @@ impl OverlayController {
         let old_tip = self.model.pose.tip;
         let timed_out_confirm = self.model.advance(pointer, now);
         let new_tip = self.model.pose.tip;
-        if (new_tip.x - old_tip.x).hypot(new_tip.y - old_tip.y) > MOTION_WAKE_THRESHOLD_PT {
+        let tdx = new_tip.x - old_tip.x;
+        let tdy = new_tip.y - old_tip.y;
+        if tdx * tdx + tdy * tdy > wake_threshold_sq {
             self.fast_until = now + FAST_WAKE_DURATION_SECS;
         }
 

@@ -408,10 +408,11 @@ pub fn resample_pcm16(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> {
         return pcm.to_vec();
     }
     let sample_count = pcm.len() / 2;
-    let mut samples = Vec::with_capacity(sample_count);
-    for chunk in pcm[..sample_count * 2].as_chunks::<2>().0 {
-        samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
-    }
+    let chunks = pcm[..sample_count * 2].as_chunks::<2>().0;
+    let read_sample = |idx: usize| -> i16 {
+        let c = chunks[idx];
+        i16::from_le_bytes([c[0], c[1]])
+    };
 
     let out_count = ((sample_count as f64 * dst_rate as f64 / src_rate as f64) as usize).max(1);
     let ratio = src_rate as f64 / dst_rate as f64;
@@ -420,8 +421,16 @@ pub fn resample_pcm16(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> {
         let x = i as f64 * ratio;
         let j = x as usize;
         let frac = x - j as f64;
-        let s0 = *samples.get(j).unwrap_or_else(|| samples.last().unwrap());
-        let s1 = *samples.get(j + 1).unwrap_or(&s0);
+        let s0 = if j < sample_count {
+            read_sample(j)
+        } else {
+            read_sample(sample_count - 1)
+        };
+        let s1 = if j + 1 < sample_count {
+            read_sample(j + 1)
+        } else {
+            s0
+        };
         let interp = (s0 as f64 + (s1 as f64 - s0 as f64) * frac)
             .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
         out.extend_from_slice(&interp.to_le_bytes());
@@ -497,30 +506,43 @@ pub fn decode_ws_text(raw: &str) -> Result<Value, ProviderError> {
 
 /// Scrub an explicit API key (case-insensitive) plus known provider token shapes.
 pub fn redact_key_text(text: &str, api_key: &str) -> String {
-    let mut out = text.to_string();
     let trimmed = api_key.trim();
     if trimmed.len() >= MIN_SECRET_LEN {
-        out = replace_ascii_case_insensitive(&out, trimmed, REDACT_MARK);
+        let replaced = replace_ascii_case_insensitive(text, trimmed, REDACT_MARK);
+        redact_provider_text(&replaced)
+    } else {
+        redact_provider_text(text)
     }
-    redact_provider_text(&out)
 }
 
 fn replace_ascii_case_insensitive(haystack: &str, needle: &str, replacement: &str) -> String {
     if needle.is_empty() {
         return haystack.to_string();
     }
-    let hay_lower = haystack.to_ascii_lowercase();
-    let needle_lower = needle.to_ascii_lowercase();
-    let mut out = String::with_capacity(haystack.len());
+    let hay_bytes = haystack.as_bytes();
+    let needle_bytes = needle.as_bytes();
+    let needle_len = needle_bytes.len();
+    let mut out: Option<String> = None;
     let mut last = 0;
-    while let Some(rel) = hay_lower[last..].find(&needle_lower) {
-        let start = last + rel;
-        out.push_str(&haystack[last..start]);
-        out.push_str(replacement);
-        last = start + needle_lower.len();
+    let mut i = 0;
+    while i + needle_len <= hay_bytes.len() {
+        if hay_bytes[i..i + needle_len].eq_ignore_ascii_case(needle_bytes) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(haystack.len()));
+            buf.push_str(&haystack[last..i]);
+            buf.push_str(replacement);
+            i += needle_len;
+            last = i;
+        } else {
+            i += 1;
+        }
     }
-    out.push_str(&haystack[last..]);
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&haystack[last..]);
+            buf
+        }
+        None => haystack.to_string(),
+    }
 }
 
 /// Format an in-stream Gemini error JSON value as `STATUS: message`, scrubbed of keys
@@ -563,7 +585,10 @@ fn value_to_short_string(val: &Value) -> Option<String> {
 }
 
 fn truncate_chars(s: &str, limit: usize) -> String {
-    s.chars().take(limit).collect()
+    match s.char_indices().nth(limit) {
+        Some((idx, _)) => s[..idx].to_string(),
+        None => s.to_string(),
+    }
 }
 
 /// Configuration for a Gemini Live API WebSocket session.
@@ -697,10 +722,10 @@ pub fn build_setup_message(
     if !tools.is_empty() {
         // Deeper thinking on gemini-4-live (LOW/MEDIUM/HIGH) requires NON_BLOCKING declarations.
         let non_blocking = cfg.thinking_level.as_deref().is_some_and(|level| {
-            matches!(
-                level.trim().to_ascii_uppercase().as_str(),
-                "LOW" | "MEDIUM" | "HIGH"
-            )
+            let level = level.trim();
+            level.eq_ignore_ascii_case("LOW")
+                || level.eq_ignore_ascii_case("MEDIUM")
+                || level.eq_ignore_ascii_case("HIGH")
         });
         let declarations: Vec<Value> = tools
             .iter()
@@ -840,7 +865,7 @@ pub fn build_client_content_message(
     turn_complete: bool,
     images: &[MediaFrame],
 ) -> Option<Value> {
-    let mut turns: Vec<Map<String, Value>> = Vec::new();
+    let mut turns: Vec<Map<String, Value>> = Vec::with_capacity(messages.len());
     for msg in messages {
         if msg.role == "system" {
             continue;
@@ -874,14 +899,14 @@ pub fn build_client_content_message(
             .rev()
             .find(|t| t.get("role").and_then(Value::as_str) == Some("user"))
         {
-            let existing = last_user
-                .get("parts")
-                .and_then(Value::as_array)
-                .cloned()
-                .unwrap_or_default();
-            let mut combined = inline_parts;
-            combined.extend(existing);
-            last_user.insert("parts".to_string(), Value::Array(combined));
+            if let Some(Value::Array(existing)) = last_user.remove("parts") {
+                let mut combined = Vec::with_capacity(inline_parts.len() + existing.len());
+                combined.extend(inline_parts);
+                combined.extend(existing);
+                last_user.insert("parts".to_string(), Value::Array(combined));
+            } else {
+                last_user.insert("parts".to_string(), Value::Array(inline_parts));
+            }
         } else {
             let mut turn = Map::new();
             turn.insert("role".to_string(), json!("user"));
@@ -1103,7 +1128,8 @@ impl LiveEventParser {
                 let piece = tx.get("text").and_then(Value::as_str).unwrap_or("");
                 self.heard.push_str(piece);
                 if !piece.trim().is_empty() {
-                    self.last_piece = piece.to_string();
+                    self.last_piece.clear();
+                    self.last_piece.push_str(piece);
                 }
                 if tx.get("finished").and_then(Value::as_bool).unwrap_or(false) {
                     if !self.heard.is_empty() {
@@ -2103,8 +2129,12 @@ impl GeminiLiveBackend {
         let session = self.session.as_mut().ok_or_else(|| {
             ProviderError::Transport("Gemini Live backend is not connected".to_string())
         })?;
-        let chunk = resample_pcm16(pcm, rate, Self::AUDIO_RATE);
-        session.send_audio(&chunk, Some(Self::AUDIO_RATE)).await
+        if rate == Self::AUDIO_RATE {
+            session.send_audio(pcm, Some(Self::AUDIO_RATE)).await
+        } else {
+            let chunk = resample_pcm16(pcm, rate, Self::AUDIO_RATE);
+            session.send_audio(&chunk, Some(Self::AUDIO_RATE)).await
+        }
     }
 
     /// Send a screen frame (non-blocking 1 fps cap). Increments `frames_sent` if accepted.
@@ -2278,12 +2308,15 @@ impl GeminiLiveProvider {
     ) -> Result<String, ProviderError> {
         self.timing = StreamTiming::new();
 
-        let system_instruction = messages
-            .iter()
-            .filter(|m| m.role == "system" && !m.content.is_empty())
-            .map(|m| m.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n\n");
+        let mut system_instruction = String::new();
+        for msg in messages {
+            if msg.role == "system" && !msg.content.is_empty() {
+                if !system_instruction.is_empty() {
+                    system_instruction.push_str("\n\n");
+                }
+                system_instruction.push_str(&msg.content);
+            }
+        }
         let mut non_system: Vec<ConversationMessage> = messages
             .iter()
             .filter(|m| m.role != "system")

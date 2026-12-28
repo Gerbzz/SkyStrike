@@ -15,7 +15,7 @@
 //!   (`HoverBaselineCache`), one-shot transient redraw check, and bounded post-redraw calm
 //!   settling (`evaluate_pre_click_target`, `CalmTargetSettler`).
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -153,6 +153,21 @@ fn js_round_nonneg_i64(v: f64) -> i64 {
 pub fn clean_label_tokens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut pending_space = false;
+    if text.is_ascii() {
+        for b in text.bytes() {
+            let b = b.to_ascii_lowercase();
+            if b.is_ascii_alphanumeric() {
+                if pending_space && !out.is_empty() {
+                    out.push(' ');
+                }
+                out.push(b as char);
+                pending_space = false;
+            } else if !out.is_empty() {
+                pending_space = true;
+            }
+        }
+        return out;
+    }
     for ch in text.chars().flat_map(char::to_lowercase) {
         if ch.is_ascii_alphanumeric() {
             if pending_space && !out.is_empty() {
@@ -281,8 +296,9 @@ pub fn match_label(words: &[OcrWord], target: &str, width: u32, height: u32) -> 
         return None;
     }
 
-    let mut matches: Vec<NormPoint> = Vec::new();
+    let mut matched: Option<NormPoint> = None;
     let mut line: Vec<(&OcrWord, String)> = Vec::new();
+    let mut joined = String::new();
 
     for word in words {
         let text = clean_label_tokens(&word.text);
@@ -292,50 +308,57 @@ pub fn match_label(words: &[OcrWord], target: &str, width: u32, height: u32) -> 
         if (word.flags & OCR_END_OF_LINE_FLAG) == 0 {
             continue;
         }
-        if line.len() > 1
+        let active_line = if line.len() > 1
             && line[0].0.confidence < OCR_LEADING_ARTIFACT_MAX_CONFIDENCE
             && matches!(line[0].1.as_str(), "ii" | "ll" | "il" | "li" | "1")
         {
-            line.remove(0);
-        }
+            &line[1..]
+        } else {
+            &line[..]
+        };
 
-        if !line.is_empty()
-            && line
+        if !active_line.is_empty()
+            && active_line
                 .iter()
                 .all(|(w, _)| w.confidence >= OCR_MIN_WORD_CONFIDENCE)
         {
-            let mut joined = String::new();
-            for (idx, (_, tok)) in line.iter().enumerate() {
+            joined.clear();
+            for (idx, (_, tok)) in active_line.iter().enumerate() {
                 if idx > 0 {
                     joined.push(' ');
                 }
                 joined.push_str(tok);
             }
             if joined == full || joined == stripped {
-                let first_left = i64::from(line[0].0.rect.left);
-                let last_right = i64::from(line[line.len() - 1].0.rect.right);
-                let min_top = line
-                    .iter()
-                    .map(|(w, _)| i64::from(w.rect.top))
-                    .min()
-                    .unwrap_or(0);
-                let max_bottom = line
-                    .iter()
-                    .map(|(w, _)| i64::from(w.rect.bottom))
-                    .max()
-                    .unwrap_or(0);
+                let first_left = i64::from(active_line[0].0.rect.left);
+                let last_right = i64::from(active_line[active_line.len() - 1].0.rect.right);
+                let mut min_top = i64::MAX;
+                let mut max_bottom = i64::MIN;
+                for (w, _) in active_line {
+                    let t = i64::from(w.rect.top);
+                    let b = i64::from(w.rect.bottom);
+                    if t < min_top {
+                        min_top = t;
+                    }
+                    if b > max_bottom {
+                        max_bottom = b;
+                    }
+                }
 
                 let x = js_round_i32((500.0 * (first_left + last_right) as f64) / f64::from(width));
                 let y = js_round_i32((500.0 * (min_top + max_bottom) as f64) / f64::from(height));
                 if (0..=1000).contains(&x) && (0..=1000).contains(&y) {
-                    matches.push(NormPoint { x, y });
+                    if matched.is_some() {
+                        return None;
+                    }
+                    matched = Some(NormPoint { x, y });
                 }
             }
         }
         line.clear();
     }
 
-    (matches.len() == 1).then(|| matches[0])
+    matched
 }
 
 /// Applies OpenSky's constant-time summed-area-table local contrast binarizer (`mask` in
@@ -355,44 +378,51 @@ pub fn mask_bgra_local_contrast(bgra: &mut [u8], width: u32, height: u32) -> boo
     let w = width as usize;
     let h = height as usize;
     let stride = w + 1;
-    let mut sum = vec![0u64; stride * (h + 1)];
+    // Max possible sum: MAX_LABEL_FRAME_PIXELS (4_000_000) * 255 = 1_020_000_000 < u32::MAX.
+    let mut sum = vec![0u32; stride * (h + 1)];
     let mut gray = vec![0u8; pixel_count];
 
     for y in 0..h {
-        let mut row_acc = 0u64;
+        let mut row_acc = 0u32;
+        let bgra_row = &bgra[y * w * 4..(y + 1) * w * 4];
+        let gray_row = &mut gray[y * w..(y + 1) * w];
+        let (prev_part, curr_part) = sum.split_at_mut((y + 1) * stride);
+        let prev_sum_row = &prev_part[y * stride..];
+        let curr_sum_row = &mut curr_part[..stride];
         for x in 0..w {
-            let i = y * w + x;
-            let k = i * 4;
-            let lum =
-                ((u32::from(bgra[k]) + u32::from(bgra[k + 1]) * 6 + u32::from(bgra[k + 2]) * 3)
-                    / 10) as u8;
-            gray[i] = lum;
-            row_acc += u64::from(lum);
-            sum[(y + 1) * stride + x + 1] = sum[y * stride + x + 1] + row_acc;
+            let k = x * 4;
+            let lum = ((u32::from(bgra_row[k])
+                + u32::from(bgra_row[k + 1]) * 6
+                + u32::from(bgra_row[k + 2]) * 3)
+                / 10) as u8;
+            gray_row[x] = lum;
+            row_acc += u32::from(lum);
+            curr_sum_row[x + 1] = prev_sum_row[x + 1] + row_acc;
         }
     }
 
     for y in 0..h {
         let top = y.saturating_sub(LOCAL_CONTRAST_RADIUS_PX);
         let bottom = (y + LOCAL_CONTRAST_RADIUS_PX).min(h);
-        let a = top * stride;
-        let b = bottom * stride;
-        for x in 0..w {
-            let left = x.saturating_sub(LOCAL_CONTRAST_RADIUS_PX);
-            let right = (x + LOCAL_CONTRAST_RADIUS_PX).min(w);
-            let area = ((right - left) * (bottom - top)) as f64;
-            let window_sum = sum[b + right] + sum[a + left] - sum[b + left] - sum[a + right];
-            let mean = (window_sum as f64) / area;
-            let i = y * w + x;
-            let g = gray[i];
-            let is_ink = g > WHITE_INK_MIN_GRAY
-                && f64::from(g) > mean + WHITE_INK_CONTRAST_DELTA
-                && mean < WHITE_INK_MAX_LOCAL_MEAN;
+        let row_height = bottom - top;
+        let row_a = &sum[top * stride..(top + 1) * stride];
+        let row_b = &sum[bottom * stride..(bottom + 1) * stride];
+        let gray_row = &gray[y * w..(y + 1) * w];
+        let bgra_row = &mut bgra[y * w * 4..(y + 1) * w * 4];
+        for (x, &g) in gray_row.iter().enumerate() {
+            let is_ink = g > WHITE_INK_MIN_GRAY && {
+                let left = x.saturating_sub(LOCAL_CONTRAST_RADIUS_PX);
+                let right = (x + LOCAL_CONTRAST_RADIUS_PX).min(w);
+                let area = ((right - left) * row_height) as f64;
+                let window_sum = (row_b[right] - row_b[left]) - (row_a[right] - row_a[left]);
+                let mean = f64::from(window_sum) / area;
+                f64::from(g) > mean + WHITE_INK_CONTRAST_DELTA && mean < WHITE_INK_MAX_LOCAL_MEAN
+            };
             let fill = if is_ink { 0u8 } else { 255u8 };
-            let k = i * 4;
-            bgra[k] = fill;
-            bgra[k + 1] = fill;
-            bgra[k + 2] = fill;
+            let k = x * 4;
+            bgra_row[k] = fill;
+            bgra_row[k + 1] = fill;
+            bgra_row[k + 2] = fill;
         }
     }
 
@@ -418,13 +448,16 @@ pub fn parse_point_target(
         return None;
     }
 
-    let lower = trimmed.to_ascii_lowercase();
-    let prefix_len = if lower.starts_with("point to ") {
-        Some("point to ".len())
-    } else if lower.starts_with("point at ") {
-        Some("point at ".len())
-    } else if lower.starts_with("highlight ") {
-        Some("highlight ".len())
+    let prefix_len = if trimmed
+        .get(..9)
+        .is_some_and(|p| p.eq_ignore_ascii_case("point to ") || p.eq_ignore_ascii_case("point at "))
+    {
+        Some(9)
+    } else if trimmed
+        .get(..10)
+        .is_some_and(|p| p.eq_ignore_ascii_case("highlight "))
+    {
+        Some(10)
     } else {
         None
     };
@@ -504,20 +537,39 @@ fn contains_compound_followup_clause(label: &str) -> bool {
         "it", "its", "that", "this", "them", "the", "me", "what", "why", "how",
     ];
 
-    let normalized = label.to_ascii_lowercase().replace(',', " , ");
-    let tokens: Vec<&str> = normalized.split_whitespace().collect();
-    for i in 0..tokens.len() {
-        if !matches!(tokens[i], "and" | "then" | ",") {
-            continue;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum State {
+        Start,
+        AfterSep,
+        AfterVerb,
+    }
+
+    let mut state = State::Start;
+    let mut step = |tok: &str| -> bool {
+        if tok == "," || tok.eq_ignore_ascii_case("and") || tok.eq_ignore_ascii_case("then") {
+            state = State::AfterSep;
+        } else if state == State::AfterSep && VERBS.iter().any(|v| tok.eq_ignore_ascii_case(v)) {
+            state = State::AfterVerb;
+        } else if state == State::AfterVerb && OBJECTS.iter().any(|o| tok.eq_ignore_ascii_case(o)) {
+            return true;
+        } else {
+            state = State::Start;
         }
-        let mut next = i + 1;
-        if next < tokens.len() && tokens[next] == "then" {
-            next += 1;
+        false
+    };
+
+    for word in label.split_whitespace() {
+        let mut rest = word;
+        while let Some(pos) = rest.find(',') {
+            if pos > 0 && step(&rest[..pos]) {
+                return true;
+            }
+            if step(",") {
+                return true;
+            }
+            rest = &rest[pos + 1..];
         }
-        if next + 1 < tokens.len()
-            && VERBS.contains(&tokens[next])
-            && OBJECTS.contains(&tokens[next + 1])
-        {
+        if !rest.is_empty() && step(rest) {
             return true;
         }
     }
@@ -1841,26 +1893,31 @@ pub fn patch_matches_target(
     });
 
     let stride = (old_w as usize) * 4;
+    let row_bytes = (region.width as usize) * 4;
     let mut different = 0usize;
 
     for row in 0..region.height {
         let base = ((region.y + row) as usize) * stride + (region.x as usize) * 4;
+        let old_row = &old_bgra[base..base + row_bytes];
+        let curr_row = &curr_bgra[base..base + row_bytes];
+        if old_row == curr_row {
+            continue;
+        }
+        let spared_x = spared.and_then(|own| {
+            (row >= own.y && row < own.y + own.height).then_some(own.x..own.x + own.width)
+        });
         for col in 0..region.width {
-            let idx = base + (col as usize) * 4;
-            if !pixel_differs(old_bgra, curr_bgra, idx) {
-                continue;
-            }
-            if let Some(own) = spared
-                && col >= own.x
-                && col < own.x + own.width
-                && row >= own.y
-                && row < own.y + own.height
+            if let Some(ref skip) = spared_x
+                && skip.contains(&col)
             {
                 continue;
             }
-            different += 1;
-            if different > limit {
-                return false;
+            let idx = (col as usize) * 4;
+            if pixel_differs(old_row, curr_row, idx) {
+                different += 1;
+                if different > limit {
+                    return false;
+                }
             }
         }
     }
@@ -1935,17 +1992,33 @@ pub fn left_text_in_area(
     );
 
     let stride = (frame_w as usize) * 4;
-    let mut columns = HashSet::new();
-    let mut rows = HashSet::new();
+    let row_bytes = (place.width as usize) * 4;
+    let mut col_bits = vec![0u64; (place.width as usize).div_ceil(64)];
+    let mut col_count = 0usize;
+    let mut row_count = 0usize;
 
     for r in top..bottom {
         let base = ((place.y + r) as usize) * stride + (place.x as usize) * 4;
+        let old_row = &old_bgra[base..base + row_bytes];
+        let curr_row = &curr_bgra[base..base + row_bytes];
+        if old_row == curr_row {
+            continue;
+        }
+        let mut row_seen = false;
         for c in 0..place.width {
-            let idx = base + (c as usize) * 4;
-            if pixel_differs(old_bgra, curr_bgra, idx) {
-                columns.insert(c);
-                rows.insert(r);
-                if (columns.len() as f64) >= wide && (thin || rows.len() > 1) {
+            let idx = (c as usize) * 4;
+            if pixel_differs(old_row, curr_row, idx) {
+                if !row_seen {
+                    row_seen = true;
+                    row_count += 1;
+                }
+                let word = &mut col_bits[(c as usize) >> 6];
+                let mask = 1u64 << (c & 63);
+                if (*word & mask) == 0 {
+                    *word |= mask;
+                    col_count += 1;
+                }
+                if (col_count as f64) >= wide && (thin || row_count > 1) {
                     return true;
                 }
             }
@@ -2003,32 +2076,47 @@ pub fn small_change_in_area(
     });
 
     let stride = (frame_w as usize) * 4;
-    let mut columns = HashSet::new();
-    let mut rows = HashSet::new();
+    let row_bytes = (place.width as usize) * 4;
+    let mut col_bits = vec![0u64; (place.width as usize).div_ceil(64)];
+    let mut col_count = 0usize;
+    let mut row_count = 0usize;
 
     for r in 0..place.height {
         let base = ((place.y + r) as usize) * stride + (place.x as usize) * 4;
+        let old_row = &old_bgra[base..base + row_bytes];
+        let curr_row = &curr_bgra[base..base + row_bytes];
+        if old_row == curr_row {
+            continue;
+        }
         let abs_y = place.y + r;
+        let spared_x = spared.and_then(|own| {
+            (abs_y >= own.y && abs_y < own.y + own.height).then_some(own.x..own.x + own.width)
+        });
+        let mut row_seen = false;
         for c in 0..place.width {
-            let idx = base + (c as usize) * 4;
-            if !pixel_differs(old_bgra, curr_bgra, idx) {
-                continue;
-            }
-            let abs_x = place.x + c;
-            if let Some(own) = spared
-                && abs_x >= own.x
-                && abs_x < own.x + own.width
-                && abs_y >= own.y
-                && abs_y < own.y + own.height
+            if let Some(ref skip) = spared_x
+                && skip.contains(&(place.x + c))
             {
                 continue;
             }
-            columns.insert(c);
-            rows.insert(r);
+            let idx = (c as usize) * 4;
+            if !pixel_differs(old_row, curr_row, idx) {
+                continue;
+            }
+            if !row_seen {
+                row_seen = true;
+                row_count += 1;
+            }
+            let word = &mut col_bits[(c as usize) >> 6];
+            let mask = 1u64 << (c & 63);
+            if (*word & mask) == 0 {
+                *word |= mask;
+                col_count += 1;
+            }
         }
     }
 
-    columns.len() > 3 && rows.len() > 1 && columns.len() * 4 >= rows.len()
+    col_count > 3 && row_count > 1 && col_count * 4 >= row_count
 }
 
 // ---------------------------------------------------------------------------
@@ -2043,15 +2131,14 @@ pub struct LivelyMotionProfile {
     place: PixelRect,
     spot: PixelRect,
     spot_limit: usize,
-    moved_blocks: HashSet<u32>,
+    blocks_w: usize,
+    moved_blocks: Vec<u64>,
     /// True if the target control's own interior (`spot`) is animating/glowing (`itself`).
     pub spot_animates_itself: bool,
 }
 
 impl LivelyMotionProfile {
-    /// Checks whether the interior of the target control (`spot`) still matches between `old_bgra`
-    /// and `now_bgra` within `spot_limit` (`movement.spot(old, now)`).
-    pub fn spot_matches(
+    fn validate_frames(
         &self,
         old_bgra: &[u8],
         old_w: u32,
@@ -2059,58 +2146,6 @@ impl LivelyMotionProfile {
         now_bgra: &[u8],
         now_w: u32,
         now_h: u32,
-    ) -> bool {
-        self.compare_masked(
-            old_bgra,
-            old_w,
-            old_h,
-            now_bgra,
-            now_w,
-            now_h,
-            self.spot_limit,
-            |x, y, _| {
-                x >= self.spot.x
-                    && x < self.spot.x + self.spot.width
-                    && y >= self.spot.y
-                    && y < self.spot.y + self.spot.height
-            },
-        )
-    }
-
-    /// Checks whether every `8×8` spatial block that stood still during observation still matches
-    /// between `old_bgra` and `now_bgra` within [`FEW_CHANGED_PIXELS`] (`movement.rest(old, now)`).
-    pub fn rest_matches(
-        &self,
-        old_bgra: &[u8],
-        old_w: u32,
-        old_h: u32,
-        now_bgra: &[u8],
-        now_w: u32,
-        now_h: u32,
-    ) -> bool {
-        self.compare_masked(
-            old_bgra,
-            old_w,
-            old_h,
-            now_bgra,
-            now_w,
-            now_h,
-            FEW_CHANGED_PIXELS,
-            |_, _, block_id| !self.moved_blocks.contains(&block_id),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn compare_masked(
-        &self,
-        old_bgra: &[u8],
-        old_w: u32,
-        old_h: u32,
-        now_bgra: &[u8],
-        now_w: u32,
-        now_h: u32,
-        max_diff: usize,
-        predicate: impl Fn(u32, u32, u32) -> bool,
     ) -> bool {
         if old_w != self.frame_w
             || old_h != self.frame_h
@@ -2125,29 +2160,95 @@ impl LivelyMotionProfile {
         else {
             return false;
         };
-        if old_bgra.len() < expected_bytes || now_bgra.len() < expected_bytes {
+        old_bgra.len() >= expected_bytes && now_bgra.len() >= expected_bytes
+    }
+
+    /// Checks whether the interior of the target control (`spot`) still matches between `old_bgra`
+    /// and `now_bgra` within `spot_limit` (`movement.spot(old, now)`).
+    pub fn spot_matches(
+        &self,
+        old_bgra: &[u8],
+        old_w: u32,
+        old_h: u32,
+        now_bgra: &[u8],
+        now_w: u32,
+        now_h: u32,
+    ) -> bool {
+        if !self.validate_frames(old_bgra, old_w, old_h, now_bgra, now_w, now_h) {
             return false;
         }
-
+        let x0 = self.place.x.max(self.spot.x);
+        let y0 = self.place.y.max(self.spot.y);
+        let x1 = (self.place.x + self.place.width).min(self.spot.x + self.spot.width);
+        let y1 = (self.place.y + self.place.height).min(self.spot.y + self.spot.height);
+        if x1 <= x0 || y1 <= y0 {
+            return true;
+        }
         let stride = (self.frame_w as usize) * 4;
+        let row_bytes = ((x1 - x0) as usize) * 4;
+        let mut different = 0usize;
+        for abs_y in y0..y1 {
+            let base = (abs_y as usize) * stride + (x0 as usize) * 4;
+            let old_row = &old_bgra[base..base + row_bytes];
+            let now_row = &now_bgra[base..base + row_bytes];
+            if old_row == now_row {
+                continue;
+            }
+            for col in 0..(x1 - x0) {
+                let idx = (col as usize) * 4;
+                if pixel_differs(old_row, now_row, idx) {
+                    different += 1;
+                    if different > self.spot_limit {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Checks whether every `8×8` spatial block that stood still during observation still matches
+    /// between `old_bgra` and `now_bgra` within [`FEW_CHANGED_PIXELS`] (`movement.rest(old, now)`).
+    pub fn rest_matches(
+        &self,
+        old_bgra: &[u8],
+        old_w: u32,
+        old_h: u32,
+        now_bgra: &[u8],
+        now_w: u32,
+        now_h: u32,
+    ) -> bool {
+        if !self.validate_frames(old_bgra, old_w, old_h, now_bgra, now_w, now_h) {
+            return false;
+        }
+        let stride = (self.frame_w as usize) * 4;
+        let row_bytes = (self.place.width as usize) * 4;
         let mut different = 0usize;
         for rel_y in 0..self.place.height {
             let abs_y = self.place.y + rel_y;
             let base = (abs_y as usize) * stride + (self.place.x as usize) * 4;
-            for rel_x in 0..self.place.width {
-                let abs_x = self.place.x + rel_x;
-                let block_id =
-                    (rel_y / MOVEMENT_BLOCK_PX) * self.place.width + (rel_x / MOVEMENT_BLOCK_PX);
-                if !predicate(abs_x, abs_y, block_id) {
-                    continue;
-                }
-                let idx = base + (rel_x as usize) * 4;
-                if pixel_differs(old_bgra, now_bgra, idx) {
-                    different += 1;
-                    if different > max_diff {
-                        return false;
+            let old_row = &old_bgra[base..base + row_bytes];
+            let now_row = &now_bgra[base..base + row_bytes];
+            if old_row == now_row {
+                continue;
+            }
+            let block_row_offset = ((rel_y / MOVEMENT_BLOCK_PX) as usize) * self.blocks_w;
+            let mut rel_x = 0u32;
+            while rel_x < self.place.width {
+                let block_idx = block_row_offset + (rel_x / MOVEMENT_BLOCK_PX) as usize;
+                let block_end = (rel_x + MOVEMENT_BLOCK_PX).min(self.place.width);
+                if (self.moved_blocks[block_idx >> 6] & (1u64 << (block_idx & 63))) == 0 {
+                    for x in rel_x..block_end {
+                        let idx = (x as usize) * 4;
+                        if pixel_differs(old_row, now_row, idx) {
+                            different += 1;
+                            if different > FEW_CHANGED_PIXELS {
+                                return false;
+                            }
+                        }
                     }
                 }
+                rel_x = block_end;
             }
         }
         true
@@ -2174,10 +2275,12 @@ pub struct MovementAnalyzer {
     bound_geometry: Option<(u32, u32, PixelRect, PixelRect, usize)>,
     first_crop: Option<Vec<u8>>,
     second_crop: Option<Vec<u8>>,
+    spare_crop: Option<Vec<u8>>,
     rounds: u32,
     lively_rounds: u32,
     itself: bool,
-    moved_blocks: HashSet<u32>,
+    blocks_w: usize,
+    moved_blocks: Vec<u64>,
 }
 
 impl MovementAnalyzer {
@@ -2194,10 +2297,12 @@ impl MovementAnalyzer {
             bound_geometry: None,
             first_crop: None,
             second_crop: None,
+            spare_crop: None,
             rounds: 0,
             lively_rounds: 0,
             itself: false,
-            moved_blocks: HashSet::new(),
+            blocks_w: 0,
+            moved_blocks: Vec::new(),
         }
     }
 
@@ -2240,20 +2345,15 @@ impl MovementAnalyzer {
                 return MovementPoll::Settled;
             };
 
-            let mut own_pixels = 0usize;
-            for ry in 0..place.height {
-                let ay = place.y + ry;
-                for rx in 0..place.width {
-                    let ax = place.x + rx;
-                    if ax >= spot.x
-                        && ax < spot.x + spot.width
-                        && ay >= spot.y
-                        && ay < spot.y + spot.height
-                    {
-                        own_pixels += 1;
-                    }
-                }
-            }
+            let ix0 = place.x.max(spot.x);
+            let iy0 = place.y.max(spot.y);
+            let ix1 = (place.x + place.width).min(spot.x + spot.width);
+            let iy1 = (place.y + place.height).min(spot.y + spot.height);
+            let own_pixels = if ix1 > ix0 && iy1 > iy0 {
+                ((ix1 - ix0) as usize) * ((iy1 - iy0) as usize)
+            } else {
+                0
+            };
             if own_pixels == 0 {
                 return MovementPoll::Settled;
             }
@@ -2263,6 +2363,10 @@ impl MovementAnalyzer {
                 FEW_CHANGED_PIXELS
                     .min(((own_pixels as f64) * SPOT_MAX_CHANGED_RATIO).ceil() as usize)
             };
+            let blocks_w = (place.width as usize).div_ceil(MOVEMENT_BLOCK_PX as usize);
+            let blocks_h = (place.height as usize).div_ceil(MOVEMENT_BLOCK_PX as usize);
+            self.blocks_w = blocks_w;
+            self.moved_blocks = vec![0u64; (blocks_w * blocks_h).div_ceil(64)];
             self.bound_geometry = Some((frame_w, frame_h, place, spot, spot_limit));
         }
 
@@ -2272,7 +2376,8 @@ impl MovementAnalyzer {
             return MovementPoll::Settled;
         }
 
-        let crop = crop_bgra_region(frame_bgra, frame_w, place);
+        let mut crop = self.spare_crop.take().unwrap_or_default();
+        crop_bgra_region_into(frame_bgra, frame_w, place, &mut crop);
         if self.first_crop.is_none() {
             self.first_crop = Some(crop);
             return MovementPoll::NeedMoreFrames;
@@ -2288,35 +2393,46 @@ impl MovementAnalyzer {
         let mut any = 0usize;
         let mut all = 0usize;
         let mut own = 0usize;
-        let total_px = (place.width as usize) * (place.height as usize);
+        let row_bytes = (place.width as usize) * 4;
+        let spot_x1 = spot.x + spot.width;
+        let spot_y1 = spot.y + spot.height;
 
-        for i in 0..total_px {
-            let k = i * 4;
-            let gap = pixel_l1_distance(first, second, k).max(pixel_l1_distance(second, &crop, k));
-            if gap > 0 {
-                any += 1;
-            }
-            if gap <= LIVELY_NOISE_L1_THRESHOLD {
+        for rel_y in 0..place.height {
+            let row_start = (rel_y as usize) * row_bytes;
+            let row_end = row_start + row_bytes;
+            let f_row = &first[row_start..row_end];
+            let s_row = &second[row_start..row_end];
+            let c_row = &crop[row_start..row_end];
+            if f_row == s_row && s_row == c_row {
                 continue;
             }
-            let rel_x = (i as u32) % place.width;
-            let rel_y = (i as u32) / place.width;
-            let block_id = (rel_y / MOVEMENT_BLOCK_PX) * place.width + (rel_x / MOVEMENT_BLOCK_PX);
-            self.moved_blocks.insert(block_id);
-            all += 1;
-
-            let abs_x = place.x + rel_x;
             let abs_y = place.y + rel_y;
-            if abs_x >= spot.x
-                && abs_x < spot.x + spot.width
-                && abs_y >= spot.y
-                && abs_y < spot.y + spot.height
-            {
-                own += 1;
+            let y_in_spot = abs_y >= spot.y && abs_y < spot_y1;
+            let block_row_offset = ((rel_y / MOVEMENT_BLOCK_PX) as usize) * self.blocks_w;
+            for rel_x in 0..place.width {
+                let k = (rel_x as usize) * 4;
+                let gap =
+                    pixel_l1_distance(f_row, s_row, k).max(pixel_l1_distance(s_row, c_row, k));
+                if gap > 0 {
+                    any += 1;
+                }
+                if gap <= LIVELY_NOISE_L1_THRESHOLD {
+                    continue;
+                }
+                let block_idx = block_row_offset + (rel_x / MOVEMENT_BLOCK_PX) as usize;
+                self.moved_blocks[block_idx >> 6] |= 1u64 << (block_idx & 63);
+                all += 1;
+
+                if y_in_spot {
+                    let abs_x = place.x + rel_x;
+                    if abs_x >= spot.x && abs_x < spot_x1 {
+                        own += 1;
+                    }
+                }
             }
         }
 
-        self.first_crop = Some(crop);
+        self.spare_crop = self.first_crop.replace(crop);
         self.second_crop = None;
         self.rounds += 1;
 
@@ -2341,22 +2457,23 @@ impl MovementAnalyzer {
             place,
             spot,
             spot_limit,
+            blocks_w: self.blocks_w,
             moved_blocks: self.moved_blocks.clone(),
             spot_animates_itself: self.itself,
         })
     }
 }
 
-fn crop_bgra_region(frame_bgra: &[u8], frame_w: u32, rect: PixelRect) -> Vec<u8> {
+fn crop_bgra_region_into(frame_bgra: &[u8], frame_w: u32, rect: PixelRect, out: &mut Vec<u8>) {
     let src_stride = (frame_w as usize) * 4;
     let dst_stride = (rect.width as usize) * 4;
-    let mut out = vec![0u8; dst_stride * (rect.height as usize)];
+    let total = dst_stride * (rect.height as usize);
+    out.resize(total, 0);
     for r in 0..(rect.height as usize) {
         let src = (rect.y as usize + r) * src_stride + (rect.x as usize) * 4;
         let dst = r * dst_stride;
         out[dst..dst + dst_stride].copy_from_slice(&frame_bgra[src..src + dst_stride]);
     }
-    out
 }
 
 // ---------------------------------------------------------------------------

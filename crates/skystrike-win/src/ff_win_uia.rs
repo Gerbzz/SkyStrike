@@ -7,6 +7,9 @@
 //! runs cross-platform for deterministic unit testing; the COM `IUIAutomation` bridge
 //! (`WinAx`) is compiled under `#[cfg(windows)]`.
 
+use std::collections::HashSet;
+use std::rc::Rc;
+
 use serde::{Deserialize, Serialize};
 use skystrike_core::{UiElement, WindowIdentity};
 
@@ -570,20 +573,14 @@ pub fn locate<'a>(
             // Never anything under it.
             return (el.role == SECURE_ROLE && rect_close(e.rect)).then_some(e);
         }
-        let n = to_ax(
-            &UiaElement {
-                children: Vec::new(),
-                ..e.clone()
-            },
-            start_time,
-        );
-        if n.role == el.role
-            && (n.title.as_ref(), n.label.as_ref(), n.id.as_ref())
-                == (el.title.as_ref(), el.label.as_ref(), el.id.as_ref())
-            && close(n.rect[0], el.x)
-            && close(n.rect[1], el.y)
-            && close(n.rect[2], el.w)
-            && close(n.rect[3], el.h)
+        fn non_empty_ref(s: &str) -> Option<&str> {
+            (!s.trim().is_empty()).then_some(s)
+        }
+        if role(e.control_type) == el.role
+            && non_empty_ref(&e.name) == el.title.as_deref()
+            && non_empty_ref(&e.help_text) == el.label.as_deref()
+            && non_empty_ref(&e.automation_id) == el.id.as_deref()
+            && rect_close(e.rect)
         {
             return Some(e);
         }
@@ -673,7 +670,10 @@ pub fn plan_act(
         AxAction::Press => return Err("bad_command: element has no press action".into()),
         AxAction::Insert(text) if p.value => {
             let current = current.ok_or("bad_command: could not read the current field value")?;
-            UiaAct::SetValue(format!("{current}{text}"))
+            let mut next = String::with_capacity(current.len() + text.len());
+            next.push_str(current);
+            next.push_str(text);
+            UiaAct::SetValue(next)
         }
         AxAction::Insert(_) => return Err("bad_command: element takes no text".into()),
     })
@@ -708,15 +708,42 @@ pub fn dialog_text(d: &AxNode, binding: TargetBinding) -> String {
     }
     let mut out: Vec<String> = Vec::new();
     for p in parts {
-        let p = p.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !p.is_empty() && !out.contains(&p) {
-            out.push(p);
+        let mut words = p.split_whitespace();
+        let Some(first) = words.next() else {
+            continue;
+        };
+        let mut collapsed = String::with_capacity(p.len());
+        collapsed.push_str(first);
+        for word in words {
+            collapsed.push(' ');
+            collapsed.push_str(word);
+        }
+        if !out.contains(&collapsed) {
+            out.push(collapsed);
         }
     }
-    out.join(" ").chars().take(DIALOG_LIMIT).collect()
+    let mut result = String::new();
+    let mut count = 0;
+    for (i, s) in out.iter().enumerate() {
+        if count >= DIALOG_LIMIT {
+            break;
+        }
+        if i > 0 {
+            result.push(' ');
+            count += 1;
+        }
+        for ch in s.chars() {
+            if count >= DIALOG_LIMIT {
+                break;
+            }
+            result.push(ch);
+            count += 1;
+        }
+    }
+    result
 }
 
-type Found<'a> = Vec<(u8, &'a AxNode, Option<String>)>;
+type Found<'a> = Vec<(u8, &'a AxNode, Option<Rc<str>>)>;
 
 fn collect_rows<'a>(
     roots: &'a [AxNode],
@@ -730,7 +757,7 @@ fn collect_rows<'a>(
         binding: TargetBinding,
         frame: [u32; 2],
         listed: &dyn Fn(&AxNode) -> bool,
-        dialog: Option<&str>,
+        dialog: Option<&Rc<str>>,
         out: &mut Found<'a>,
     ) {
         if n.owner != Some(binding) {
@@ -759,13 +786,14 @@ fn collect_rows<'a>(
             None
         };
         if let (Some(g), true) = (group, inside) {
-            out.push((g, n, dialog.map(str::to_string)));
+            out.push((g, n, dialog.cloned()));
         }
-        let own = n
+        let own: Option<Rc<str>> = n
             .dialog
             .then(|| dialog_text(n, binding))
-            .filter(|t| !t.is_empty());
-        let inner = own.as_deref().or(dialog);
+            .filter(|t| !t.is_empty())
+            .map(Rc::from);
+        let inner = own.as_ref().or(dialog);
         for c in &n.children {
             walk(c, binding, frame, listed, inner, out);
         }
@@ -803,7 +831,7 @@ fn number_rows(found: Found<'_>) -> Vec<AxElement> {
                     id: n.id.clone(),
                     value: n.value.clone(),
                     enabled: (!n.enabled).then_some(false),
-                    dialog,
+                    dialog: dialog.map(|d| d.as_ref().to_owned()),
                     x: n.rect[0],
                     y: n.rect[1],
                     w: n.rect[2],
@@ -836,32 +864,36 @@ pub fn gate_table(
     table: &[AxElement],
 ) -> Vec<AxElement> {
     let before = number_rows(collect_rows(roots, binding, frame, &|n| n.first_read));
-    let same = |a: &AxElement, b: &AxElement| {
+    #[allow(clippy::type_complexity)]
+    fn key(
+        a: &AxElement,
+    ) -> (
+        &str,
+        Option<&str>,
+        Option<&str>,
+        Option<&str>,
+        Option<&str>,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) {
         (
-            &a.role,
-            &a.title,
-            &a.label,
-            &a.placeholder,
-            &a.id,
+            a.role.as_str(),
+            a.title.as_deref(),
+            a.label.as_deref(),
+            a.placeholder.as_deref(),
+            a.id.as_deref(),
             a.x,
             a.y,
             a.w,
             a.h,
-        ) == (
-            &b.role,
-            &b.title,
-            &b.label,
-            &b.placeholder,
-            &b.id,
-            b.x,
-            b.y,
-            b.w,
-            b.h,
         )
-    };
+    }
+    let present: HashSet<_> = table.iter().map(key).collect();
     before
         .into_iter()
-        .filter(|e| !table.iter().any(|t| same(t, e)))
+        .filter(|e| !present.contains(&key(e)))
         .map(|e| AxElement { n: None, ..e })
         .collect()
 }
@@ -891,11 +923,19 @@ pub fn types_into_secure(
 /// (reporting `(SECURE_ROLE, "")` for password fields, never values).
 pub fn focused_element(roots: &[AxNode], binding: TargetBinding) -> Option<(String, String)> {
     fn own_name(n: &AxNode) -> Option<String> {
-        [&n.title, &n.label, &n.placeholder]
-            .into_iter()
-            .flatten()
-            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-            .find(|s| !s.is_empty())
+        for s in [&n.title, &n.label, &n.placeholder].into_iter().flatten() {
+            let mut words = s.split_whitespace();
+            if let Some(first) = words.next() {
+                let mut out = String::with_capacity(s.len());
+                out.push_str(first);
+                for w in words {
+                    out.push(' ');
+                    out.push_str(w);
+                }
+                return Some(out);
+            }
+        }
+        None
     }
     fn any_focused(n: &AxNode) -> bool {
         n.focused || n.children.iter().any(any_focused)

@@ -11,6 +11,7 @@
 //!   microphone, and isolated throwaway state (`ai.freefall.app.onboarding-render` /
 //!   `ai.freefall.onboarding-render`).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
@@ -163,26 +164,44 @@ impl ShareArt {
     }
 
     /// Blacked-out windows painted behind the mini-window when Private mode is active.
+    const REDACTED_WINDOWS: [RedactedWindowRect; 2] = [
+        RedactedWindowRect {
+            offset_x: -46.0,
+            offset_y: -18.0,
+            width: 150.0,
+            height: 96.0,
+            opacity: 0.82,
+        },
+        RedactedWindowRect {
+            offset_x: 62.0,
+            offset_y: 26.0,
+            width: 120.0,
+            height: 80.0,
+            opacity: 0.82,
+        },
+    ];
+
+    /// Blacked-out windows painted behind the mini-window when Private mode is active.
     pub fn redacted_windows(&self) -> Vec<RedactedWindowRect> {
         if self.private_app.is_some() {
-            vec![
-                RedactedWindowRect {
-                    offset_x: -46.0,
-                    offset_y: -18.0,
-                    width: 150.0,
-                    height: 96.0,
-                    opacity: 0.82,
-                },
-                RedactedWindowRect {
-                    offset_x: 62.0,
-                    offset_y: 26.0,
-                    width: 120.0,
-                    height: 80.0,
-                    opacity: 0.82,
-                },
-            ]
+            Self::REDACTED_WINDOWS.to_vec()
         } else {
             Vec::new()
+        }
+    }
+
+    fn chip_entries(&self) -> ([(&str, bool); Self::MAX_RECIPIENT_CHIPS], usize) {
+        let mut entries = [("", false); Self::MAX_RECIPIENT_CHIPS];
+        if self.recipients.is_empty() {
+            entries[0] = ("This Mac only", true);
+            (entries, 1)
+        } else {
+            let mut count = 0;
+            for name in self.recipients.iter().take(Self::MAX_RECIPIENT_CHIPS) {
+                entries[count] = (name.as_str(), false);
+                count += 1;
+            }
+            (entries, count)
         }
     }
 
@@ -201,16 +220,23 @@ impl ShareArt {
         let win_w = Self::MINI_WINDOW_SIZE.0 * scale;
         let win_h = Self::MINI_WINDOW_SIZE.1 * scale;
 
-        for redacted in self.redacted_windows() {
-            let r_rect = Rect::from_center_size(
-                win_center + Vec2::new(redacted.offset_x * scale, redacted.offset_y * scale),
-                Vec2::new(redacted.width * scale, redacted.height * scale),
-            );
-            painter.rect_filled(
-                r_rect,
-                CornerRadius::same((10.0 * scale).round() as u8),
-                Color32::from_rgba_unmultiplied(0, 0, 0, (redacted.opacity * 255.0).round() as u8),
-            );
+        if self.private_app.is_some() {
+            for redacted in Self::REDACTED_WINDOWS {
+                let r_rect = Rect::from_center_size(
+                    win_center + Vec2::new(redacted.offset_x * scale, redacted.offset_y * scale),
+                    Vec2::new(redacted.width * scale, redacted.height * scale),
+                );
+                painter.rect_filled(
+                    r_rect,
+                    CornerRadius::same((10.0 * scale).round() as u8),
+                    Color32::from_rgba_unmultiplied(
+                        0,
+                        0,
+                        0,
+                        (redacted.opacity * 255.0).round() as u8,
+                    ),
+                );
+            }
         }
 
         let win_rect = Rect::from_center_size(win_center, Vec2::new(win_w, win_h));
@@ -252,7 +278,10 @@ impl ShareArt {
         }
 
         // Bottom caption capsule ("Only <App>" or "Your screen") at offset y: 64
-        let caption = self.caption();
+        let caption: Cow<'_, str> = match &self.private_app {
+            Some(app) => Cow::Owned(format!("Only {app}")),
+            None => Cow::Borrowed("Your screen"),
+        };
         let cap_w = (caption.len() as f32 * 7.0 + 18.0).max(84.0) * scale;
         let cap_rect = Rect::from_center_size(
             Pos2::new(win_center.x, win_center.y + 64.0 * scale),
@@ -269,7 +298,7 @@ impl ShareArt {
         painter.text(
             cap_rect.center(),
             Align2::CENTER_CENTER,
-            caption,
+            caption.as_ref(),
             FontId::proportional(12.0 * scale),
             ink,
         );
@@ -296,15 +325,16 @@ impl ShareArt {
         ));
 
         // Right-hand destination SkyChips
-        let chips = self.chips();
+        let (chip_buf, chip_count) = self.chip_entries();
+        let chips = &chip_buf[..chip_count];
         let chip_x = tri_x + 24.0 * scale;
         let chip_h = 32.0 * scale;
         let gap = 8.0 * scale;
         let total_h = chips.len() as f32 * chip_h + chips.len().saturating_sub(1) as f32 * gap;
         let start_y = center.y - total_h * 0.5 + chip_h * 0.5;
-        for (i, chip) in chips.iter().enumerate() {
+        for (i, &(chip_text, chip_on)) in chips.iter().enumerate() {
             let cy = start_y + i as f32 * (chip_h + gap);
-            let w = (chip.text.len() as f32 * 7.6 + 26.0 + if chip.on { 18.0 } else { 0.0 })
+            let w = (chip_text.len() as f32 * 7.6 + 26.0 + if chip_on { 18.0 } else { 0.0 })
                 .max(96.0)
                 * scale;
             let pill =
@@ -315,13 +345,14 @@ impl ShareArt {
                 pill_r,
                 Color32::from_black_alpha(31),
             );
+            let fill_opacity = if chip_on { 1.0_f32 } else { 0.88_f32 };
             let fill = Color32::from_rgba_unmultiplied(
                 255,
                 255,
                 255,
-                (chip.fill_opacity() * 255.0).round() as u8,
+                (fill_opacity * 255.0).round() as u8,
             );
-            let stroke = if chip.on {
+            let stroke = if chip_on {
                 egui::Stroke::new(2.0 * scale, orange)
             } else {
                 egui::Stroke::NONE
@@ -330,11 +361,11 @@ impl ShareArt {
             painter.text(
                 Pos2::new(pill.left() + 13.0 * scale, pill.center().y),
                 Align2::LEFT_CENTER,
-                &chip.text,
+                chip_text,
                 FontId::proportional(13.0 * scale),
                 ink,
             );
-            if chip.on {
+            if chip_on {
                 let ck = Pos2::new(pill.right() - 14.0 * scale, pill.center().y);
                 painter.circle_filled(ck, 6.0 * scale, orange);
                 painter.text(
@@ -366,18 +397,20 @@ impl ShareArt {
         let (win_w, win_h) = Self::MINI_WINDOW_SIZE;
 
         // Blacked-out windows in Private mode
-        for redacted in self.redacted_windows() {
-            let rx = win_cx + redacted.offset_x - redacted.width * 0.5;
-            let ry = win_cy + redacted.offset_y - redacted.height * 0.5;
-            skia_fill_round_rect(
-                pixmap,
-                rx * s,
-                ry * s,
-                redacted.width * s,
-                redacted.height * s,
-                10.0 * s,
-                [0, 0, 0, (redacted.opacity * 255.0).round() as u8],
-            );
+        if self.private_app.is_some() {
+            for redacted in Self::REDACTED_WINDOWS {
+                let rx = win_cx + redacted.offset_x - redacted.width * 0.5;
+                let ry = win_cy + redacted.offset_y - redacted.height * 0.5;
+                skia_fill_round_rect(
+                    pixmap,
+                    rx * s,
+                    ry * s,
+                    redacted.width * s,
+                    redacted.height * s,
+                    10.0 * s,
+                    [0, 0, 0, (redacted.opacity * 255.0).round() as u8],
+                );
+            }
         }
 
         // Main MiniWindow shadow + surface
@@ -435,7 +468,10 @@ impl ShareArt {
         }
 
         // Caption pill below mini window (offset y: 64)
-        let caption = self.caption();
+        let caption: Cow<'_, str> = match &self.private_app {
+            Some(app) => Cow::Owned(format!("Only {app}")),
+            None => Cow::Borrowed("Your screen"),
+        };
         let cap_font = 11.0 * s;
         let cap_tw = measure_vector_text(&caption, cap_font);
         let cap_w = (cap_tw + 18.0 * s).max(84.0 * s);
@@ -494,19 +530,21 @@ impl ShareArt {
         }
 
         // Right-hand destination SkyChips
-        let chips = self.chips();
+        let (chip_buf, chip_count) = self.chip_entries();
+        let chips = &chip_buf[..chip_count];
         let chip_x = (dots_x + 5.0 * 11.0 + 24.0) * s;
         let chip_h = 32.0 * s;
         let gap = 8.0 * s;
         let total_h = chips.len() as f32 * chip_h + chips.len().saturating_sub(1) as f32 * gap;
         let start_y = cy * s - total_h * 0.5;
         let font = 12.0 * s;
-        for (i, chip) in chips.iter().enumerate() {
+        for (i, &(chip_text, chip_on)) in chips.iter().enumerate() {
             let y = start_y + i as f32 * (chip_h + gap);
-            let tw = measure_vector_text(&chip.text, font);
-            let check_w = if chip.on { 18.0 * s } else { 0.0 };
+            let tw = measure_vector_text(chip_text, font);
+            let check_w = if chip_on { 18.0 * s } else { 0.0 };
             let w = (tw + 26.0 * s + check_w).max(96.0 * s);
             let r = chip_h * 0.5;
+            let fill_opacity = if chip_on { 1.0_f32 } else { 0.88_f32 };
             skia_fill_round_rect(pixmap, chip_x, y + 3.0 * s, w, chip_h, r, [0, 0, 0, 31]);
             skia_fill_round_rect(
                 pixmap,
@@ -515,9 +553,9 @@ impl ShareArt {
                 w,
                 chip_h,
                 r,
-                hex_rgba(ART_PAPER_HEX, (chip.fill_opacity() * 255.0).round() as u8),
+                hex_rgba(ART_PAPER_HEX, (fill_opacity * 255.0).round() as u8),
             );
-            if let Some(stroke_hex) = chip.stroke_hex() {
+            if chip_on {
                 skia_stroke_round_rect(
                     pixmap,
                     chip_x,
@@ -526,18 +564,18 @@ impl ShareArt {
                     chip_h,
                     r,
                     2.0 * s,
-                    hex_rgba(stroke_hex, 255),
+                    hex_rgba(ART_ORANGE_HEX, 255),
                 );
             }
             draw_vector_text(
                 pixmap,
-                &chip.text,
+                chip_text,
                 chip_x + 13.0 * s,
                 y + (chip_h - font) * 0.5 + 1.0 * s,
                 font,
                 hex_rgba(ART_PAPER_INK_HEX, 255),
             );
-            if chip.on {
+            if chip_on {
                 let ck_x = chip_x + w - 14.0 * s;
                 let ck_y = y + chip_h * 0.5;
                 skia_fill_circle(pixmap, ck_x, ck_y, 6.0 * s, hex_rgba(ART_ORANGE_HEX, 255));
@@ -1649,19 +1687,23 @@ impl SpeechInstall {
     }
 
     pub fn install_line(&mut self, line: &str) {
-        let Some(id) = self.working.clone() else {
+        let Some(id) = self.working.as_deref() else {
             return;
         };
         let Some(next_state) = SpeechModelState::parse_line(line) else {
             return;
         };
-        if let (SpeechModelState::Downloading(p), Some(SpeechModelState::Downloading(before))) =
-            (&next_state, self.states.get(&id))
-            && p < before
-        {
-            return;
+        if let Some(existing) = self.states.get_mut(id) {
+            if let (SpeechModelState::Downloading(p), SpeechModelState::Downloading(before)) =
+                (&next_state, &*existing)
+                && p < before
+            {
+                return;
+            }
+            *existing = next_state;
+        } else {
+            self.states.insert(id.to_owned(), next_state);
         }
-        self.states.insert(id, next_state);
     }
 
     pub fn ended(&mut self) -> Option<String> {
@@ -1692,8 +1734,8 @@ impl SpeechInstall {
     }
 
     pub fn progress(&self, id: &str) -> Option<f64> {
-        match self.state(id) {
-            SpeechModelState::Downloading(p) => Some(p),
+        match self.states.get(id) {
+            Some(SpeechModelState::Downloading(p)) => Some(*p),
             _ => None,
         }
     }
@@ -1807,36 +1849,32 @@ impl RenderAppState {
 
     /// Mirrors `OnboardingView.showManual` (`OnboardingAgentStep.swift`).
     pub fn show_manual(&self, manual_open: Option<bool>) -> bool {
-        const MANUAL: &[&str] = &[
-            "OpenAI",
-            "Anthropic",
-            "Gemini",
-            "OpenRouter",
-            "DeepSeek",
-            "Local",
-        ];
-        let is_manual = MANUAL.contains(&self.provider.as_str());
-        let has_key = self.provider == "Local" || self.key_saved;
-        manual_open.unwrap_or(
-            (self.signed_in_clis().is_empty() && !self.checking_accounts())
-                || (is_manual && has_key),
-        )
+        manual_open.unwrap_or_else(|| {
+            const MANUAL: &[&str] = &[
+                "OpenAI",
+                "Anthropic",
+                "Gemini",
+                "OpenRouter",
+                "DeepSeek",
+                "Local",
+            ];
+            let no_signed_in = !self.agent_accounts.values().any(|acc| acc.is_signed_in());
+            if no_signed_in && !self.checking_accounts() {
+                return true;
+            }
+            let is_manual = MANUAL.contains(&self.provider.as_str());
+            let has_key = self.provider == "Local" || self.key_saved;
+            is_manual && has_key
+        })
     }
 
     /// Projects this render state + shot metadata into an [`OnboardingState`] for live `egui` previews.
     pub fn to_onboarding_state(&self, shot: &OnboardingShot) -> OnboardingState {
-        let mut ui = OnboardingState::default();
-        ui.flow = OnboardingFlow::walked(shot.step);
-        ui.is_static = true;
-        ui.disclosure_accepted = self.disclosure_accepted();
-        ui.shown_recipients = self.recipients(false);
-        ui.disclosure_text = first_run(&ui.shown_recipients, self.voice_local, false);
-        ui.capture_mode = self.capture_mode;
-        ui.private_app = self.private_app.clone();
-        ui.selected_agent = self.provider.clone();
-        ui.has_api_key = self.key_saved;
-        ui.selected_speech_model = self.speech_model.clone();
-        ui.speech_models = LocalSpeechModel::ALL
+        let recipients = self.recipients(false);
+        let disclosure_accepted = self.consent.covers(&recipients);
+        let disclosure_text = first_run(&recipients, self.voice_local, false);
+        let grants = shot.grants.unwrap_or([true, false, false]);
+        let speech_models = LocalSpeechModel::ALL
             .iter()
             .map(|m| SpeechModelOption {
                 id: m.id.to_owned(),
@@ -1854,13 +1892,25 @@ impl RenderAppState {
                 },
             })
             .collect();
-        let grants = shot.grants.unwrap_or([true, false, false]);
-        ui.grants = [grants[0], grants[1], grants[2], false];
-        ui.guide = shot.guide;
-        ui.mode = self.mode;
-        ui.confirm_risky = self.confirm_risky;
-        ui.demo = self.demo.clone();
-        ui
+        OnboardingState {
+            flow: OnboardingFlow::walked(shot.step),
+            is_static: true,
+            disclosure_accepted,
+            shown_recipients: recipients,
+            disclosure_text,
+            capture_mode: self.capture_mode,
+            private_app: self.private_app.clone(),
+            selected_agent: self.provider.clone(),
+            has_api_key: self.key_saved,
+            selected_speech_model: self.speech_model.clone(),
+            speech_models,
+            grants: [grants[0], grants[1], grants[2], false],
+            guide: shot.guide,
+            mode: self.mode,
+            confirm_risky: self.confirm_risky,
+            demo: self.demo.clone(),
+            ..OnboardingState::default()
+        }
     }
 }
 
@@ -2013,17 +2063,20 @@ impl OnboardingRender {
     pub fn speech(ready: &[&str], downloading: Option<&str>, progress: f64) -> SpeechInstall {
         let mut s = SpeechInstall::new();
         for m in LocalSpeechModel::ALL {
-            let status = if ready.contains(&m.id) {
-                "ready"
+            let state = if ready.contains(&m.id) {
+                SpeechModelState::Ready
             } else {
-                "missing"
+                SpeechModelState::Missing
             };
-            s.status_line(&format!("{} {status}", m.id));
+            s.states.insert(m.id.to_owned(), state);
         }
         if let Some(dl) = downloading
             && s.begin(dl)
         {
-            s.install_line(&format!("progress {progress}"));
+            let clamped = progress.clamp(0.0, 1.0);
+            if let Some(existing) = s.states.get_mut(dl) {
+                *existing = SpeechModelState::Downloading(clamped);
+            }
         }
         s
     }
@@ -2032,8 +2085,10 @@ impl OnboardingRender {
     /// consent given so later steps display their normal state.
     pub fn reset(s: &mut RenderAppState) {
         s.key_saved = false;
-        s.provider = "OpenAI".to_owned();
-        s.model = DEFAULT_OPENAI_MODEL.to_owned();
+        s.provider.clear();
+        s.provider.push_str("OpenAI");
+        s.model.clear();
+        s.model.push_str(DEFAULT_OPENAI_MODEL);
         s.chatgpt_sign_in = ChatGptSignIn::Missing;
         s.agent_accounts = Self::accounts(&[]);
         s.speech_model.clear();
@@ -2118,7 +2173,7 @@ impl OnboardingRender {
             Pixmap::new(width, height).ok_or(RenderError::PixmapAllocation { width, height })?;
 
         let mut state = RenderAppState::default();
-        shot.apply_to(&mut state);
+        (shot.setup)(&mut state);
 
         let dark = scheme.is_dark();
         let colors = ObPalette::resolve(dark);
@@ -2229,7 +2284,10 @@ impl OnboardingRender {
         schemes: &[ColorScheme],
         scale: u32,
     ) -> RenderReport {
-        let mut report = RenderReport::default();
+        let mut report = RenderReport {
+            written: Vec::with_capacity(shots.len().saturating_mul(schemes.len())),
+            failed: Vec::new(),
+        };
         let out_dir = dir.as_ref();
         if let Err(err) = std::fs::create_dir_all(out_dir) {
             report.failed.push((out_dir.to_path_buf(), err.to_string()));
@@ -2761,20 +2819,27 @@ fn render_share_body(
         1.0 * s,
         color32_rgba(colors.line),
     );
-    let line1: String = summary.chars().take(78).collect();
+    let split_idx = summary
+        .char_indices()
+        .nth(78)
+        .map_or(summary.len(), |(idx, _)| idx);
     draw_vector_text(
         pixmap,
-        &line1,
+        &summary[..split_idx],
         (x + 14.0) * s,
         (y + 18.0) * s,
         11.0 * s,
         color32_rgba(colors.ink),
     );
-    if summary.chars().count() > 78 {
-        let line2: String = summary.chars().skip(78).take(78).collect();
+    if split_idx < summary.len() {
+        let rest = &summary[split_idx..];
+        let line2_end = rest
+            .char_indices()
+            .nth(78)
+            .map_or(rest.len(), |(idx, _)| idx);
         draw_vector_text(
             pixmap,
-            &line2,
+            &rest[..line2_end],
             (x + 14.0) * s,
             (y + 38.0) * s,
             11.0 * s,
@@ -2955,8 +3020,9 @@ fn render_voice_body(
         if y + 58.0 > max_y {
             break;
         }
-        let m_state = shot.speech.state(model.id);
-        let in_use = state.speech_model == model.id && matches!(m_state, SpeechModelState::Ready);
+        let m_state = shot.speech.states().get(model.id);
+        let in_use =
+            state.speech_model == model.id && matches!(m_state, Some(SpeechModelState::Ready));
         let row_h = 54.0;
         skia_fill_round_rect(
             pixmap,
@@ -2986,10 +3052,14 @@ fn render_voice_body(
             12.5 * s,
             color32_rgba(colors.ink),
         );
-        let short_note: String = model.note.chars().take(64).collect();
+        let note_end = model
+            .note
+            .char_indices()
+            .nth(64)
+            .map_or(model.note.len(), |(idx, _)| idx);
         draw_vector_text(
             pixmap,
-            &short_note,
+            &model.note[..note_end],
             (x + 14.0) * s,
             (y + 31.0) * s,
             10.0 * s,
@@ -2997,7 +3067,7 @@ fn render_voice_body(
         );
 
         match m_state {
-            SpeechModelState::Ready => {
+            Some(SpeechModelState::Ready) => {
                 let status = if in_use { "In use" } else { "Ready" };
                 draw_vector_text(
                     pixmap,
@@ -3008,7 +3078,7 @@ fn render_voice_body(
                     color32_rgba(colors.ok),
                 );
             }
-            SpeechModelState::Downloading(p) => {
+            Some(SpeechModelState::Downloading(p)) => {
                 let bar_w = 110.0;
                 let bar_x = x + width - bar_w - 58.0;
                 let bar_y = y + 23.0;
@@ -3030,7 +3100,7 @@ fn render_voice_body(
                     4.0 * s,
                     color32_rgba(colors.action),
                 );
-                let pct = format!("{} %", (p * 100.0) as u32);
+                let pct = format!("{} %", (*p * 100.0) as u32);
                 draw_vector_text(
                     pixmap,
                     &pct,
@@ -3040,19 +3110,22 @@ fn render_voice_body(
                     color32_rgba(colors.ink2),
                 );
             }
-            SpeechModelState::Failed(why) => {
+            Some(SpeechModelState::Failed(why)) => {
                 draw_vector_text(
                     pixmap,
-                    &why,
+                    why,
                     (x + width - 110.0) * s,
                     (y + 20.0) * s,
                     10.5 * s,
                     color32_rgba(colors.accent_text),
                 );
             }
-            SpeechModelState::Missing
-            | SpeechModelState::Checking
-            | SpeechModelState::Unavailable => {
+            None
+            | Some(
+                SpeechModelState::Missing
+                | SpeechModelState::Checking
+                | SpeechModelState::Unavailable,
+            ) => {
                 draw_vector_text(
                     pixmap,
                     "Download",
@@ -3067,13 +3140,14 @@ fn render_voice_body(
     }
 
     if y + 24.0 <= max_y {
-        let spoken = format!(
-            "Spoken replies: {}",
-            if state.voice_on { "On" } else { "Off" }
-        );
+        let spoken = if state.voice_on {
+            "Spoken replies: On"
+        } else {
+            "Spoken replies: Off"
+        };
         draw_vector_text(
             pixmap,
-            &spoken,
+            spoken,
             x * s,
             (y + 4.0) * s,
             11.5 * s,
@@ -3156,10 +3230,15 @@ fn render_footer(
     if shot.step == OnboardingStep::Permissions {
         let grants = shot.grants.unwrap_or([true, false, false]);
         let count = grants.iter().filter(|&&g| g).count();
-        let note = format!("{count} of 3 allowed");
+        let note = match count {
+            0 => "0 of 3 allowed",
+            1 => "1 of 3 allowed",
+            2 => "2 of 3 allowed",
+            _ => "3 of 3 allowed",
+        };
         draw_vector_text(
             pixmap,
-            &note,
+            note,
             120.0 * s,
             (mid_y - 6.0) * s,
             12.0 * s,
@@ -3411,20 +3490,19 @@ fn paint_skia_drop(pixmap: &mut Pixmap, x: f32, y: f32, scale: f32, mood: BuddyM
 }
 
 fn pixmap_to_straight_rgba(pixmap: &Pixmap) -> Vec<u8> {
-    let data = pixmap.data();
-    let mut out = Vec::with_capacity(data.len());
-    for px in data.as_chunks::<4>().0 {
+    let mut out = pixmap.data().to_vec();
+    for px in out.as_chunks_mut::<4>().0 {
         let a = px[3];
+        if a == 255 {
+            continue;
+        }
         if a == 0 {
-            out.extend_from_slice(&[0, 0, 0, 0]);
-        } else if a == 255 {
-            out.extend_from_slice(px);
+            *px = [0, 0, 0, 0];
         } else {
-            let af = f32::from(a) / 255.0;
-            let r = (f32::from(px[0]) / af).round().clamp(0.0, 255.0) as u8;
-            let g = (f32::from(px[1]) / af).round().clamp(0.0, 255.0) as u8;
-            let b = (f32::from(px[2]) / af).round().clamp(0.0, 255.0) as u8;
-            out.extend_from_slice(&[r, g, b, a]);
+            let inv_a = 255.0 / f32::from(a);
+            px[0] = (f32::from(px[0]) * inv_a).round().clamp(0.0, 255.0) as u8;
+            px[1] = (f32::from(px[1]) * inv_a).round().clamp(0.0, 255.0) as u8;
+            px[2] = (f32::from(px[2]) * inv_a).round().clamp(0.0, 255.0) as u8;
         }
     }
     out
@@ -3438,7 +3516,7 @@ fn pixmap_to_png_bytes(pixmap: &Pixmap) -> Result<Vec<u8>, RenderError> {
         width: w,
         height: h,
     })?;
-    let mut bytes = Vec::new();
+    let mut bytes = Vec::with_capacity(((w as usize).saturating_mul(h as usize) / 16).max(4096));
     img.write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)?;
     Ok(bytes)
 }

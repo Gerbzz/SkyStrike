@@ -20,7 +20,7 @@
 //!   verified candidate, returns `None` for Store/handoff apps so `explorer.exe` never receives
 //!   subsequent input, and strips local paths/system details from all error messages.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -634,10 +634,39 @@ pub fn strip_win32_verbatim_drive_prefix(path: &str) -> &str {
 
 /// Normalizes path separators to Windows `\` and lowercases for canonical path comparison.
 fn normalize_win32_path_for_eq(path: &str) -> String {
-    path.chars()
-        .map(|c| if c == '/' { '\\' } else { c })
-        .collect::<String>()
-        .to_lowercase()
+    let mut out = String::with_capacity(path.len());
+    for c in path.chars() {
+        if c == '/' {
+            out.push('\\');
+        } else if c.is_ascii() {
+            out.push(c.to_ascii_lowercase());
+        } else {
+            out.extend(c.to_lowercase());
+        }
+    }
+    out
+}
+
+/// Compares two Windows paths case-insensitively with `/` normalized to `\`,
+/// using a zero-allocation ASCII fast path.
+fn win32_paths_eq(a: &str, b: &str) -> bool {
+    if a.is_ascii() && b.is_ascii() {
+        return a.len() == b.len()
+            && a.bytes().zip(b.bytes()).all(|(x, y)| {
+                let nx = if x == b'/' {
+                    b'\\'
+                } else {
+                    x.to_ascii_lowercase()
+                };
+                let ny = if y == b'/' {
+                    b'\\'
+                } else {
+                    y.to_ascii_lowercase()
+                };
+                nx == ny
+            });
+    }
+    normalize_win32_path_for_eq(a) == normalize_win32_path_for_eq(b)
 }
 
 /// Checks that `file` exists as a regular file AND is not redirected elsewhere via symlink,
@@ -659,7 +688,7 @@ pub fn is_unredirected_file(file: &str) -> bool {
         return false;
     };
     let stripped = strip_win32_verbatim_drive_prefix(canonical_str);
-    normalize_win32_path_for_eq(stripped) == normalize_win32_path_for_eq(file)
+    win32_paths_eq(stripped, file)
 }
 
 /// Checks whether a Microsoft Store / UWP / MSIX package family is registered for the current
@@ -743,12 +772,12 @@ pub fn spawn_detached_process(file: &str, args: &[String]) -> Result<(), String>
     Ok(())
 }
 
-fn push_validated_candidate(candidates: &mut Vec<String>, root: Option<String>, relative: &str) {
+fn push_validated_candidate(candidates: &mut Vec<String>, root: Option<&str>, relative: &str) {
     let Some(root_val) = root else {
         return;
     };
-    if is_safe_install_root(&root_val) && is_safe_relative_subpath(relative) {
-        candidates.push(win32_join(&root_val, relative));
+    if is_safe_install_root(root_val) && is_safe_relative_subpath(relative) {
+        candidates.push(win32_join(root_val, relative));
     }
 }
 
@@ -800,11 +829,11 @@ where
             if is_reg {
                 push_validated_candidate(
                     &mut candidates,
-                    env.get_var("SystemRoot"),
+                    env.get_var("SystemRoot").as_deref(),
                     "explorer.exe",
                 );
+                args.push(format!("shell:AppsFolder\\{app_user_model_id}"));
             }
-            args.push(format!("shell:AppsFolder\\{app_user_model_id}"));
         }
         WindowsAppInstallKind::Win32Executable {
             program_files_paths,
@@ -814,11 +843,15 @@ where
             source = DiscoveredAppSource::CuratedWin32;
             for root in unique_program_files_roots(env) {
                 for rel in program_files_paths {
-                    push_validated_candidate(&mut candidates, Some(root.clone()), rel);
+                    push_validated_candidate(&mut candidates, Some(&root), rel);
                 }
             }
             if let Some(user_rel) = local_app_data_path {
-                push_validated_candidate(&mut candidates, env.get_var("LOCALAPPDATA"), user_rel);
+                push_validated_candidate(
+                    &mut candidates,
+                    env.get_var("LOCALAPPDATA").as_deref(),
+                    user_rel,
+                );
             }
         }
     }
@@ -868,9 +901,9 @@ where
     FRun: FnMut(&str, &[String]) -> Result<(), String>,
 {
     let plan = resolve_windows_app_with(name, &opts.env, &mut opts.exists, &mut opts.installed)?;
-    (opts.run)(&plan.executable, &plan.args).map_err(|_| WinAppError::LaunchFailed {
-        label: plan.label.clone(),
-    })?;
+    if (opts.run)(&plan.executable, &plan.args).is_err() {
+        return Err(WinAppError::LaunchFailed { label: plan.label });
+    }
     Ok(plan.expected_foreground_exe)
 }
 
@@ -892,7 +925,7 @@ where
     FExists: FnMut(&str) -> bool,
     FInstalled: FnMut(&str) -> Result<bool, String>,
 {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(WINDOWS_APPS.len());
     for &name in WINDOWS_APPS {
         if let Ok(found) = resolve_windows_app_with(name, env, exists, installed) {
             out.push(found);
@@ -915,10 +948,10 @@ where
     let Some(spec) = windows_system_app_spec(name) else {
         return Err(WinAppError::UnsupportedApp);
     };
-    let mut candidates = Vec::new();
+    let mut candidates = Vec::with_capacity(spec.system_root_paths.len());
     let sys_root = env.get_var("SystemRoot");
     for rel in spec.system_root_paths {
-        push_validated_candidate(&mut candidates, sys_root.clone(), rel);
+        push_validated_candidate(&mut candidates, sys_root.as_deref(), rel);
     }
     let Some(executable) = candidates.into_iter().find(|c| exists(c)) else {
         return Err(WinAppError::NotFound {
@@ -955,10 +988,18 @@ pub fn normalize_app_name(raw: &str) -> String {
         if !collapsed.is_empty() {
             collapsed.push(' ');
         }
-        collapsed.push_str(&word.to_lowercase());
+        for c in word.chars() {
+            if c.is_ascii() {
+                collapsed.push(c.to_ascii_lowercase());
+            } else {
+                collapsed.extend(c.to_lowercase());
+            }
+        }
     }
-    let base = collapsed.strip_suffix(".app").unwrap_or(&collapsed);
-    match base {
+    if collapsed.ends_with(".app") {
+        collapsed.truncate(collapsed.len() - 4);
+    }
+    match collapsed.as_str() {
         "safari" | "web browser" | "default browser" => "browser".to_string(),
         "google chrome" => "chrome".to_string(),
         "microsoft edge" => "edge".to_string(),
@@ -970,7 +1011,7 @@ pub fn normalize_app_name(raw: &str) -> String {
         "system settings" | "system preferences" => "settings".to_string(),
         "photo booth" => "camera".to_string(),
         "apple music" => "music".to_string(),
-        _ => base.to_string(),
+        _ => collapsed,
     }
 }
 
@@ -979,14 +1020,19 @@ fn normalize_spoken_open_utterance(input: &str) -> String {
     let trimmed = input
         .trim()
         .trim_end_matches(['.', '!', '?', '\u{3002}', '\u{FF01}', '\u{FF1F}'])
-        .trim()
-        .to_lowercase();
+        .trim();
     let mut collapsed = String::with_capacity(trimmed.len());
     for word in trimmed.split_whitespace() {
         if !collapsed.is_empty() {
             collapsed.push(' ');
         }
-        collapsed.push_str(word);
+        for c in word.chars() {
+            if c.is_ascii() {
+                collapsed.push(c.to_ascii_lowercase());
+            } else {
+                collapsed.extend(c.to_lowercase());
+            }
+        }
     }
 
     let mut rest = collapsed.as_str();
@@ -1056,7 +1102,11 @@ fn normalize_spoken_open_utterance(input: &str) -> String {
         rest = before.trim_end();
     }
 
-    rest.to_string()
+    if rest.len() == collapsed.len() {
+        collapsed
+    } else {
+        rest.to_string()
+    }
 }
 
 /// Parses a spoken `"open ..."` command into a canonical Windows app key (`WINDOWS_APPS` or
@@ -1163,21 +1213,20 @@ fn read_u32_le(buf: &[u8], offset: usize) -> Option<u32> {
 }
 
 fn read_nul_utf16le(buf: &[u8], offset: usize) -> Result<Option<String>, LnkParseError> {
-    if offset >= buf.len() {
+    let Some(tail) = buf.get(offset..) else {
+        return Ok(None);
+    };
+    let pairs = tail.as_chunks::<2>().0;
+    let count = pairs
+        .iter()
+        .position(|&p| p == [0, 0])
+        .unwrap_or(pairs.len());
+    if count == 0 {
         return Ok(None);
     }
-    let mut units = Vec::new();
-    let mut pos = offset;
-    while pos + 2 <= buf.len() {
-        let code = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
-        if code == 0 {
-            break;
-        }
-        units.push(code);
-        pos += 2;
-    }
-    if units.is_empty() {
-        return Ok(None);
+    let mut units = Vec::with_capacity(count);
+    for &pair in &pairs[..count] {
+        units.push(u16::from_le_bytes(pair));
     }
     String::from_utf16(&units)
         .map(Some)
@@ -1244,6 +1293,47 @@ fn read_lnk_counted_string(
             Ok(s) => s.to_string(),
             Err(_) => raw.iter().map(|&b| b as char).collect(),
         })
+    }
+}
+
+fn skip_lnk_counted_string(
+    bytes: &[u8],
+    cursor: &mut usize,
+    is_unicode: bool,
+) -> Result<(), LnkParseError> {
+    let char_count = read_u16_le(bytes, *cursor).ok_or(LnkParseError::TruncatedSection)? as usize;
+    *cursor += 2;
+    if is_unicode {
+        let byte_len = char_count
+            .checked_mul(2)
+            .ok_or(LnkParseError::TruncatedSection)?;
+        let end = cursor
+            .checked_add(byte_len)
+            .ok_or(LnkParseError::TruncatedSection)?;
+        let raw = bytes
+            .get(*cursor..end)
+            .ok_or(LnkParseError::TruncatedSection)?;
+        for decoded in std::char::decode_utf16(
+            raw.as_chunks::<2>()
+                .0
+                .iter()
+                .map(|pair| u16::from_le_bytes(*pair)),
+        ) {
+            if decoded.is_err() {
+                return Err(LnkParseError::InvalidEncoding);
+            }
+        }
+        *cursor = end;
+        Ok(())
+    } else {
+        let end = cursor
+            .checked_add(char_count)
+            .ok_or(LnkParseError::TruncatedSection)?;
+        if end > bytes.len() {
+            return Err(LnkParseError::TruncatedSection);
+        }
+        *cursor = end;
+        Ok(())
     }
 }
 
@@ -1343,7 +1433,7 @@ pub fn parse_lnk_bytes(bytes: &[u8]) -> Result<ParsedShortcut, LnkParseError> {
         out.description = Some(read_lnk_counted_string(bytes, &mut cursor, is_unicode)?);
     }
     if (link_flags & LNK_FLAG_HAS_RELATIVE_PATH) != 0 {
-        let _relative = read_lnk_counted_string(bytes, &mut cursor, is_unicode)?;
+        skip_lnk_counted_string(bytes, &mut cursor, is_unicode)?;
     }
     if (link_flags & LNK_FLAG_HAS_WORKING_DIR) != 0 {
         out.working_dir = Some(read_lnk_counted_string(bytes, &mut cursor, is_unicode)?);
@@ -1352,7 +1442,7 @@ pub fn parse_lnk_bytes(bytes: &[u8]) -> Result<ParsedShortcut, LnkParseError> {
         out.arguments = Some(read_lnk_counted_string(bytes, &mut cursor, is_unicode)?);
     }
     if (link_flags & LNK_FLAG_HAS_ICON_LOCATION) != 0 {
-        let _icon = read_lnk_counted_string(bytes, &mut cursor, is_unicode)?;
+        skip_lnk_counted_string(bytes, &mut cursor, is_unicode)?;
     }
 
     // Optional ExtraData blocks until TerminalBlock (`block_size < 4`).
@@ -1417,11 +1507,8 @@ fn expand_trusted_env_prefix<E: EnvLookup>(raw_path: &str, env: &E) -> Option<St
     Some(win32_join(&root, relative))
 }
 
-fn is_under_trusted_install_roots<E: EnvLookup>(target: &str, env: &E) -> bool {
-    if !is_safe_install_root(target) {
-        return false;
-    }
-    let normalized_target = normalize_win32_path_for_eq(target);
+fn collect_trusted_install_root_prefixes<E: EnvLookup>(env: &E) -> Vec<String> {
+    let mut prefixes = Vec::with_capacity(5);
     for key in [
         "ProgramFiles",
         "ProgramW6432",
@@ -1439,23 +1526,45 @@ fn is_under_trusted_install_roots<E: EnvLookup>(target: &str, env: &E) -> bool {
         if !prefix.ends_with('\\') {
             prefix.push('\\');
         }
-        if let Some(rel) = normalized_target.strip_prefix(&prefix)
-            && is_safe_relative_subpath(rel)
-        {
-            return true;
+        if !prefixes.contains(&prefix) {
+            prefixes.push(prefix);
         }
     }
-    false
+    prefixes
+}
+
+fn is_under_trusted_root_prefixes(target: &str, prefixes: &[String]) -> bool {
+    if !is_safe_install_root(target) {
+        return false;
+    }
+    let normalized_target = normalize_win32_path_for_eq(target);
+    prefixes.iter().any(|prefix| {
+        normalized_target
+            .strip_prefix(prefix.as_str())
+            .is_some_and(is_safe_relative_subpath)
+    })
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len()
+        .checked_sub(suffix.len())
+        .and_then(|start| s.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case(suffix))
 }
 
 fn looks_like_uninstaller_name(text: &str) -> bool {
-    let lower = text.trim().to_ascii_lowercase();
-    lower == "uninstall"
-        || lower.starts_with("uninstall ")
-        || lower.ends_with(" uninstall")
-        || lower.starts_with("unins0")
-        || lower == "uninst.exe"
-        || lower == "uninstall.exe"
+    let trimmed = text.trim();
+    trimmed.eq_ignore_ascii_case("uninstall")
+        || starts_with_ignore_ascii_case(trimmed, "uninstall ")
+        || ends_with_ignore_ascii_case(trimmed, " uninstall")
+        || starts_with_ignore_ascii_case(trimmed, "unins0")
+        || trimmed.eq_ignore_ascii_case("uninst.exe")
+        || trimmed.eq_ignore_ascii_case("uninstall.exe")
 }
 
 /// Validates a parsed `.lnk` shortcut against SkyStrike/OpenSky zero-trust launch rules:
@@ -1468,6 +1577,27 @@ pub fn validate_parsed_start_menu_shortcut<E, FExists>(
     shortcut_label: &str,
     parsed: &ParsedShortcut,
     env: &E,
+    exists: &mut FExists,
+) -> Option<DiscoveredWindowsApp>
+where
+    E: EnvLookup,
+    FExists: FnMut(&str) -> bool,
+{
+    let trusted_prefixes = collect_trusted_install_root_prefixes(env);
+    validate_parsed_start_menu_shortcut_with_roots(
+        shortcut_label,
+        parsed,
+        env,
+        &trusted_prefixes,
+        exists,
+    )
+}
+
+fn validate_parsed_start_menu_shortcut_with_roots<E, FExists>(
+    shortcut_label: &str,
+    parsed: &ParsedShortcut,
+    env: &E,
+    trusted_prefixes: &[String],
     exists: &mut FExists,
 ) -> Option<DiscoveredWindowsApp>
 where
@@ -1502,7 +1632,7 @@ where
         })
         .or_else(|| parsed.target_path.as_deref().map(|p| p.replace('/', "\\")))?;
 
-    if !candidate.to_ascii_lowercase().ends_with(".exe") {
+    if !ends_with_ignore_ascii_case(&candidate, ".exe") {
         return None;
     }
     let basename = win32_basename(&candidate);
@@ -1514,7 +1644,7 @@ where
     {
         return None;
     }
-    if !is_under_trusted_install_roots(&candidate, env) {
+    if !is_under_trusted_root_prefixes(&candidate, trusted_prefixes) {
         return None;
     }
     if !exists(&candidate) {
@@ -1573,7 +1703,7 @@ fn collect_lnk_files_bounded(
         return;
     };
     let mut sorted: Vec<fs::DirEntry> = entries.filter_map(Result::ok).collect();
-    sorted.sort_by_key(|e| e.file_name());
+    sorted.sort_by_cached_key(|e| e.file_name());
 
     for entry in sorted {
         if *budget == 0 {
@@ -1635,7 +1765,9 @@ where
         collect_lnk_files_bounded(Path::new(&root), 0, &mut budget, &mut shortcut_files);
     }
 
+    let trusted_prefixes = collect_trusted_install_root_prefixes(env);
     let mut discovered = Vec::new();
+    let mut seen_keys = HashSet::new();
     for (label, lnk_path) in shortcut_files {
         let Ok(bytes) = fs::read(&lnk_path) else {
             continue;
@@ -1643,10 +1775,13 @@ where
         let Ok(parsed) = parse_lnk_bytes(&bytes) else {
             continue;
         };
-        if let Some(app) = validate_parsed_start_menu_shortcut(&label, &parsed, env, exists)
-            && !discovered
-                .iter()
-                .any(|existing: &DiscoveredWindowsApp| existing.key == app.key)
+        if let Some(app) = validate_parsed_start_menu_shortcut_with_roots(
+            &label,
+            &parsed,
+            env,
+            &trusted_prefixes,
+            exists,
+        ) && seen_keys.insert(app.key.clone())
         {
             discovered.push(app);
         }
@@ -1675,6 +1810,7 @@ where
     FInstalled: FnMut(&str) -> Result<bool, String>,
 {
     let mut catalog = discover_installed_windows_apps_with(env, exists, installed);
+    let mut seen_keys: HashSet<String> = catalog.iter().map(|a| a.key.clone()).collect();
 
     for sys in WINDOWS_SYSTEM_APPS {
         // Skip duplicate aliases (`notes`, `textedit`) in catalog listings once `notepad` is added.
@@ -1682,14 +1818,14 @@ where
             continue;
         }
         if let Ok(found) = resolve_windows_system_app_with(sys.name, env, exists)
-            && !catalog.iter().any(|a| a.key == found.key)
+            && seen_keys.insert(found.key.clone())
         {
             catalog.push(found);
         }
     }
 
     for shortcut_app in discover_start_menu_apps_with(env, exists) {
-        if !catalog.iter().any(|a| a.key == shortcut_app.key) {
+        if seen_keys.insert(shortcut_app.key.clone()) {
             catalog.push(shortcut_app);
         }
     }
@@ -1721,7 +1857,7 @@ where
     let trimmed = query.trim();
     if trimmed.is_empty()
         || trimmed.contains(['\\', '/', ':', '"', '\'', '\0', '\r', '\n'])
-        || trimmed.to_ascii_lowercase().ends_with(".exe")
+        || ends_with_ignore_ascii_case(trimmed, ".exe")
     {
         return Err(WinAppError::UnsupportedApp);
     }
@@ -1737,9 +1873,9 @@ where
 
     if windows_system_app_spec(&normalized).is_some() {
         let plan = resolve_windows_system_app_with(&normalized, &opts.env, &mut opts.exists)?;
-        (opts.run)(&plan.executable, &plan.args).map_err(|_| WinAppError::LaunchFailed {
-            label: plan.label.clone(),
-        })?;
+        if (opts.run)(&plan.executable, &plan.args).is_err() {
+            return Err(WinAppError::LaunchFailed { label: plan.label });
+        }
         return Ok(plan.expected_foreground_exe);
     }
 
@@ -1747,9 +1883,9 @@ where
     let Some(plan) = start_menu.into_iter().find(|app| app.key == normalized) else {
         return Err(WinAppError::UnsupportedApp);
     };
-    (opts.run)(&plan.executable, &plan.args).map_err(|_| WinAppError::LaunchFailed {
-        label: plan.label.clone(),
-    })?;
+    if (opts.run)(&plan.executable, &plan.args).is_err() {
+        return Err(WinAppError::LaunchFailed { label: plan.label });
+    }
     Ok(plan.expected_foreground_exe)
 }
 

@@ -7,9 +7,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::{
-    buddy::BuddyMode,
+    buddy::{BuddyMode, CursorStyle},
     draw_layer::DEFAULT_ANNOTATION_DURATION_S,
-    overlay::{OverlayAnnotation, OverlaySession},
+    overlay::{OverlayAnnotation, OverlayCaptionBanner, OverlaySession},
     theme::ThemeChoice,
 };
 use skyproto::webrtc::run_webrtc_loopback_selftest;
@@ -97,7 +97,7 @@ const NO_WINDOW: &str =
     "I can't see that window yet — click the window you want me to control first";
 const MAX_TURN_LOG: usize = 32;
 const MAX_VU_HISTORY: usize = 28;
-const MAX_AGENT_ROUNDS: u8 = 12;
+const MAX_AGENT_ROUNDS: u8 = 24;
 const MAX_TASK_QUEUE: usize = 16;
 const SMART_ENDPOINT_SILENCE_MS: u32 = 600;
 const DRIFT: &str = "The target changed. I stopped before sending input.";
@@ -120,6 +120,7 @@ pub struct UserSettings {
     pub permission: PermissionMode,
     pub private_target: Option<String>,
     pub theme: ThemeChoice,
+    pub cursor_style: CursorStyle,
     pub show_numbers: bool,
     pub reasoning_effort: ReasoningEffort,
     pub pinned_models: Vec<PinnedModel>,
@@ -150,6 +151,7 @@ impl Default for UserSettings {
             permission: PermissionMode::default(),
             private_target: None,
             theme: ThemeChoice::default(),
+            cursor_style: CursorStyle::default(),
             show_numbers: false,
             reasoning_effort: ReasoningEffort::default(),
             pinned_models: Vec::new(),
@@ -532,6 +534,7 @@ pub enum LiveSessionCommand {
     BadgesDisplayed(Option<u64>),
     ClickBadge(BadgeTarget),
     SetTheme(ThemeChoice),
+    SetCursorStyle(CursorStyle),
     SetEffort(ReasoningEffort),
     AddCustomModel(CustomModelEntry),
     LaunchSubscriptionSignIn(ProviderRoute),
@@ -724,6 +727,7 @@ pub struct LiveSessionSnapshot {
     pub kitten_tts_busy: bool,
     pub kitten_tts_status: Option<String>,
     pub last_spoken: Option<String>,
+    pub active_spoken_reply: Option<String>,
     pub speaking: bool,
     pub mic_error: Option<String>,
     pub hook_error: Option<String>,
@@ -868,6 +872,7 @@ impl LiveSessionSnapshot {
             kitten_tts_busy: false,
             kitten_tts_status: None,
             last_spoken: None,
+            active_spoken_reply: None,
             speaking: false,
             actual_engine_label: "Text only".into(),
             actual_accelerator_label: String::new(),
@@ -977,6 +982,8 @@ pub enum OverlayEffect {
         mode: BuddyMode,
         caption: Option<String>,
     },
+    SetCursorStyle(CursorStyle),
+    SetCaptionBanner(Option<OverlayCaptionBanner>),
     FlyBuddyTo {
         x: f32,
         y: f32,
@@ -997,6 +1004,8 @@ impl OverlayEffect {
     fn apply(self, overlay: &OverlaySession) {
         match self {
             Self::SetBuddyMode { mode, caption } => overlay.set_buddy_mode(mode, caption),
+            Self::SetCursorStyle(style) => overlay.set_cursor_style(style),
+            Self::SetCaptionBanner(banner) => overlay.set_caption_banner(banner),
             Self::FlyBuddyTo { x, y, caption } => overlay.fly_buddy_to(x, y, caption),
             Self::TriggerBuddyClick { x, y } => overlay.trigger_buddy_click(x, y),
             Self::ShowTimedAnnotations {
@@ -1195,6 +1204,8 @@ impl LiveSessionHandle {
     /// Attaches a shared [`OverlaySession`] so the session actor directly animates the living
     /// Drop companion and timed screen-drawing arrows/circles/boxes in real time.
     pub fn attach_overlay(&self, overlay: Arc<OverlaySession>) {
+        let style = self.snapshot.lock().settings.cursor_style;
+        overlay.set_cursor_style(style);
         let pending: Vec<_> = self.overlay_effects.lock().drain(..).collect();
         if pending.is_empty() {
             overlay.set_buddy_mode(BuddyMode::Idle, None);
@@ -2066,6 +2077,7 @@ struct Session {
     buddy_done_until: Option<Instant>,
     last_buddy_vu_emit: Instant,
     annotation_expires_at: Option<Instant>,
+    last_caption_banner: Option<OverlayCaptionBanner>,
     desktop: Desktop,
     audio: Audio,
     events: Events,
@@ -2137,6 +2149,7 @@ impl Session {
             buddy_done_until: None,
             last_buddy_vu_emit: Instant::now(),
             annotation_expires_at: None,
+            last_caption_banner: None,
             events,
             rx,
             keys: HashMap::new(),
@@ -2184,6 +2197,7 @@ impl Session {
 
     fn sync_queued_tasks_snapshot(&mut self) {
         self.s.queued_tasks = self.task_queue.iter().map(|t| t.text.clone()).collect();
+        self.sync_caption_banner();
     }
 
     fn enqueue_task(
@@ -2215,6 +2229,7 @@ impl Session {
         if !self.task_queue.is_empty() || !self.s.queued_tasks.is_empty() {
             self.task_queue.clear();
             self.s.queued_tasks.clear();
+            self.sync_caption_banner();
         }
     }
 
@@ -2394,6 +2409,7 @@ impl Session {
                 }
                 self.s.last_transcript = trimmed.to_owned();
                 self.live_bridge_last_transcript = trimmed.to_owned();
+                self.sync_caption_banner();
             }
             LiveBridgeEvent::TextDelta(delta) => {
                 if self.live_bridge_parser.is_none() {
@@ -2427,6 +2443,7 @@ impl Session {
                         let trimmed = spoken.trim();
                         if !trimmed.is_empty() {
                             self.s.last_spoken = Some(trimmed.to_owned());
+                            self.sync_caption_banner();
                         }
                     }
                 }
@@ -2507,6 +2524,7 @@ impl Session {
                     });
                     self.s.turn_log.truncate(MAX_TURN_LOG);
                 }
+                self.sync_caption_banner();
             }
             LiveBridgeEvent::Error(err) => {
                 self.s.provider_notice = Some(err.clone());
@@ -2558,6 +2576,14 @@ impl Session {
 
     fn emit_overlay(&self, effect: OverlayEffect) {
         dispatch_overlay_effect(&self.overlay, &self.overlay_effects, &self.repaint, effect);
+    }
+
+    fn sync_caption_banner(&mut self) {
+        let next = desired_caption_banner(&self.s, self.hooks.is_aborted());
+        if next != self.last_caption_banner {
+            self.last_caption_banner = next.clone();
+            self.emit_overlay(OverlayEffect::SetCaptionBanner(next));
+        }
     }
 
     fn set_buddy_mode(&mut self, mode: BuddyMode, caption: Option<String>) {
@@ -2665,6 +2691,7 @@ impl Session {
         self.bind_mode();
         self.persist_policy();
         // Keep the living Drop companion persistently alive in Idle mode whenever the overlay is enabled.
+        self.emit_overlay(OverlayEffect::SetCursorStyle(self.s.settings.cursor_style));
         self.set_buddy_mode(BuddyMode::Idle, None);
         let auto = auto && std::env::var_os("SKYSTRIKE_NO_AUTO_SETUP").is_none();
         self.refresh_catalog(auto);
@@ -2698,6 +2725,7 @@ impl Session {
                         Err(e) => self.s.status_message = format!("Could not save settings: {e}"),
                     }
                 }
+                self.sync_caption_banner();
                 *out.lock() = self.s.clone();
                 if let Some(c) = ctx.lock().as_ref() {
                     c.request_repaint();
@@ -3053,6 +3081,10 @@ impl Session {
                 Some(target),
             ),
             SetTheme(theme) => self.s.settings.theme = theme,
+            SetCursorStyle(style) => {
+                self.s.settings.cursor_style = style;
+                self.emit_overlay(OverlayEffect::SetCursorStyle(style));
+            }
             SetEffort(level) => {
                 self.s.settings.reasoning_effort = level;
                 self.s.settings.active_model.reasoning_effort = level;
@@ -3994,6 +4026,8 @@ impl Session {
                             }
                         }
                         self.s.turn_log[0].commands_executed += 1;
+                        // Any executed action (including hover `Move` over unlabeled icons)
+                        // marks the round mutated so Round 2+ captures a fresh screenshot.
                         self.round_mutated = true;
                         self.round_steps.push(humanize_command(&cmd));
                         if self.live
@@ -4208,6 +4242,7 @@ impl Session {
                 self.audio.speech_task = None;
                 let voice = self.s.voice_label().to_owned();
                 self.s.speaking = false;
+                self.s.active_spoken_reply = None;
                 match result {
                     Ok(()) => {
                         if turn.is_some() || sample {
@@ -4233,6 +4268,7 @@ impl Session {
                         self.s.status_message = format!("Could not play audio: {e}");
                     }
                 }
+                self.sync_caption_banner();
             }
             Event::KittenTtsUpdated(installed, result) => {
                 self.s.kitten_tts_busy = false;
@@ -4765,12 +4801,14 @@ impl Session {
         if !self.s.listening || self.s.ptt_mode && !self.s.ptt_pressed && !self.s.safe_check {
             return;
         }
-        let mut mirror = resample_mono_i16(&pcm, 16000, 24000);
-        if !mirror.is_empty()
-            && let Ok(mut pm) = self.audio.playback_match.lock()
-            && pm.filter_mic_chunk(&mut mirror, self.epoch.elapsed().as_secs_f64())
-        {
-            pcm = resample_mono_i16(&mirror, 24000, 16000);
+        if self.s.speaking {
+            let mut mirror = resample_mono_i16(&pcm, 16000, 24000);
+            if !mirror.is_empty()
+                && let Ok(mut pm) = self.audio.playback_match.lock()
+                && pm.filter_mic_chunk(&mut mirror, self.epoch.elapsed().as_secs_f64())
+            {
+                pcm = resample_mono_i16(&mirror, 24000, 16000);
+            }
         }
         let (signals, vad_active, chunk_voiced) = {
             let vad = &mut self.audio.vad;
@@ -4949,6 +4987,7 @@ impl Session {
         }
         if is_stop_command(text) {
             self.s.last_transcript = text.into();
+            self.sync_caption_banner();
             self.stop("Stopped by voice");
             return;
         }
@@ -4963,6 +5002,7 @@ impl Session {
         if self.s.safe_check {
             self.close_mic();
             self.s.last_transcript = text.into();
+            self.sync_caption_banner();
             let ok = matches!(
                 match_instant(text, &InstantContext::default()),
                 Some(ActionCommand::Scroll { dy, .. }) if dy < 0
@@ -5007,6 +5047,7 @@ impl Session {
 
     fn interrupt_speech(&mut self) {
         self.audio.silence();
+        self.s.active_spoken_reply = None;
         for row in &mut self.s.turn_log {
             if row.speech == SpeechState::Pending {
                 row.set_speech(SpeechState::Interrupted, "Interrupted");
@@ -5023,6 +5064,8 @@ impl Session {
             row.set_speech(SpeechState::Pending, "Pending");
         }
         self.s.speaking = true;
+        self.s.active_spoken_reply = Some(text.clone());
+        self.sync_caption_banner();
         let sample = turn.is_none() && (preview.is_none() || preview == self.s.selected_voice_id);
         if sample {
             self.s.sample_played = false;
@@ -5271,6 +5314,7 @@ impl Session {
         self.clear_annotations();
         self.s.set_numbers_visible(false);
         self.set_buddy_mode(BuddyMode::Idle, None);
+        self.sync_caption_banner();
     }
     fn click_button(&self) -> MouseButton {
         match self.plan.front() {
@@ -5427,6 +5471,7 @@ impl Session {
         self.origin = self.desktop.target.as_ref().map(target_id);
         self.original_elements = self.s.latest_ui_elements.clone();
         self.s.last_transcript = text.into();
+        self.sync_caption_banner();
         let latency = TurnLatencyMetrics {
             stt_ms,
             engine_used: source.into(),
@@ -5571,6 +5616,7 @@ impl Session {
             index,
             cmd,
             &self.s.latest_ui_elements,
+            self.last_vision,
         ));
         let operation = plain_action(cmd);
         self.append(match decision {
@@ -5691,6 +5737,7 @@ impl Session {
         };
         self.s.thinking_summary = Some(thinking.clone());
         self.s.status_message = thinking;
+        self.sync_caption_banner();
         self.set_buddy_mode(
             BuddyMode::Thinking,
             Some(if round <= 1 {
@@ -5699,7 +5746,7 @@ impl Session {
                 format!("Step {round}...")
             }),
         );
-        let ui_controls = format_compact_ui_controls(&self.original_elements);
+        let elements = self.original_elements.clone();
         let foreground_summary = self.desktop.target.as_ref().map(|t| {
             let title = truncate_preview(t.title.trim(), 120);
             if title.is_empty() {
@@ -5770,6 +5817,20 @@ impl Session {
                     .as_ref()
                     .map(|cap| VisionAttachment::from_captured(&cap.frame))
                     .filter(VisionAttachment::is_valid);
+                let monitor_rect = captured.as_ref().map(|cap| cap.monitor_rect);
+                let ui_controls = format_compact_ui_controls(&elements, monitor_rect);
+                let monitor_line = captured.as_ref().map(|cap| {
+                    let (mw, mh) = cap.monitor_size();
+                    format!(
+                        "Monitor rect: [{}, {}, {}, {}] ({mw}x{mh}), screenshot: {}x{}",
+                        cap.monitor_rect[0],
+                        cap.monitor_rect[1],
+                        cap.monitor_rect[2],
+                        cap.monitor_rect[3],
+                        cap.frame.width,
+                        cap.frame.height
+                    )
+                });
                 let mut prompt = format!("User request: {request_text}");
                 if round > 1 && !prior_steps.is_empty() {
                     prompt.push_str(&format!(
@@ -5777,32 +5838,27 @@ impl Session {
                         prior_steps.join(" -> ")
                     ));
                 }
-                if let Some(cap) = &captured {
-                    let (mw, mh) = cap.monitor_size();
-                    prompt.push_str(&format!(
-                        "\nMonitor rect: [{}, {}, {}, {}] ({mw}x{mh}), screenshot: {}x{}",
-                        cap.monitor_rect[0],
-                        cap.monitor_rect[1],
-                        cap.monitor_rect[2],
-                        cap.monitor_rect[3],
-                        cap.frame.width,
-                        cap.frame.height
-                    ));
+                if let Some(line) = &monitor_line {
+                    prompt.push('\n');
+                    prompt.push_str(line);
                 }
                 if let Some(app) = &foreground_summary {
                     prompt.push_str(&format!("\nForeground app: {app}"));
                 }
                 prompt.push_str(&ui_controls);
                 let result = if route.is_subscription() {
-                    let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
-                    for message in history {
-                        input.push_str(&format!("\n{}: {}", message.role, message.content));
-                    }
-                    input.push('\n');
-                    input.push_str(&prompt);
                     if let Some(bin) = subscription_binary(route) {
                         match route {
                             ProviderRoute::AntigravityCli => {
+                                let input = build_antigravity_prompt(
+                                    round,
+                                    &request_text,
+                                    &prior_steps,
+                                    monitor_line.as_deref(),
+                                    foreground_summary.as_deref(),
+                                    &ui_controls,
+                                    &history,
+                                );
                                 run_hardened_antigravity_turn_streaming_with_reuse(
                                     &bin,
                                     &name,
@@ -5816,6 +5872,15 @@ impl Session {
                                 .await
                             }
                             ProviderRoute::ClaudeCode => {
+                                let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
+                                for message in &history {
+                                    input.push_str(&format!(
+                                        "\n{}: {}",
+                                        message.role, message.content
+                                    ));
+                                }
+                                input.push('\n');
+                                input.push_str(&prompt);
                                 run_hardened_claude_turn_with_vision(
                                     &bin,
                                     &name,
@@ -5826,9 +5891,27 @@ impl Session {
                                 .await
                             }
                             ProviderRoute::GeminiCli => {
+                                let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
+                                for message in &history {
+                                    input.push_str(&format!(
+                                        "\n{}: {}",
+                                        message.role, message.content
+                                    ));
+                                }
+                                input.push('\n');
+                                input.push_str(&prompt);
                                 run_hardened_gemini_turn(&bin, &name, &input).await
                             }
                             _ => {
+                                let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
+                                for message in &history {
+                                    input.push_str(&format!(
+                                        "\n{}: {}",
+                                        message.role, message.content
+                                    ));
+                                }
+                                input.push('\n');
+                                input.push_str(&prompt);
                                 run_hardened_codex_turn_with_vision(
                                     &bin,
                                     &name,
@@ -5882,6 +5965,7 @@ impl Session {
             row.action_summary.push_str(" · ");
         }
         row.action_summary.push_str(&summary);
+        self.sync_caption_banner();
     }
     fn finish(&mut self, message: String, speak: bool) {
         self.hooks.set_driving(false);
@@ -5983,6 +6067,7 @@ impl Session {
         } else {
             self.set_buddy_mode(BuddyMode::Idle, None);
         }
+        self.sync_caption_banner();
         if let Some(next) = next_queued {
             self.submit_with_badge(&next.text, &next.source, next.stt_ms, next.displayed);
         }
@@ -6181,8 +6266,13 @@ impl Session {
                 ClickElement { .. } | TypeElement { .. } | InvokeElement { .. }
             );
             let point = click_point(&cmd, element);
+            let allow_canvas_drag = self.live
+                && self.s.mode == AgentMode::Drive
+                && matches!(cmd, Drag { .. })
+                && self.origin.is_some()
+                && matches!(decision, SafetyDecision::Allow);
             if (needs_element || point.is_some())
-                && ((elements.is_empty() && !allow_desktop_click)
+                && ((elements.is_empty() && !allow_desktop_click && !allow_canvas_drag)
                     || (self.origin.is_none() && !allow_desktop_click)
                     || needs_element && element.is_none())
             {
@@ -6225,8 +6315,12 @@ impl Session {
                 self.plan.pop_front();
                 continue;
             }
-            let annotation =
-                annotation_for_command(self.s.turn_log[0].commands_executed, &cmd, elements);
+            let annotation = annotation_for_command(
+                self.s.turn_log[0].commands_executed,
+                &cmd,
+                elements,
+                self.last_vision,
+            );
             self.desktop.named = match &cmd {
                 CloseWindow { title } | FocusWindow { title } if !private => {
                     match resolve_named_window(title) {
@@ -6573,6 +6667,7 @@ impl Session {
         let turn_cancel_gen = self.turn_cancel_gen;
         let elements = self.s.latest_ui_elements.clone();
         let live = self.live;
+        let wait_for_settle = self.plan.len() <= 1;
         let click_borrow_target = (!private && live)
             .then(|| match &cmd {
                 ActionCommand::Click {
@@ -6591,6 +6686,10 @@ impl Session {
             .flatten();
         if let Some((cx, cy, _, _)) = click_borrow_target {
             self.fly_buddy_to(cx as f32, cy as f32, Some(plain_action(&cmd)));
+        } else if let ActionCommand::Move { x, y } = &cmd {
+            self.fly_buddy_to(*x as f32, *y as f32, Some(plain_action(&cmd)));
+        } else if let ActionCommand::Drag { x2, y2, .. } = &cmd {
+            self.fly_buddy_to(*x2 as f32, *y2 as f32, Some(plain_action(&cmd)));
         } else {
             self.set_buddy_mode(BuddyMode::Working, Some(plain_action(&cmd)));
         }
@@ -6617,7 +6716,12 @@ impl Session {
                     ];
                     let allow_desktop_click =
                         allows_desktop_click(live, mode, &cmd, approved.is_some());
-                    let strict_pixel_drift = approved.is_some() || click_borrow_target.is_none();
+                    let allow_canvas_drag = live
+                        && mode == AgentMode::Drive
+                        && approved.is_none()
+                        && matches!(cmd, ActionCommand::Drag { .. });
+                    let strict_pixel_drift =
+                        approved.is_some() || (click_borrow_target.is_none() && !allow_canvas_drag);
                     for (base, point) in baselines.iter().zip(points) {
                         let Some(base) = base else { continue };
                         let patch = capture_target_patch(base.rect)
@@ -6666,11 +6770,14 @@ impl Session {
                                 tokio::time::sleep(Duration::from_millis(10)).await;
                             }
                         });
-                        let baseline =
+                        let baseline = if wait_for_settle {
                             tokio::task::spawn_blocking(|| capture_settle_baseline_hash(None).ok())
                                 .await
                                 .ok()
-                                .flatten();
+                                .flatten()
+                        } else {
+                            None
+                        };
                         dispatch_overlay_effect(
                             &overlay,
                             &overlay_effects,
@@ -6690,10 +6797,10 @@ impl Session {
                             if let Some(receipt) = &click_receipt {
                                 receipt.store(clicks, Ordering::Release);
                             }
-                            if let Some(base_hash) = baseline {
+                            if wait_for_settle && let Some(base_hash) = baseline {
                                 let abort_settle = Arc::clone(&abort_flag);
                                 let _ = tokio::task::spawn_blocking(move || {
-                                    wait_for_visual_settle(None, base_hash, 900, 90, &abort_settle)
+                                    wait_for_visual_settle(None, base_hash, 350, 50, &abort_settle)
                                 })
                                 .await;
                             }
@@ -6949,26 +7056,269 @@ pub(crate) fn is_complete_spoken_sentence(text: &str) -> bool {
     )
 }
 
-pub(crate) fn format_compact_ui_controls(elements: &[UiElement]) -> String {
+pub(crate) fn build_antigravity_prompt(
+    round: u8,
+    request_text: &str,
+    prior_steps: &[String],
+    monitor_line: Option<&str>,
+    foreground_summary: Option<&str>,
+    ui_controls: &str,
+    history: &[ChatMessage],
+) -> String {
+    if round > 1 {
+        let steps = if prior_steps.is_empty() {
+            "none".to_owned()
+        } else {
+            prior_steps.join(" -> ")
+        };
+        let mut delta = format!(
+            "Completed steps so far (round {round}/{MAX_AGENT_ROUNDS}): {steps}\nInspect the fresh screenshot and emit the next <actions> or done \"...\" if finished."
+        );
+        if let Some(line) = monitor_line {
+            delta.push('\n');
+            delta.push_str(line);
+        }
+        if let Some(app) = foreground_summary {
+            delta.push_str(&format!("\nForeground app: {app}"));
+        }
+        delta.push_str(ui_controls);
+        return delta;
+    }
+    let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
+    for message in history {
+        input.push_str(&format!("\n{}: {}", message.role, message.content));
+    }
+    input.push_str(&format!("\nUser request: {request_text}"));
+    if let Some(line) = monitor_line {
+        input.push('\n');
+        input.push_str(line);
+    }
+    if let Some(app) = foreground_summary {
+        input.push_str(&format!("\nForeground app: {app}"));
+    }
+    input.push_str(ui_controls);
+    input
+}
+
+pub(crate) fn desired_caption_banner(
+    snap: &LiveSessionSnapshot,
+    aborted: bool,
+) -> Option<OverlayCaptionBanner> {
+    let queue_count = snap.queued_tasks.len();
+    let transcript = snap.last_transcript.trim();
+    let latest_turn = snap.turn_log.front();
+    let active_spoken = snap
+        .active_spoken_reply
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let latest_spoken = active_spoken.or_else(|| {
+        snap.last_spoken
+            .as_deref()
+            .or_else(|| latest_turn.and_then(|t| t.spoken_reply.as_deref()))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+    let latest_action = latest_turn
+        .map(|t| t.action_summary.trim())
+        .filter(|s| !s.is_empty());
+
+    if aborted {
+        let status = snap.status_message.trim();
+        let text = if !status.is_empty() && status != "Ready" {
+            status.to_owned()
+        } else {
+            "Stopped".to_owned()
+        };
+        return Some(OverlayCaptionBanner {
+            header: "Stopped".into(),
+            text,
+            queue_count,
+            active: false,
+        });
+    }
+
+    if let Some(conf) = &snap.pending_confirmation {
+        return Some(OverlayCaptionBanner {
+            header: "Confirm (F8)".into(),
+            text: conf.target_summary.clone(),
+            queue_count,
+            active: true,
+        });
+    }
+
+    if snap.busy {
+        let (header, text) = if let Some(thinking) = snap
+            .thinking_summary
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let detail = if !transcript.is_empty() {
+                format!("“{}” · {thinking}", truncate_preview(transcript, 44))
+            } else {
+                thinking.to_owned()
+            };
+            ("Thinking", detail)
+        } else if let Some(action) = latest_action {
+            let detail = if !transcript.is_empty() {
+                format!("“{}” · {action}", truncate_preview(transcript, 40))
+            } else {
+                action.to_owned()
+            };
+            ("Working", detail)
+        } else if !transcript.is_empty() {
+            ("Heard", format!("“{}”", truncate_preview(transcript, 80)))
+        } else {
+            let status = snap.status_message.trim();
+            (
+                "SkyStrike",
+                if status.is_empty() || status == "Ready" {
+                    "Working...".to_owned()
+                } else {
+                    status.to_owned()
+                },
+            )
+        };
+        return Some(OverlayCaptionBanner {
+            header: header.into(),
+            text,
+            queue_count,
+            active: true,
+        });
+    }
+
+    if snap.speaking {
+        let spoken = latest_spoken
+            .or(latest_action)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Speaking...");
+        return Some(OverlayCaptionBanner {
+            header: "SkyStrike".into(),
+            text: spoken.to_owned(),
+            queue_count,
+            active: true,
+        });
+    }
+
+    if snap.listening {
+        let text = if snap.vad_speech_active {
+            if !transcript.is_empty() {
+                format!("Listening · “{}”", truncate_preview(transcript, 64))
+            } else {
+                "Listening...".to_owned()
+            }
+        } else if let Some(reply) = latest_spoken.or(latest_action) {
+            if !transcript.is_empty() && !reply.eq_ignore_ascii_case(transcript) {
+                format!("“{}” · {reply}", truncate_preview(transcript, 40))
+            } else {
+                reply.to_owned()
+            }
+        } else if !transcript.is_empty() {
+            format!("“{}”", truncate_preview(transcript, 80))
+        } else {
+            "Listening...".to_owned()
+        };
+        return Some(OverlayCaptionBanner {
+            header: "Listening".into(),
+            text,
+            queue_count,
+            active: true,
+        });
+    }
+
+    if queue_count > 0 {
+        return Some(OverlayCaptionBanner {
+            header: "SkyStrike".into(),
+            text: format!("Next: {}", truncate_preview(&snap.queued_tasks[0], 64)),
+            queue_count,
+            active: true,
+        });
+    }
+
+    if let Some(turn) = latest_turn {
+        let heard = turn.transcript.trim();
+        let reply = turn
+            .spoken_reply
+            .as_deref()
+            .or(latest_spoken)
+            .or(latest_action)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let text = match (heard.is_empty(), reply) {
+            (false, Some(r)) if !r.eq_ignore_ascii_case(heard) => {
+                format!("“{}” · {r}", truncate_preview(heard, 40))
+            }
+            (_, Some(r)) => r.to_owned(),
+            (false, None) => format!("“{}”", truncate_preview(heard, 80)),
+            (true, None) => return None,
+        };
+        return Some(OverlayCaptionBanner {
+            header: "SkyStrike".into(),
+            text,
+            queue_count: 0,
+            active: false,
+        });
+    }
+
+    if let Some(spoken) = latest_spoken {
+        return Some(OverlayCaptionBanner {
+            header: "SkyStrike".into(),
+            text: spoken.to_owned(),
+            queue_count: 0,
+            active: false,
+        });
+    }
+
+    if !transcript.is_empty() {
+        return Some(OverlayCaptionBanner {
+            header: "Heard".into(),
+            text: format!("“{}”", truncate_preview(transcript, 80)),
+            queue_count: 0,
+            active: false,
+        });
+    }
+
+    None
+}
+
+pub(crate) fn format_compact_ui_controls(
+    elements: &[UiElement],
+    monitor_rect: Option<[i32; 4]>,
+) -> String {
+    let [ml, mt, mr, mb] =
+        monitor_rect.unwrap_or_else(|| VisionGeometry::from_virtual_desktop().monitor_rect);
+    let mw = (i64::from(mr) - i64::from(ml)).max(1) as f64;
+    let mh = (i64::from(mb) - i64::from(mt)).max(1) as f64;
     let mut lines = Vec::new();
     for (i, e) in elements
         .iter()
         .enumerate()
         .filter(|(_, e)| !e.is_password && e.is_enabled)
-        .take(48)
+        .take(80)
     {
         let role = e.control_type.replace(['|', '\r', '\n'], " ");
         let name = truncate_preview(&e.name, 100).replace(['|', '\r', '\n'], " ");
         let [x1, y1, x2, y2] = e.bounds;
-        let w = (x2 - x1).max(0);
-        let h = (y2 - y1).max(0);
-        lines.push(format!("{}|{role}|{name}|{x1},{y1},{w},{h}", i + 1));
+        let px_w = (i64::from(x2) - i64::from(x1)).max(0) as f64;
+        let px_h = (i64::from(y2) - i64::from(y1)).max(0) as f64;
+        let cx_px = (f64::from(x1) + f64::from(x2)) * 0.5;
+        let cy_px = (f64::from(y1) + f64::from(y2)) * 0.5;
+        let cx = (((cx_px - f64::from(ml)) / mw) * 1000.0)
+            .round()
+            .clamp(0.0, 1000.0) as i32;
+        let cy = (((cy_px - f64::from(mt)) / mh) * 1000.0)
+            .round()
+            .clamp(0.0, 1000.0) as i32;
+        let w = ((px_w / mw) * 1000.0).round().clamp(0.0, 1000.0) as i32;
+        let h = ((px_h / mh) * 1000.0).round().clamp(0.0, 1000.0) as i32;
+        lines.push(format!("{}|{role}|{name}|{cx},{cy},{w},{h}", i + 1));
     }
     if lines.is_empty() {
         "\nVisible controls: none".into()
     } else {
         format!(
-            "\nVisible controls (id|role|name|x,y,w,h):\n{}",
+            "\nVisible controls (id|role|name|cx,cy,w,h):\n{}",
             lines.join("\n")
         )
     }
@@ -6991,6 +7341,7 @@ fn allows_desktop_click(live: bool, mode: AgentMode, cmd: &ActionCommand, approv
             ActionCommand::Click { .. }
                 | ActionCommand::DoubleClick { .. }
                 | ActionCommand::RightClick { .. }
+                | ActionCommand::Move { .. }
         )
 }
 
@@ -7458,8 +7809,9 @@ fn annotation_for_command(
     idx: usize,
     cmd: &ActionCommand,
     ui_elements: &[UiElement],
+    vision: Option<VisionGeometry>,
 ) -> Option<OverlayAnnotation> {
-    let vision = VisionGeometry::from_virtual_desktop();
+    let vision = vision.unwrap_or_else(VisionGeometry::from_virtual_desktop);
     let (mon_w, mon_h) = vision.monitor_size();
     match cmd {
         ActionCommand::Click { x, y, .. }
@@ -10893,6 +11245,7 @@ mod tests {
         };
         let double_click = ActionCommand::DoubleClick { x: 640, y: 500 };
         let right_click = ActionCommand::RightClick { x: 640, y: 500 };
+        let hover_move = ActionCommand::Move { x: 40, y: 200 };
         let drag = ActionCommand::Drag {
             x1: 10,
             y1: 10,
@@ -10904,8 +11257,8 @@ mod tests {
             text: "hello".into(),
         };
 
-        // Live Drive unapproved coordinate clicks may target other desktop windows / taskbar.
-        for cmd in [&click, &double_click, &right_click] {
+        // Live Drive unapproved coordinate clicks and hover moves may target other desktop windows / taskbar.
+        for cmd in [&click, &double_click, &right_click, &hover_move] {
             assert!(allows_desktop_click(true, AgentMode::Drive, cmd, false));
             assert!(!allows_desktop_click(false, AgentMode::Drive, cmd, false));
             assert!(!allows_desktop_click(
@@ -11725,15 +12078,18 @@ mod tests {
     }
 
     #[test]
-    fn compact_ui_controls_formats_tsv_preserving_id_role_name_and_bounds() {
-        assert_eq!(format_compact_ui_controls(&[]), "\nVisible controls: none");
+    fn compact_ui_controls_normalizes_to_norm1000_across_monitors_and_caps_at_80() {
+        assert_eq!(
+            format_compact_ui_controls(&[], Some([0, 0, 1920, 1080])),
+            "\nVisible controls: none"
+        );
 
         let elements = vec![
             UiElement {
                 runtime_id: vec![1],
                 name: "Send | Now\nFast".into(),
                 control_type: "Button".into(),
-                bounds: [100, 200, 180, 232],
+                bounds: [910, 520, 1010, 560],
                 is_enabled: true,
                 is_password: false,
                 is_selected: None,
@@ -11766,7 +12122,7 @@ mod tests {
                 runtime_id: vec![4],
                 name: "Search".into(),
                 control_type: "Edit".into(),
-                bounds: [10, 20, 410, 48],
+                bounds: [0, 0, 960, 108],
                 is_enabled: true,
                 is_password: false,
                 is_selected: None,
@@ -11774,11 +12130,248 @@ mod tests {
                 is_expanded: None,
             },
         ];
-        let rendered = format_compact_ui_controls(&elements);
-        assert!(rendered.starts_with("\nVisible controls (id|role|name|x,y,w,h):\n"));
-        assert!(rendered.contains("1|Button|Send   Now Fast|100,200,80,32"));
-        assert!(rendered.contains("4|Edit|Search|10,20,400,28"));
+        let rendered = format_compact_ui_controls(&elements, Some([0, 0, 1920, 1080]));
+        assert!(rendered.starts_with("\nVisible controls (id|role|name|cx,cy,w,h):\n"));
+        // Center (960, 540) on 1920x1080 -> (500, 500), size 100x40 -> (52, 37)
+        assert!(rendered.contains("1|Button|Send   Now Fast|500,500,52,37"));
+        // Center (480, 54) on 1920x1080 -> (250, 50), size 960x108 -> (500, 100)
+        assert!(rendered.contains("4|Edit|Search|250,50,500,100"));
         assert!(!rendered.contains("Secret"));
         assert!(!rendered.contains("Disabled"));
+
+        // Negative-offset left monitor [-1920, 0, 0, 1080] maps center (-960, 540) -> (500, 500)
+        let left_monitor_el = vec![UiElement {
+            runtime_id: vec![10],
+            name: "LeftIcon".into(),
+            control_type: "Button".into(),
+            bounds: [-1010, 520, -910, 560],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        }];
+        let left_rendered = format_compact_ui_controls(&left_monitor_el, Some([-1920, 0, 0, 1080]));
+        assert!(left_rendered.contains("1|Button|LeftIcon|500,500,52,37"));
+
+        // Verify `.take(80)` cap includes up to 80 controls and omits 81+.
+        let many: Vec<UiElement> = (0..95)
+            .map(|idx| UiElement {
+                runtime_id: vec![idx],
+                name: format!("Item{idx}"),
+                control_type: "Button".into(),
+                bounds: [0, 0, 192, 108],
+                is_enabled: true,
+                is_password: false,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            })
+            .collect();
+        let capped = format_compact_ui_controls(&many, Some([0, 0, 1920, 1080]));
+        assert!(capped.contains("80|Button|Item79|50,50,100,100"));
+        assert!(!capped.contains("81|Button|Item80|"));
+    }
+
+    #[test]
+    fn round_2_antigravity_prompt_sends_compact_delta_without_system_prompt_or_history() {
+        assert_eq!(MAX_AGENT_ROUNDS, 24);
+        let history = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "prior user turn".into(),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "prior assistant turn".into(),
+            },
+        ];
+        let steps = vec!["Moved cursor to (40, 200)".into(), "Waited 300 ms".into()];
+        let monitor = "Monitor rect: [0, 0, 1920, 1080] (1920x1080), screenshot: 1024x576";
+        let controls = "\nVisible controls (id|role|name|cx,cy,w,h):\n1|Button|Server|25,200,30,30";
+
+        let r1 = build_antigravity_prompt(
+            1,
+            "find the gaming server",
+            &[],
+            Some(monitor),
+            Some("Discord (Discord.exe)"),
+            controls,
+            &history,
+        );
+        assert!(r1.starts_with(SYSTEM_AUTOMATION_PROMPT));
+        assert!(r1.contains("prior user turn"));
+        assert!(r1.contains("User request: find the gaming server"));
+        assert!(r1.contains(monitor));
+        assert!(r1.contains("1|Button|Server|25,200,30,30"));
+
+        let r2 = build_antigravity_prompt(
+            2,
+            "find the gaming server",
+            &steps,
+            Some(monitor),
+            Some("Discord (Discord.exe)"),
+            controls,
+            &history,
+        );
+        assert!(!r2.contains(SYSTEM_AUTOMATION_PROMPT));
+        assert!(!r2.contains("prior user turn"));
+        assert!(!r2.contains("prior assistant turn"));
+        assert!(r2.starts_with(
+            "Completed steps so far (round 2/24): Moved cursor to (40, 200) -> Waited 300 ms"
+        ));
+        assert!(r2.contains(monitor));
+        assert!(r2.contains("Foreground app: Discord (Discord.exe)"));
+        assert!(r2.contains("1|Button|Server|25,200,30,30"));
+    }
+
+    #[test]
+    fn move_marks_round_mutated_for_hover_tooltip_and_canvas_drag_policy_preserves_guards() {
+        let mut session = actor();
+        session.live = true;
+        session.s.mode = AgentMode::Drive;
+        session.s.permission = PermissionMode::Auto;
+        session.origin = Some(WindowIdentity {
+            hwnd: 5005,
+            pid: 77,
+            creation_time_100ns: 1,
+        });
+
+        // 1. Freehand canvas Drag allowed when surface has no password/irreversible control.
+        let canvas_drag = ActionCommand::Drag {
+            x1: 300,
+            y1: 300,
+            x2: 500,
+            y2: 450,
+        };
+        session.s.latest_ui_elements.clear();
+        assert_eq!(session.action_policy(&canvas_drag), SafetyDecision::Allow);
+
+        // Password endpoint MUST remain blocked.
+        let pw_field = UiElement {
+            runtime_id: vec![1, 1],
+            name: "Password".into(),
+            control_type: "Edit".into(),
+            bounds: [280, 280, 360, 340],
+            is_enabled: true,
+            is_password: true,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        session.s.latest_ui_elements = vec![pw_field];
+        assert!(matches!(
+            session.action_policy(&canvas_drag),
+            SafetyDecision::Block { .. }
+        ));
+
+        // Irreversible endpoint MUST still require Tier3Critical confirmation.
+        let delete_btn = UiElement {
+            runtime_id: vec![1, 2],
+            name: "Delete".into(),
+            control_type: "Button".into(),
+            bounds: [460, 420, 560, 480],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        session.s.latest_ui_elements = vec![delete_btn];
+        assert!(matches!(
+            session.action_policy(&canvas_drag),
+            SafetyDecision::RequireConfirm {
+                tier: safety::RiskTier::Tier3Critical,
+                ..
+            }
+        ));
+
+        // 2. Executing hover `Move` marks `round_mutated = true` so Round 2+ captures a tooltip screenshot.
+        session.s.latest_ui_elements.clear();
+        session.submit("say init", "Typed", 0.);
+        session.s.busy = true;
+        session.model_turn = true;
+        session.round = 1;
+        session.round_mutated = false;
+        session.round_saw_done = false;
+        session.plan = VecDeque::from([
+            ActionCommand::Move { x: 40, y: 200 },
+            ActionCommand::Done {
+                summary: "Hover checked".into(),
+            },
+        ]);
+        session.event(Event::Executed(session.turn, Ok(None)));
+        assert!(session.round_mutated);
+        assert!(session.round_steps.iter().any(|s| s.contains("(40, 200)")));
+    }
+
+    #[test]
+    fn cursor_style_defaults_to_orbital_badge_persists_and_syncs_overlay_and_captions() {
+        assert_eq!(
+            UserSettings::default().cursor_style,
+            CursorStyle::OrbitalBadge
+        );
+
+        // Existing settings JSON without `cursor_style` deserializes cleanly to `OrbitalBadge`.
+        let path = std::env::temp_dir().join(format!(
+            "skystrike-cursor-style-{}-{}.json",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        std::fs::write(&path, "{\"mode\":\"guide\",\"permission\":\"auto\"}").unwrap();
+        assert_eq!(
+            load_user_settings_from(&path).cursor_style,
+            CursorStyle::OrbitalBadge
+        );
+
+        // Explicit non-default cursor style persists round-trip.
+        let custom = UserSettings {
+            cursor_style: CursorStyle::CometCore,
+            ..UserSettings::default()
+        };
+        save_user_settings_to(&path, &custom).unwrap();
+        assert_eq!(
+            load_user_settings_from(&path).cursor_style,
+            CursorStyle::CometCore
+        );
+        let _ = std::fs::remove_file(&path);
+
+        // Command updates snapshot + emits overlay effect cleanly.
+        let mut session = actor();
+        let overlay = OverlaySession::start(640, 360, false);
+        session.command(LiveSessionCommand::SetCursorStyle(CursorStyle::ShieldCrest));
+        assert_eq!(session.s.cursor_style, CursorStyle::ShieldCrest);
+        let effects: Vec<_> = session.overlay_effects.lock().drain(..).collect();
+        assert!(
+            effects
+                .iter()
+                .any(|fx| matches!(fx, OverlayEffect::SetCursorStyle(CursorStyle::ShieldCrest)))
+        );
+        for fx in effects {
+            fx.apply(&overlay);
+        }
+
+        // Caption banner stays `None` when idle, then updates cleanly for transcript/thinking/queue/spoken reply.
+        let idle = LiveSessionSnapshot::new(default_models_root(), None, None, false);
+        assert_eq!(desired_caption_banner(&idle, false), None);
+
+        let mut active = idle.clone();
+        active.busy = true;
+        active.last_transcript = "open Blender".into();
+        active.thinking_summary = Some("Thinking with Antigravity…".into());
+        active.queued_tasks = vec!["draw a cube".into()];
+        let banner = desired_caption_banner(&active, false).expect("thinking banner");
+        assert_eq!(banner.header, "Thinking");
+        assert!(banner.text.contains("open Blender"));
+        assert!(banner.text.contains("Thinking with Antigravity"));
+        assert_eq!(banner.queue_count, 1);
+        assert!(banner.active);
+
+        active.busy = false;
+        active.speaking = true;
+        active.active_spoken_reply = Some("Opened Blender for you.".into());
+        let spoken_banner = desired_caption_banner(&active, false).expect("spoken banner");
+        assert_eq!(spoken_banner.text, "Opened Blender for you.");
+        assert!(spoken_banner.active);
     }
 }

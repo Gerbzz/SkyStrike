@@ -1,6 +1,6 @@
 use std::sync::OnceLock;
 
-use regex_automata::meta::Regex;
+use regex_automata::{meta::Regex, util::captures::Captures};
 
 use crate::types::{ActionCommand, MediaAction, MouseButton, SnapDirection};
 
@@ -361,6 +361,17 @@ pub fn is_fast_shortcut_safe(text: &str, cmd: &ActionCommand) -> bool {
     }
 }
 
+/// Checks `is_match` before allocating `Captures` so non-matching utterances do zero heap work.
+#[inline]
+fn try_captures(rx: &Regex, text: &str) -> Option<Captures> {
+    if !rx.is_match(text) {
+        return None;
+    }
+    let mut caps = rx.create_captures();
+    rx.captures(text, &mut caps);
+    caps.is_match().then_some(caps)
+}
+
 /// Precompiled `<10 µs` zero-LLM fast-path grammar (`instant.match`).
 ///
 /// Covers multilingual `scroll`, `tab`, `zoom`, `press`, `type`, `open`, `click`,
@@ -395,9 +406,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         });
     }
 
-    let mut caps = pats.scroll.create_captures();
-    pats.scroll.captures(&clean, &mut caps);
-    if caps.is_match() {
+    if let Some(caps) = try_captures(&pats.scroll, &clean) {
         let dir = caps
             .get_group(1)
             .map(|sp| clean[sp.range()].to_ascii_lowercase())?;
@@ -423,9 +432,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         });
     }
 
-    let mut caps = pats.page_scroll.create_captures();
-    pats.page_scroll.captures(&clean, &mut caps);
-    if caps.is_match() {
+    if let Some(caps) = try_captures(&pats.page_scroll, &clean) {
         let dir = caps
             .get_group(1)
             .map(|sp| clean[sp.range()].to_ascii_lowercase())?;
@@ -453,9 +460,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         });
     }
 
-    let mut caps = pats.page_key.create_captures();
-    pats.page_key.captures(&clean, &mut caps);
-    if caps.is_match() {
+    if let Some(caps) = try_captures(&pats.page_key, &clean) {
         let dir = caps
             .get_group(1)
             .map(|sp| clean[sp.range()].to_ascii_lowercase())?;
@@ -484,11 +489,9 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         });
     }
 
-    let mut caps = pats.again.create_captures();
-    pats.again.captures(&clean, &mut caps);
-    if caps.is_match()
-        && let Some((ts, dx, dy)) = ctx.last_scroll
+    if let Some((ts, dx, dy)) = ctx.last_scroll
         && (ctx.now_secs - ts) <= REPEAT_WINDOW_SECS
+        && let Some(caps) = try_captures(&pats.again, &clean)
     {
         let scale = if caps.get_group(2).is_some() {
             0.5
@@ -503,9 +506,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         });
     }
 
-    let mut caps = pats.tab_nav.create_captures();
-    pats.tab_nav.captures(&clean, &mut caps);
-    if caps.is_match() {
+    if let Some(caps) = try_captures(&pats.tab_nav, &clean) {
         let combo = if caps.get_group(1).is_some() {
             "ctrl+shift+t"
         } else if caps.get_group(3).is_some() {
@@ -529,18 +530,14 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         });
     }
 
-    let mut caps = pats.tab_num.create_captures();
-    pats.tab_num.captures(&clean, &mut caps);
-    if caps.is_match() {
+    if let Some(caps) = try_captures(&pats.tab_num, &clean) {
         let n = &clean[caps.get_group(1)?.range()];
         return Some(ActionCommand::Press {
             combo: format!("ctrl+{n}"),
         });
     }
 
-    let mut caps = pats.window_cmd.create_captures();
-    pats.window_cmd.captures(&clean, &mut caps);
-    if caps.is_match() {
+    if let Some(caps) = try_captures(&pats.window_cmd, &clean) {
         if let Some(sp) = caps.get_group(1) {
             let direction = if clean[sp.range()].eq_ignore_ascii_case("minimize") {
                 SnapDirection::Minimize
@@ -564,9 +561,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         }
     }
 
-    let mut caps = pats.zoom.create_captures();
-    pats.zoom.captures(&clean, &mut caps);
-    if caps.is_match() {
+    if let Some(caps) = try_captures(&pats.zoom, &clean) {
         let lower = clean.to_ascii_lowercase();
         let combo = if let Some(sp) = caps.get_group(1) {
             match clean[sp.range()].to_ascii_lowercase().as_str() {
@@ -600,10 +595,8 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
             });
     }
 
-    let mut caps = pats.click.create_captures();
-    pats.click.captures(&clean, &mut caps);
-    if caps.is_match() {
-        let (x, y) = ctx.cursor_pos.filter(|pos| *pos != (0, 0))?;
+    if let Some(caps) = try_captures(&pats.click, &clean) {
+        let (x, y) = ctx.cursor_pos?;
         return match caps
             .get_group(1)
             .map(|sp| clean[sp.range()].to_ascii_lowercase())
@@ -620,9 +613,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         };
     }
 
-    let mut caps = pats.press_chord.create_captures();
-    pats.press_chord.captures(&clean, &mut caps);
-    if caps.is_match() {
+    if let Some(caps) = try_captures(&pats.press_chord, &clean) {
         let raw_combo = &clean[caps.get_group(1)?.range()];
         let combo = if raw_combo.contains('+') {
             raw_combo.to_owned()
@@ -634,9 +625,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         }
     }
 
-    let mut caps = pats.type_cmd.create_captures();
-    pats.type_cmd.captures(&clean, &mut caps);
-    if caps.is_match() {
+    if let Some(caps) = try_captures(&pats.type_cmd, &clean) {
         let body = clean[caps.get_group(1)?.range()].trim();
         let lower = body.to_ascii_lowercase();
         if !lower.starts_with("a ") && !lower.starts_with("an ") && !lower.starts_with("the ") {
@@ -644,9 +633,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         }
     }
 
-    let mut caps = pats.search_web_cmd.create_captures();
-    pats.search_web_cmd.captures(&clean, &mut caps);
-    if caps.is_match()
+    if let Some(caps) = try_captures(&pats.search_web_cmd, &clean)
         && let Some(query_span) = caps.get_group(3)
     {
         let query = clean[query_span.range()].trim();
@@ -663,9 +650,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         }
     }
 
-    let mut caps = pats.shortcut.create_captures();
-    pats.shortcut.captures(&clean, &mut caps);
-    if caps.is_match() {
+    if pats.shortcut.is_match(&clean) {
         let lower = clean.to_ascii_lowercase();
         let words: Vec<&str> = lower.split_whitespace().collect();
         if matches!(words.as_slice(), ["find"] | ["find", "text"] | ["search"]) {
@@ -773,9 +758,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         }
     }
 
-    let mut caps = pats.open_cmd.create_captures();
-    pats.open_cmd.captures(&clean, &mut caps);
-    if caps.is_match() {
+    if let Some(caps) = try_captures(&pats.open_cmd, &clean) {
         let raw_target = clean[caps.get_group(1)?.range()].trim();
         let target =
             strip_suffix_ascii_ci(strip_suffix_ascii_ci(raw_target, " app"), " folder").trim();
@@ -890,6 +873,7 @@ pub fn split_leading_live_clause(
             | ActionCommand::OpenUrl { .. }
             | ActionCommand::FocusWindow { .. }
             | ActionCommand::Scroll { .. }
+            | ActionCommand::WindowSnap { .. }
     ) {
         return None;
     }
@@ -1034,13 +1018,32 @@ mod tests {
 
     #[test]
     fn cursor_clicks_and_targeted_dictation_do_not_guess() {
-        let mut ctx = InstantContext::default();
-        for pos in [None, Some((0, 0))] {
-            ctx.cursor_pos = pos;
-            for click in ["click here", "right click", "double click there"] {
-                assert_eq!(match_instant(click, &ctx), None);
-            }
+        let mut ctx = InstantContext {
+            cursor_pos: None,
+            ..Default::default()
+        };
+        for click in ["click here", "right click", "double click there"] {
+            assert_eq!(match_instant(click, &ctx), None);
         }
+        // Top-left primary monitor pixel `(0, 0)` is a valid cursor coordinate.
+        ctx.cursor_pos = Some((0, 0));
+        assert_eq!(
+            match_instant("click here", &ctx),
+            Some(ActionCommand::Click {
+                x: 0,
+                y: 0,
+                button: MouseButton::Left,
+                count: 1,
+            })
+        );
+        assert_eq!(
+            match_instant("right click", &ctx),
+            Some(ActionCommand::RightClick { x: 0, y: 0 })
+        );
+        assert_eq!(
+            match_instant("double click there", &ctx),
+            Some(ActionCommand::DoubleClick { x: 0, y: 0 })
+        );
         ctx.cursor_pos = Some((-45, 230));
         assert!(matches!(
             match_instant("click here", &ctx),
@@ -1921,6 +1924,24 @@ mod tests {
                     target: "chrome".into()
                 },
                 "click New".into()
+            ))
+        );
+        assert_eq!(
+            split_leading_live_clause("maximize window and draw a house", &ctx),
+            Some((
+                ActionCommand::WindowSnap {
+                    direction: SnapDirection::Maximize
+                },
+                "draw a house".into()
+            ))
+        );
+        assert_eq!(
+            split_leading_live_clause("snap window left, then open notes", &ctx),
+            Some((
+                ActionCommand::WindowSnap {
+                    direction: SnapDirection::Left
+                },
+                "open notes".into()
             ))
         );
 

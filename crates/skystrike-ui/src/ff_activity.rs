@@ -90,15 +90,28 @@ impl ActivityBuddyState {
 
     /// Friendly case-insensitive label parser covering all 8 activity states.
     pub fn from_label(label: &str) -> Self {
-        match label.trim().to_ascii_lowercase().as_str() {
-            "listening" => Self::Listening,
-            "thinking" => Self::Thinking,
-            "working" => Self::Working,
-            "paused" => Self::Paused,
-            "waiting" | "waiting for you" => Self::Waiting,
-            "error" | "failed" => Self::Error,
-            "done" | "complete" | "completed" => Self::Done,
-            _ => Self::Idle,
+        let trimmed = label.trim();
+        if trimmed.eq_ignore_ascii_case("listening") {
+            Self::Listening
+        } else if trimmed.eq_ignore_ascii_case("thinking") {
+            Self::Thinking
+        } else if trimmed.eq_ignore_ascii_case("working") {
+            Self::Working
+        } else if trimmed.eq_ignore_ascii_case("paused") {
+            Self::Paused
+        } else if trimmed.eq_ignore_ascii_case("waiting")
+            || trimmed.eq_ignore_ascii_case("waiting for you")
+        {
+            Self::Waiting
+        } else if trimmed.eq_ignore_ascii_case("error") || trimmed.eq_ignore_ascii_case("failed") {
+            Self::Error
+        } else if trimmed.eq_ignore_ascii_case("done")
+            || trimmed.eq_ignore_ascii_case("complete")
+            || trimmed.eq_ignore_ascii_case("completed")
+        {
+            Self::Done
+        } else {
+            Self::Idle
         }
     }
 
@@ -582,6 +595,46 @@ pub fn active_step_pulse_alpha(time_sec: f64, reduced_motion: bool) -> f32 {
     (0.5 + 0.5 * (time_sec * ACTIVE_STEP_PULSE_RAD_PER_SEC).cos()).clamp(0.0, 1.0) as f32
 }
 
+fn fill_waveform_bar_heights(
+    out: &mut [f32],
+    mic_level: f32,
+    recent_samples: &[f32],
+    time_sec: f64,
+    reduced_motion: bool,
+) {
+    const FLOOR: f32 = 0.14;
+    let bar_count = out.len();
+    if bar_count == 0 {
+        return;
+    }
+    let level = sanitize_unit(mic_level);
+    let t = if time_sec.is_finite() { time_sec } else { 0.0 };
+    let mid = (bar_count.saturating_sub(1)) as f32 * 0.5;
+    let denom = mid.max(1.0);
+
+    for (i, slot) in out.iter_mut().enumerate() {
+        let dist = ((i as f32) - mid).abs() / denom;
+        // Smooth Hann-like studio envelope: strongest in center, tapered at edges.
+        let envelope = 0.36 + 0.64 * (dist * std::f32::consts::FRAC_PI_2).cos().powi(2);
+
+        let energy = if !recent_samples.is_empty() {
+            let idx = ((i * recent_samples.len()) / bar_count).min(recent_samples.len() - 1);
+            let sample = sanitize_unit(recent_samples[idx]);
+            sample.max(level * 0.45)
+        } else if reduced_motion {
+            level
+        } else {
+            let f1 = (t * 7.4 + (i as f64) * 0.72).sin();
+            let f2 = (t * 4.1 - (i as f64) * 1.13).cos();
+            let harmonic = (0.62 + 0.24 * f1 + 0.14 * f2) as f32;
+            let idle_breath = 0.05 * (0.5 + 0.5 * (t * 2.2 + (i as f64) * 0.5).sin()) as f32;
+            (level * harmonic + idle_breath).clamp(0.0, 1.0)
+        };
+
+        *slot = (FLOOR + (1.0 - FLOOR) * energy * envelope).clamp(0.12, 1.0);
+    }
+}
+
 /// Computes normalized bar heights in `[0.12, 1.0]` for the live mic waveform
 /// pill, combining a smooth center-weighted studio voice envelope with either
 /// recent RMS samples or organic multi-harmonic modulation of `mic_level`.
@@ -592,38 +645,15 @@ pub fn waveform_bar_heights(
     bar_count: usize,
     reduced_motion: bool,
 ) -> Vec<f32> {
-    const FLOOR: f32 = 0.14;
-    if bar_count == 0 {
-        return Vec::new();
-    }
-    let level = sanitize_unit(mic_level);
-    let t = if time_sec.is_finite() { time_sec } else { 0.0 };
-    let mid = (bar_count.saturating_sub(1)) as f32 * 0.5;
-    let denom = mid.max(1.0);
-
-    (0..bar_count)
-        .map(|i| {
-            let dist = ((i as f32) - mid).abs() / denom;
-            // Smooth Hann-like studio envelope: strongest in center, tapered at edges.
-            let envelope = 0.36 + 0.64 * (dist * std::f32::consts::FRAC_PI_2).cos().powi(2);
-
-            let energy = if !recent_samples.is_empty() {
-                let idx = ((i * recent_samples.len()) / bar_count).min(recent_samples.len() - 1);
-                let sample = sanitize_unit(recent_samples[idx]);
-                sample.max(level * 0.45)
-            } else if reduced_motion {
-                level
-            } else {
-                let f1 = (t * 7.4 + (i as f64) * 0.72).sin();
-                let f2 = (t * 4.1 - (i as f64) * 1.13).cos();
-                let harmonic = (0.62 + 0.24 * f1 + 0.14 * f2) as f32;
-                let idle_breath = 0.05 * (0.5 + 0.5 * (t * 2.2 + (i as f64) * 0.5).sin()) as f32;
-                (level * harmonic + idle_breath).clamp(0.0, 1.0)
-            };
-
-            (FLOOR + (1.0 - FLOOR) * energy * envelope).clamp(0.12, 1.0)
-        })
-        .collect()
+    let mut out = vec![0.0_f32; bar_count];
+    fill_waveform_bar_heights(
+        &mut out,
+        mic_level,
+        recent_samples,
+        time_sec,
+        reduced_motion,
+    );
+    out
 }
 
 /// Formats elapsed task seconds into a compact studio clock (`0:00`, `1:05`).
@@ -704,6 +734,8 @@ pub fn paint_thinking_shimmer_bar(
 
     let clipped = painter.with_clip_rect(inner.intersect(painter.clip_rect()));
     let mut mesh = Mesh::default();
+    mesh.vertices.reserve(stops.len() * 2);
+    mesh.indices.reserve((stops.len() - 1) * 6);
     for &(t, color) in stops {
         let top = lerp_pos2(quad[0], quad[1], t);
         let bot = lerp_pos2(quad[3], quad[2], t);
@@ -811,11 +843,13 @@ pub fn show_mic_waveform_pill(
         pal.accent
     };
     let bar_count = cfg.bar_count.clamp(5, 31);
-    let heights = waveform_bar_heights(
+    let mut heights_buf = [0.0_f32; 31];
+    let heights = &mut heights_buf[..bar_count];
+    fill_waveform_bar_heights(
+        heights,
         level,
         cfg.recent_samples,
         cfg.time_sec,
-        bar_count,
         style.reduced_motion,
     );
     let peak_level = heights.iter().copied().fold(0.0_f32, f32::max);
@@ -1076,7 +1110,7 @@ pub fn show_activity_pill(
                     let display_text = if label.is_empty() && cfg.confirm_pending {
                         "Waiting for you".to_owned()
                     } else {
-                        label.clone()
+                        label
                     };
                     ui.label(
                         egui::RichText::new(display_text)
@@ -1086,16 +1120,17 @@ pub fn show_activity_pill(
 
                     // Compact 5-bar inline live mic meter when Listening
                     if cfg.state == ActivityBuddyState::Listening {
-                        let mini = waveform_bar_heights(
-                            cfg.mic_level,
-                            &[],
-                            cfg.time_sec,
-                            5,
-                            style.reduced_motion,
-                        );
                         let (mini_rect, _) =
                             ui.allocate_exact_size(Vec2::new(22.0, 14.0), Sense::hover());
                         if ui.is_rect_visible(mini_rect) {
+                            let mut mini = [0.0_f32; 5];
+                            fill_waveform_bar_heights(
+                                &mut mini,
+                                cfg.mic_level,
+                                &[],
+                                cfg.time_sec,
+                                style.reduced_motion,
+                            );
                             let p = ui.painter_at(mini_rect);
                             let mid_y = mini_rect.center().y;
                             for (i, &h_norm) in mini.iter().enumerate() {
@@ -1362,6 +1397,7 @@ pub fn show_step_progress_trail(
     let dark = resolve_dark(ui, style);
     let pal = palette::for_dark(dark);
     let tokens = GlassTokens::resolve(pal, dark, style);
+    let animating = trail.is_animating();
 
     let mut stop_clicked = false;
     let mut stop_rect = None;
@@ -1406,7 +1442,7 @@ pub fn show_step_progress_trail(
                 });
 
                 // Slim thinking diagonal shimmer rail while thinking or active
-                if trail.is_animating() {
+                if animating {
                     let bar_w = ui.available_width().max(120.0);
                     show_thinking_shimmer_bar(ui, bar_w, 5.0, time_sec, style);
                 }
@@ -1531,7 +1567,7 @@ pub fn show_step_progress_trail(
             });
         });
 
-    if trail.is_animating() && !style.reduced_motion {
+    if animating && !style.reduced_motion {
         ui.ctx().request_repaint_after(Duration::from_millis(16));
     }
 
@@ -1725,10 +1761,9 @@ fn sanitize_unit(value: f32) -> f32 {
 }
 
 fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        text.to_owned()
-    } else {
-        text.chars().take(max_chars).collect()
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => text[..idx].to_owned(),
+        None => text.to_owned(),
     }
 }
 

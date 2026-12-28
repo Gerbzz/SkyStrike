@@ -5,8 +5,9 @@
 //!
 //! Zero external crates beyond `skystrike-core`'s existing dependencies (`serde`, `thiserror`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -122,7 +123,7 @@ pub fn validate_home_rel(path: &str) -> Result<String, SimError> {
         )));
     }
     let rel = if path == "~" { "" } else { &path[2..] };
-    let mut parts = Vec::new();
+    let mut out = String::with_capacity(rel.len());
     for part in rel.split('/') {
         if part.is_empty() {
             continue;
@@ -132,9 +133,12 @@ pub fn validate_home_rel(path: &str) -> Result<String, SimError> {
                 "path may not contain . or ..: {path:?}"
             )));
         }
-        parts.push(part);
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(part);
     }
-    Ok(parts.join("/"))
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -324,14 +328,16 @@ impl JsonValue {
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            Self::Int(i) => out.push_str(&i.to_string()),
+            Self::Int(i) => {
+                let _ = write!(out, "{i}");
+            }
             Self::Float(f) => {
                 if !f.is_finite() {
                     out.push_str("null");
                 } else {
-                    let s = f.to_string();
-                    out.push_str(&s);
-                    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+                    let start = out.len();
+                    let _ = write!(out, "{f}");
+                    if !out[start..].contains(['.', 'e', 'E']) {
                         out.push_str(".0");
                     }
                 }
@@ -423,7 +429,7 @@ fn write_json_string(s: &str, out: &mut String) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+                let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
         }
@@ -515,10 +521,26 @@ impl<'a> JsonParser<'a> {
     fn parse_string(&mut self) -> Result<String, SimError> {
         self.expect(b'"')?;
         let mut out = String::new();
-        while let Some(b) = self.next_byte() {
-            match b {
-                b'"' => return Ok(out),
-                b'\\' => match self.next_byte() {
+        let mut chunk_start = self.pos;
+        while let Some(&b) = self.src.get(self.pos) {
+            if b == b'"' {
+                let tail = std::str::from_utf8(&self.src[chunk_start..self.pos])
+                    .map_err(|_| SimError::Codec("invalid UTF-8 in JSON string".into()))?;
+                self.pos += 1;
+                if out.is_empty() {
+                    return Ok(tail.to_string());
+                }
+                out.push_str(tail);
+                return Ok(out);
+            }
+            if b == b'\\' {
+                if self.pos > chunk_start {
+                    let prefix = std::str::from_utf8(&self.src[chunk_start..self.pos])
+                        .map_err(|_| SimError::Codec("invalid UTF-8 in JSON string".into()))?;
+                    out.push_str(prefix);
+                }
+                self.pos += 1;
+                match self.next_byte() {
                     Some(b'"') => out.push('"'),
                     Some(b'\\') => out.push('\\'),
                     Some(b'/') => out.push('/'),
@@ -548,20 +570,10 @@ impl<'a> JsonParser<'a> {
                         }
                     }
                     _ => return Err(SimError::Codec("invalid escape sequence".to_string())),
-                },
-                _ => {
-                    // Decode UTF-8 sequence starting at pos - 1.
-                    let start = self.pos - 1;
-                    let width = utf8_char_width(b);
-                    let end = start + width;
-                    if end > self.src.len() {
-                        return Err(SimError::Codec("truncated UTF-8 in JSON string".into()));
-                    }
-                    let slice = std::str::from_utf8(&self.src[start..end])
-                        .map_err(|_| SimError::Codec("invalid UTF-8 in JSON string".into()))?;
-                    out.push_str(slice);
-                    self.pos = end;
                 }
+                chunk_start = self.pos;
+            } else {
+                self.pos += 1;
             }
         }
         Err(SimError::Codec("unterminated JSON string".to_string()))
@@ -678,18 +690,6 @@ impl<'a> JsonParser<'a> {
     }
 }
 
-const fn utf8_char_width(first: u8) -> usize {
-    if first < 0x80 {
-        1
-    } else if first < 0xE0 {
-        2
-    } else if first < 0xF0 {
-        3
-    } else {
-        4
-    }
-}
-
 // ---------------------------------------------------------------------------
 // Pure-Rust URL-safe Base64 (matching Python base64.urlsafe_b64encode/decode)
 // ---------------------------------------------------------------------------
@@ -697,8 +697,8 @@ const fn utf8_char_width(first: u8) -> usize {
 const B64_URL_TABLE: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 
-fn b64_url_encode(data: &[u8]) -> String {
-    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+fn b64_url_encode_into(data: &[u8], out: &mut String) {
+    out.reserve(data.len().div_ceil(3) * 4);
     for chunk in data.chunks(3) {
         let b0 = chunk[0];
         let b1 = if chunk.len() > 1 { chunk[1] } else { 0 };
@@ -717,7 +717,6 @@ fn b64_url_encode(data: &[u8]) -> String {
             out.push('=');
         }
     }
-    out
 }
 
 fn b64_url_decode_char(b: u8) -> Option<u8> {
@@ -782,7 +781,10 @@ fn b64_url_decode(input: &str) -> Result<Vec<u8>, SimError> {
 #[must_use]
 pub fn encode_step(step: &JsonValue) -> String {
     let json = step.to_json_string();
-    format!("{SCRIPTED_MARK}{}", b64_url_encode(json.as_bytes()))
+    let mut out = String::with_capacity(SCRIPTED_MARK.len() + json.len().div_ceil(3) * 4);
+    out.push_str(SCRIPTED_MARK);
+    b64_url_encode_into(json.as_bytes(), &mut out);
+    out
 }
 
 /// Decodes a `type "e2e:..."` payload back into its JSON step, or `None`.
@@ -795,7 +797,17 @@ pub fn decode_step(text: &str) -> Option<JsonValue> {
 }
 
 fn scripted_quote(text: &str) -> String {
-    format!("\"{}\"", text.replace('"', "'").replace('\n', " "))
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push('\''),
+            '\n' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 /// Callback supplying real-client lines for confirm cases (`agent_ask`).
@@ -1598,29 +1610,36 @@ impl SimWorld {
         value: Option<&str>,
         kind: DefaultKind,
     ) -> Result<(), SimError> {
-        let dom_key = Self::normalize_domain(domain).to_string();
+        let dom = Self::normalize_domain(domain);
         match value {
             None => {
-                if let Some(d) = self.defaults.get_mut(&dom_key) {
+                if let Some(d) = self.defaults.get_mut(dom) {
                     d.remove(key);
                 }
             }
             Some(v) if kind == DefaultKind::Bool => {
-                let lower = v.to_ascii_lowercase();
-                let normalized = match lower.as_str() {
-                    "true" | "1" | "yes" => "1",
-                    "false" | "0" | "no" => "0",
-                    _ => return Err(SimError::CaseError(format!("not a bool: {v:?}"))),
+                let normalized = if v.eq_ignore_ascii_case("true")
+                    || v == "1"
+                    || v.eq_ignore_ascii_case("yes")
+                {
+                    "1"
+                } else if v.eq_ignore_ascii_case("false")
+                    || v == "0"
+                    || v.eq_ignore_ascii_case("no")
+                {
+                    "0"
+                } else {
+                    return Err(SimError::CaseError(format!("not a bool: {v:?}")));
                 };
                 self.defaults
-                    .entry(dom_key)
+                    .entry(dom.to_string())
                     .or_default()
                     .insert(key.to_string(), normalized.to_string());
             }
             Some(v) => {
                 let expanded = self.expand(v)?;
                 self.defaults
-                    .entry(dom_key)
+                    .entry(dom.to_string())
                     .or_default()
                     .insert(key.to_string(), expanded);
             }
@@ -1758,10 +1777,9 @@ impl SimWorld {
             self.opens.push((t.to_string(), "url".to_string()));
             return (t.to_string(), "url");
         }
-        let lower = t.to_ascii_lowercase();
         let home_folder = HOME_FOLDERS
             .iter()
-            .find(|(k, _)| *k == lower)
+            .find(|(k, _)| k.eq_ignore_ascii_case(t))
             .map(|(_, v)| *v)
             .or_else(|| {
                 if t == "~" || t.starts_with("~/") {
@@ -1779,8 +1797,7 @@ impl SimWorld {
             }
         } else {
             for &app in APPS {
-                if lower == app.to_ascii_lowercase() || lower == app_name(app).to_ascii_lowercase()
-                {
+                if t.eq_ignore_ascii_case(app) || t.eq_ignore_ascii_case(app_name(app)) {
                     self.open_app(app);
                     self.opens.push((t.to_string(), "app".to_string()));
                     return (app.to_string(), "app");
@@ -1897,13 +1914,15 @@ impl SimWorld {
                         h.done = true;
                         continue;
                     }
-                    let title = h.args[0].clone();
                     let seconds = h.args[1].parse::<f64>().unwrap_or(0.0);
                     let k = (seconds as i64).min(elapsed.floor() as i64 + 1).max(0) as usize;
-                    let mut body = (1..=k)
-                        .map(|i| format!("line {i}"))
-                        .collect::<Vec<_>>()
-                        .join("\n");
+                    let mut body = String::with_capacity(k * 8 + 4);
+                    for i in 1..=k {
+                        if i > 1 {
+                            body.push('\n');
+                        }
+                        let _ = write!(body, "line {i}");
+                    }
                     if elapsed >= seconds {
                         if !body.is_empty() {
                             body.push('\n');
@@ -1911,6 +1930,7 @@ impl SimWorld {
                         body.push_str("END");
                         h.done = true;
                     }
+                    let title = h.args[0].as_str();
                     if let Some(n) = self.notes.iter_mut().find(|n| n.title == title) {
                         if n.body != body {
                             n.body = body;
@@ -1918,7 +1938,7 @@ impl SimWorld {
                         }
                     } else {
                         self.notes.push(SimNote {
-                            title,
+                            title: title.to_string(),
                             body,
                             folder: "Notes".to_string(),
                             is_new: false,
@@ -1997,8 +2017,14 @@ impl SimWorld {
                 lines.push(format!("dialog: {text} [Cancel] [{default}]"));
             }
         }
-        let running = self.running.iter().cloned().collect::<Vec<_>>().join(", ");
-        lines.push(format!("running: {running}"));
+        let mut running_line = String::from("running: ");
+        for (i, app) in self.running.iter().enumerate() {
+            if i > 0 {
+                running_line.push_str(", ");
+            }
+            running_line.push_str(app);
+        }
+        lines.push(running_line);
         lines
     }
 
@@ -2406,12 +2432,12 @@ impl SimWorld {
                         }
                     }
                     if let Some(idx) = self.selected_message_index() {
-                        let body = self.mail["E2E Inbox"][idx].body.clone();
+                        let body = self.mail["E2E Inbox"][idx].body.as_str();
                         add("AXButton", "Reply", SimElementMeta::default());
                         add("AXButton", "Forward", SimElementMeta::default());
                         add("AXMenuButton", "Move to", SimElementMeta::default());
-                        for url in extract_urls(&body) {
-                            add("AXLink", &url, SimElementMeta::default());
+                        for url in extract_urls(body) {
+                            add("AXLink", url, SimElementMeta::default());
                         }
                     }
                 }
@@ -2503,12 +2529,12 @@ impl SimWorld {
                         add("AXRow", &n.title, SimElementMeta::default());
                     }
                     if let Some(idx) = self.selected_note_index() {
-                        let body = self.notes[idx].body.clone();
+                        let body = self.notes[idx].body.as_str();
                         add(
                             "AXTextArea",
                             "Note body",
                             SimElementMeta {
-                                value: non_empty(tail_chars(&body, 60)),
+                                value: non_empty(tail_chars(body, 60)),
                                 ..Default::default()
                             },
                         );
@@ -2611,14 +2637,14 @@ impl SimWorld {
 
     /// Returns the numbered `ax.elements` table (`simui.table`).
     pub fn element_table(&mut self, ids: &mut ElementIds) -> Vec<TableEntry> {
-        let mut seen = HashSet::new();
-        let mut out = Vec::new();
-        for (k, el) in self.elements() {
-            if seen.insert(k.clone()) {
-                out.push(TableEntry {
-                    n: ids.get(&k),
-                    element: el,
-                });
+        let elements = self.elements();
+        let mut seen = HashSet::with_capacity(elements.len());
+        let mut out = Vec::with_capacity(elements.len());
+        for (k, el) in elements {
+            if !seen.contains(&k) {
+                let n = ids.get(&k);
+                seen.insert(k);
+                out.push(TableEntry { n, element: el });
             }
         }
         out
@@ -2917,7 +2943,7 @@ impl SimWorld {
         } else if self.ui.sheet.as_deref() == Some("spotlight") {
             self.spotlight_keys(&chord);
         } else {
-            match self.front.clone().as_deref() {
+            match self.front.as_deref() {
                 Some("Finder") => self.finder_keys(&chord),
                 Some("Mail") => self.mail_keys(&chord),
                 Some("Safari") => self.safari_keys(&chord),
@@ -2940,16 +2966,18 @@ impl SimWorld {
 
     fn spotlight_keys(&mut self, chord: &[&str]) {
         if chord_eq(chord, &["return"]) {
-            let text = self.ui.buffer.trim().to_ascii_lowercase();
+            let text = self.ui.buffer.trim();
+            let matched = if text.is_empty() {
+                None
+            } else {
+                APPS.iter().copied().find(|&a| {
+                    text.eq_ignore_ascii_case(a) || text.eq_ignore_ascii_case(app_name(a))
+                })
+            };
             self.ui.sheet = None;
             self.ui.buffer.clear();
-            if !text.is_empty() {
-                for &a in APPS {
-                    if text == a.to_ascii_lowercase() || text == app_name(a).to_ascii_lowercase() {
-                        self.open_app(a);
-                        return;
-                    }
-                }
+            if let Some(a) = matched {
+                self.open_app(a);
             }
         } else if chord_eq(chord, &["delete"]) {
             self.ui.buffer.pop();
@@ -3319,14 +3347,16 @@ impl SimWorld {
                     .collect::<Vec<_>>()
             })
             .unwrap_or_default();
-        let query = fields
-            .iter()
-            .map(|f| {
-                let val = self.safari.form.get(f).map(String::as_str).unwrap_or("");
-                format!("{}={}", url_encode(f), url_encode(val))
-            })
-            .collect::<Vec<_>>()
-            .join("&");
+        let mut query = String::new();
+        for (i, f) in fields.iter().enumerate() {
+            if i > 0 {
+                query.push('&');
+            }
+            let val = self.safari.form.get(f).map(String::as_str).unwrap_or("");
+            url_encode_into(f, &mut query);
+            query.push('=');
+            url_encode_into(val, &mut query);
+        }
         let base = self.safari.url.as_deref().unwrap_or("");
         let action = url_join(base, &form.action);
         let next = if query.is_empty() {
@@ -3544,7 +3574,7 @@ impl ElementIds {
                 if valid {
                     let id = self.get(inner);
                     out.push('#');
-                    out.push_str(&id.to_string());
+                    let _ = write!(out, "{id}");
                     rest = &after[end + 1..];
                     continue;
                 }
@@ -3601,12 +3631,17 @@ impl SitePage {
 
         let mut rest = html;
         while let Some(lt) = rest.find('<') {
-            let text_chunk = decode_html_entities(&rest[..lt]);
-            if in_tag.is_some() {
-                cur_text.push_str(&text_chunk);
-            }
-            if in_label {
-                label_text.push_str(&text_chunk);
+            if in_tag.is_some() || in_label {
+                let raw_chunk = &rest[..lt];
+                if !raw_chunk.is_empty() {
+                    let text_chunk = decode_html_entities(raw_chunk);
+                    if in_tag.is_some() {
+                        cur_text.push_str(&text_chunk);
+                    }
+                    if in_label {
+                        label_text.push_str(&text_chunk);
+                    }
+                }
             }
             let after_lt = &rest[lt + 1..];
             let Some(gt) = after_lt.find('>') else {
@@ -3619,45 +3654,38 @@ impl SitePage {
                 continue;
             }
             if let Some(closing) = raw_tag.strip_prefix('/') {
-                let name = closing
-                    .split_whitespace()
-                    .next()
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                match name.as_str() {
-                    "title" => {
-                        if in_tag == Some("title") {
-                            page.title = cur_text.trim().to_string();
-                            in_tag = None;
-                        }
+                let name = closing.split_whitespace().next().unwrap_or("");
+                if name.eq_ignore_ascii_case("title") {
+                    if in_tag == Some("title") {
+                        page.title = cur_text.trim().to_string();
+                        in_tag = None;
                     }
-                    "a" => {
-                        if in_tag == Some("a") {
-                            page.items.push(SiteItem {
-                                role: "AXLink".to_string(),
-                                name: cur_text.trim().to_string(),
-                                href: std::mem::take(&mut cur_href),
-                                field: String::new(),
-                                form: None,
-                            });
-                            in_tag = None;
-                        }
+                } else if name.eq_ignore_ascii_case("a") {
+                    if in_tag == Some("a") {
+                        page.items.push(SiteItem {
+                            role: "AXLink".to_string(),
+                            name: cur_text.trim().to_string(),
+                            href: std::mem::take(&mut cur_href),
+                            field: String::new(),
+                            form: None,
+                        });
+                        in_tag = None;
                     }
-                    "button" => {
-                        if in_tag == Some("button") {
-                            page.items.push(SiteItem {
-                                role: "AXButton".to_string(),
-                                name: cur_text.trim().to_string(),
-                                href: String::new(),
-                                field: String::new(),
-                                form: cur_form.clone(),
-                            });
-                            in_tag = None;
-                        }
+                } else if name.eq_ignore_ascii_case("button") {
+                    if in_tag == Some("button") {
+                        page.items.push(SiteItem {
+                            role: "AXButton".to_string(),
+                            name: cur_text.trim().to_string(),
+                            href: String::new(),
+                            field: String::new(),
+                            form: cur_form.clone(),
+                        });
+                        in_tag = None;
                     }
-                    "label" => in_label = false,
-                    "form" => cur_form = None,
-                    _ => {}
+                } else if name.eq_ignore_ascii_case("label") {
+                    in_label = false;
+                } else if name.eq_ignore_ascii_case("form") {
+                    cur_form = None;
                 }
                 continue;
             }
@@ -3667,68 +3695,60 @@ impl SitePage {
                 Some(idx) => (&stripped[..idx], &stripped[idx..]),
                 None => (stripped, ""),
             };
-            let tag = tag_name.to_ascii_lowercase();
-            let attrs = parse_html_attrs(attrs_str);
 
-            match tag.as_str() {
-                "title" => {
-                    in_tag = Some("title");
-                    cur_text.clear();
-                }
-                "a" => {
-                    in_tag = Some("a");
-                    cur_text.clear();
-                    cur_href = attrs.get("href").cloned().unwrap_or_default();
-                }
-                "button" => {
-                    in_tag = Some("button");
-                    cur_text.clear();
-                }
-                "form" => {
-                    form_count += 1;
-                    cur_form = Some(SiteForm {
-                        id: form_count,
-                        action: attrs.get("action").cloned().unwrap_or_default(),
-                    });
-                }
-                "label" => {
-                    in_label = true;
-                    label_text.clear();
-                }
-                "input" | "textarea" => {
-                    let kind = if tag == "input" {
-                        attrs
-                            .get("type")
-                            .map(|s| s.to_ascii_lowercase())
-                            .unwrap_or_else(|| "text".to_string())
-                    } else {
-                        "textarea".to_string()
-                    };
-                    if kind == "hidden" {
+            if tag_name.eq_ignore_ascii_case("title") {
+                in_tag = Some("title");
+                cur_text.clear();
+            } else if tag_name.eq_ignore_ascii_case("a") {
+                let mut attrs = parse_html_attrs(attrs_str);
+                in_tag = Some("a");
+                cur_text.clear();
+                cur_href = attrs.remove("href").unwrap_or_default();
+            } else if tag_name.eq_ignore_ascii_case("button") {
+                in_tag = Some("button");
+                cur_text.clear();
+            } else if tag_name.eq_ignore_ascii_case("form") {
+                let mut attrs = parse_html_attrs(attrs_str);
+                form_count += 1;
+                cur_form = Some(SiteForm {
+                    id: form_count,
+                    action: attrs.remove("action").unwrap_or_default(),
+                });
+            } else if tag_name.eq_ignore_ascii_case("label") {
+                in_label = true;
+                label_text.clear();
+            } else if tag_name.eq_ignore_ascii_case("input")
+                || tag_name.eq_ignore_ascii_case("textarea")
+            {
+                let mut attrs = parse_html_attrs(attrs_str);
+                let role = if tag_name.eq_ignore_ascii_case("textarea") {
+                    "AXTextArea"
+                } else {
+                    let kind = attrs.get("type").map(String::as_str).unwrap_or("text");
+                    if kind.eq_ignore_ascii_case("hidden") {
                         continue;
                     }
-                    let role = match kind.as_str() {
-                        "password" => "AXSecureTextField",
-                        "textarea" => "AXTextArea",
-                        _ => "AXTextField",
-                    };
-                    let name = attrs
-                        .get("aria-label")
-                        .map(String::as_str)
-                        .filter(|s| !s.is_empty())
-                        .unwrap_or(label_text.as_str())
-                        .trim()
-                        .to_string();
-                    let field = attrs.get("name").cloned().unwrap_or_default();
-                    page.items.push(SiteItem {
-                        role: role.to_string(),
-                        name,
-                        href: String::new(),
-                        field,
-                        form: cur_form.clone(),
-                    });
-                }
-                _ => {}
+                    if kind.eq_ignore_ascii_case("password") {
+                        "AXSecureTextField"
+                    } else {
+                        "AXTextField"
+                    }
+                };
+                let name = attrs
+                    .get("aria-label")
+                    .map(String::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(label_text.as_str())
+                    .trim()
+                    .to_string();
+                let field = attrs.remove("name").unwrap_or_default();
+                page.items.push(SiteItem {
+                    role: role.to_string(),
+                    name,
+                    href: String::new(),
+                    field,
+                    form: cur_form.clone(),
+                });
             }
         }
         page
@@ -3775,13 +3795,13 @@ fn parse_html_attrs(input: &str) -> HashMap<String, String> {
                 if i < bytes.len() {
                     i += 1;
                 }
-                decode_html_entities(v)
+                decode_html_entities(v).into_owned()
             } else {
                 let v_start = i;
                 while i < bytes.len() && !bytes[i].is_ascii_whitespace() {
                     i += 1;
                 }
-                decode_html_entities(&input[v_start..i])
+                decode_html_entities(&input[v_start..i]).into_owned()
             }
         } else {
             String::new()
@@ -3791,9 +3811,9 @@ fn parse_html_attrs(input: &str) -> HashMap<String, String> {
     map
 }
 
-fn decode_html_entities(s: &str) -> String {
+fn decode_html_entities(s: &str) -> Cow<'_, str> {
     if !s.contains('&') {
-        return s.to_string();
+        return Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len());
     let mut rest = s;
@@ -3826,7 +3846,7 @@ fn decode_html_entities(s: &str) -> String {
         rest = after;
     }
     out.push_str(rest);
-    out
+    Cow::Owned(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -3842,23 +3862,20 @@ fn non_empty(s: &str) -> Option<String> {
 }
 
 fn tail_chars(s: &str, max_chars: usize) -> &str {
-    let total = s.chars().count();
-    if total <= max_chars {
+    if max_chars == 0 {
         return s;
     }
-    let skip = total - max_chars;
-    s.char_indices()
-        .nth(skip)
-        .map(|(idx, _)| &s[idx..])
-        .unwrap_or(s)
+    match s.char_indices().rev().nth(max_chars - 1) {
+        Some((idx, _)) => &s[idx..],
+        None => s,
+    }
 }
 
 fn normalize_chord<'a>(keys: &[&'a str]) -> Vec<&'a str> {
-    let mut set = BTreeSet::new();
-    for &k in keys {
-        set.insert(k);
-    }
-    set.into_iter().collect()
+    let mut out = keys.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 fn chord_eq(normalized: &[&str], target: &[&str]) -> bool {
@@ -3868,7 +3885,7 @@ fn chord_eq(normalized: &[&str], target: &[&str]) -> bool {
     target.iter().all(|k| normalized.binary_search(k).is_ok())
 }
 
-fn extract_urls(body: &str) -> Vec<String> {
+fn extract_urls(body: &str) -> Vec<&str> {
     let mut urls = Vec::new();
     let mut rest = body;
     while let Some(pos) = rest
@@ -3881,7 +3898,7 @@ fn extract_urls(body: &str) -> Vec<String> {
         let end = slice
             .find(|c: char| c.is_whitespace())
             .unwrap_or(slice.len());
-        urls.push(slice[..end].to_string());
+        urls.push(&slice[..end]);
         rest = &slice[end..];
     }
     urls
@@ -3934,37 +3951,40 @@ fn url_join(base: &str, rel: &str) -> String {
         Some(idx) => (&rest[..idx], &rest[idx..]),
         None => (rest, "/"),
     };
-    let origin = format!("{scheme}://{authority}");
     if rel.starts_with('/') {
-        return format!("{origin}{rel}");
+        return format!("{scheme}://{authority}{rel}");
     }
     let path_only = path_and_more.split(&['?', '#'][..]).next().unwrap_or("/");
     if rel.starts_with('?') {
-        return format!("{origin}{path_only}{rel}");
+        return format!("{scheme}://{authority}{path_only}{rel}");
     }
     if rel.starts_with('#') {
         let no_frag = path_and_more.split('#').next().unwrap_or(path_only);
-        return format!("{origin}{no_frag}{rel}");
+        return format!("{scheme}://{authority}{no_frag}{rel}");
     }
     let dir = match path_only.rfind('/') {
         Some(idx) => &path_only[..=idx],
         None => "/",
     };
-    format!("{origin}{dir}{rel}")
+    format!("{scheme}://{authority}{dir}{rel}")
 }
 
-fn url_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+fn url_encode_into(s: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    out.reserve(s.len());
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
                 out.push(b as char);
             }
             b' ' => out.push('+'),
-            other => out.push_str(&format!("%{other:02X}")),
+            other => {
+                out.push('%');
+                out.push(HEX[(other >> 4) as usize] as char);
+                out.push(HEX[(other & 0x0F) as usize] as char);
+            }
         }
     }
-    out
 }
 
 // ---------------------------------------------------------------------------

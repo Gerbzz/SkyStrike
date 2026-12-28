@@ -341,6 +341,8 @@ pub fn paint_drop_mark(painter: &egui::Painter, rect: Rect, tokens: &ComponentTo
     let centroid = Pos2::new(sum_x * inv_n, sum_y * inv_n);
 
     let mut mesh = Mesh::default();
+    mesh.vertices.reserve(points.len() + 1);
+    mesh.indices.reserve(points.len() * 3);
     mesh.colored_vertex(centroid, grad_color(centroid));
     for &p in &points {
         mesh.colored_vertex(p, grad_color(p));
@@ -1010,6 +1012,7 @@ fn paint_rounded_rect_vgradient(
     }
     let r = radius.clamp(0.0, rect.width().min(rect.height()) * 0.5);
     const CORNER_STEPS: usize = 6;
+    const RING_LEN: usize = 4 * (CORNER_STEPS + 1);
     let corners = [
         (Pos2::new(rect.max.x - r, rect.min.y + r), -FRAC_PI_2, 0.0),
         (Pos2::new(rect.max.x - r, rect.max.y - r), 0.0, FRAC_PI_2),
@@ -1025,12 +1028,14 @@ fn paint_rounded_rect_vgradient(
         ),
     ];
 
-    let mut ring = Vec::with_capacity(4 * (CORNER_STEPS + 1));
+    let mut ring = [Pos2::ZERO; RING_LEN];
+    let mut ring_idx = 0;
     for (center, start_a, end_a) in corners {
         for i in 0..=CORNER_STEPS {
             let frac = i as f32 / CORNER_STEPS as f32;
             let a = start_a + (end_a - start_a) * frac;
-            ring.push(Pos2::new(center.x + r * a.cos(), center.y + r * a.sin()));
+            ring[ring_idx] = Pos2::new(center.x + r * a.cos(), center.y + r * a.sin());
+            ring_idx += 1;
         }
     }
 
@@ -1042,11 +1047,13 @@ fn paint_rounded_rect_vgradient(
 
     let center = rect.center();
     let mut mesh = Mesh::default();
+    mesh.vertices.reserve(RING_LEN + 1);
+    mesh.indices.reserve(RING_LEN * 3);
     mesh.colored_vertex(center, color_at_y(center.y));
     for &p in &ring {
         mesh.colored_vertex(p, color_at_y(p.y));
     }
-    let n = ring.len() as u32;
+    let n = RING_LEN as u32;
     for i in 0..n {
         let next = (i + 1) % n;
         mesh.add_triangle(0, 1 + i, 1 + next);
@@ -1173,7 +1180,8 @@ impl<'a> SecondaryButton<'a> {
         let response = response.on_hover_cursor(CursorIcon::PointingHand);
 
         if ui.is_rect_visible(rect) {
-            let opacity = if response.is_pointer_button_down_on() {
+            let pressed = response.is_pointer_button_down_on();
+            let opacity = if pressed {
                 SECONDARY_BUTTON_PRESSED_OPACITY
             } else {
                 1.0
@@ -1189,7 +1197,11 @@ impl<'a> SecondaryButton<'a> {
                 Stroke::new(0.5, border),
                 StrokeKind::Inside,
             );
-            let galley = ui.painter().layout_no_wrap(self.label.to_owned(), font, fg);
+            let galley = if pressed {
+                ui.painter().layout_no_wrap(self.label.to_owned(), font, fg)
+            } else {
+                measured
+            };
             let text_pos = Pos2::new(
                 rect.center().x - galley.size().x * 0.5,
                 rect.center().y - galley.size().y * 0.5,
@@ -1255,12 +1267,13 @@ impl<'a> LinkButton<'a> {
         let response = response.on_hover_cursor(CursorIcon::PointingHand);
 
         if ui.is_rect_visible(rect) {
-            let fg = if response.is_pointer_button_down_on() {
-                base_color.gamma_multiply(LINK_BUTTON_PRESSED_OPACITY)
+            let (fg, galley) = if response.is_pointer_button_down_on() {
+                let fg = base_color.gamma_multiply(LINK_BUTTON_PRESSED_OPACITY);
+                let galley = ui.painter().layout_no_wrap(self.label.to_owned(), font, fg);
+                (fg, galley)
             } else {
-                base_color
+                (base_color, measured)
             };
-            let galley = ui.painter().layout_no_wrap(self.label.to_owned(), font, fg);
             ui.painter().galley(rect.min, galley, fg);
         }
 

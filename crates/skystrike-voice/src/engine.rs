@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use transcribe_rs::onnx::Quantization;
 use transcribe_rs::onnx::moonshine::{MoonshineModel, MoonshineParams, MoonshineVariant};
-use transcribe_rs::onnx::parakeet::{ParakeetModel, ParakeetParams, TimestampGranularity};
+use transcribe_rs::onnx::parakeet::{ParakeetModel, ParakeetParams};
 
 use crate::VoiceError;
 use crate::fast_parakeet::FastParakeetV3;
@@ -370,7 +370,7 @@ impl SkyStrikeSpeechEngine for ParakeetV3Engine {
             ParakeetBackend::FastCpu(model) => model.transcribe_samples(&audio),
             ParakeetBackend::DirectMl(model) => {
                 let params = ParakeetParams {
-                    timestamp_granularity: Some(TimestampGranularity::Word),
+                    timestamp_granularity: None,
                     ..Default::default()
                 };
                 let out = model
@@ -698,11 +698,16 @@ impl LocalMultiEngineRecognizer {
     /// Keep the working configuration and cached recognizer alive until a
     /// replacement has loaded successfully, including a Whisper endpoint probe.
     pub fn try_set_config(&mut self, config: SpeechEngineConfig) -> Result<(), VoiceError> {
+        let effective_acc_old =
+            resolve_engine_accelerator(self.config.engine, self.config.accelerator);
+        let effective_acc_new = resolve_engine_accelerator(config.engine, config.accelerator);
+        let whisper_changed = config.engine == SpeechEngineKind::Whisper
+            && (self.config.whisper_endpoint != config.whisper_endpoint
+                || self.config.whisperfile_binary != config.whisperfile_binary);
         let engine_changed = self.config.engine != config.engine
             || self.config.models_root != config.models_root
-            || self.config.accelerator != config.accelerator
-            || self.config.whisper_endpoint != config.whisper_endpoint
-            || self.config.whisperfile_binary != config.whisperfile_binary;
+            || effective_acc_old != effective_acc_new
+            || whisper_changed;
         if engine_changed || self.loaded.is_none() {
             let mut replacement = Self::new(config);
             // Automatic startup can use a cached Moonshine fallback. An
@@ -855,6 +860,61 @@ mod tests {
         assert_eq!(label, "CPU");
         assert_eq!(load_with_fallback(DirectMl, Ok).unwrap().1, "DirectML GPU");
         assert_eq!(load_with_fallback(CpuOnly, Ok).unwrap().1, "CPU");
+    }
+
+    #[test]
+    fn try_set_config_skips_reload_when_effective_accelerator_or_unused_whisper_fields_change() {
+        struct StubParakeet;
+        impl SkyStrikeSpeechEngine for StubParakeet {
+            fn kind(&self) -> SpeechEngineKind {
+                SpeechEngineKind::ParakeetV3
+            }
+            fn actual_accelerator_label(&self) -> &'static str {
+                "CPU"
+            }
+            fn transcribe_pcm16(
+                &mut self,
+                _: &[i16],
+                _: Option<&str>,
+            ) -> Result<String, VoiceError> {
+                Ok("ok".into())
+            }
+        }
+        let mut rec = LocalMultiEngineRecognizer::new(SpeechEngineConfig {
+            engine: SpeechEngineKind::ParakeetV3,
+            accelerator: AcceleratorMode::Auto,
+            ..Default::default()
+        });
+        rec.loaded = Some((SpeechEngineKind::ParakeetV3, Box::new(StubParakeet)));
+        rec.last_transcribe_ms = Some(42);
+
+        // Auto -> CpuOnly resolves to CpuOnly for ParakeetV3, and Whisper fields are ignored.
+        let mut next = rec.config().clone();
+        next.accelerator = AcceleratorMode::CpuOnly;
+        next.whisper_endpoint = "http://127.0.0.1:9999/v1/audio/transcriptions".into();
+        next.whisperfile_binary = Some(PathBuf::from("whisperfile.exe"));
+        rec.try_set_config(next).unwrap();
+        assert_eq!(rec.loaded_engine_kind(), Some(SpeechEngineKind::ParakeetV3));
+        assert_eq!(rec.last_transcribe_ms, Some(42));
+        assert_eq!(rec.config().accelerator, AcceleratorMode::CpuOnly);
+        assert_eq!(
+            rec.config().whisper_endpoint,
+            "http://127.0.0.1:9999/v1/audio/transcriptions"
+        );
+
+        // Moonshine always resolves to CpuOnly regardless of requested accelerator.
+        let mut moon = LocalMultiEngineRecognizer::new(SpeechEngineConfig {
+            engine: SpeechEngineKind::Moonshine,
+            accelerator: AcceleratorMode::Auto,
+            ..Default::default()
+        });
+        moon.loaded = Some((SpeechEngineKind::Moonshine, Box::new(StubParakeet)));
+        moon.last_transcribe_ms = Some(19);
+        let mut moon_next = moon.config().clone();
+        moon_next.accelerator = AcceleratorMode::DirectMl;
+        moon.try_set_config(moon_next).unwrap();
+        assert_eq!(moon.last_transcribe_ms, Some(19));
+        assert_eq!(moon.config().accelerator, AcceleratorMode::DirectMl);
     }
 
     #[test]

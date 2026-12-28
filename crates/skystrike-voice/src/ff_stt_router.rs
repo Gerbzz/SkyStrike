@@ -161,6 +161,17 @@ const AUTH_SCHEMES: &[&str] = &[
 static POOLED_CLIENTS: LazyLock<Mutex<HashMap<String, reqwest::Client>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+static DEFAULT_KEY_ENV_SET: LazyLock<HashSet<&'static str>> = LazyLock::new(|| {
+    DEFAULT_KEY_ENVS
+        .iter()
+        .flat_map(|(_, vars)| vars.iter().copied())
+        .collect()
+});
+
+fn ends_with_ascii_ignore_case(s: &str, suffix: &[u8]) -> bool {
+    s.len() >= suffix.len() && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
 /// Errors returned by the Freefall speech-to-text router and backends.
 #[derive(Debug, Clone, PartialEq, Error)]
 pub enum SttError {
@@ -321,23 +332,22 @@ pub fn split_spec(spec: &str) -> (String, String) {
 ///
 /// Empty string, `None`, `"auto"`, and `"detect"` normalize to `""` (auto-detect).
 pub fn normalize_language(code: Option<&str>) -> Result<String, SttError> {
-    let raw = code
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase()
-        .replace('_', "-");
-    if raw.is_empty() || raw == "auto" || raw == "detect" {
+    let trimmed = code.unwrap_or("").trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("detect")
+    {
         return Ok(String::new());
     }
-    let base = raw.split('-').next().unwrap_or("");
-    let valid = (2..=3).contains(&base.len()) && base.bytes().all(|b| b.is_ascii_lowercase());
+    let base = trimmed.split(['-', '_']).next().unwrap_or("");
+    let valid = (2..=3).contains(&base.len()) && base.bytes().all(|b| b.is_ascii_alphabetic());
     if !valid {
         return Err(SttError::InvalidLanguage(format!(
             "unknown language {:?}: use an ISO 639-1 code such as es, fr or pt-BR, or auto",
             code.unwrap_or("")
         )));
     }
-    Ok(base.to_string())
+    Ok(base.to_ascii_lowercase())
 }
 
 /// Returns the English display name for a normalized ISO 639-1 code, or the code itself.
@@ -410,18 +420,14 @@ pub fn resample_pcm16_mono(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> 
     if sample_count == 0 {
         return Vec::new();
     }
-    let mut samples = Vec::with_capacity(sample_count);
-    for chunk in pcm[..sample_count * 2].as_chunks::<2>().0 {
-        samples.push(i16::from_le_bytes(*chunk));
-    }
-    let out_len = ((samples.len() as u128 * dst_rate as u128) / src_rate as u128) as usize;
+    let chunks = pcm[..sample_count * 2].as_chunks::<2>().0;
+    let out_len = ((sample_count as u128 * dst_rate as u128) / src_rate as u128) as usize;
     let mut out = Vec::with_capacity(out_len * 2);
 
     if src_rate > dst_rate && src_rate.is_multiple_of(dst_rate) {
         let step = (src_rate / dst_rate) as usize;
         for i in 0..out_len {
-            let s = samples[i * step];
-            out.extend_from_slice(&s.to_le_bytes());
+            out.extend_from_slice(&chunks[i * step]);
         }
         return out;
     }
@@ -429,12 +435,14 @@ pub fn resample_pcm16_mono(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> 
     if 2 * src_rate as u64 == 3 * dst_rate as u64 {
         let mut produced = 0usize;
         let mut idx = 0usize;
-        while produced < out_len && idx < samples.len() {
+        while produced < out_len && idx < chunks.len() {
             // Each triple yields its first sample and the midpoint of the other two.
-            out.extend_from_slice(&samples[idx].to_le_bytes());
+            out.extend_from_slice(&chunks[idx]);
             produced += 1;
-            if produced < out_len && idx + 2 < samples.len() {
-                let mid = (samples[idx + 1] as i32 + samples[idx + 2] as i32) / 2;
+            if produced < out_len && idx + 2 < chunks.len() {
+                let mid = (i16::from_le_bytes(chunks[idx + 1]) as i32
+                    + i16::from_le_bytes(chunks[idx + 2]) as i32)
+                    / 2;
                 out.extend_from_slice(&(mid as i16).to_le_bytes());
                 produced += 1;
             }
@@ -453,13 +461,13 @@ pub fn resample_pcm16_mono(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> 
         let pos = (i as f64) * src_f / dst_f;
         let j = pos as usize;
         let frac = pos - j as f64;
-        let a = if j < samples.len() {
-            samples[j] as f64
+        let a = if j < chunks.len() {
+            i16::from_le_bytes(chunks[j]) as f64
         } else {
             0.0
         };
-        let b = if j + 1 < samples.len() {
-            samples[j + 1] as f64
+        let b = if j + 1 < chunks.len() {
+            i16::from_le_bytes(chunks[j + 1]) as f64
         } else {
             a
         };
@@ -572,7 +580,7 @@ fn is_loopback_host(host: &str) -> bool {
         .strip_prefix('[')
         .and_then(|s| s.strip_suffix(']'))
         .unwrap_or(host);
-    if bare.eq_ignore_ascii_case("localhost") || bare.to_ascii_lowercase().ends_with(".localhost") {
+    if bare.eq_ignore_ascii_case("localhost") || ends_with_ascii_ignore_case(bare, b".localhost") {
         return true;
     }
     bare.parse::<IpAddr>()
@@ -711,15 +719,12 @@ fn collect_secret_values(extra: &[String]) -> Vec<String> {
         push_secret(s);
     }
 
-    let mut env_names: HashSet<String> = HashSet::new();
-    for (_, vars) in DEFAULT_KEY_ENVS {
-        for v in *vars {
-            env_names.insert((*v).to_string());
-        }
-    }
     for (k, v) in std::env::vars() {
-        let upper = k.to_ascii_uppercase();
-        if env_names.contains(&k) || SECRET_ENV_SUFFIXES.iter().any(|suf| upper.ends_with(suf)) {
+        if DEFAULT_KEY_ENV_SET.contains(k.as_str())
+            || SECRET_ENV_SUFFIXES
+                .iter()
+                .any(|suf| ends_with_ascii_ignore_case(&k, suf.as_bytes()))
+        {
             push_secret(&v);
         }
     }
@@ -729,12 +734,19 @@ fn collect_secret_values(extra: &[String]) -> Vec<String> {
     out
 }
 
-fn replace_ascii_case_insensitive(text: &str, needle_lower: &str, replacement: &str) -> String {
-    if needle_lower.is_empty() || !text.is_ascii() && needle_lower.is_ascii() {
+fn replace_ascii_case_insensitive(
+    text: &str,
+    needle_lower: &str,
+    replacement: &str,
+) -> Option<String> {
+    if needle_lower.is_empty() {
+        return None;
+    }
+    if !text.is_ascii() && needle_lower.is_ascii() {
         // Fall back to char-safe lowercase scan when text has non-ASCII UTF-8.
         let lowered = text.to_lowercase();
         if !lowered.contains(needle_lower) {
-            return text.to_string();
+            return None;
         }
         let mut out = String::with_capacity(text.len());
         let mut src_idx = 0usize;
@@ -750,45 +762,49 @@ fn replace_ascii_case_insensitive(text: &str, needle_lower: &str, replacement: &
                 low_idx = match_low + n_len;
             } else {
                 out.push_str(&text[src_idx..]);
-                return out;
+                return Some(out);
             }
         }
         out.push_str(&text[src_idx..]);
-        return out;
+        return Some(out);
     }
 
-    let mut out = String::with_capacity(text.len());
-    let mut start = 0usize;
     let n_bytes = needle_lower.as_bytes();
     let t_bytes = text.as_bytes();
+    if n_bytes.len() > t_bytes.len() {
+        return None;
+    }
+    let mut out: Option<String> = None;
+    let mut start = 0usize;
     let mut i = 0usize;
     while i + n_bytes.len() <= t_bytes.len() {
-        if t_bytes[i..i + n_bytes.len()]
-            .iter()
-            .zip(n_bytes)
-            .all(|(a, b)| a.to_ascii_lowercase() == *b)
-        {
-            out.push_str(&text[start..i]);
-            out.push_str(replacement);
+        if t_bytes[i..i + n_bytes.len()].eq_ignore_ascii_case(n_bytes) {
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[start..i]);
+            buf.push_str(replacement);
             i += n_bytes.len();
             start = i;
         } else {
             i += 1;
         }
     }
-    if start == 0 {
-        return text.to_string();
+    if let Some(mut buf) = out {
+        buf.push_str(&text[start..]);
+        Some(buf)
+    } else {
+        None
     }
-    out.push_str(&text[start..]);
-    out
 }
 
-fn scrub_cut_secret(text: &str, value: &str) -> String {
+fn scrub_cut_secret(text: &str, value: &str) -> Option<String> {
     if value.len() < CUT_SECRET_LEN {
-        return text.to_string();
+        return None;
     }
     let head = &value[..CUT_SECRET_LEN];
     let tail = &value[value.len() - CUT_SECRET_LEN..];
+    if !text.contains(head) && !text.contains(tail) {
+        return None;
+    }
     let mut out = text.to_string();
 
     let mut search_from = 0usize;
@@ -819,7 +835,7 @@ fn scrub_cut_secret(text: &str, value: &str) -> String {
         search_from = j + REDACT_MARK.len();
     }
 
-    out
+    Some(out)
 }
 
 fn scrub_url_userinfo_tokens(text: &str) -> String {
@@ -1005,10 +1021,11 @@ fn scrub_header_secrets(text: &str) -> String {
                         let is_auth = *name == "authorization";
                         let mut unknown_auth_scheme = false;
                         if is_auth {
-                            let rest_lower = text[val_start..].to_ascii_lowercase();
-                            if let Some(scheme) =
-                                AUTH_SCHEMES.iter().find(|s| rest_lower.starts_with(**s))
-                            {
+                            let rest_bytes = &bytes[val_start..];
+                            if let Some(scheme) = AUTH_SCHEMES.iter().find(|s| {
+                                rest_bytes.len() >= s.len()
+                                    && rest_bytes[..s.len()].eq_ignore_ascii_case(s.as_bytes())
+                            }) {
                                 let after_scheme = val_start + scheme.len();
                                 if after_scheme < bytes.len()
                                     && bytes[after_scheme].is_ascii_whitespace()
@@ -1022,16 +1039,21 @@ fn scrub_header_secrets(text: &str) -> String {
                                 } else {
                                     unknown_auth_scheme = true;
                                 }
-                            } else if rest_lower.starts_with("bearer")
-                                || rest_lower.starts_with("basic")
+                            } else if rest_bytes.len() >= 6
+                                && rest_bytes[..6].eq_ignore_ascii_case(b"bearer")
                             {
-                                let len = if rest_lower.starts_with("bearer") {
-                                    6
-                                } else {
-                                    5
-                                };
-                                if val_start + len < bytes.len()
-                                    && bytes[val_start + len].is_ascii_whitespace()
+                                if val_start + 6 < bytes.len()
+                                    && bytes[val_start + 6].is_ascii_whitespace()
+                                {
+                                    // Handled by scrub_auth_schemes.
+                                    break;
+                                }
+                                unknown_auth_scheme = true;
+                            } else if rest_bytes.len() >= 5
+                                && rest_bytes[..5].eq_ignore_ascii_case(b"basic")
+                            {
+                                if val_start + 5 < bytes.len()
+                                    && bytes[val_start + 5].is_ascii_whitespace()
                                 {
                                     // Handled by scrub_auth_schemes.
                                     break;
@@ -1208,13 +1230,24 @@ pub fn redact_text(text: &str, extra_secrets: &[String]) -> String {
 
     let secrets = collect_secret_values(extra_secrets);
     let mut out = slice.to_string();
+    let mut low_owned = String::new();
     for secret in &secrets {
-        let low = secret.to_lowercase();
-        out = replace_ascii_case_insensitive(&out, &low, REDACT_MARK);
+        let needle = if out.is_ascii() && secret.is_ascii() {
+            secret.as_str()
+        } else {
+            low_owned.clear();
+            low_owned.extend(secret.chars().flat_map(char::to_lowercase));
+            low_owned.as_str()
+        };
+        if let Some(updated) = replace_ascii_case_insensitive(&out, needle, REDACT_MARK) {
+            out = updated;
+        }
     }
     for secret in &secrets {
-        if is_key_shaped(secret) {
-            out = scrub_cut_secret(&out, secret);
+        if is_key_shaped(secret)
+            && let Some(updated) = scrub_cut_secret(&out, secret)
+        {
+            out = updated;
         }
     }
     out = scrub_url_userinfo_tokens(&out);

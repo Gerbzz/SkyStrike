@@ -10,6 +10,7 @@
 //! (`DrawBudget`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 use regex_automata::meta::Regex;
@@ -172,21 +173,40 @@ impl DrawValue {
 
     #[must_use]
     pub fn show(&self) -> String {
+        let mut out = String::new();
+        self.write_show(&mut out);
+        out
+    }
+
+    fn write_show(&self, out: &mut String) {
         match self {
-            Self::Null => "null".into(),
-            Self::Bool(b) => b.to_string(),
-            Self::Int(n) => n.to_string(),
-            Self::Str(s) => s.clone(),
+            Self::Null => out.push_str("null"),
+            Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Self::Int(n) => {
+                let _ = write!(out, "{n}");
+            }
+            Self::Str(s) => out.push_str(s),
             Self::Array(items) => {
-                let inner: Vec<String> = items.iter().map(Self::show).collect();
-                format!("[{}]", inner.join(","))
+                out.push('[');
+                for (idx, item) in items.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    item.write_show(out);
+                }
+                out.push(']');
             }
             Self::Object(map) => {
-                let inner: Vec<String> = map
-                    .iter()
-                    .map(|(k, v)| format!("{}:{}", quote(k), v.show()))
-                    .collect();
-                format!("{{{}}}", inner.join(","))
+                out.push('{');
+                for (idx, (k, v)) in map.iter().enumerate() {
+                    if idx > 0 {
+                        out.push(',');
+                    }
+                    write_quote(out, k);
+                    out.push(':');
+                    v.write_show(out);
+                }
+                out.push('}');
             }
         }
     }
@@ -600,10 +620,14 @@ fn strip(s: &str) -> &str {
 }
 
 fn squash(s: &str) -> String {
-    s.split(is_space)
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(s.len());
+    for part in s.split(is_space).filter(|p| !p.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 fn char_len(s: &str) -> usize {
@@ -624,7 +648,7 @@ fn repr(s: &str) -> String {
     } else {
         '\''
     };
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len() + 2);
     out.push(q);
     for c in s.chars() {
         match c {
@@ -636,12 +660,18 @@ fn repr(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             _ if (c as u32) < 0x20 || c as u32 == 0x7f => {
-                out.push_str(&format!("\\x{:02x}", c as u32));
+                let _ = write!(out, "\\x{:02x}", c as u32);
             }
             _ if c.is_ascii() || is_printable_char(c) => out.push(c),
-            _ if (c as u32) <= 0xff => out.push_str(&format!("\\x{:02x}", c as u32)),
-            _ if (c as u32) <= 0xffff => out.push_str(&format!("\\u{:04x}", c as u32)),
-            _ => out.push_str(&format!("\\U{:08x}", c as u32)),
+            _ if (c as u32) <= 0xff => {
+                let _ = write!(out, "\\x{:02x}", c as u32);
+            }
+            _ if (c as u32) <= 0xffff => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            _ => {
+                let _ = write!(out, "\\U{:08x}", c as u32);
+            }
         }
     }
     out.push(q);
@@ -730,20 +760,33 @@ fn replace_group1(re: &Regex, text: &str) -> String {
     out
 }
 
+fn write_quote(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+}
+
 /// Double-quoted string with the escapes [`unquote`] and client parsers read.
 #[must_use]
 pub fn quote(text: &str) -> String {
-    let s = text
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\t', "\\t");
-    format!("\"{s}\"")
+    let mut out = String::with_capacity(text.len() + 2);
+    write_quote(&mut out, text);
+    out
 }
 
 fn quoted(t: &str) -> bool {
-    let c: Vec<char> = t.chars().collect();
-    c.len() >= 2 && (c[0] == '"' || c[0] == '\'') && c[c.len() - 1] == c[0]
+    let bytes = t.as_bytes();
+    bytes.len() >= 2
+        && (bytes[0] == b'"' || bytes[0] == b'\'')
+        && bytes[bytes.len() - 1] == bytes[0]
 }
 
 /// Strip outer whitespace, drop matching quotes, and expand backslash escapes.
@@ -753,29 +796,29 @@ pub fn unquote(text: &str) -> String {
     if !quoted(s) {
         return s.to_string();
     }
-    let chars: Vec<char> = s.chars().collect();
-    let inner = &chars[1..chars.len() - 1];
-    let mut out = String::new();
-    let mut i = 0;
-    while i < inner.len() {
-        let ch = inner[i];
-        if ch == '\\' && i + 1 < inner.len() {
-            match inner[i + 1] {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                '"' => out.push('"'),
-                '\'' => out.push('\''),
-                '\\' => out.push('\\'),
-                other => {
+    let inner = &s[1..s.len() - 1];
+    if !inner.contains('\\') {
+        return inner.to_string();
+    }
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('"') => out.push('"'),
+                Some('\'') => out.push('\''),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
                     out.push('\\');
                     out.push(other);
                 }
+                None => out.push('\\'),
             }
-            i += 2;
             continue;
         }
         out.push(ch);
-        i += 1;
     }
     out
 }
@@ -796,40 +839,46 @@ pub fn strip_links(text: &str) -> String {
 
 /// Split on spaces and commas outside quotes. A quote that never closes is an error.
 pub fn tokens(rest: &str) -> Result<Vec<String>, &'static str> {
-    let chars: Vec<char> = rest.chars().collect();
-    let mut out = vec![];
-    let mut i = 0;
+    let mut out = Vec::new();
+    let mut chars = rest.char_indices().peekable();
     loop {
-        while i < chars.len() && (is_space(chars[i]) || chars[i] == ',') {
-            i += 1;
+        while let Some(&(_, c)) = chars.peek() {
+            if is_space(c) || c == ',' {
+                chars.next();
+            } else {
+                break;
+            }
         }
-        if i >= chars.len() {
+        let Some(&(start, q)) = chars.peek() else {
             return Ok(out);
-        }
-        let start = i;
-        let q = chars[i];
-        if q == '"' || q == '\'' {
-            i += 1;
+        };
+        let end = if q == '"' || q == '\'' {
+            chars.next();
             loop {
-                match chars.get(i) {
+                match chars.next() {
                     None => return Err("unterminated quoted string"),
-                    Some(&c) if c == q => {
-                        i += 1;
-                        break;
-                    }
-                    Some('\\') => match chars.get(i + 1) {
-                        Some(&n) if n != '\n' => i += 2,
+                    Some((idx, c)) if c == q => break idx + c.len_utf8(),
+                    Some((_, '\\')) => match chars.next() {
+                        Some((_, n)) if n != '\n' => {}
                         _ => return Err("unterminated quoted string"),
                     },
-                    Some(_) => i += 1,
+                    Some(_) => {}
                 }
             }
         } else {
-            while i < chars.len() && !(is_space(chars[i]) || matches!(chars[i], ',' | '"' | '\'')) {
-                i += 1;
+            loop {
+                match chars.peek() {
+                    Some(&(idx, c)) if is_space(c) || matches!(c, ',' | '"' | '\'') => {
+                        break idx;
+                    }
+                    Some(_) => {
+                        chars.next();
+                    }
+                    None => break rest.len(),
+                }
             }
-        }
-        out.push(chars[start..i].iter().collect());
+        };
+        out.push(rest[start..end].to_string());
     }
 }
 
@@ -877,39 +926,38 @@ fn options(verb: &str, opts: &[String]) -> Result<DrawArgs, String> {
             Some((k, v)) => (k, true, v),
             None => (o.as_str(), false, ""),
         };
-        let key = lower(key);
-        if o.starts_with('@') || key == "id" && eq {
+        if o.starts_with('@') || key.eq_ignore_ascii_case("id") && eq {
             let name = o.strip_prefix('@').unwrap_or(value);
             if !is_valid_id(name) {
                 return Err(format!("bad id {}: 1-24 letters, digits, - or _", repr(o)));
             }
             out.insert("id".into(), DrawValue::from(name));
-        } else if key == "keep" && !eq {
+        } else if key.eq_ignore_ascii_case("keep") && !eq {
             out.insert("keep".into(), DrawValue::Bool(true));
-        } else if key == "straight" && !eq && verb == "arrow" {
+        } else if key.eq_ignore_ascii_case("straight") && !eq && verb == "arrow" {
             out.insert("straight".into(), DrawValue::Bool(true));
-        } else if (key == "color" || key == "colour") && eq || !eq && COLORS.contains(&key.as_str())
+        } else if (key.eq_ignore_ascii_case("color") || key.eq_ignore_ascii_case("colour")) && eq
+            || !eq && COLORS.iter().any(|c| c.eq_ignore_ascii_case(key))
         {
-            let c = if eq { value.to_string() } else { key.clone() };
-            let lc = lower(&c);
-            if COLORS.contains(&lc.as_str()) {
-                out.insert("color".into(), DrawValue::Str(lc));
-            } else if is_valid_hex(&c) {
+            let c = if eq { value } else { key };
+            if let Some(&known) = COLORS.iter().find(|nc| nc.eq_ignore_ascii_case(c)) {
+                out.insert("color".into(), DrawValue::Str(known.to_string()));
+            } else if is_valid_hex(c) {
                 if c.len() == 9 && i64::from_str_radix(&c[7..], 16).unwrap_or(0) < MIN_ALPHA {
                     return Err(format!(
                         "color {} is nearly invisible: alpha at least {MIN_ALPHA:02x}",
-                        repr(&c)
+                        repr(c)
                     ));
                 }
-                out.insert("color".into(), DrawValue::Str(lc));
+                out.insert("color".into(), DrawValue::Str(c.to_ascii_lowercase()));
             } else {
                 return Err(format!(
                     "unknown color {}: use a name ({}...) or #RRGGBB",
-                    repr(&c),
+                    repr(c),
                     COLORS[..6].join(", ")
                 ));
             }
-        } else if key == "icon" && eq && ICONS.contains(&verb) {
+        } else if key.eq_ignore_ascii_case("icon") && eq && ICONS.contains(&verb) {
             if !is_valid_icon(value) {
                 return Err(format!(
                     "bad icon {}: an SF Symbol name like star.fill",
@@ -923,19 +971,22 @@ fn options(verb: &str, opts: &[String]) -> Result<DrawArgs, String> {
                 ));
             }
             out.insert("icon".into(), DrawValue::from(value));
-        } else if key == "width" && eq && WIDTHS.contains(&verb) {
+        } else if key.eq_ignore_ascii_case("width") && eq && WIDTHS.contains(&verb) {
             match number(value) {
                 Some(w) if (1..=MAX_WIDTH).contains(&w) => {
                     out.insert("width".into(), DrawValue::Int(w));
                 }
                 _ => return Err(format!("width must be 1-{MAX_WIDTH}")),
             }
-        } else if key == "speed" && eq && PACED.contains(&verb) {
-            let s = match lower(value).as_str() {
-                "slow" => Some(300),
-                "normal" => Some(700),
-                "fast" => Some(1600),
-                _ => number(value),
+        } else if key.eq_ignore_ascii_case("speed") && eq && PACED.contains(&verb) {
+            let s = if value.eq_ignore_ascii_case("slow") {
+                Some(300)
+            } else if value.eq_ignore_ascii_case("normal") {
+                Some(700)
+            } else if value.eq_ignore_ascii_case("fast") {
+                Some(1600)
+            } else {
+                number(value)
             };
             match s {
                 Some(s) if (MIN_SPEED..=MAX_SPEED).contains(&s) => {
@@ -998,12 +1049,13 @@ pub fn parse(
             toks.remove(0);
         }
     }
-    let first = toks.first().cloned().unwrap_or_default();
-    let mut starts = !first.is_empty()
-        && (number(&first).is_some()
-            || parse_elem(&first).is_some()
-            || quoted(&first)
-            || (verb == "erase" && first.starts_with('@')));
+    let mut starts = toks.first().is_some_and(|first| {
+        !first.is_empty()
+            && (number(first).is_some()
+                || parse_elem(first).is_some()
+                || quoted(first)
+                || (verb == "erase" && first.starts_with('@')))
+    });
     if verb == "answer" && !toks.is_empty() && !starts && !prose_ok {
         // `answer The menu is at the top` (lowercase verb): the rest is the text.
         let body = strip(rest.trim_start_matches(':')).replace('"', "\\\"");
@@ -1013,12 +1065,13 @@ pub fn parse(
     if !starts {
         return None;
     }
+    let first = toks.first().map(String::as_str).unwrap_or("");
     let mut a = DrawArgs::new();
     let mut i = 0;
     let mut element = None;
     let mut nums: Vec<i64> = vec![];
     if verb == "step" {
-        let Some(k) = number(&first) else {
+        let Some(k) = number(first) else {
             return bad(needs("step").into());
         };
         if !(1..=MAX_STEP).contains(&k) {
@@ -1188,7 +1241,13 @@ pub fn parse(
         a.insert(key.into(), DrawValue::Str(t));
     }
     a.extend(opts);
-    let mut cmd = DrawCommand::new(&kind, a, raw, index);
+    let mut cmd = DrawCommand {
+        verb: kind,
+        args: a,
+        raw: String::new(),
+        index,
+        source: None,
+    };
     cmd.raw = format_line(&cmd);
     if cmd.raw != raw {
         cmd.source = Some(raw.to_string());
@@ -1197,28 +1256,38 @@ pub fn parse(
 }
 
 fn clean_line(line: &str) -> String {
-    let s: String = line
-        .chars()
-        .map(|c| match c {
-            '“' | '”' | '„' => '"',
-            '‘' | '’' => '\'',
-            c => c,
-        })
-        .collect();
+    let normalized;
+    let src = if line.contains(['“', '”', '„', '‘', '’']) {
+        normalized = line
+            .chars()
+            .map(|c| match c {
+                '“' | '”' | '„' => '"',
+                '‘' | '’' => '\'',
+                c => c,
+            })
+            .collect::<String>();
+        normalized.as_str()
+    } else {
+        line
+    };
     let p = patterns();
-    let mut s = strip(&s).to_string();
-    if let Some(m) = p.prefix.find(&s) {
-        s = s[m.end()..].to_string();
+    let mut s = strip(src);
+    if let Some(m) = p.prefix.find(s) {
+        s = &s[m.end()..];
     }
-    let s = strip(s.trim_end_matches('`')).to_string();
+    let s = strip(s.trim_end_matches('`'));
     let mut caps = p.call.create_captures();
-    p.call.captures(&s, &mut caps);
+    p.call.captures(s, &mut caps);
     if caps.is_match() {
         let g1 = caps.get_group(1).map(|sp| &s[sp.range()]).unwrap_or("");
         let g2 = caps.get_group(2).map(|sp| &s[sp.range()]).unwrap_or("");
-        return format!("{g1} {g2}");
+        let mut out = String::with_capacity(g1.len() + 1 + g2.len());
+        out.push_str(g1);
+        out.push(' ');
+        out.push_str(g2);
+        return out;
     }
-    s
+    s.to_string()
 }
 
 /// Convenience entry point that cleans a raw model line (smart quotes, list
@@ -1242,19 +1311,16 @@ pub fn parse_draw_line(
     if !caps.is_match() {
         return None;
     }
-    let verb_word = caps
-        .get_group(1)
-        .map(|sp| s[sp.range()].to_string())
-        .unwrap_or_default();
+    let verb_word = caps.get_group(1).map(|sp| &s[sp.range()]).unwrap_or("");
     let mut verb = alias(&verb_word.to_ascii_lowercase());
     let mut rest = caps
         .get_group(2)
-        .map(|sp| strip(&s[sp.range()]).to_string())
-        .unwrap_or_default();
+        .map(|sp| strip(&s[sp.range()]))
+        .unwrap_or("");
 
     if verb == "ink" {
         let mut sub_caps = p.verb.create_captures();
-        p.verb.captures(&rest, &mut sub_caps);
+        p.verb.captures(rest, &mut sub_caps);
         let sub_verb = if sub_caps.is_match() {
             sub_caps
                 .get_group(1)
@@ -1280,8 +1346,8 @@ pub fn parse_draw_line(
         }
         let new_rest = sub_caps
             .get_group(2)
-            .map(|sp| strip(&rest[sp.range()]).to_string())
-            .unwrap_or_default();
+            .map(|sp| strip(&rest[sp.range()]))
+            .unwrap_or("");
         verb = sub_verb;
         rest = new_rest;
     }
@@ -1289,7 +1355,7 @@ pub fn parse_draw_line(
     if !is_draw_verb(&verb) {
         return None;
     }
-    parse(&verb, &verb_word, &rest, &s, index, bounds, elements)
+    parse(&verb, verb_word, rest, &s, index, bounds, elements)
 }
 
 // ------------------------------------------------------------------ formatting & projection
@@ -1303,19 +1369,34 @@ fn truthy(v: Option<&DrawValue>) -> bool {
 pub fn format_line(cmd: &DrawCommand) -> String {
     let a = &cmd.args;
     let verb = base_verb(&cmd.verb);
-    let get = |k: &str| a.get(k).map(DrawValue::show).unwrap_or_default();
-    let mut parts = vec![verb.to_string()];
+    let mut out = String::with_capacity(64);
+    out.push_str(verb);
+    let push_val = |out: &mut String, k: &str| {
+        out.push(' ');
+        if let Some(v) = a.get(k) {
+            v.write_show(out);
+        }
+    };
     if verb == "step" {
-        parts.push(get("n"));
+        push_val(&mut out, "n");
     }
     if a.contains_key("el") {
-        parts.push(format!("#{}", get("el")));
+        out.push_str(" #");
+        if let Some(v) = a.get("el") {
+            v.write_show(&mut out);
+        }
     } else if ["box", "highlight", "ellipse", "erase"].contains(&verb) && a.contains_key("w") {
-        parts.extend(["x", "y", "w", "h"].map(get));
+        for k in ["x", "y", "w", "h"] {
+            push_val(&mut out, k);
+        }
     } else if verb == "circle" {
-        parts.extend(["x", "y", "r"].map(get));
+        for k in ["x", "y", "r"] {
+            push_val(&mut out, k);
+        }
     } else if verb == "line" || verb == "arrow" {
-        parts.extend(["x1", "y1", "x2", "y2"].map(get));
+        for k in ["x1", "y1", "x2", "y2"] {
+            push_val(&mut out, k);
+        }
     } else if verb == "stroke" {
         for p in a
             .get("pts")
@@ -1324,12 +1405,13 @@ pub fn format_line(cmd: &DrawCommand) -> String {
             .flatten()
         {
             for v in p.as_array().into_iter().flatten() {
-                parts.push(v.show());
+                out.push(' ');
+                v.write_show(&mut out);
             }
         }
     } else if verb == "pen" || verb == "marker" {
-        parts.push(get("x"));
-        parts.push(get("y"));
+        push_val(&mut out, "x");
+        push_val(&mut out, "y");
         for m in a
             .get("moves")
             .and_then(DrawValue::as_array)
@@ -1337,33 +1419,47 @@ pub fn format_line(cmd: &DrawCommand) -> String {
             .flatten()
         {
             for v in m.as_array().into_iter().flatten() {
-                parts.push(v.show());
+                out.push(' ');
+                v.write_show(&mut out);
             }
         }
     } else if a.contains_key("x") {
-        parts.push(get("x"));
-        parts.push(get("y"));
+        push_val(&mut out, "x");
+        push_val(&mut out, "y");
     }
     for key in ["label", "text"] {
-        if truthy(a.get(key)) {
-            parts.push(quote(&get(key)));
+        if let Some(v) = a.get(key)
+            && v.is_truthy()
+        {
+            out.push(' ');
+            if let Some(s) = v.as_str() {
+                write_quote(&mut out, s);
+            } else {
+                write_quote(&mut out, &v.show());
+            }
         }
     }
     if a.contains_key("id") {
-        parts.push(format!("@{}", get("id")));
+        out.push_str(" @");
+        if let Some(v) = a.get("id") {
+            v.write_show(&mut out);
+        }
     }
     for key in ["color", "icon", "width", "speed"] {
-        if a.contains_key(key) {
-            parts.push(format!("{key}={}", get(key)));
+        if let Some(v) = a.get(key) {
+            out.push(' ');
+            out.push_str(key);
+            out.push('=');
+            v.write_show(&mut out);
         }
     }
     if truthy(a.get("straight")) {
-        parts.push("straight".into());
+        out.push_str(" straight");
     }
     if truthy(a.get("keep")) {
-        parts.push("keep".into());
+        out.push_str(" keep");
     }
-    parts.join(" ")
+    out
 }
 
 /// 0–1000 grid coordinate -> `[0, size - 1]` pixels (Gemini computer-use rule).
@@ -1391,7 +1487,8 @@ pub fn to_frame(cmd: DrawCommand, width: i64, height: i64) -> DrawParsed {
     if !is_draw_verb(&cmd.verb) {
         return DrawParsed::Command(cmd); // element shapes carry no coordinates
     }
-    let mut a = cmd.args.clone();
+    let (orig_gx, orig_gy) = (int_arg(&cmd.args, "x"), int_arg(&cmd.args, "y"));
+    let mut a = cmd.args;
     for (kx, ky) in [("x", "y"), ("x1", "y1"), ("x2", "y2")] {
         if a.contains_key(kx) {
             let (x, y) = (int_arg(&a, kx), int_arg(&a, ky));
@@ -1399,17 +1496,14 @@ pub fn to_frame(cmd: DrawCommand, width: i64, height: i64) -> DrawParsed {
             a.insert(ky.into(), DrawValue::Int(grid_to_px(y, height)));
         }
     }
-    let reject = |reason: String| {
-        DrawParsed::Rejected(DrawRejected {
-            raw: cmd.as_written().into(),
-            reason,
-            index: cmd.index,
-        })
-    };
     if (cmd.verb == "line" || cmd.verb == "arrow")
         && (int_arg(&a, "x1"), int_arg(&a, "y1")) == (int_arg(&a, "x2"), int_arg(&a, "y2"))
     {
-        return reject(format!("{} needs two different points in pixels", cmd.verb));
+        return DrawParsed::Rejected(DrawRejected {
+            raw: cmd.source.unwrap_or(cmd.raw),
+            reason: format!("{} needs two different points in pixels", cmd.verb),
+            index: cmd.index,
+        });
     }
     if a.contains_key("w") {
         let w = grid_len_to_px(int_arg(&a, "w"), width).min(width - int_arg(&a, "x"));
@@ -1431,8 +1525,8 @@ pub fn to_frame(cmd: DrawCommand, width: i64, height: i64) -> DrawParsed {
             .collect();
         a.insert("pts".into(), DrawValue::from(px));
     }
-    if let Some(moves) = pairs_arg(&cmd.args, "moves") {
-        let (mut gx, mut gy) = (int_arg(&cmd.args, "x"), int_arg(&cmd.args, "y"));
+    if let Some(moves) = pairs_arg(&a, "moves") {
+        let (mut gx, mut gy) = (orig_gx, orig_gy);
         let (mut x, mut y) = (int_arg(&a, "x"), int_arg(&a, "y"));
         let mut out = Vec::with_capacity(moves.len());
         for m in &moves {
@@ -1443,12 +1537,21 @@ pub fn to_frame(cmd: DrawCommand, width: i64, height: i64) -> DrawParsed {
             (x, y) = (nx, ny);
         }
         if !out.iter().any(|m| m[0] != 0 || m[1] != 0) {
-            return reject(format!("{} needs a path longer than one pixel", cmd.verb));
+            return DrawParsed::Rejected(DrawRejected {
+                raw: cmd.source.unwrap_or(cmd.raw),
+                reason: format!("{} needs a path longer than one pixel", cmd.verb),
+                index: cmd.index,
+            });
         }
         a.insert("moves".into(), DrawValue::from(out));
     }
-    let mut out = DrawCommand::new(&cmd.verb, a, &cmd.raw, cmd.index);
-    out.source = Some(cmd.source.clone().unwrap_or_else(|| cmd.raw.clone()));
+    let mut out = DrawCommand {
+        verb: cmd.verb,
+        args: a,
+        raw: String::new(),
+        index: cmd.index,
+        source: Some(cmd.source.unwrap_or(cmd.raw)),
+    };
     out.raw = format_line(&out);
     DrawParsed::Command(out)
 }
@@ -1491,10 +1594,8 @@ impl Default for DrawBudget {
     }
 }
 
-fn id_of(args: &DrawArgs) -> Option<String> {
-    args.get("id")
-        .and_then(DrawValue::as_str)
-        .map(str::to_string)
+fn id_of(args: &DrawArgs) -> Option<&str> {
+    args.get("id").and_then(DrawValue::as_str)
 }
 
 impl DrawBudget {
@@ -1514,7 +1615,7 @@ impl DrawBudget {
         }
         if verb == "erase" {
             if let Some(id) = id_of(args) {
-                self.kept.remove(&id);
+                self.kept.remove(id);
             }
             return None;
         }
@@ -1540,7 +1641,7 @@ impl DrawBudget {
         }
         let name = id_of(args).filter(|n| !n.is_empty());
         if truthy(args.get("keep")) {
-            let known = name.as_ref().is_some_and(|n| self.kept.contains(n));
+            let known = name.is_some_and(|n| self.kept.contains(n));
             if !known && self.kept.len() as i64 + self.kept_anonymous >= self.max_kept {
                 return Some(format!(
                     "at most {} kept drawings; erase or clear first",
@@ -1549,12 +1650,14 @@ impl DrawBudget {
             }
             match name {
                 Some(n) => {
-                    self.kept.insert(n);
+                    if !known {
+                        self.kept.insert(n.to_string());
+                    }
                 }
                 None => self.kept_anonymous += 1,
             }
         } else if let Some(n) = name {
-            self.kept.remove(&n); // redrawn without keep: it fades now
+            self.kept.remove(n); // redrawn without keep: it fades now
         }
         self.turn_count += 1;
         self.turn_answers += i64::from(verb == "answer");
@@ -1576,7 +1679,7 @@ impl DrawBudget {
         }
         match id_of(args).filter(|n| !n.is_empty()) {
             Some(n) => {
-                self.kept.remove(&n);
+                self.kept.remove(n);
             }
             None if self.kept_anonymous > 0 => self.kept_anonymous -= 1,
             None => {}

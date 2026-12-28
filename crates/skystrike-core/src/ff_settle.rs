@@ -720,10 +720,24 @@ pub fn real_changes<'a>(view: &View<'a>) -> Vec<&'a SettleFrame> {
 /// Returns the session time at which the screen will count as still again
 /// (`newest_real_change.t + quiet_s`), or `None` if it is already still.
 pub fn changing_until(view: &View<'_>, quiet_s: f64) -> Option<f64> {
-    let changes = real_changes(view);
-    let last = changes.last()?;
-    let still_at = last.t + quiet_s;
-    (still_at > view.now).then_some(still_at)
+    let mut churn = None;
+    for f in view.frames.iter().rev() {
+        if !f.changed || !view.after(f) {
+            continue;
+        }
+        if let Some(r) = f.changed_rect() {
+            if is_caret(r) {
+                continue;
+            }
+            let areas = churn.get_or_insert_with(|| view.churn_areas());
+            if areas.iter().any(|&a| rect_inside(r, a, CHURN_MARGIN_PX)) {
+                continue;
+            }
+        }
+        let still_at = f.t + quiet_s;
+        return (still_at > view.now).then_some(still_at);
+    }
+    None
 }
 
 /// Returns `Some(rect)` if frame `f`'s changed region is a non-caret small
@@ -749,25 +763,28 @@ pub fn small_square(f: &SettleFrame) -> Option<Rect> {
 /// least [`SPINNER_REPEATS`] times in the last second, all after the action.
 pub fn is_spinner(view: &View<'_>) -> bool {
     let cutoff = view.now - RECENT_WINDOW_S;
-    let recent: Vec<&SettleFrame> = view
+    let mut rev = view
         .frames
         .iter()
-        .filter(|f| f.changed && f.changed_rect().is_some() && f.t > cutoff && view.after(f))
-        .collect();
-    let Some(last) = recent.last() else {
+        .rev()
+        .filter(|f| f.changed && f.changed_rect().is_some() && f.t > cutoff && view.after(f));
+    let Some(last) = rev.next() else {
         return false;
     };
     let Some(r) = small_square(last) else {
         return false;
     };
-    let same = recent
-        .iter()
-        .filter(|f| {
-            small_square(f).is_some_and(|o| {
-                rect_inside(o, r, CHURN_MARGIN_PX) || rect_inside(r, o, CHURN_MARGIN_PX)
-            })
-        })
-        .count();
+    let mut same = 1;
+    for f in rev {
+        if small_square(f).is_some_and(|o| {
+            rect_inside(o, r, CHURN_MARGIN_PX) || rect_inside(r, o, CHURN_MARGIN_PX)
+        }) {
+            same += 1;
+            if same >= SPINNER_REPEATS {
+                return true;
+            }
+        }
+    }
     same >= SPINNER_REPEATS
 }
 
@@ -784,6 +801,13 @@ pub fn is_busy_table(view: &View<'_>) -> bool {
         return false;
     };
     if table.frame_seq.unwrap_or(newest.seq) < newest.seq {
+        return false;
+    }
+    if !table
+        .elements
+        .iter()
+        .any(|el| is_busy_role(&el.role) && el.bounds.is_valid())
+    {
         return false;
     }
     let cutoff = view.now - RECENT_WINDOW_S;
@@ -1638,7 +1662,10 @@ impl SettleMachine {
                         count += 1;
                     }
                     let still_at = if count >= self.rule.min_changes && !self.first {
-                        self.plan.still(&view)
+                        changes
+                            .last()
+                            .map(|last| last.t + self.plan.quiet_s)
+                            .filter(|&still_at| still_at > now)
                     } else {
                         None
                     };
@@ -1975,17 +2002,9 @@ impl VirtualRing {
 
     fn visible(&self) -> Vec<SettleFrame> {
         let now = self.clock.now();
-        let mut vis: Vec<SettleFrame> = self
-            .timeline
-            .iter()
-            .filter(|f| f.t <= now + 1e-9)
-            .cloned()
-            .collect();
-        if vis.len() > self.size {
-            let drain = vis.len() - self.size;
-            vis.drain(0..drain);
-        }
-        vis
+        let end = self.timeline.partition_point(|f| f.t <= now + 1e-9);
+        let start = end.saturating_sub(self.size);
+        self.timeline[start..end].to_vec()
     }
 
     fn wait_until<P>(&mut self, predicate: P, end: f64) -> Option<SettleFrame>
@@ -2017,19 +2036,24 @@ impl VirtualRing {
 
 impl FrameRingAccess for VirtualRing {
     fn latest(&self, n: usize) -> Vec<SettleFrame> {
-        let vis = self.visible();
-        if n == 0 {
+        if n == 0 || self.size == 0 {
             return Vec::new();
         }
-        if vis.len() > n {
-            vis[vis.len() - n..].to_vec()
-        } else {
-            vis
-        }
+        let now = self.clock.now();
+        let end = self.timeline.partition_point(|f| f.t <= now + 1e-9);
+        let keep = self.size.min(n);
+        let start = end.saturating_sub(keep);
+        self.timeline[start..end].to_vec()
     }
 
     fn seq(&self) -> u64 {
-        self.visible().last().map_or(0, |f| f.seq)
+        let now = self.clock.now();
+        let end = self.timeline.partition_point(|f| f.t <= now + 1e-9);
+        if end == 0 || self.size == 0 {
+            0
+        } else {
+            self.timeline[end - 1].seq
+        }
     }
 
     fn wait_change_after(

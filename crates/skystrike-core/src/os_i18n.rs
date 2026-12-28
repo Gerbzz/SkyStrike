@@ -1,5 +1,6 @@
 //! Localization tables, locale negotiation, and placeholder interpolation (clean-room port of `opensky/app/i18n.js`).
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
 
@@ -101,9 +102,7 @@ impl Locale {
         if self == Self::En {
             return None;
         }
-        let key = normalize_node_key(data);
-        let value = self.translate(&key, &[]);
-        (value != key).then_some(value)
+        translate_node_text_with_table(self.table(), data)
     }
 
     /// Translates a DOM/UI attribute value when `attr` is in [`TRANSLATABLE_ATTRS`].
@@ -111,7 +110,7 @@ impl Locale {
         if self == Self::En || !is_translatable_attr(attr) {
             return None;
         }
-        Some(self.translate(value, &[]))
+        Some(self.lookup(value).unwrap_or(value).to_owned())
     }
 
     const fn to_u8(self) -> u8 {
@@ -192,7 +191,7 @@ pub fn lookup(locale: &str, key: &str) -> Option<&'static str> {
 /// unknown keys, empty braces `{}`, and non-lowercase tokens are left intact.
 /// On `"{{text}}"`, the inner `"{text}"` token is matched if `"text"` is supplied.
 pub fn interpolate(template: &str, values: &[(&str, &str)]) -> String {
-    if !template.contains('{') {
+    if values.is_empty() || !template.contains('{') {
         return template.to_owned();
     }
     let bytes = template.as_bytes();
@@ -243,22 +242,12 @@ pub fn translator(locale: Locale) -> impl FnMut(&str, &[(&str, &str)]) -> String
 
 /// Trims surrounding whitespace and collapses internal Unicode whitespace runs to a single ASCII space.
 pub fn normalize_node_key(data: &str) -> String {
-    let mut out = String::with_capacity(data.len());
-    for word in data.split_whitespace() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(word);
-    }
-    out
+    normalize_node_key_cow(data).into_owned()
 }
 
 /// Translates a text node for an exact locale key, returning `None` when unchanged or unsupported.
 pub fn translate_node_text(locale: &str, data: &str) -> Option<String> {
-    table(locale)?;
-    let key = normalize_node_key(data);
-    let value = translate(locale, &key, &[]);
-    (value != key).then_some(value)
+    translate_node_text_with_table(table(locale)?, data)
 }
 
 /// Returns `true` if `attr` is one of [`TRANSLATABLE_ATTRS`].
@@ -268,31 +257,41 @@ pub fn is_translatable_attr(attr: &str) -> bool {
 
 /// Translates an attribute value for an exact locale key when `attr` is translatable.
 pub fn translate_attribute(locale: &str, attr: &str, value: &str) -> Option<String> {
-    if table(locale).is_none() || !is_translatable_attr(attr) {
+    let entries = table(locale)?;
+    if !is_translatable_attr(attr) {
         return None;
     }
-    Some(translate(locale, value, &[]))
+    Some(lookup_in_sorted(entries, value).unwrap_or(value).to_owned())
 }
 
 /// Translates static text nodes and translatable attributes in `doc` without altering raw elements.
 ///
 /// Mirrors `translateDocument(doc, locale)` in `opensky/app/i18n.js`.
 pub fn translate_document(doc: &mut DocumentView, locale: &str) {
-    doc.lang = locale.to_owned();
-    if table(locale).is_none() {
-        return;
+    if doc.lang != locale {
+        doc.lang.clear();
+        doc.lang.push_str(locale);
     }
+    let Some(entries) = table(locale) else {
+        return;
+    };
     for node in &mut doc.text_nodes {
         if node.inside_raw_element {
             continue;
         }
-        if let Some(value) = translate_node_text(locale, &node.data) {
+        if let Some(value) = translate_node_text_with_table(entries, &node.data) {
             node.data = value;
         }
     }
     for attr in &mut doc.attributes {
-        if let Some(value) = translate_attribute(locale, &attr.name, &attr.value) {
-            attr.value = value;
+        if !is_translatable_attr(&attr.name) {
+            continue;
+        }
+        if let Some(translated) =
+            lookup_in_sorted(entries, &attr.value).filter(|&translated| translated != attr.value)
+        {
+            attr.value.clear();
+            attr.value.push_str(translated);
         }
     }
 }
@@ -333,6 +332,50 @@ fn has_tag_prefix(bytes: &[u8], prefix: &[u8]) -> bool {
         return false;
     }
     bytes.len() == prefix.len() || is_tag_sep(bytes[prefix.len()])
+}
+
+fn is_normalized_node_key(data: &str) -> bool {
+    if data.is_empty() {
+        return true;
+    }
+    let mut prev_space = true;
+    for ch in data.chars() {
+        if ch == ' ' {
+            if prev_space {
+                return false;
+            }
+            prev_space = true;
+        } else if ch.is_whitespace() {
+            return false;
+        } else {
+            prev_space = false;
+        }
+    }
+    !prev_space
+}
+
+fn normalize_node_key_cow(data: &str) -> Cow<'_, str> {
+    if is_normalized_node_key(data) {
+        return Cow::Borrowed(data);
+    }
+    let mut out = String::with_capacity(data.len());
+    for word in data.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    Cow::Owned(out)
+}
+
+fn translate_node_text_with_table(
+    entries: &'static [(&'static str, &'static str)],
+    data: &str,
+) -> Option<String> {
+    let key = normalize_node_key_cow(data);
+    lookup_in_sorted(entries, &key)
+        .filter(|&value| value != key.as_ref())
+        .map(str::to_owned)
 }
 
 fn lookup_in_sorted(

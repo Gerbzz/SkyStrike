@@ -22,6 +22,7 @@
 //!   cooperative cancellation (`tokio::sync::watch`), TLS pre-warming, and bounded background
 //!   tail-drain (`SSE_DRAIN_MS`) for keep-alive socket reuse.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -180,7 +181,13 @@ impl Frame {
 
     /// Returns a `data:<mime>;base64,...` URI for diagnostics or compatible adapters.
     pub fn data_url(&self) -> String {
-        format!("data:{};base64,{}", self.mime, self.base64_data())
+        let encoded_len = self.bytes.len().div_ceil(3).saturating_mul(4);
+        let mut out = String::with_capacity(13 + self.mime.len() + encoded_len);
+        out.push_str("data:");
+        out.push_str(&self.mime);
+        out.push_str(";base64,");
+        base64::engine::general_purpose::STANDARD.encode_string(&self.bytes, &mut out);
+        out
     }
 }
 
@@ -617,7 +624,14 @@ pub fn stream_error_text_with_secrets(err: &Value, extra_secrets: &[&str]) -> St
         other => json_scalar_to_string(other),
     };
     let scrubbed = redact_provider_text(&text, extra_secrets);
-    scrubbed.chars().take(ERROR_TEXT_LIMIT).collect()
+    truncate_chars(scrubbed, ERROR_TEXT_LIMIT)
+}
+
+fn truncate_chars(mut s: String, limit: usize) -> String {
+    if let Some((idx, _)) = s.char_indices().nth(limit) {
+        s.truncate(idx);
+    }
+    s
 }
 
 /// Returns `true` when an error is an HTTP 400 rejecting the thinking setting: its message
@@ -634,13 +648,18 @@ pub fn is_thinking_rejection_text(text: &str) -> bool {
     if !text.contains("HTTP 400") {
         return false;
     }
-    let lower = text.to_ascii_lowercase();
-    let stripped = strip_trailing_paren_suffix(&lower);
-    stripped.contains("think")
-        || stripped
-            .trim_end()
-            .trim_end_matches('.')
-            .ends_with(GENERIC_INVALID_ARGUMENT)
+    let stripped = strip_trailing_paren_suffix(text);
+    if stripped
+        .as_bytes()
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"think"))
+    {
+        return true;
+    }
+    let tail = stripped.trim_end().trim_end_matches('.');
+    let needle = GENERIC_INVALID_ARGUMENT.as_bytes();
+    tail.len() >= needle.len()
+        && tail.as_bytes()[tail.len() - needle.len()..].eq_ignore_ascii_case(needle)
 }
 
 fn strip_trailing_paren_suffix(s: &str) -> &str {
@@ -687,16 +706,17 @@ pub fn build_payload(
     max_tokens: u32,
     thinking: Option<&ThinkingConfig>,
 ) -> Value {
-    let system_parts: Vec<&str> = messages
-        .iter()
-        .filter(|m| m.role == Role::System)
-        .map(|m| m.content.as_str())
-        .collect();
-    let system = system_parts.join("\n\n");
-
-    let mut contents: Vec<Value> = Vec::with_capacity(messages.len() + 1);
+    let mut system = String::new();
+    let mut has_system = false;
+    let mut contents: Vec<Value> =
+        Vec::with_capacity(messages.len() + usize::from(!images.is_empty()));
     for m in messages {
         if m.role == Role::System {
+            if has_system {
+                system.push_str("\n\n");
+            }
+            system.push_str(&m.content);
+            has_system = true;
             continue;
         }
         contents.push(json!({
@@ -718,23 +738,20 @@ pub fn build_payload(
             }));
         }
 
-        let mut image_parts: Vec<Value> = images
-            .iter()
-            .map(|f| {
-                json!({
-                    "inline_data": {
-                        "mime_type": f.mime,
-                        "data": f.base64_data(),
-                    }
-                })
-            })
-            .collect();
-
         if let Some(last_parts) = contents
             .last_mut()
             .and_then(|msg| msg.get_mut("parts"))
             .and_then(Value::as_array_mut)
         {
+            let mut image_parts = Vec::with_capacity(images.len() + last_parts.len());
+            for f in images {
+                image_parts.push(json!({
+                    "inline_data": {
+                        "mime_type": f.mime,
+                        "data": f.base64_data(),
+                    }
+                }));
+            }
             image_parts.append(last_parts);
             *last_parts = image_parts;
         }
@@ -774,8 +791,7 @@ pub fn safe_error_text(body: &[u8]) -> String {
 
 /// Like [`safe_error_text`], also scrubbing any caller-supplied secret strings before truncation.
 pub fn safe_error_text_with_secrets(body: &[u8], extra_secrets: &[&str]) -> String {
-    let decoded = String::from_utf8_lossy(body);
-    let mut text = decoded.into_owned();
+    let mut text = String::from_utf8_lossy(body);
 
     if let Ok(data) = serde_json::from_str::<Value>(&text) {
         let mut err = match &data {
@@ -796,28 +812,40 @@ pub fn safe_error_text_with_secrets(body: &[u8], extra_secrets: &[&str]) -> Stri
             let mut formatted = primary;
             let code = map
                 .get("code")
-                .filter(|v| truthy_json_string(Some(v)).is_some())
-                .or_else(|| {
-                    map.get("status")
-                        .filter(|v| truthy_json_string(Some(v)).is_some())
-                });
+                .filter(|v| is_truthy_json(v))
+                .or_else(|| map.get("status").filter(|v| is_truthy_json(v)));
             if let Some(code_val) = code
                 && matches!(code_val, Value::String(_) | Value::Number(_))
             {
                 let code_str = json_scalar_to_string(code_val);
                 if !code_str.is_empty() && !formatted.contains(&code_str) {
                     // Append code after message so `invalid_api_key: ...` doesn't trip key redaction.
-                    formatted = format!("{formatted} ({code_str})");
+                    formatted.push_str(" (");
+                    formatted.push_str(&code_str);
+                    formatted.push(')');
                 }
             }
-            text = formatted;
+            text = Cow::Owned(formatted);
         } else {
-            text = json_scalar_to_string(err);
+            text = Cow::Owned(json_scalar_to_string(err));
         }
     }
 
     let scrubbed = redact_provider_text(&text, extra_secrets);
-    scrubbed.chars().take(ERROR_TEXT_LIMIT).collect()
+    truncate_chars(scrubbed, ERROR_TEXT_LIMIT)
+}
+
+fn is_truthy_json(v: &Value) -> bool {
+    match v {
+        Value::Null | Value::Bool(false) => false,
+        Value::Bool(true) => true,
+        Value::Number(n) => {
+            !(n.as_i64() == Some(0) || n.as_u64() == Some(0) || n.as_f64() == Some(0.0))
+        }
+        Value::String(s) => !s.is_empty(),
+        Value::Array(a) => !a.is_empty(),
+        Value::Object(m) => !m.is_empty(),
+    }
 }
 
 fn truthy_json_string(v: Option<&Value>) -> Option<String> {
@@ -920,9 +948,33 @@ impl SseJsonParser {
 
         for (i, &b) in chunk.iter().enumerate() {
             if b == b'\n' {
-                self.append_line_slice(&chunk[start..i]);
-                let line = self.take_line();
-                self.process_line(&line, &mut events);
+                let slice = &chunk[start..i];
+                if self.line_buf.is_empty() {
+                    let capped = &slice[..slice.len().min(MAX_SSE_LINE_BYTES)];
+                    let trimmed = capped.strip_suffix(b"\r").unwrap_or(capped);
+                    let line = String::from_utf8_lossy(trimmed);
+                    process_sse_line(
+                        &mut self.pending_data,
+                        &mut self.saw_data,
+                        &mut self.done,
+                        &line,
+                        &mut events,
+                    );
+                } else {
+                    self.append_line_slice(slice);
+                    if self.line_buf.last() == Some(&b'\r') {
+                        self.line_buf.pop();
+                    }
+                    let line = String::from_utf8_lossy(&self.line_buf);
+                    process_sse_line(
+                        &mut self.pending_data,
+                        &mut self.saw_data,
+                        &mut self.done,
+                        &line,
+                        &mut events,
+                    );
+                    self.line_buf.clear();
+                }
                 start = i + 1;
                 if self.done {
                     return events;
@@ -943,11 +995,21 @@ impl SseJsonParser {
         }
         let mut events = Vec::new();
         if !self.line_buf.is_empty() {
-            let line = self.take_line();
-            self.process_line(&line, &mut events);
+            if self.line_buf.last() == Some(&b'\r') {
+                self.line_buf.pop();
+            }
+            let line = String::from_utf8_lossy(&self.line_buf);
+            process_sse_line(
+                &mut self.pending_data,
+                &mut self.saw_data,
+                &mut self.done,
+                &line,
+                &mut events,
+            );
+            self.line_buf.clear();
         }
         if !self.done {
-            self.flush_pending(&mut events);
+            flush_pending_sse_data(&mut self.pending_data, &mut events);
         }
         events
     }
@@ -960,63 +1022,60 @@ impl SseJsonParser {
         let to_take = slice.len().min(remaining);
         self.line_buf.extend_from_slice(&slice[..to_take]);
     }
+}
 
-    fn take_line(&mut self) -> String {
-        if self.line_buf.last() == Some(&b'\r') {
-            self.line_buf.pop();
-        }
-        let s = String::from_utf8_lossy(&self.line_buf).into_owned();
-        self.line_buf.clear();
-        s
+fn process_sse_line(
+    pending_data: &mut Vec<String>,
+    saw_data: &mut bool,
+    done: &mut bool,
+    line: &str,
+    out: &mut Vec<Value>,
+) {
+    if line.is_empty() {
+        flush_pending_sse_data(pending_data, out);
+        return;
+    }
+    let Some(rest) = line.strip_prefix("data:") else {
+        return;
+    };
+    let data = rest.trim();
+    if data.is_empty() {
+        return;
+    }
+    *saw_data = true;
+    if data == "[DONE]" {
+        flush_pending_sse_data(pending_data, out);
+        *done = true;
+        return;
     }
 
-    fn process_line(&mut self, line: &str, out: &mut Vec<Value>) {
-        if line.is_empty() {
-            self.flush_pending(out);
-            return;
-        }
-        let Some(rest) = line.strip_prefix("data:") else {
-            return;
-        };
-        let data = rest.trim();
-        if data.is_empty() {
-            return;
-        }
-        self.saw_data = true;
-        if data == "[DONE]" {
-            self.flush_pending(out);
-            self.done = true;
-            return;
-        }
-
-        if !self.pending_data.is_empty() {
-            self.pending_data.push(data.to_string());
-            return;
-        }
-
-        // Fast path: single-line JSON object (supports servers omitting blank-line separators).
-        match serde_json::from_str::<Value>(data) {
-            Ok(Value::Object(map)) => out.push(Value::Object(map)),
-            Ok(_) => {}
-            Err(err) if err.is_eof() => {
-                // Only an incomplete JSON line can continue across subsequent `data:` lines.
-                self.pending_data.push(data.to_string());
-            }
-            Err(_) => {
-                // Malformed non-EOF line is discarded so it cannot hide the next complete object.
-            }
-        }
+    if !pending_data.is_empty() {
+        pending_data.push(data.to_string());
+        return;
     }
 
-    fn flush_pending(&mut self, out: &mut Vec<Value>) {
-        if self.pending_data.is_empty() {
-            return;
+    // Fast path: single-line JSON object (supports servers omitting blank-line separators).
+    match serde_json::from_str::<Value>(data) {
+        Ok(Value::Object(map)) => out.push(Value::Object(map)),
+        Ok(_) => {}
+        Err(err) if err.is_eof() => {
+            // Only an incomplete JSON line can continue across subsequent `data:` lines.
+            pending_data.push(data.to_string());
         }
-        let raw = self.pending_data.join("\n");
-        self.pending_data.clear();
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
-            out.push(Value::Object(map));
+        Err(_) => {
+            // Malformed non-EOF line is discarded so it cannot hide the next complete object.
         }
+    }
+}
+
+fn flush_pending_sse_data(pending_data: &mut Vec<String>, out: &mut Vec<Value>) {
+    if pending_data.is_empty() {
+        return;
+    }
+    let raw = pending_data.join("\n");
+    pending_data.clear();
+    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
+        out.push(Value::Object(map));
     }
 }
 
@@ -1110,66 +1169,75 @@ impl GeminiSseParser {
         &mut self,
         json_events: Vec<Value>,
     ) -> Result<Vec<GeminiStreamEvent>, GeminiError> {
-        let mut out = Vec::new();
-        let secret_refs: Vec<&str> = self.extra_secrets.iter().map(String::as_str).collect();
+        let mut out = Vec::with_capacity(json_events.len());
 
-        for ev in json_events {
+        for mut ev in json_events {
             if let Some(err_val) = ev.get("error") {
+                let secret_refs: Vec<&str> =
+                    self.extra_secrets.iter().map(String::as_str).collect();
                 return Err(GeminiError::StreamError {
                     message: stream_error_text_with_secrets(err_val, &secret_refs),
                 });
             }
 
-            if let Some(block_reason) = ev
-                .get("promptFeedback")
-                .and_then(|pf| pf.get("blockReason"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
+            let Some(ev_map) = ev.as_object_mut() else {
+                continue;
+            };
+
+            if let Some(Value::String(block_reason)) = ev_map
+                .get_mut("promptFeedback")
+                .and_then(Value::as_object_mut)
+                .and_then(|pf| pf.remove("blockReason"))
+                && !block_reason.is_empty()
             {
-                self.timing.block_reason = Some(block_reason.to_string());
-                out.push(GeminiStreamEvent::PromptBlocked(block_reason.to_string()));
+                self.timing.block_reason = Some(block_reason.clone());
+                out.push(GeminiStreamEvent::PromptBlocked(block_reason));
             }
 
-            if let Some(candidates) = ev.get("candidates").and_then(Value::as_array) {
-                for cand in candidates {
-                    if let Some(parts) = cand
-                        .get("content")
-                        .and_then(|c| c.get("parts"))
-                        .and_then(Value::as_array)
+            if let Some(Value::Array(candidates)) = ev_map.remove("candidates") {
+                for mut cand in candidates {
+                    let Some(cand_map) = cand.as_object_mut() else {
+                        continue;
+                    };
+                    if let Some(Value::Array(parts)) = cand_map
+                        .get_mut("content")
+                        .and_then(Value::as_object_mut)
+                        .and_then(|c| c.remove("parts"))
                     {
-                        for part in parts {
-                            let is_thought = part
+                        for mut part in parts {
+                            let Some(part_map) = part.as_object_mut() else {
+                                continue;
+                            };
+                            let is_thought = part_map
                                 .get("thought")
                                 .and_then(Value::as_bool)
                                 .unwrap_or(false);
-                            if let Some(text) = part.get("text").and_then(Value::as_str)
+                            if let Some(Value::String(text)) = part_map.remove("text")
                                 && !text.is_empty()
                             {
                                 if is_thought {
-                                    out.push(GeminiStreamEvent::ThoughtDelta(text.to_string()));
+                                    out.push(GeminiStreamEvent::ThoughtDelta(text));
                                 } else {
                                     self.timing.mark_token();
-                                    out.push(GeminiStreamEvent::TextDelta(text.to_string()));
+                                    out.push(GeminiStreamEvent::TextDelta(text));
                                 }
                             }
                         }
                     }
 
-                    if let Some(finish_reason) = cand
-                        .get("finishReason")
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
+                    if let Some(Value::String(finish_reason)) = cand_map.remove("finishReason")
+                        && !finish_reason.is_empty()
                     {
-                        self.timing.finish_reason = Some(finish_reason.to_string());
                         if finish_reason == "MAX_TOKENS" {
                             self.timing.truncated = true;
                         }
-                        out.push(GeminiStreamEvent::FinishReason(finish_reason.to_string()));
+                        self.timing.finish_reason = Some(finish_reason.clone());
+                        out.push(GeminiStreamEvent::FinishReason(finish_reason));
                     }
                 }
             }
 
-            if let Some(usage) = ev.get("usageMetadata").and_then(Value::as_object) {
+            if let Some(usage) = ev_map.get("usageMetadata").and_then(Value::as_object) {
                 if let Some(prompt_tokens) = usage.get("promptTokenCount").and_then(Value::as_u64) {
                     self.timing.input_tokens = Some(prompt_tokens);
                 }

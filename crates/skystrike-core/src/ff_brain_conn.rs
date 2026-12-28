@@ -11,8 +11,9 @@
 //! `skystrike-core` modules (`ff_c_media`, `ff_c_owner`, `ff_c_transport`),
 //! with zero external crates and zero `unsafe`.
 
+use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::hash::{Hash, Hasher};
 use std::io::{ErrorKind, Read, Write};
@@ -231,7 +232,7 @@ fn write_json_string(s: &str, out: &mut String) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+                let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
         }
@@ -251,7 +252,7 @@ fn write_json_value(val: &JsonValue, out: &mut String) -> Result<(), BrainProces
             if *n == 0.0 {
                 out.push('0');
             } else {
-                out.push_str(&format!("{n}"));
+                let _ = write!(out, "{n}");
             }
         }
         JsonValue::String(s) => write_json_string(s, out),
@@ -599,18 +600,32 @@ impl Envelope {
 
     /// Serializes this envelope with sorted keys and unescaped slashes.
     pub fn encode(&self) -> Result<String, BrainProcessError> {
-        let mut map = BTreeMap::new();
-        map.insert("data".to_owned(), self.data.clone());
-        map.insert("id".to_owned(), JsonValue::String(self.id.clone()));
-        if let Some(session) = &self.session {
-            map.insert("session".to_owned(), JsonValue::String(session.clone()));
-        }
-        map.insert("ts".to_owned(), JsonValue::Number(self.ts));
-        map.insert(
-            "type".to_owned(),
-            JsonValue::String(self.event_type.clone()),
+        let mut out = String::with_capacity(
+            64 + self.id.len()
+                + self.event_type.len()
+                + self.session.as_deref().map_or(0, str::len),
         );
-        JsonValue::Object(map).encode()
+        out.push_str("{\"data\":");
+        write_json_value(&self.data, &mut out)?;
+        out.push_str(",\"id\":");
+        write_json_string(&self.id, &mut out);
+        if let Some(session) = &self.session {
+            out.push_str(",\"session\":");
+            write_json_string(session, &mut out);
+        }
+        out.push_str(",\"ts\":");
+        if !self.ts.is_finite() {
+            return Err(BrainProcessError::Json("non-finite number".into()));
+        }
+        if self.ts == 0.0 {
+            out.push('0');
+        } else {
+            let _ = write!(out, "{}", self.ts);
+        }
+        out.push_str(",\"type\":");
+        write_json_string(&self.event_type, &mut out);
+        out.push('}');
+        Ok(out)
     }
 
     /// Parses a JSON envelope string.
@@ -1352,8 +1367,9 @@ pub fn tool_command(
 
 /// Returns `true` if `name` is an inherited model API key environment variable (case-insensitive).
 pub fn is_inherited_api_key_env(name: &str) -> bool {
-    let upper = name.to_ascii_uppercase();
-    upper.ends_with("_API_KEY") || KEY_ACCOUNTS.contains(&upper.as_str())
+    let bytes = name.as_bytes();
+    (bytes.len() >= 8 && bytes[bytes.len() - 8..].eq_ignore_ascii_case(b"_API_KEY"))
+        || KEY_ACCOUNTS.iter().any(|k| k.eq_ignore_ascii_case(name))
 }
 
 /// Builds the child process environment: strips inherited API keys and any prior owner token,
@@ -1371,14 +1387,13 @@ pub fn child_environment(
         .collect();
     env.remove(OWNER_TOKEN_ENV);
 
-    let mut key_names = Vec::new();
+    let mut key_names = Vec::with_capacity(keys.len());
     for (k, v) in keys {
         if !v.is_empty() {
             env.insert(k.clone(), v.clone());
             key_names.push(k.as_str());
         }
     }
-    key_names.sort_unstable();
 
     if let Some(token) = owner_token {
         env.insert(OWNER_TOKEN_ENV.to_owned(), token.to_owned());
@@ -1480,12 +1495,12 @@ fn create_private_empty_file(path: &Path) -> std::io::Result<()> {
 /// the child brain. Missing ports default to [`DEFAULT_BRAIN_PORT`] (`8765`).
 pub fn local_endpoint(url_str: &str) -> Option<LocalEndpoint> {
     let parts = split_url_authority(url_str)?;
-    let lower_host = parts.host.to_ascii_lowercase();
-    let normalized = match lower_host.as_str() {
-        "127.0.0.1" => "127.0.0.1",
-        "localhost" => "127.0.0.1",
-        "::1" => "::1",
-        _ => return None,
+    let normalized = if parts.host == "127.0.0.1" || parts.host.eq_ignore_ascii_case("localhost") {
+        "127.0.0.1"
+    } else if parts.host == "::1" {
+        "::1"
+    } else {
+        return None;
     };
     let port = match parts.port {
         Some(p) => p,
@@ -1696,12 +1711,15 @@ pub fn redact(text: &str, secrets: &[String]) -> String {
         .iter()
         .map(String::as_str)
         .filter(|s| s.len() >= 8)
-        .collect::<BTreeSet<_>>()
-        .into_iter()
         .collect();
-    unique.sort_unstable_by_key(|s| std::cmp::Reverse(s.len()));
-    for secret in unique {
-        out = out.replace(secret, "[redacted]");
+    if !unique.is_empty() {
+        unique.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+        unique.dedup();
+        for secret in unique {
+            if out.contains(secret) {
+                out = out.replace(secret, "[redacted]");
+            }
+        }
     }
     out = scrub_url_credentials(&out);
     out = redact_bearer_basic(&out);
@@ -2355,11 +2373,14 @@ fn read_http_headers(
 ) -> Option<(Vec<u8>, Vec<u8>)> {
     let mut raw = Vec::with_capacity(512);
     let mut chunk = [0u8; 1024];
+    let mut search_from = 0usize;
     loop {
-        if let Some(end) = raw.windows(4).position(|w| w == b"\r\n\r\n").map(|i| i + 4) {
+        if let Some(rel) = raw[search_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let end = search_from + rel + 4;
             let leftover = raw.split_off(end);
             return Some((raw, leftover));
         }
+        search_from = raw.len().saturating_sub(3);
         if raw.len() >= MAX_PROBE_HEADER_BYTES {
             return None;
         }

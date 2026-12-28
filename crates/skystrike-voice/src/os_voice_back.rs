@@ -152,17 +152,21 @@ impl SpeechTextSanitizer {
             return SanitizedSpeech::default();
         }
 
-        let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+        let normalized: std::borrow::Cow<'_, str> = if raw.contains('\r') {
+            std::borrow::Cow::Owned(raw.replace("\r\n", "\n").replace('\r', "\n"))
+        } else {
+            std::borrow::Cow::Borrowed(raw)
+        };
 
         // Pass 1: Strip fenced code blocks (` ```...``` ` and `~~~...~~~`) and HTML comments/tags.
-        let after_blocks = if self.config.strip_markdown {
+        let after_blocks: std::borrow::Cow<'_, str> = if self.config.strip_markdown {
             let no_fences = strip_fenced_code_blocks(&normalized, &mut stats);
-            strip_html_and_autolinks(
+            std::borrow::Cow::Owned(strip_html_and_autolinks(
                 &no_fences,
                 self.config.strip_urls,
                 self.config.strip_paths,
                 &mut stats,
-            )
+            ))
         } else {
             normalized
         };
@@ -376,20 +380,21 @@ fn is_probable_html_tag(inner: &str) -> bool {
     }
     let body = inner.strip_prefix('/').unwrap_or(inner);
     let body = body.strip_suffix('/').unwrap_or(body).trim();
-    let mut chars = body.chars();
-    let Some(first) = chars.next() else {
+    let Some(&first) = body.as_bytes().first() else {
         return false;
     };
     if !first.is_ascii_alphabetic() {
         return false;
     }
-    let tag_name: String = std::iter::once(first)
-        .chain(chars.take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == ':'))
-        .collect();
-    if tag_name.is_empty() || tag_name.len() > 32 {
+    let tag_len = body
+        .bytes()
+        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'-' || *b == b':')
+        .count();
+    if tag_len == 0 || tag_len > 32 {
         return false;
     }
-    let remainder = &body[tag_name.len()..];
+    let tag_name = &body[..tag_len];
+    let remainder = &body[tag_len..];
     remainder.is_empty()
         || remainder.starts_with(char::is_whitespace)
             && (remainder.contains('=') || tag_name.eq_ignore_ascii_case("br"))
@@ -510,17 +515,39 @@ fn is_markdown_ref_definition(line: &str) -> bool {
 }
 
 fn is_horizontal_rule_or_table_sep(line: &str) -> bool {
-    let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
-    if compact.len() >= 3
-        && (compact.chars().all(|c| c == '-')
-            || compact.chars().all(|c| c == '*')
-            || compact.chars().all(|c| c == '_'))
-    {
+    let mut non_ws_count = 0usize;
+    let mut all_dash = true;
+    let mut all_star = true;
+    let mut all_under = true;
+    let mut all_table = true;
+    let mut has_pipe = false;
+    let mut has_dash = false;
+
+    for c in line.chars() {
+        if c.is_whitespace() {
+            continue;
+        }
+        non_ws_count += 1;
+        if c != '-' {
+            all_dash = false;
+        }
+        if c != '*' {
+            all_star = false;
+        }
+        if c != '_' {
+            all_under = false;
+        }
+        match c {
+            '|' => has_pipe = true,
+            '-' => has_dash = true,
+            ':' => {}
+            _ => all_table = false,
+        }
+    }
+    if non_ws_count >= 3 && (all_dash || all_star || all_under) {
         return true;
     }
-    compact.contains('|')
-        && compact.contains('-')
-        && compact.chars().all(|c| matches!(c, '|' | '-' | ':'))
+    has_pipe && has_dash && all_table
 }
 
 fn strip_list_prefix(line: &str) -> Option<&str> {
@@ -924,19 +951,23 @@ fn peel_affix_punctuation(tok: &str) -> (&str, &str, &str) {
     (&tok[..start], &tok[start..end], &tok[end..])
 }
 
+#[inline]
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix.as_bytes())
+}
+
 fn is_url_token(s: &str) -> bool {
     if s.len() < 5 || s.contains(char::is_whitespace) {
         return false;
     }
-    let lower = s.to_ascii_lowercase();
     for scheme in [
         "https://", "http://", "file://", "ftp://", "ftps://", "ws://", "wss://", "mailto:",
     ] {
-        if lower.starts_with(scheme) && s.len() > scheme.len() {
+        if s.len() > scheme.len() && starts_with_ignore_ascii_case(s, scheme) {
             return true;
         }
     }
-    lower.starts_with("www.") && s.len() > 6 && s[4..].contains('.')
+    s.len() > 6 && starts_with_ignore_ascii_case(s, "www.") && s[4..].contains('.')
 }
 
 fn is_windows_root_start(s: &str) -> bool {
@@ -967,10 +998,10 @@ fn token_continues_windows_path(s: &str) -> bool {
 }
 
 fn is_english_stop_preposition(s: &str) -> bool {
-    matches!(
-        s.to_ascii_lowercase().as_str(),
-        "in" | "on" | "at" | "to" | "from" | "into" | "with" | "and" | "or" | "then" | "for"
-    )
+    const PREPS: &[&str] = &[
+        "in", "on", "at", "to", "from", "into", "with", "and", "or", "then", "for",
+    ];
+    PREPS.iter().any(|p| s.eq_ignore_ascii_case(p))
 }
 
 fn is_windows_spaced_path(s: &str) -> bool {
@@ -998,12 +1029,16 @@ fn is_file_path_token(s: &str) -> bool {
     }
     // Backslash-separated path (`crates\skystrike-voice\src\lib.rs` or `bin\app.exe`).
     if s.contains('\\') {
-        let parts: Vec<&str> = s.split('\\').filter(|p| !p.is_empty()).collect();
-        if parts.len() >= 2
-            && parts
-                .iter()
-                .all(|p| p.chars().any(|c| c.is_alphanumeric() || c == '.'))
-        {
+        let mut count = 0usize;
+        let mut all_valid = true;
+        for p in s.split('\\').filter(|p| !p.is_empty()) {
+            count += 1;
+            if !p.chars().any(|c| c.is_alphanumeric() || c == '.') {
+                all_valid = false;
+                break;
+            }
+        }
+        if count >= 2 && all_valid {
             return true;
         }
     }
@@ -1017,19 +1052,23 @@ fn is_file_path_token(s: &str) -> bool {
     // Relative forward-slash path (`crates/skystrike-voice/src/os_voice_back.rs` or `src/lib.rs`),
     // carefully preserving normal prose ratios/pairs like `yes/no`, `Guide/Drive`, `24/7`, `on/off`.
     if s.contains('/') && !s.starts_with('/') && !s.ends_with('/') {
-        let parts: Vec<&str> = s.split('/').collect();
-        if parts.iter().any(|p| p.is_empty()) {
-            return false;
+        let mut count = 0usize;
+        let mut has_path_char = false;
+        let mut last = "";
+        for p in s.split('/') {
+            if p.is_empty() {
+                return false;
+            }
+            count += 1;
+            if !has_path_char && (p.contains('-') || p.contains('_') || p.contains('.')) {
+                has_path_char = true;
+            }
+            last = p;
         }
-        if parts.len() >= 3
-            && (has_known_file_extension(s)
-                || parts
-                    .iter()
-                    .any(|p| p.contains('-') || p.contains('_') || p.contains('.')))
-        {
+        if count >= 3 && (has_known_file_extension(s) || has_path_char) {
             return true;
         }
-        if parts.len() >= 2 && has_known_file_extension(parts[parts.len() - 1]) {
+        if count >= 2 && has_known_file_extension(last) {
             return true;
         }
     }
@@ -1069,71 +1108,79 @@ fn has_known_file_extension(s: &str) -> bool {
     let Some((_, ext)) = last_seg.rsplit_once('.') else {
         return false;
     };
+    if ext.is_empty() || ext.len() > 5 || !ext.is_ascii() {
+        return false;
+    }
+    let mut lower = [0u8; 5];
+    for (dst, &src) in lower.iter_mut().zip(ext.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
     matches!(
-        ext.to_ascii_lowercase().as_str(),
-        "rs" | "toml"
-            | "lock"
-            | "js"
-            | "mjs"
-            | "cjs"
-            | "ts"
-            | "tsx"
-            | "jsx"
-            | "py"
-            | "swift"
-            | "go"
-            | "c"
-            | "cc"
-            | "cpp"
-            | "h"
-            | "hpp"
-            | "cs"
-            | "java"
-            | "json"
-            | "yaml"
-            | "yml"
-            | "xml"
-            | "html"
-            | "htm"
-            | "css"
-            | "md"
-            | "txt"
-            | "log"
-            | "csv"
-            | "pdf"
-            | "doc"
-            | "docx"
-            | "xls"
-            | "xlsx"
-            | "png"
-            | "jpg"
-            | "jpeg"
-            | "webp"
-            | "gif"
-            | "svg"
-            | "ico"
-            | "wav"
-            | "mp3"
-            | "ogg"
-            | "opus"
-            | "flac"
-            | "mp4"
-            | "webm"
-            | "exe"
-            | "dll"
-            | "msi"
-            | "sys"
-            | "onnx"
-            | "bin"
-            | "gguf"
-            | "ps1"
-            | "cmd"
-            | "bat"
-            | "sh"
-            | "zip"
-            | "tar"
-            | "gz"
-            | "xz"
+        &lower[..ext.len()],
+        b"rs"
+            | b"toml"
+            | b"lock"
+            | b"js"
+            | b"mjs"
+            | b"cjs"
+            | b"ts"
+            | b"tsx"
+            | b"jsx"
+            | b"py"
+            | b"swift"
+            | b"go"
+            | b"c"
+            | b"cc"
+            | b"cpp"
+            | b"h"
+            | b"hpp"
+            | b"cs"
+            | b"java"
+            | b"json"
+            | b"yaml"
+            | b"yml"
+            | b"xml"
+            | b"html"
+            | b"htm"
+            | b"css"
+            | b"md"
+            | b"txt"
+            | b"log"
+            | b"csv"
+            | b"pdf"
+            | b"doc"
+            | b"docx"
+            | b"xls"
+            | b"xlsx"
+            | b"png"
+            | b"jpg"
+            | b"jpeg"
+            | b"webp"
+            | b"gif"
+            | b"svg"
+            | b"ico"
+            | b"wav"
+            | b"mp3"
+            | b"ogg"
+            | b"opus"
+            | b"flac"
+            | b"mp4"
+            | b"webm"
+            | b"exe"
+            | b"dll"
+            | b"msi"
+            | b"sys"
+            | b"onnx"
+            | b"bin"
+            | b"gguf"
+            | b"ps1"
+            | b"cmd"
+            | b"bat"
+            | b"sh"
+            | b"zip"
+            | b"tar"
+            | b"gz"
+            | b"xz"
     )
 }
 
@@ -1147,8 +1194,12 @@ fn unwrap_markdown_emphasis(input: &str, stats: &mut SanitizeStats) -> String {
     }
 
     // Single `*emphasis*` and word-boundary `_emphasis_`:
-    s = strip_paired_single_delim(&s, '*', false, stats);
-    s = strip_paired_single_delim(&s, '_', true, stats);
+    if s.contains('*') {
+        s = strip_paired_single_delim(&s, '*', false, stats);
+    }
+    if s.contains('_') {
+        s = strip_paired_single_delim(&s, '_', true, stats);
+    }
     s
 }
 
@@ -1228,62 +1279,80 @@ fn strip_coordinate_annotations(input: &str) -> String {
     }
 
     // Also drop standalone `x=123` / `y=456` tokens.
-    let mut kept = Vec::new();
+    let mut final_out = String::with_capacity(out.len());
     for tok in out.split_whitespace() {
+        if !final_out.is_empty() {
+            final_out.push(' ');
+        }
         let (lead, core, trail) = peel_affix_punctuation(tok);
-        let lower = core.to_ascii_lowercase();
-        let is_xy = (lower.starts_with("x=") || lower.starts_with("y="))
-            && lower[2..]
+        let is_xy = core.len() > 2
+            && (starts_with_ignore_ascii_case(core, "x=")
+                || starts_with_ignore_ascii_case(core, "y="))
+            && core[2..]
                 .trim_start_matches('-')
-                .chars()
-                .all(|c| c.is_ascii_digit())
-            && lower.len() > 2;
+                .bytes()
+                .all(|b| b.is_ascii_digit());
         if is_xy {
-            emit_stripped_with_affixes(&mut kept, lead, trail);
+            final_out.push_str(lead);
+            final_out.push_str(STRIPPED_OBJECT_MARKER);
+            final_out.push_str(trail);
         } else {
-            kept.push(tok.to_string());
+            final_out.push_str(tok);
         }
     }
-    kept.join(" ")
+    final_out
 }
 
 fn is_coordinate_pair(inner: &str) -> bool {
-    let parts: Vec<&str> = inner
+    let mut count = 0usize;
+    for part in inner
         .split([',', ';'])
         .map(str::trim)
         .filter(|p| !p.is_empty())
-        .collect();
-    if parts.len() != 2 && parts.len() != 4 {
-        return false;
-    }
-    parts.iter().all(|part| {
-        let p = part.to_ascii_lowercase();
-        let num = p
-            .strip_prefix("x=")
-            .or_else(|| p.strip_prefix("y="))
-            .or_else(|| p.strip_prefix("w="))
-            .or_else(|| p.strip_prefix("h="))
-            .or_else(|| p.strip_prefix("x:"))
-            .or_else(|| p.strip_prefix("y:"))
-            .unwrap_or(&p)
-            .trim();
+    {
+        count += 1;
+        if count > 4 {
+            return false;
+        }
+        let num = if starts_with_ignore_ascii_case(part, "x=")
+            || starts_with_ignore_ascii_case(part, "y=")
+            || starts_with_ignore_ascii_case(part, "w=")
+            || starts_with_ignore_ascii_case(part, "h=")
+            || starts_with_ignore_ascii_case(part, "x:")
+            || starts_with_ignore_ascii_case(part, "y:")
+        {
+            &part[2..]
+        } else {
+            part
+        }
+        .trim();
         let digits = num.strip_prefix('-').unwrap_or(num);
-        !digits.is_empty() && digits.len() <= 5 && digits.chars().all(|c| c.is_ascii_digit())
-    })
+        if digits.is_empty() || digits.len() > 5 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    count == 2 || count == 4
 }
 
 fn finalize_clean_prose(input: &str) -> String {
+    const STRIPPED_WRAPPERS: &[&str] = &[
+        concat!("(", "\u{FFF9}STRIPPED\u{FFFB}", ")"),
+        concat!("[", "\u{FFF9}STRIPPED\u{FFFB}", "]"),
+        concat!("(see ", "\u{FFF9}STRIPPED\u{FFFB}", ")"),
+        concat!("(at ", "\u{FFF9}STRIPPED\u{FFFB}", ")"),
+        concat!("(in ", "\u{FFF9}STRIPPED\u{FFFB}", ")"),
+        concat!("(from ", "\u{FFF9}STRIPPED\u{FFFB}", ")"),
+    ];
+    const STRANDED_PREPS: &[&str] = &["to", "at", "in", "into", "from", "via", "under"];
+
     // Clean empty parentheses/brackets surrounding stripped markers first: `(MARKER)` -> `MARKER`.
     let mut stage = input.to_string();
-    for wrapper in [
-        format!("({STRIPPED_OBJECT_MARKER})"),
-        format!("[{STRIPPED_OBJECT_MARKER}]"),
-        format!("(see {STRIPPED_OBJECT_MARKER})"),
-        format!("(at {STRIPPED_OBJECT_MARKER})"),
-        format!("(in {STRIPPED_OBJECT_MARKER})"),
-        format!("(from {STRIPPED_OBJECT_MARKER})"),
-    ] {
-        stage = stage.replace(&wrapper, " ");
+    if stage.contains(STRIPPED_OBJECT_MARKER) {
+        for wrapper in STRIPPED_WRAPPERS {
+            if stage.contains(wrapper) {
+                stage = stage.replace(wrapper, " ");
+            }
+        }
     }
 
     // Token walk: remove `STRIPPED_OBJECT_MARKER` and any immediately preceding preposition
@@ -1301,10 +1370,10 @@ fn finalize_clean_prose(input: &str) -> String {
 
             if let Some(prev) = words.last() {
                 let prev_clean = prev.trim_matches(|c: char| !c.is_alphabetic());
-                if matches!(
-                    prev_clean.to_ascii_lowercase().as_str(),
-                    "to" | "at" | "in" | "into" | "from" | "via" | "under"
-                ) {
+                if STRANDED_PREPS
+                    .iter()
+                    .any(|p| prev_clean.eq_ignore_ascii_case(p))
+                {
                     words.pop();
                 }
             }
@@ -1451,38 +1520,21 @@ pub fn split_crisp_sentences(cleaned: &str) -> Vec<String> {
 }
 
 fn ends_with_non_terminal_abbreviation(prefix_with_dot: &str) -> bool {
+    const ABBREVS: &[&str] = &[
+        "mr.", "mrs.", "ms.", "dr.", "prof.", "sr.", "jr.", "st.", "vs.", "etc.", "e.g.", "i.e.",
+        "fig.", "no.", "approx.", "inc.", "ltd.", "co.",
+    ];
     let word = prefix_with_dot
         .split_whitespace()
         .next_back()
         .unwrap_or("")
         .trim_start_matches(|c: char| !c.is_alphanumeric());
-    let lower = word.to_ascii_lowercase();
-    if matches!(
-        lower.as_str(),
-        "mr."
-            | "mrs."
-            | "ms."
-            | "dr."
-            | "prof."
-            | "sr."
-            | "jr."
-            | "st."
-            | "vs."
-            | "etc."
-            | "e.g."
-            | "i.e."
-            | "fig."
-            | "no."
-            | "approx."
-            | "inc."
-            | "ltd."
-            | "co."
-    ) {
+    if ABBREVS.iter().any(|a| word.eq_ignore_ascii_case(a)) {
         return true;
     }
     // Single uppercase initial (`A.`, `J.`).
-    let chars: Vec<char> = word.chars().collect();
-    chars.len() == 2 && chars[0].is_ascii_uppercase() && chars[1] == '.'
+    let bytes = word.as_bytes();
+    bytes.len() == 2 && bytes[0].is_ascii_uppercase() && bytes[1] == b'.'
 }
 
 fn push_cleaned_sentence(out: &mut Vec<String>, raw_slice: &str) {
@@ -1515,25 +1567,24 @@ fn clamp_sentence_budget(sentence: &str, max_words: usize, max_chars: usize) -> 
         return (sentence.to_string(), false);
     }
 
-    let mut acc = String::new();
+    let mut acc = String::with_capacity(max_chars.min(sentence.len()));
+    let mut acc_chars = 0usize;
     let char_cap = max_chars.saturating_sub(1); // Room for terminal `.`
 
     for (count_words, w) in words.into_iter().enumerate() {
         if count_words >= max_words {
             break;
         }
-        let needed = if acc.is_empty() {
-            w.chars().count()
-        } else {
-            1 + w.chars().count()
-        };
-        if acc.chars().count() + needed > char_cap {
+        let w_chars = w.chars().count();
+        let needed = if acc_chars == 0 { w_chars } else { 1 + w_chars };
+        if acc_chars + needed > char_cap {
             break;
         }
-        if !acc.is_empty() {
+        if acc_chars > 0 {
             acc.push(' ');
         }
         acc.push_str(w);
+        acc_chars += needed;
     }
 
     let trimmed = acc.trim_end_matches([',', ';', ':', '-', '—']).trim();
@@ -1625,33 +1676,50 @@ const BARGE_IN_CONFIRM_WORDS: &[&str] = &[
 /// `"please stop"`, `"wait"`, `"cancel"`, `"やめて"`, `"停止"`).
 pub fn is_instant_barge_in_phrase(transcript: &str) -> bool {
     let normalized = normalize_utterance_for_stop(transcript);
+    is_instant_stop_normalized(&normalized)
+}
+
+fn is_instant_stop_normalized(normalized: &str) -> bool {
     if normalized.is_empty() {
         return false;
     }
-    let stripped = strip_polite_affixes(&normalized);
+    let stripped = strip_polite_affixes(normalized);
     if INSTANT_STOP_PHRASES.contains(&stripped) {
         return true;
     }
     // Repeated urgent stop words: `"stop stop"`, `"wait wait"`.
-    let parts: Vec<&str> = stripped.split_whitespace().collect();
-    (2..=3).contains(&parts.len())
-        && parts.iter().all(|&p| p == parts[0])
-        && INSTANT_STOP_PHRASES.contains(&parts[0])
+    let mut words = stripped.split_whitespace();
+    let Some(first) = words.next() else {
+        return false;
+    };
+    let mut count = 1usize;
+    for w in words {
+        count += 1;
+        if count > 3 || w != first {
+            return false;
+        }
+    }
+    (2..=3).contains(&count) && INSTANT_STOP_PHRASES.contains(&first)
 }
 
-fn is_barge_in_priority_utterance(transcript: &str) -> bool {
-    if is_instant_barge_in_phrase(transcript) {
-        return true;
-    }
+fn classify_barge_in_priority(transcript: &str) -> Option<BargeInReason> {
     let normalized = normalize_utterance_for_stop(transcript);
+    if is_instant_stop_normalized(&normalized) {
+        return Some(BargeInReason::SpokenStopCommand);
+    }
     let first = normalized.split_whitespace().next().unwrap_or("");
-    BARGE_IN_CONFIRM_WORDS.contains(&first)
+    if BARGE_IN_CONFIRM_WORDS.contains(&first) {
+        return Some(BargeInReason::VoiceActivity);
+    }
+    None
 }
 
 fn normalize_utterance_for_stop(raw: &str) -> String {
     // Strip bracketed STT noise tags like `(cough)` or `[BLANK_AUDIO]` before matching.
-    let mut no_brackets = String::with_capacity(raw.len());
+    let mut out = String::with_capacity(raw.len());
     let mut close_expected: Option<char> = None;
+    let mut pending_space = false;
+
     for ch in raw.chars() {
         if let Some(end_ch) = close_expected {
             if ch == end_ch {
@@ -1665,23 +1733,23 @@ fn normalize_utterance_for_stop(raw: &str) -> String {
             '*' => Some('*'),
             _ => None,
         };
-        if close_expected.is_none() && !matches!(ch, '♪' | '♫') {
-            no_brackets.push(ch);
+        if close_expected.is_some() || matches!(ch, '♪' | '♫') {
+            continue;
         }
-    }
-
-    let mut out = String::with_capacity(no_brackets.len());
-    for ch in no_brackets.chars() {
         let mapped = if ch == '’' { '\'' } else { ch };
         if mapped.is_alphanumeric() || mapped == '\'' || mapped == '-' {
+            if pending_space && !out.is_empty() {
+                out.push(' ');
+            }
+            pending_space = false;
             for lower in mapped.to_lowercase() {
                 out.push(lower);
             }
         } else {
-            out.push(' ');
+            pending_space = true;
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    out
 }
 
 fn strip_polite_affixes(mut s: &str) -> &str {
@@ -2571,6 +2639,7 @@ impl VoiceBackAudioSink for VirtualVoiceBackSink {
 #[derive(Debug, Clone)]
 struct RoomFloorTracker {
     levels: VecDeque<f64>,
+    scratch: Vec<f64>,
     floor: f64,
     limit: f64,
 }
@@ -2579,6 +2648,7 @@ impl Default for RoomFloorTracker {
     fn default() -> Self {
         Self {
             levels: VecDeque::with_capacity(152),
+            scratch: Vec::with_capacity(152),
             floor: 0.0,
             limit: AUDIBLE_POWER,
         }
@@ -2596,10 +2666,11 @@ impl RoomFloorTracker {
             self.levels.pop_front();
         }
         if self.levels.len() >= 20 {
-            let mut sorted: Vec<f64> = self.levels.iter().copied().collect();
-            sorted.sort_by(|a, b| a.total_cmp(b));
-            let idx = (sorted.len() * 7) / 150;
-            self.floor = sorted[idx];
+            self.scratch.clear();
+            self.scratch.extend(self.levels.iter().copied());
+            let idx = (self.scratch.len() * 7) / 150;
+            let (_, nth, _) = self.scratch.select_nth_unstable_by(idx, f64::total_cmp);
+            self.floor = *nth;
             // OpenSky formula: 3x room amplitude (9x power), capped so clear speech always breaks through.
             self.limit = AUDIBLE_POWER
                 .max((self.floor * 9.0).min(CLEAR_SPEECH_CAP_POWER.max(self.floor * (1.7 * 1.7))));
@@ -3098,13 +3169,32 @@ impl VoiceBackController {
 
     pub fn telemetry(&self) -> VoiceBackTelemetry {
         let now_s = self.now_secs();
-        let phase = self.phase_at(now_s);
-        let remaining = self.remaining_echo_suppression_ms_at(now_s);
+        let muted = self.is_muted();
         let st = self.lock_state();
+        let speaking = st.active.is_some() || st.realtime_speaking;
+        let in_window = !speaking
+            && st
+                .speech_ended_at_s
+                .is_some_and(|start| now_s >= start && now_s < st.echo_suppression_until_s);
+        let phase = if muted {
+            VoiceBackPhase::Muted
+        } else if speaking {
+            VoiceBackPhase::Speaking
+        } else if in_window {
+            VoiceBackPhase::PostSpeechEchoSuppression
+        } else {
+            VoiceBackPhase::Idle
+        };
+        let remaining = if in_window {
+            let remaining_ms = (st.echo_suppression_until_s - now_s) * 1000.0;
+            (remaining_ms - 1e-6).ceil().max(1.0) as u64
+        } else {
+            0
+        };
         VoiceBackTelemetry {
             phase,
             generation: self.generation(),
-            muted: self.is_muted(),
+            muted,
             backend: st.backend,
             selected_voice_id: st.selected_voice_id.clone(),
             remaining_echo_suppression_ms: remaining,
@@ -3601,13 +3691,8 @@ impl VoiceBackController {
 
         // Priority Rule 1: Explicit `"stop"` / `"cancel"` / `"wait"` / `"yes"` / `"no"` ALWAYS
         // passes through, and interrupts active TTS in <30 ms if currently speaking!
-        if is_barge_in_priority_utterance(trimmed) {
+        if let Some(reason) = classify_barge_in_priority(trimmed) {
             if self.is_speaking() {
-                let reason = if is_instant_barge_in_phrase(trimmed) {
-                    BargeInReason::SpokenStopCommand
-                } else {
-                    BargeInReason::VoiceActivity
-                };
                 let _ = self.barge_in_at(reason, now_s);
             }
             return TranscriptGateDecision::AllowBargeInPriority;
@@ -3685,12 +3770,15 @@ fn echo_stems_for_window(text: &str) -> Vec<String> {
     text.split(|c: char| !c.is_alphanumeric() && c != '\'')
         .filter(|w| !w.is_empty())
         .take(128)
-        .map(|w| simple_window_stem(&w.to_ascii_lowercase()))
+        .map(simple_window_stem)
         .collect()
 }
 
 fn simple_window_stem(w: &str) -> String {
-    let mut s = w.strip_suffix("'s").unwrap_or(w).to_string();
+    let mut s = w.to_ascii_lowercase();
+    if s.ends_with("'s") {
+        s.truncate(s.len() - 2);
+    }
     if !s.is_ascii() || s.len() <= 3 {
         return s;
     }
@@ -3702,8 +3790,8 @@ fn simple_window_stem(w: &str) -> String {
         ("s", ""),
     ] {
         if s.ends_with(suffix) && s.len() - suffix.len() >= 3 && !s.ends_with("ss") {
-            let base = &s[..s.len() - suffix.len()];
-            s = format!("{base}{keep}");
+            s.truncate(s.len() - suffix.len());
+            s.push_str(keep);
             break;
         }
     }

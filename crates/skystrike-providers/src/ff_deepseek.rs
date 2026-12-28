@@ -110,21 +110,23 @@ pub fn grid_len_to_px(value: i32, size: i32) -> i32 {
 /// `deepseek-v4-pro` is text-only and cannot plan from the screen.
 pub fn is_vision_model(model: &str) -> bool {
     let leaf = model_leaf(model);
-    leaf != TEXT_ONLY_MODEL && !leaf.starts_with("deepseek-v4-pro-")
+    !leaf.eq_ignore_ascii_case(TEXT_ONLY_MODEL)
+        && !starts_with_ignore_ascii_case(leaf, "deepseek-v4-pro-")
 }
 
 /// Returns `true` when the model requires `temperature: 1` (e.g. Moonshot `kimi-*`).
 pub fn requires_unit_temperature(model: &str) -> bool {
-    model_leaf(model).starts_with("kimi-")
+    starts_with_ignore_ascii_case(model_leaf(model), "kimi-")
 }
 
-fn model_leaf(model: &str) -> String {
-    model
-        .trim()
-        .rsplit('/')
-        .next()
-        .unwrap_or(model)
-        .to_ascii_lowercase()
+fn model_leaf(model: &str) -> &str {
+    model.trim().rsplit('/').next().unwrap_or(model)
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|b| b.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 /// Chat participant role in an OpenAI-compatible Chat Completions conversation.
@@ -212,8 +214,15 @@ impl Frame {
 
     /// Returns the base64 `data:<mime>;base64,...` URL matching `Frame.data_url()`.
     pub fn data_url(&self) -> String {
-        let encoded = base64::engine::general_purpose::STANDARD.encode(&self.bytes);
-        format!("data:{};base64,{encoded}", self.mime_type)
+        let b64_len = self.bytes.len().div_ceil(3).saturating_mul(4);
+        let mut url = String::with_capacity(
+            "data:".len() + self.mime_type.len() + ";base64,".len() + b64_len,
+        );
+        url.push_str("data:");
+        url.push_str(&self.mime_type);
+        url.push_str(";base64,");
+        base64::engine::general_purpose::STANDARD.encode_string(&self.bytes, &mut url);
+        url
     }
 }
 
@@ -460,8 +469,7 @@ pub fn safe_error_text(body: &[u8]) -> String {
 
 fn safe_error_text_limit(body: &[u8], limit: usize) -> String {
     let raw = String::from_utf8_lossy(body);
-    let mut text = raw.into_owned();
-    if let Ok(value) = serde_json::from_str::<Value>(&text) {
+    let text = if let Ok(value) = serde_json::from_str::<Value>(&raw) {
         let mut err = value.get("error").unwrap_or(&value);
         if let Some(first) = err.as_array().and_then(|arr| arr.first())
             && first.is_object()
@@ -487,16 +495,18 @@ fn safe_error_text_limit(body: &[u8], limit: usize) -> String {
                     Value::Number(n) => Some(n.to_string()),
                     _ => None,
                 });
-            text = match code {
+            match code {
                 Some(c) if !msg.contains(&c) => format!("{msg} ({c})"),
                 _ => msg,
-            };
+            }
         } else if let Some(s) = err.as_str() {
-            text = s.to_owned();
+            s.to_owned()
         } else {
-            text = err.to_string();
+            err.to_string()
         }
-    }
+    } else {
+        raw.into_owned()
+    };
     // Scrub before slicing so a key prefix is never left half-visible at the boundary.
     let redacted = redact_provider_text(&text);
     truncate_chars(&redacted, limit)
@@ -578,15 +588,13 @@ pub fn build_base_payload(
     images: &[Frame],
     max_tokens: u32,
 ) -> Value {
-    let mut out: Vec<Value> = messages
-        .iter()
-        .map(|m| {
-            json!({
-                "role": m.role.as_str(),
-                "content": m.content,
-            })
-        })
-        .collect();
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len() + usize::from(!images.is_empty()));
+    for m in messages {
+        out.push(json!({
+            "role": m.role.as_str(),
+            "content": m.content,
+        }));
+    }
 
     if !images.is_empty() {
         let needs_user = out
@@ -606,17 +614,16 @@ pub fn build_base_payload(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_owned();
-        let mut parts: Vec<Value> = images
-            .iter()
-            .map(|f| {
-                json!({
-                    "type": "image_url",
-                    "image_url": {
-                        "url": f.data_url(),
-                    }
-                })
-            })
-            .collect();
+        let mut parts: Vec<Value> =
+            Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
+        for f in images {
+            parts.push(json!({
+                "type": "image_url",
+                "image_url": {
+                    "url": f.data_url(),
+                }
+            }));
+        }
         if !text.is_empty() {
             parts.push(json!({
                 "type": "text",
@@ -702,24 +709,37 @@ impl SseJsonParser {
         if self.done {
             return Ok(out);
         }
-        for &byte in chunk {
-            if byte == b'\n' {
-                if self.line_buf.last() == Some(&b'\r') {
-                    self.line_buf.pop();
-                }
-                let line = String::from_utf8_lossy(&self.line_buf).into_owned();
-                self.line_buf.clear();
-                self.process_line(&line, &mut out);
-                if self.done {
-                    break;
-                }
-            } else {
-                if self.line_buf.len() >= MAX_SSE_LINE_BYTES {
+        let mut rest = chunk;
+        while !rest.is_empty() {
+            if let Some(pos) = rest.iter().position(|&b| b == b'\n') {
+                let segment = &rest[..pos];
+                if segment.len() > MAX_SSE_LINE_BYTES.saturating_sub(self.line_buf.len()) {
                     return Err(DeepSeekError::LineTooLong {
                         max_bytes: MAX_SSE_LINE_BYTES,
                     });
                 }
-                self.line_buf.push(byte);
+                self.line_buf.extend_from_slice(segment);
+                if self.line_buf.last() == Some(&b'\r') {
+                    self.line_buf.pop();
+                }
+                let mut line_buf = std::mem::take(&mut self.line_buf);
+                let line = String::from_utf8_lossy(&line_buf);
+                self.process_line(&line, &mut out);
+                drop(line);
+                line_buf.clear();
+                self.line_buf = line_buf;
+                if self.done {
+                    break;
+                }
+                rest = &rest[pos + 1..];
+            } else {
+                if rest.len() > MAX_SSE_LINE_BYTES.saturating_sub(self.line_buf.len()) {
+                    return Err(DeepSeekError::LineTooLong {
+                        max_bytes: MAX_SSE_LINE_BYTES,
+                    });
+                }
+                self.line_buf.extend_from_slice(rest);
+                break;
             }
         }
         Ok(out)
@@ -737,9 +757,12 @@ impl SseJsonParser {
             if self.line_buf.last() == Some(&b'\r') {
                 self.line_buf.pop();
             }
-            let line = String::from_utf8_lossy(&self.line_buf).into_owned();
-            self.line_buf.clear();
+            let mut line_buf = std::mem::take(&mut self.line_buf);
+            let line = String::from_utf8_lossy(&line_buf);
             self.process_line(&line, &mut out);
+            drop(line);
+            line_buf.clear();
+            self.line_buf = line_buf;
         }
         if !self.done {
             if !self.saw_data {
@@ -929,7 +952,7 @@ impl DeepSeekSseParser {
         &mut self,
         frames: Vec<SseJsonFrame>,
     ) -> Result<Vec<DeepSeekStreamEvent>, DeepSeekError> {
-        let mut events = Vec::new();
+        let mut events = Vec::with_capacity(frames.len());
         for frame in frames {
             match frame {
                 SseJsonFrame::Event(Value::Object(map)) => {

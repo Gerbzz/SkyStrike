@@ -15,8 +15,6 @@
 //! - [`SelfClickGuard`]: prevents clicks and keyboard input from targeting the agent's own
 //!   process, protected overlay/terminal PIDs, or transient shell surfaces.
 
-use std::collections::HashSet;
-
 use serde::{Deserialize, Serialize};
 
 use crate::types::ActionCommand;
@@ -112,104 +110,118 @@ pub enum FocusInput {
 /// Mirrors `Keys.normalize` in `Keys.swift` / `freefall/act/keys.py`.
 pub fn normalize_key(name: &str) -> Option<&'static str> {
     let trimmed = name.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || trimmed.len() > 16 {
         return None;
     }
-    let lower = trimmed.to_ascii_lowercase();
-    match lower.as_str() {
+    if !trimmed.is_ascii() {
+        return match trimmed {
+            "↩" => Some("return"),
+            "⌘" => Some("cmd"),
+            "⇧" => Some("shift"),
+            "⌥" => Some("option"),
+            "⌃" => Some("control"),
+            _ => None,
+        };
+    }
+    let mut buf = [0u8; 16];
+    let bytes = trimmed.as_bytes();
+    for (dst, &b) in buf.iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    match &buf[..bytes.len()] {
         // Letters
-        "a" => Some("a"),
-        "b" => Some("b"),
-        "c" => Some("c"),
-        "d" => Some("d"),
-        "e" => Some("e"),
-        "f" => Some("f"),
-        "g" => Some("g"),
-        "h" => Some("h"),
-        "i" => Some("i"),
-        "j" => Some("j"),
-        "k" => Some("k"),
-        "l" => Some("l"),
-        "m" => Some("m"),
-        "n" => Some("n"),
-        "o" => Some("o"),
-        "p" => Some("p"),
-        "q" => Some("q"),
-        "r" => Some("r"),
-        "s" => Some("s"),
-        "t" => Some("t"),
-        "u" => Some("u"),
-        "v" => Some("v"),
-        "w" => Some("w"),
-        "x" => Some("x"),
-        "y" => Some("y"),
-        "z" => Some("z"),
+        b"a" => Some("a"),
+        b"b" => Some("b"),
+        b"c" => Some("c"),
+        b"d" => Some("d"),
+        b"e" => Some("e"),
+        b"f" => Some("f"),
+        b"g" => Some("g"),
+        b"h" => Some("h"),
+        b"i" => Some("i"),
+        b"j" => Some("j"),
+        b"k" => Some("k"),
+        b"l" => Some("l"),
+        b"m" => Some("m"),
+        b"n" => Some("n"),
+        b"o" => Some("o"),
+        b"p" => Some("p"),
+        b"q" => Some("q"),
+        b"r" => Some("r"),
+        b"s" => Some("s"),
+        b"t" => Some("t"),
+        b"u" => Some("u"),
+        b"v" => Some("v"),
+        b"w" => Some("w"),
+        b"x" => Some("x"),
+        b"y" => Some("y"),
+        b"z" => Some("z"),
         // Digits
-        "0" => Some("0"),
-        "1" => Some("1"),
-        "2" => Some("2"),
-        "3" => Some("3"),
-        "4" => Some("4"),
-        "5" => Some("5"),
-        "6" => Some("6"),
-        "7" => Some("7"),
-        "8" => Some("8"),
-        "9" => Some("9"),
+        b"0" => Some("0"),
+        b"1" => Some("1"),
+        b"2" => Some("2"),
+        b"3" => Some("3"),
+        b"4" => Some("4"),
+        b"5" => Some("5"),
+        b"6" => Some("6"),
+        b"7" => Some("7"),
+        b"8" => Some("8"),
+        b"9" => Some("9"),
         // Punctuation & aliases
-        "=" | "equal" | "equals" => Some("="),
-        "+" | "plus" => Some("+"),
-        "-" | "minus" => Some("-"),
-        "]" => Some("]"),
-        "[" => Some("["),
-        "'" | "quote" => Some("'"),
-        ";" | "semicolon" => Some(";"),
-        "\\" | "backslash" => Some("\\"),
-        "," | "comma" => Some(","),
-        "/" | "slash" => Some("/"),
-        "." | "period" => Some("."),
-        "`" | "backtick" | "grave" => Some("`"),
+        b"=" | b"equal" | b"equals" => Some("="),
+        b"+" | b"plus" => Some("+"),
+        b"-" | b"minus" => Some("-"),
+        b"]" => Some("]"),
+        b"[" => Some("["),
+        b"'" | b"quote" => Some("'"),
+        b";" | b"semicolon" => Some(";"),
+        b"\\" | b"backslash" => Some("\\"),
+        b"," | b"comma" => Some(","),
+        b"/" | b"slash" => Some("/"),
+        b"." | b"period" => Some("."),
+        b"`" | b"backtick" | b"grave" => Some("`"),
         // Named keys & aliases
-        "return" | "enter" | "ret" | "↩" => Some("return"),
-        "tab" => Some("tab"),
-        "space" | "spacebar" => Some("space"),
-        "delete" | "backspace" | "bksp" => Some("delete"),
-        "escape" | "esc" => Some("escape"),
-        "forwarddelete" | "del" => Some("forwarddelete"),
-        "home" => Some("home"),
-        "end" => Some("end"),
-        "pageup" | "pgup" | "page_up" => Some("pageup"),
-        "pagedown" | "pgdn" | "page_down" => Some("pagedown"),
-        "left" | "arrowleft" => Some("left"),
-        "right" | "arrowright" => Some("right"),
-        "down" | "arrowdown" => Some("down"),
-        "up" | "arrowup" => Some("up"),
-        "help" => Some("help"),
-        "capslock" => Some("capslock"),
-        "f1" => Some("f1"),
-        "f2" => Some("f2"),
-        "f3" => Some("f3"),
-        "f4" => Some("f4"),
-        "f5" => Some("f5"),
-        "f6" => Some("f6"),
-        "f7" => Some("f7"),
-        "f8" => Some("f8"),
-        "f9" => Some("f9"),
-        "f10" => Some("f10"),
-        "f11" => Some("f11"),
-        "f12" => Some("f12"),
-        "volumeup" => Some("volumeup"),
-        "volumedown" => Some("volumedown"),
-        "mute" => Some("mute"),
+        b"return" | b"enter" | b"ret" => Some("return"),
+        b"tab" => Some("tab"),
+        b"space" | b"spacebar" => Some("space"),
+        b"delete" | b"backspace" | b"bksp" => Some("delete"),
+        b"escape" | b"esc" => Some("escape"),
+        b"forwarddelete" | b"del" => Some("forwarddelete"),
+        b"home" => Some("home"),
+        b"end" => Some("end"),
+        b"pageup" | b"pgup" | b"page_up" => Some("pageup"),
+        b"pagedown" | b"pgdn" | b"page_down" => Some("pagedown"),
+        b"left" | b"arrowleft" => Some("left"),
+        b"right" | b"arrowright" => Some("right"),
+        b"down" | b"arrowdown" => Some("down"),
+        b"up" | b"arrowup" => Some("up"),
+        b"help" => Some("help"),
+        b"capslock" => Some("capslock"),
+        b"f1" => Some("f1"),
+        b"f2" => Some("f2"),
+        b"f3" => Some("f3"),
+        b"f4" => Some("f4"),
+        b"f5" => Some("f5"),
+        b"f6" => Some("f6"),
+        b"f7" => Some("f7"),
+        b"f8" => Some("f8"),
+        b"f9" => Some("f9"),
+        b"f10" => Some("f10"),
+        b"f11" => Some("f11"),
+        b"f12" => Some("f12"),
+        b"volumeup" => Some("volumeup"),
+        b"volumedown" => Some("volumedown"),
+        b"mute" => Some("mute"),
         // Modifiers & aliases
-        "cmd" | "command" | "meta" | "super" | "win" | "⌘" => Some("cmd"),
-        "shift" | "⇧" => Some("shift"),
-        "option" | "alt" | "opt" | "⌥" => Some("option"),
-        "control" | "ctrl" | "ctl" | "⌃" => Some("control"),
-        "fn" => Some("fn"),
-        "rightcmd" => Some("rightcmd"),
-        "rightshift" => Some("rightshift"),
-        "rightoption" => Some("rightoption"),
-        "rightcontrol" => Some("rightcontrol"),
+        b"cmd" | b"command" | b"meta" | b"super" | b"win" => Some("cmd"),
+        b"shift" => Some("shift"),
+        b"option" | b"alt" | b"opt" => Some("option"),
+        b"control" | b"ctrl" | b"ctl" => Some("control"),
+        b"fn" => Some("fn"),
+        b"rightcmd" => Some("rightcmd"),
+        b"rightshift" => Some("rightshift"),
+        b"rightoption" => Some("rightoption"),
+        b"rightcontrol" => Some("rightcontrol"),
         _ => None,
     }
 }
@@ -221,19 +233,27 @@ pub fn parse_key_combo(combo: &str) -> Option<Vec<&'static str>> {
     if text.is_empty() || text == "+" {
         return None;
     }
-    let compact: String = text.chars().filter(|&c| c != ' ').collect();
-    let mut parts: Vec<&str> = compact.split('+').collect();
-    if parts.len() >= 2 && parts.last() == Some(&"") && compact.ends_with("++") {
-        let keep = parts.len() - 2;
-        parts.truncate(keep);
-        parts.push("+");
-    }
-    let mut keys = Vec::with_capacity(parts.len());
-    for part in parts {
+    let stripped;
+    let compact = if text.contains(' ') {
+        stripped = text.chars().filter(|&c| c != ' ').collect::<String>();
+        stripped.as_str()
+    } else {
+        text
+    };
+    let (body, trailing_plus) = if let Some(prefix) = compact.strip_suffix("++") {
+        (prefix, true)
+    } else {
+        (compact, false)
+    };
+    let mut keys = Vec::new();
+    for part in body.split('+') {
         if part.is_empty() {
             return None;
         }
         keys.push(normalize_key(part)?);
+    }
+    if trailing_plus {
+        keys.push("+");
     }
     if keys.is_empty() { None } else { Some(keys) }
 }
@@ -411,14 +431,20 @@ impl<C> FocusGuard<C> {
     /// Returns `true` if the key chord can activate the currently focused element:
     /// contains `return` (or `enter`), `space`, or `control` + (`m` or `j`).
     pub fn guards_keys<S: AsRef<str>>(keys: &[S]) -> bool {
-        let normalized: HashSet<&'static str> = keys
-            .iter()
-            .filter_map(|k| normalize_key(k.as_ref()))
-            .collect();
-        normalized.contains("return")
-            || normalized.contains("space")
-            || (normalized.contains("control")
-                && (normalized.contains("m") || normalized.contains("j")))
+        let mut has_control = false;
+        let mut has_m_or_j = false;
+        for key in keys {
+            match normalize_key(key.as_ref()) {
+                Some("return" | "space") => return true,
+                Some("control") => has_control = true,
+                Some("m" | "j") => has_m_or_j = true,
+                _ => {}
+            }
+            if has_control && has_m_or_j {
+                return true;
+            }
+        }
+        false
     }
 
     /// Returns `true` if a `+`-delimited key combination string is guarded.
@@ -771,24 +797,32 @@ pub fn extract_windows_exe_name(full_path: &str) -> Option<String> {
 /// Classifies a Windows executable name (or path) into a [`TransientKind`] if it is a
 /// short-lived shell surface (Start menu, Windows search, or shell flyout).
 pub fn classify_windows_transient_exe(exe_or_path: &str) -> Option<TransientKind> {
-    let name = extract_windows_exe_name(exe_or_path)?;
-    match name.as_str() {
-        "searchhost.exe" | "searchapp.exe" | "searchui.exe" | "startmenuexperiencehost.exe" => {
-            Some(TransientKind::Search)
-        }
-        "shellexperiencehost.exe" => Some(TransientKind::Popup),
-        _ => None,
+    let base = exe_or_path.rsplit(['\\', '/']).next()?;
+    if base.eq_ignore_ascii_case("searchhost.exe")
+        || base.eq_ignore_ascii_case("searchapp.exe")
+        || base.eq_ignore_ascii_case("searchui.exe")
+        || base.eq_ignore_ascii_case("startmenuexperiencehost.exe")
+    {
+        Some(TransientKind::Search)
+    } else if base.eq_ignore_ascii_case("shellexperiencehost.exe") {
+        Some(TransientKind::Popup)
+    } else {
+        None
     }
 }
 
 /// Classifies a macOS bundle identifier into a [`TransientKind`] if it is Spotlight,
 /// Control Center, or Notification Center.
 pub fn classify_mac_transient_bundle(bundle_id: &str) -> Option<TransientKind> {
-    match bundle_id.trim().to_ascii_lowercase().as_str() {
-        "com.apple.spotlight" => Some(TransientKind::Search),
-        "com.apple.controlcenter" => Some(TransientKind::Menu),
-        "com.apple.notificationcenterui" => Some(TransientKind::Popup),
-        _ => None,
+    let trimmed = bundle_id.trim();
+    if trimmed.eq_ignore_ascii_case("com.apple.spotlight") {
+        Some(TransientKind::Search)
+    } else if trimmed.eq_ignore_ascii_case("com.apple.controlcenter") {
+        Some(TransientKind::Menu)
+    } else if trimmed.eq_ignore_ascii_case("com.apple.notificationcenterui") {
+        Some(TransientKind::Popup)
+    } else {
+        None
     }
 }
 
@@ -918,11 +952,14 @@ pub fn parse_lsappinfo_pid(output: &str) -> Option<u32> {
     let idx = output.find("\"pid\"")?;
     let rest = output[idx + 5..].trim_start();
     let rest = rest.strip_prefix('=')?.trim_start();
-    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
-    if digits.is_empty() {
+    let end = rest
+        .bytes()
+        .position(|b| !b.is_ascii_digit())
+        .unwrap_or(rest.len());
+    if end == 0 {
         None
     } else {
-        digits.parse::<u32>().ok()
+        rest[..end].parse::<u32>().ok()
     }
 }
 

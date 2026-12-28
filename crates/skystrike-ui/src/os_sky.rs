@@ -18,6 +18,8 @@
 //!   1-based number badges, auto-flipping callout labels/captions (via [`crate::os_label_place`]),
 //!   and OpenSky's gliding/tapping peak pointer.
 
+use std::sync::OnceLock;
+
 use serde::{Deserialize, Serialize};
 use tiny_skia::{
     BlendMode, Color, FillRule, FilterQuality, GradientStop, LineCap, LineJoin, LinearGradient,
@@ -617,6 +619,51 @@ pub struct SkyTick {
     pub still_running: bool,
 }
 
+struct StarTemplate {
+    fi: f64,
+    x: f64,
+    base_y: f64,
+    size: f64,
+    brightness: f64,
+    y_fade: f64,
+}
+
+fn star_templates() -> &'static [StarTemplate; SKY_STAR_COUNT] {
+    static STARS: OnceLock<[StarTemplate; SKY_STAR_COUNT]> = OnceLock::new();
+    STARS.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let fi = i as f64;
+            let base_y = hash(fi + 9.0) * 340.0;
+            StarTemplate {
+                fi,
+                x: hash(fi) * SKY_LOGICAL_WIDTH,
+                base_y,
+                size: if hash(fi + 200.0) > 0.93 { 1.9 } else { 1.05 },
+                brightness: 0.2 + 0.7 * hash(fi + 50.0),
+                y_fade: 1.0 - base_y / 400.0,
+            }
+        })
+    })
+}
+
+fn cached_mountain_rows() -> &'static [MountainRow; 5] {
+    static ROWS: OnceLock<[MountainRow; 5]> = OnceLock::new();
+    ROWS.get_or_init(|| MOUNTAIN_ROW_SPECS.map(MountainRow::from_spec))
+}
+
+fn cached_puffs() -> Option<&'static [Pixmap; 4]> {
+    static PUFFS: OnceLock<Option<[Pixmap; 4]>> = OnceLock::new();
+    PUFFS
+        .get_or_init(|| {
+            let p0 = render_puff_pixmap(PUFF_SPECS[0].0, PUFF_SPECS[0].1)?;
+            let p1 = render_puff_pixmap(PUFF_SPECS[1].0, PUFF_SPECS[1].1)?;
+            let p2 = render_puff_pixmap(PUFF_SPECS[2].0, PUFF_SPECS[2].1)?;
+            let p3 = render_puff_pixmap(PUFF_SPECS[3].0, PUFF_SPECS[3].1)?;
+            Some([p0, p1, p2, p3])
+        })
+        .as_ref()
+}
+
 /// Animated OpenSky setup backdrop controller (`class Sky` in `opensky/app/sky.js`).
 #[derive(Debug, Clone)]
 pub struct Sky {
@@ -629,7 +676,6 @@ pub struct Sky {
     hidden: bool,
     frame_scheduled: bool,
     rows: [MountainRow; 5],
-    puffs: Option<[Pixmap; 4]>,
 }
 
 impl Default for Sky {
@@ -641,7 +687,7 @@ impl Default for Sky {
 impl Sky {
     /// Creates a new `Sky` starting at altitude `0.0` (night at the foot of the mountains).
     pub fn new(reduced_motion: bool) -> Self {
-        let rows = MOUNTAIN_ROW_SPECS.map(MountainRow::from_spec);
+        let rows = cached_mountain_rows().clone();
         Self {
             height: 0.0,
             target: 0.0,
@@ -652,7 +698,6 @@ impl Sky {
             hidden: false,
             frame_scheduled: false,
             rows,
-            puffs: None,
         }
     }
 
@@ -802,20 +847,16 @@ impl Sky {
         let star_visibility = 1.0 - smoothstep(0.1, 0.5, up);
         let mut stars = Vec::new();
         if star_visibility > 0.0 {
+            let time_phase = time_ms / 900.0;
+            let y_offset = up * 90.0;
             stars.reserve(SKY_STAR_COUNT);
-            for i in 0..SKY_STAR_COUNT {
-                let fi = i as f64;
-                let base_y = hash(fi + 9.0) * 340.0;
-                let twinkle = 0.75 + 0.25 * (time_ms / 900.0 + fi).sin();
-                let size = if hash(fi + 200.0) > 0.93 { 1.9 } else { 1.05 };
-                let alpha = star_visibility
-                    * (0.2 + 0.7 * hash(fi + 50.0))
-                    * (1.0 - base_y / 400.0)
-                    * twinkle;
+            for star in star_templates() {
+                let twinkle = 0.75 + 0.25 * (time_phase + star.fi).sin();
+                let alpha = star_visibility * star.brightness * star.y_fade * twinkle;
                 stars.push(StarDraw {
-                    x: hash(fi) * SKY_LOGICAL_WIDTH,
-                    y: base_y + up * 90.0,
-                    size,
+                    x: star.x,
+                    y: star.base_y + y_offset,
+                    size: star.size,
                     alpha,
                 });
             }
@@ -941,14 +982,7 @@ impl Sky {
 
     /// Lazily builds and caches the 4 procedural `420x200` cloud puff pixmaps.
     pub fn ensure_puffs(&mut self) -> Option<&[Pixmap; 4]> {
-        if self.puffs.is_none() {
-            let p0 = render_puff_pixmap(PUFF_SPECS[0].0, PUFF_SPECS[0].1)?;
-            let p1 = render_puff_pixmap(PUFF_SPECS[1].0, PUFF_SPECS[1].1)?;
-            let p2 = render_puff_pixmap(PUFF_SPECS[2].0, PUFF_SPECS[2].1)?;
-            let p3 = render_puff_pixmap(PUFF_SPECS[3].0, PUFF_SPECS[3].1)?;
-            self.puffs = Some([p0, p1, p2, p3]);
-        }
-        self.puffs.as_ref()
+        cached_puffs()
     }
 
     /// Rasterizes the current sky frame into a premultiplied `tiny_skia::Pixmap`.
@@ -2062,13 +2096,18 @@ fn render_bubble_rect(
     pixmap.stroke_path(&path, &white, &ring, base_xform, None);
 }
 
+fn cached_peak_pointer_path() -> Option<&'static Path> {
+    static PEAK_PATH: OnceLock<Option<Path>> = OnceLock::new();
+    PEAK_PATH.get_or_init(build_peak_pointer_path).as_ref()
+}
+
 fn render_label_chevron(
     pixmap: &mut Pixmap,
     placement: &LabelPlacement,
     alpha: f32,
     base_xform: Transform,
 ) {
-    let Some(path) = build_peak_pointer_path() else {
+    let Some(path) = cached_peak_pointer_path() else {
         return;
     };
     let vb = placement.pointer.view_box;
@@ -2091,10 +2130,10 @@ fn render_label_chevron(
         line_join: LineJoin::Round,
         ..Stroke::default()
     };
-    pixmap.stroke_path(&path, &white, &outline, xform, None);
+    pixmap.stroke_path(path, &white, &outline, xform, None);
 
     let fill = paint_rgba_scaled(OVERLAY_COLOR_ACCENT, alpha);
-    pixmap.fill_path(&path, &fill, FillRule::Winding, xform, None);
+    pixmap.fill_path(path, &fill, FillRule::Winding, xform, None);
 }
 
 /// Computes the `tiny_skia::Transform` mapping OpenSky's pointer SVG coordinates into
@@ -2130,7 +2169,7 @@ fn render_gliding_pointer(
     platform: OverlayPlatform,
     base_xform: Transform,
 ) {
-    let Some(path) = build_peak_pointer_path() else {
+    let Some(path) = cached_peak_pointer_path() else {
         return;
     };
     let xform = gliding_pointer_transform(pose, platform, base_xform);
@@ -2142,7 +2181,7 @@ fn render_gliding_pointer(
         ..Stroke::default()
     };
     let glow = paint_rgba_scaled(OVERLAY_COLOR_GLOW, pose.opacity * 0.7);
-    pixmap.stroke_path(&path, &glow, &glow_stroke, xform, None);
+    pixmap.stroke_path(path, &glow, &glow_stroke, xform, None);
 
     let border = Stroke {
         width: 7.0,
@@ -2150,10 +2189,10 @@ fn render_gliding_pointer(
         ..Stroke::default()
     };
     let white = paint_rgba_scaled(OVERLAY_COLOR_PRIMARY, pose.opacity);
-    pixmap.stroke_path(&path, &white, &border, xform, None);
+    pixmap.stroke_path(path, &white, &border, xform, None);
 
     let fill = paint_rgba_scaled(OVERLAY_COLOR_ACCENT, pose.opacity * 0.82);
-    pixmap.fill_path(&path, &fill, FillRule::Winding, xform, None);
+    pixmap.fill_path(path, &fill, FillRule::Winding, xform, None);
 }
 
 // ============================================================================

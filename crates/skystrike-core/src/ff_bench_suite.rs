@@ -43,20 +43,29 @@ pub fn round_to(value: f64, decimals: u32) -> f64 {
     (value * factor).round() / factor
 }
 
-/// Linear-interpolated percentile over finite values, or `None` when empty.
-///
-/// Mirrors `pct()` in `bench_gate.py`, `bench_speed.py`, and `latency_bench.py`.
-pub fn pct(xs: &[f64], q: f64) -> Option<f64> {
+fn collect_sorted_finite(xs: &[f64]) -> Vec<f64> {
     let mut vals: Vec<f64> = xs.iter().copied().filter(|v| v.is_finite()).collect();
+    vals.sort_by(f64::total_cmp);
+    vals
+}
+
+fn pct_sorted(vals: &[f64], q: f64) -> Option<f64> {
     if vals.is_empty() {
         return None;
     }
-    vals.sort_by(f64::total_cmp);
     let q = q.clamp(0.0, 1.0);
     let k = (vals.len() - 1) as f64 * q;
     let lo = k.floor() as usize;
     let hi = (lo + 1).min(vals.len() - 1);
     Some(vals[lo] + (vals[hi] - vals[lo]) * (k - lo as f64))
+}
+
+/// Linear-interpolated percentile over finite values, or `None` when empty.
+///
+/// Mirrors `pct()` in `bench_gate.py`, `bench_speed.py`, and `latency_bench.py`.
+pub fn pct(xs: &[f64], q: f64) -> Option<f64> {
+    let vals = collect_sorted_finite(xs);
+    pct_sorted(&vals, q)
 }
 
 /// Linear-interpolated percentile rounded to `decimals` decimal places.
@@ -75,11 +84,11 @@ pub struct PercentileStats {
 impl PercentileStats {
     /// Computes `p50`, `p95`, and finite sample count, rounding to `decimals`.
     pub fn from_values(xs: &[f64], decimals: u32) -> Self {
-        let n = xs.iter().filter(|v| v.is_finite()).count();
+        let vals = collect_sorted_finite(xs);
         Self {
-            p50: pct_rounded(xs, 0.5, decimals),
-            p95: pct_rounded(xs, 0.95, decimals),
-            n,
+            p50: pct_sorted(&vals, 0.5).map(|v| round_to(v, decimals)),
+            p95: pct_sorted(&vals, 0.95).map(|v| round_to(v, decimals)),
+            n: vals.len(),
         }
     }
 }
@@ -106,7 +115,8 @@ pub fn fmt_ms_latency(v: Option<f64>) -> String {
 
 /// Formats `median / p90` like `bench_speed._mp`.
 pub fn fmt_median_p90(xs: &[f64]) -> String {
-    let (Some(m), Some(p)) = (pct(xs, 0.5), pct(xs, 0.9)) else {
+    let vals = collect_sorted_finite(xs);
+    let (Some(m), Some(p)) = (pct_sorted(&vals, 0.5), pct_sorted(&vals, 0.9)) else {
         return "-".to_string();
     };
     if m < 10.0 {
@@ -272,10 +282,11 @@ impl RgbFrame {
     /// Allocates a frame filled with `rgb`.
     pub fn filled(width: u32, height: u32, rgb: [u8; 3]) -> Self {
         let count = (width as usize) * (height as usize);
-        let mut pixels = Vec::with_capacity(count * 3);
-        for _ in 0..count {
-            pixels.extend_from_slice(&rgb);
-        }
+        let pixels = if rgb[0] == rgb[1] && rgb[1] == rgb[2] {
+            vec![rgb[0]; count * 3]
+        } else {
+            rgb.as_slice().repeat(count)
+        };
         Self {
             width,
             height,
@@ -306,13 +317,22 @@ impl RgbFrame {
         }
         let max_x = x1.min(self.width - 1);
         let max_y = y1.min(self.height - 1);
+        if x0 > max_x || y0 > max_y {
+            return;
+        }
+        let stride = (self.width as usize) * 3;
+        let x0_b = (x0 as usize) * 3;
+        let x1_b = ((max_x as usize) + 1) * 3;
+        let mono = rgb[0] == rgb[1] && rgb[1] == rgb[2];
         for y in y0..=max_y {
-            let row = (y as usize) * (self.width as usize) * 3;
-            for x in x0..=max_x {
-                let idx = row + (x as usize) * 3;
-                self.pixels[idx] = rgb[0];
-                self.pixels[idx + 1] = rgb[1];
-                self.pixels[idx + 2] = rgb[2];
+            let row = (y as usize) * stride;
+            let slice = &mut self.pixels[row + x0_b..row + x1_b];
+            if mono {
+                slice.fill(rgb[0]);
+            } else {
+                for px in slice.as_chunks_mut::<3>().0 {
+                    *px = rgb;
+                }
             }
         }
     }
@@ -384,16 +404,17 @@ impl RgbFrame {
         let rx = ((x1 as f64 - x0 as f64) * 0.5).max(1.0);
         let ry = ((y1 as f64 - y0 as f64) * 0.5).max(1.0);
         let half_w = (width.max(1) as f64 - 1.0) * 0.5;
+        let r_lim = half_w.ceil() as i32;
         let steps =
             ((rx.max(ry) * (end_deg - start_deg).abs().to_radians()).ceil() as usize * 3).max(64);
         for i in 0..=steps {
             let deg = start_deg + (end_deg - start_deg) * (i as f64 / steps as f64);
-            let rad = deg.to_radians();
-            for dr in -(half_w.ceil() as i32)..=(half_w.ceil() as i32) {
+            let (sin_r, cos_r) = deg.to_radians().sin_cos();
+            for dr in -r_lim..=r_lim {
                 let rr_x = (rx + dr as f64).max(0.0);
                 let rr_y = (ry + dr as f64).max(0.0);
-                let px = (cx + rr_x * rad.cos()).round() as i32;
-                let py = (cy + rr_y * rad.sin()).round() as i32;
+                let px = (cx + rr_x * cos_r).round() as i32;
+                let py = (cy + rr_y * sin_r).round() as i32;
                 self.put_pixel(px, py, rgb);
             }
         }
@@ -419,12 +440,15 @@ impl RgbFrame {
     /// Converts RGB to 8-bit grayscale using ITU-R BT.601 luma weights
     /// matching Pillow's `Image.convert("L")`.
     pub fn to_luma(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity((self.width as usize) * (self.height as usize));
-        for px in self.pixels.as_chunks::<3>().0 {
-            let l = (px[0] as u32 * 299 + px[1] as u32 * 587 + px[2] as u32 * 114 + 500) / 1000;
-            out.push(l.min(255) as u8);
-        }
-        out
+        self.pixels
+            .as_chunks::<3>()
+            .0
+            .iter()
+            .map(|px| {
+                let l = (px[0] as u32 * 299 + px[1] as u32 * 587 + px[2] as u32 * 114 + 500) / 1000;
+                l.min(255) as u8
+            })
+            .collect()
     }
 }
 
@@ -670,20 +694,28 @@ fn resize_luma_bilinear(src: &[u8], sw: usize, sh: usize, dw: usize, dh: usize) 
     let mut out = Vec::with_capacity(dw * dh);
     let x_scale = sw as f64 / dw as f64;
     let y_scale = sh as f64 / dh as f64;
+    let max_sx = (sw - 1) as f64;
+    let max_sy = (sh - 1) as f64;
+    let x_coords: Vec<(usize, usize, f64)> = (0..dw)
+        .map(|dx| {
+            let sx = ((dx as f64 + 0.5) * x_scale - 0.5).clamp(0.0, max_sx);
+            let x0 = sx.floor() as usize;
+            let x1 = (x0 + 1).min(sw - 1);
+            (x0, x1, sx - x0 as f64)
+        })
+        .collect();
     for dy in 0..dh {
-        let sy = ((dy as f64 + 0.5) * y_scale - 0.5).clamp(0.0, (sh - 1) as f64);
+        let sy = ((dy as f64 + 0.5) * y_scale - 0.5).clamp(0.0, max_sy);
         let y0 = sy.floor() as usize;
         let y1 = (y0 + 1).min(sh - 1);
         let fy = sy - y0 as f64;
-        for dx in 0..dw {
-            let sx = ((dx as f64 + 0.5) * x_scale - 0.5).clamp(0.0, (sw - 1) as f64);
-            let x0 = sx.floor() as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let fx = sx - x0 as f64;
-            let p00 = src[y0 * sw + x0] as f64;
-            let p10 = src[y0 * sw + x1] as f64;
-            let p01 = src[y1 * sw + x0] as f64;
-            let p11 = src[y1 * sw + x1] as f64;
+        let row0 = &src[y0 * sw..(y0 + 1) * sw];
+        let row1 = &src[y1 * sw..(y1 + 1) * sw];
+        for &(x0, x1, fx) in &x_coords {
+            let p00 = row0[x0] as f64;
+            let p10 = row0[x1] as f64;
+            let p01 = row1[x0] as f64;
+            let p11 = row1[x1] as f64;
             let top = p00 + (p10 - p00) * fx;
             let bot = p01 + (p11 - p01) * fx;
             let val = top + (bot - top) * fy;
@@ -712,19 +744,76 @@ fn reduce_cells_mean(src: &[u8], w: usize, h: usize, cell: usize) -> Vec<u8> {
     let cw = w.div_ceil(cell);
     let ch = h.div_ceil(cell);
     let mut out = Vec::with_capacity(cw * ch);
+    if cell == 4 {
+        let full_ch = h / 4;
+        let full_cw = w / 4;
+        for cy in 0..full_ch {
+            let y0 = cy * 4;
+            let r0 = &src[y0 * w..(y0 + 1) * w];
+            let r1 = &src[(y0 + 1) * w..(y0 + 2) * w];
+            let r2 = &src[(y0 + 2) * w..(y0 + 3) * w];
+            let r3 = &src[(y0 + 3) * w..(y0 + 4) * w];
+            for cx in 0..full_cw {
+                let x = cx * 4;
+                let s0 = u32::from(r0[x])
+                    + u32::from(r0[x + 1])
+                    + u32::from(r0[x + 2])
+                    + u32::from(r0[x + 3]);
+                let s1 = u32::from(r1[x])
+                    + u32::from(r1[x + 1])
+                    + u32::from(r1[x + 2])
+                    + u32::from(r1[x + 3]);
+                let s2 = u32::from(r2[x])
+                    + u32::from(r2[x + 1])
+                    + u32::from(r2[x + 2])
+                    + u32::from(r2[x + 3]);
+                let s3 = u32::from(r3[x])
+                    + u32::from(r3[x + 1])
+                    + u32::from(r3[x + 2])
+                    + u32::from(r3[x + 3]);
+                out.push(((s0 + s1 + s2 + s3) >> 4) as u8);
+            }
+            if full_cw < cw {
+                let x0 = full_cw * 4;
+                let count = ((w - x0) * 4) as u32;
+                let mut sum = 0_u32;
+                for r in [r0, r1, r2, r3] {
+                    for &v in &r[x0..w] {
+                        sum += u32::from(v);
+                    }
+                }
+                out.push((sum / count.max(1)) as u8);
+            }
+        }
+        if full_ch < ch {
+            let y0 = full_ch * 4;
+            let rows = h - y0;
+            for cx in 0..cw {
+                let x0 = cx * 4;
+                let x1 = (x0 + 4).min(w);
+                let count = (rows * (x1 - x0)) as u32;
+                let mut sum = 0_u32;
+                for y in y0..h {
+                    for &v in &src[y * w + x0..y * w + x1] {
+                        sum += u32::from(v);
+                    }
+                }
+                out.push((sum / count.max(1)) as u8);
+            }
+        }
+        return out;
+    }
     for cy in 0..ch {
         let y0 = cy * cell;
         let y1 = (y0 + cell).min(h);
         for cx in 0..cw {
             let x0 = cx * cell;
             let x1 = (x0 + cell).min(w);
+            let count = ((y1 - y0) * (x1 - x0)) as u32;
             let mut sum = 0_u32;
-            let mut count = 0_u32;
             for y in y0..y1 {
-                let row = y * w;
-                for x in x0..x1 {
-                    sum += u32::from(src[row + x]);
-                    count += 1;
+                for &v in &src[y * w + x0..y * w + x1] {
+                    sum += u32::from(v);
                 }
             }
             out.push((sum / count.max(1)) as u8);
@@ -742,9 +831,16 @@ fn max_abs_diff(a: &[u8], b: &[u8]) -> u8 {
 }
 
 fn moved_rect_luma(a: &[u8], b: &[u8], w: usize, h: usize, level: f64) -> Option<[u32; 4]> {
-    if a.len() != b.len() || a.len() != w * h {
+    if a.len() != b.len() || a.len() != w * h || w == 0 || h == 0 {
         return None;
     }
+    if level.is_nan() || level >= 255.0 {
+        return None;
+    }
+    if level < 0.0 {
+        return Some([0, 0, w as u32, h as u32]);
+    }
+    let thresh = level.floor() as u8;
     let mut min_x = usize::MAX;
     let mut min_y = usize::MAX;
     let mut max_x = 0_usize;
@@ -752,14 +848,25 @@ fn moved_rect_luma(a: &[u8], b: &[u8], w: usize, h: usize, level: f64) -> Option
     let mut any = false;
     for y in 0..h {
         let row = y * w;
-        for x in 0..w {
-            if f64::from(a[row + x].abs_diff(b[row + x])) > level {
-                any = true;
+        let ra = &a[row..row + w];
+        let rb = &b[row..row + w];
+        if ra == rb {
+            continue;
+        }
+        let mut row_any = false;
+        for (x, (&pa, &pb)) in ra.iter().zip(rb.iter()).enumerate() {
+            if pa.abs_diff(pb) > thresh {
+                row_any = true;
                 min_x = min_x.min(x);
-                min_y = min_y.min(y);
                 max_x = max_x.max(x);
-                max_y = max_y.max(y);
             }
+        }
+        if row_any {
+            if !any {
+                min_y = y;
+                any = true;
+            }
+            max_y = y;
         }
     }
     if !any {
@@ -831,59 +938,67 @@ pub fn build_gate_frames() -> Vec<GatePair> {
         im.draw_line(257, 226, 263, 216, [20, 120, 255], 2);
     };
 
+    let base = draw_mail_ui("Jev", "3 items", |_| {});
+    let typed = draw_mail_ui("Jevx", "3 items", |_| {});
+    fn with_extra(src: &RgbFrame, f: impl FnOnce(&mut RgbFrame)) -> RgbFrame {
+        let mut im = src.clone();
+        f(&mut im);
+        im
+    }
+
     vec![
         GatePair {
             name: "same frame",
-            before: draw_mail_ui("Jev", "3 items", |_| {}),
-            after: draw_mail_ui("Jev", "3 items", |_| {}),
+            before: base.clone(),
+            after: base.clone(),
             want: Some(false),
         },
         GatePair {
             name: "typed one character",
-            before: draw_mail_ui("Jev", "3 items", |_| {}),
-            after: draw_mail_ui("Jevx", "3 items", |_| {}),
+            before: base.clone(),
+            after: typed.clone(),
             want: Some(true),
         },
         GatePair {
             name: "typed, caret moved",
-            before: draw_mail_ui("Jev", "3 items", caret(308)),
-            after: draw_mail_ui("Jevx", "3 items", caret(314)),
+            before: with_extra(&base, caret(308)),
+            after: with_extra(&typed, caret(314)),
             want: Some(true),
         },
         GatePair {
             name: "label update",
-            before: draw_mail_ui("Jev", "3 items", |_| {}),
+            before: base.clone(),
             after: draw_mail_ui("Jev", "4 items", |_| {}),
             want: Some(true),
         },
         GatePair {
             name: "checkbox ticked",
-            before: draw_mail_ui("Jev", "3 items", |_| {}),
-            after: draw_mail_ui("Jev", "3 items", check),
+            before: base.clone(),
+            after: with_extra(&base, check),
             want: Some(true),
         },
         GatePair {
             name: "toast",
-            before: draw_mail_ui("Jev", "3 items", |_| {}),
-            after: draw_mail_ui("Jev", "3 items", toast),
+            before: base.clone(),
+            after: with_extra(&base, toast),
             want: Some(true),
         },
         GatePair {
             name: "new page",
-            before: draw_mail_ui("Jev", "3 items", |_| {}),
+            before: base.clone(),
             after: RgbFrame::filled(GATE_W, GATE_H, [30, 30, 34]),
             want: Some(true),
         },
         GatePair {
             name: "caret blink",
-            before: draw_mail_ui("Jev", "3 items", |_| {}),
-            after: draw_mail_ui("Jev", "3 items", caret(308)),
+            before: base.clone(),
+            after: with_extra(&base, caret(308)),
             want: Some(false),
         },
         GatePair {
             name: "spinner step",
-            before: draw_mail_ui("Jev", "3 items", spinner(0.0)),
-            after: draw_mail_ui("Jev", "3 items", spinner(45.0)),
+            before: with_extra(&base, spinner(0.0)),
+            after: with_extra(&base, spinner(45.0)),
             want: None,
         },
     ]
@@ -1462,16 +1577,18 @@ impl BenchFixture {
 
     /// Applies one DSL command line; returns `true` when visible state changed.
     pub fn apply(&mut self, line: &str) -> bool {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.is_empty() {
+        let mut parts = line.split_whitespace();
+        let Some(p0) = parts.next() else {
             return false;
-        }
-        if parts[0] == "press" && parts.len() > 1 && matches!(parts[1], "cmd+f" | "ctrl+f") {
+        };
+        let p1 = parts.next();
+        let p2 = parts.next();
+        if p0 == "press" && matches!(p1, Some("cmd+f" | "ctrl+f")) {
             let changed = !self.find_open;
             self.find_open = true;
             return changed;
         }
-        if parts[0] == "scroll" {
+        if p0 == "scroll" {
             self.scrolled += 1;
             return true;
         }
@@ -1482,22 +1599,22 @@ impl BenchFixture {
             self.opened.clone(),
             self.menu_open,
         );
-        if parts.len() > 1 && parts[1].starts_with('#') {
-            if let Ok(n) = parts[1][1..].parse::<usize>() {
-                if matches!(parts[0], "press" | "focus" | "type") && n == 1 {
+        if let Some(arg1) = p1.and_then(|s| s.strip_prefix('#')) {
+            if let Ok(n) = arg1.parse::<usize>() {
+                if matches!(p0, "press" | "focus" | "type") && n == 1 {
                     self.focused = true;
                 }
-                if parts[0] == "type"
+                if p0 == "type"
                     && n == 1
                     && let Some(text) = split_n_rest(line, 2)
                 {
                     self.query.push_str(text.trim().trim_matches('"'));
                 }
-                if parts[0] == "press" && n == 2 {
+                if p0 == "press" && n == 2 {
                     self.focused = false;
                     self.search();
                 }
-                if self.full && parts[0] == "press" {
+                if self.full && p0 == "press" {
                     if n >= 4 && n < 4 + self.results.len() {
                         self.opened = format!("Opened {}", self.results[n - 4]);
                     } else if n == 8 {
@@ -1509,19 +1626,21 @@ impl BenchFixture {
                     }
                 }
             }
-        } else if parts[0] == "click" && parts.len() >= 3 {
-            if let (Ok(x), Ok(y)) = (parts[1].parse::<u32>(), parts[2].parse::<u32>()) {
+        } else if p0 == "click"
+            && let (Some(sx), Some(sy)) = (p1, p2)
+        {
+            if let (Ok(x), Ok(y)) = (sx.parse::<u32>(), sy.parse::<u32>()) {
                 let inside = |r: [u32; 4]| x >= r[0] && x <= r[2] && y >= r[1] && y <= r[3];
                 self.focused = inside(SPEED_FIELD);
                 if inside(SPEED_BUTTON) {
                     self.search();
                 }
             }
-        } else if parts[0] == "type" && self.focused {
+        } else if p0 == "type" && self.focused {
             if let Some(text) = split_n_rest(line, 1) {
                 self.query.push_str(text.trim().trim_matches('"'));
             }
-        } else if parts[0] == "press" && parts.len() > 1 && parts[1] == "return" && self.focused {
+        } else if p0 == "press" && p1 == Some("return") && self.focused {
             self.search();
         }
         (
@@ -1778,10 +1897,7 @@ pub fn shown_goal(shown: &BTreeMap<u64, bool>, seqs: &[u64]) -> bool {
     if let Some(best) = seqs.iter().copied().filter(|s| shown.contains_key(s)).max() {
         return shown[&best];
     }
-    shown
-        .iter()
-        .max_by_key(|&(&k, _)| k)
-        .is_some_and(|(_, &v)| v)
+    shown.last_key_value().is_some_and(|(_, &v)| v)
 }
 
 /// One event delivered to the answer card (`bench_speed.card_consistent`).
@@ -1867,18 +1983,22 @@ pub fn model_call_stats(calls: &[ModelCall]) -> ModelCallStats {
         .iter()
         .filter(|c| c.who == ModelCaller::Planner)
         .collect();
-    let mut prefix_kept = Vec::new();
+    let mut prefix_kept = Vec::with_capacity(planner.len().saturating_sub(1));
     for pair in planner.windows(2) {
-        let a = pair[0].text.chars();
-        let b = pair[1].text.chars();
+        let mut a = pair[0].text.chars();
+        let mut b = pair[1].text.chars();
         let mut shared = 0_usize;
-        for (x, y) in a.zip(b) {
-            if x != y {
+        let mut len_a = 0_usize;
+        for x in &mut a {
+            len_a += 1;
+            if b.next() == Some(x) {
+                shared += 1;
+            } else {
+                len_a += a.count();
                 break;
             }
-            shared += 1;
         }
-        let len_a = pair[0].text.chars().count().max(1);
+        let len_a = len_a.max(1);
         prefix_kept.push(round_to(shared as f64 / len_a as f64, 3));
     }
     let system_same = planner.first().map_or(0, |first| {
@@ -1886,24 +2006,26 @@ pub fn model_call_stats(calls: &[ModelCall]) -> ModelCallStats {
     });
     let mut sent = 0_usize;
     let mut unique = HashSet::new();
+    let mut seq_set = HashSet::new();
     let mut same_frame_twice = 0_usize;
+    let mut decider_calls = 0_usize;
     for c in calls {
+        if c.who == ModelCaller::Decider {
+            decider_calls += 1;
+        }
         sent += c.images.len();
         for h in &c.images {
             unique.insert(h.as_str());
         }
-        let seq_set: HashSet<u64> = c.seqs.iter().copied().collect();
-        if seq_set.len() != c.seqs.len() {
+        seq_set.clear();
+        if c.seqs.iter().any(|&s| !seq_set.insert(s)) {
             same_frame_twice += 1;
         }
     }
     let images_unique = unique.len();
     ModelCallStats {
         planner_calls: planner.len(),
-        decider_calls: calls
-            .iter()
-            .filter(|c| c.who == ModelCaller::Decider)
-            .count(),
+        decider_calls,
         prefix_kept,
         system_same,
         images_sent: sent,
@@ -1939,16 +2061,13 @@ pub fn last_voiced_s(pcm: &[i16], rate: u32, threshold_db: f64) -> f64 {
         return 0.0;
     }
     let step = (rate / 50).max(1) as usize;
-    let mut end = 0.0;
-    let mut i = 0;
-    while i < pcm.len() {
-        let hi = (i + step).min(pcm.len());
-        if rms_dbfs(&pcm[i..hi]) > threshold_db {
-            end = hi as f64 / rate as f64;
+    for (idx, chunk) in pcm.chunks(step).enumerate().rev() {
+        if rms_dbfs(chunk) > threshold_db {
+            let hi = ((idx + 1) * step).min(pcm.len());
+            return hi as f64 / rate as f64;
         }
-        i += step;
     }
-    end
+    0.0
 }
 
 /// Generates quiet seeded room noise (~`-60 dBFS` at default `level = 30.0`).
@@ -1960,10 +2079,11 @@ pub fn generate_noise(n_samples: usize, rng: &mut SeededRng, level: f64) -> Vec<
 
 /// Adds seeded room noise to `pcm` with saturating `i16` clamping.
 pub fn mix_noise(pcm: &[i16], rng: &mut SeededRng, level: f64) -> Vec<i16> {
-    let n = generate_noise(pcm.len(), rng, level);
     pcm.iter()
-        .zip(n.iter())
-        .map(|(&x, &y)| x.saturating_add(y))
+        .map(|&x| {
+            let n = rng.gauss(0.0, level).round().clamp(-32768.0, 32767.0) as i16;
+            x.saturating_add(n)
+        })
         .collect()
 }
 
@@ -1993,12 +2113,14 @@ pub fn format_replay_table(results: &BTreeMap<String, Vec<ReplayRun>>) -> String
         "|---|---:|---:|---:|".to_string(),
     ];
     for (name, runs) in results {
-        let xs: Vec<f64> = runs
-            .iter()
-            .filter(|r| !r.cut_off)
-            .filter_map(|r| r.endpoint_ms.map(|v| v as f64))
-            .collect();
-        let cell = match (pct(&xs, 0.5), pct(&xs, 0.95)) {
+        let xs = collect_sorted_finite(
+            &runs
+                .iter()
+                .filter(|r| !r.cut_off)
+                .filter_map(|r| r.endpoint_ms.map(|v| v as f64))
+                .collect::<Vec<_>>(),
+        );
+        let cell = match (pct_sorted(&xs, 0.5), pct_sorted(&xs, 0.95)) {
             (Some(m), Some(p)) => format!("{m:.0} / {p:.0}"),
             _ => "-".to_string(),
         };
@@ -2016,13 +2138,16 @@ pub fn format_replay_table(results: &BTreeMap<String, Vec<ReplayRun>>) -> String
 /// Returns `true` when `<home>/.freefall/control-<port>.sock` fits in 103 bytes
 /// (`bench_speed.socket_fits`).
 pub fn socket_fits(home: &str, port: u16) -> bool {
-    let sep = if home.ends_with('/') || home.ends_with('\\') {
-        ""
-    } else {
-        "/"
+    let sep_len = usize::from(!(home.ends_with('/') || home.ends_with('\\')));
+    let port_digits = match port {
+        0..=9 => 1,
+        10..=99 => 2,
+        100..=999 => 3,
+        1000..=9999 => 4,
+        _ => 5,
     };
-    let path = format!("{home}{sep}.freefall/control-{port}.sock");
-    path.len() <= SPEED_SOCKET_PATH_MAX
+    // ".freefall/control-" (18) + port_digits + ".sock" (5) = 23 + port_digits
+    home.len() + sep_len + 23 + port_digits <= SPEED_SOCKET_PATH_MAX
 }
 
 /// Typed session-log events consumed by [`compute_loop_steps`].
@@ -2097,8 +2222,8 @@ pub fn compute_loop_steps(events: &[SessionEvent]) -> LoopStepsReport {
     let mut status: Option<String> = None;
     let mut turns: BTreeMap<u32, (Option<f64>, Option<f64>)> = BTreeMap::new();
     let mut turns_done: BTreeMap<u32, f64> = BTreeMap::new();
-    type TurnTimingRow = (u32, Option<f64>, Option<f64>, Option<f64>, Option<f64>);
-    let mut timings: Vec<TurnTimingRow> = Vec::new();
+    type TurnTimingRow = (Option<f64>, Option<f64>, Option<f64>, Option<f64>);
+    let mut timings_by_turn: BTreeMap<u32, Vec<TurnTimingRow>> = BTreeMap::new();
     let mut decisions: Vec<(f64, Option<f64>)> = Vec::new();
 
     for ev in events {
@@ -2131,8 +2256,7 @@ pub fn compute_loop_steps(events: &[SessionEvent]) -> LoopStepsReport {
                 dispatch_ms,
                 app_response_ms,
             } => {
-                timings.push((
-                    *turn,
+                timings_by_turn.entry(*turn).or_default().push((
                     *line_done_t,
                     *dispatched_t,
                     *dispatch_ms,
@@ -2152,7 +2276,7 @@ pub fn compute_loop_steps(events: &[SessionEvent]) -> LoopStepsReport {
         .collect();
     requests.sort_by(f64::total_cmp);
 
-    let mut steps = Vec::new();
+    let mut steps = Vec::with_capacity(turns_done.len());
     let mut busy: Vec<(f64, f64)> = Vec::new();
     let mut cancelled = 0_usize;
 
@@ -2164,18 +2288,24 @@ pub fn compute_loop_steps(events: &[SessionEvent]) -> LoopStepsReport {
             }
             continue;
         };
-        let cmds: Vec<_> = timings.iter().filter(|c| c.0 == turn_n).collect();
+        let cmds = timings_by_turn
+            .get(&turn_n)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
         let reply = cmds
             .iter()
-            .filter_map(|c| c.1)
+            .filter_map(|c| c.0)
             .reduce(f64::max)
             .unwrap_or(td_t);
         if let Some(req) = req_opt {
             busy.push((req, reply));
         }
-        let last_posted = cmds.iter().filter_map(|c| c.2).reduce(f64::max);
+        let last_posted = cmds.iter().filter_map(|c| c.1).reduce(f64::max);
         let nxt = req_opt
-            .and_then(|req| requests.iter().copied().find(|&r| r > req))
+            .and_then(|req| {
+                let pos = requests.partition_point(|&r| r.total_cmp(&req).is_le());
+                requests.get(pos).copied().filter(|&r| r > req)
+            })
             .or(done_t);
         steps.push(LoopStep {
             frame_age_ms: match (frame_opt, req_opt) {
@@ -2183,8 +2313,8 @@ pub fn compute_loop_steps(events: &[SessionEvent]) -> LoopStepsReport {
                 _ => None,
             },
             model_ms: req_opt.map(|req| round_to((reply - req) * 1000.0, 1)),
-            action_ms: cmds.iter().filter_map(|c| c.3).collect(),
-            app_ms: cmds.iter().filter_map(|c| c.4).collect(),
+            action_ms: cmds.iter().filter_map(|c| c.2).collect(),
+            app_ms: cmds.iter().filter_map(|c| c.3).collect(),
             verify_ms: match (last_posted, nxt) {
                 (Some(lp), Some(n)) => Some(round_to((n - lp) * 1000.0, 1)),
                 _ => None,
@@ -2196,13 +2326,13 @@ pub fn compute_loop_steps(events: &[SessionEvent]) -> LoopStepsReport {
             commands: cmds.len(),
         });
         for c in cmds {
-            if let (Some(a), Some(b)) = (c.1, c.2) {
+            if let (Some(a), Some(b)) = (c.0, c.1) {
                 busy.push((a, b));
             }
         }
     }
 
-    let mut decision_ms = Vec::new();
+    let mut decision_ms = Vec::with_capacity(decisions.len());
     for &(dt, ms_opt) in &decisions {
         if let Some(ms) = ms_opt {
             busy.push((dt - ms / 1000.0, dt));
@@ -2216,11 +2346,11 @@ pub fn compute_loop_steps(events: &[SessionEvent]) -> LoopStepsReport {
     };
     let idle_ms = match (start, done_t, task_ms) {
         (Some(s), Some(e), Some(t_ms)) => {
-            let clamped: Vec<(f64, f64)> = busy
-                .into_iter()
-                .map(|(a, b)| (a.max(s), b.min(e)))
-                .collect();
-            Some(round_to(t_ms - merged_ms(&clamped), 1))
+            for (a, b) in &mut busy {
+                *a = a.max(s);
+                *b = b.min(e);
+            }
+            Some(round_to(t_ms - merged_ms(&busy), 1))
         }
         _ => None,
     };
@@ -2269,12 +2399,16 @@ pub struct LaunchRunResult {
 
 /// Mean frames handed to models across runs, keeping measured zeros (`bench_speed.mean_frames`).
 pub fn mean_frames(runs: &[SpeedRunResult]) -> String {
-    let counted: Vec<usize> = runs.iter().filter_map(|r| r.model_frames).collect();
-    if counted.is_empty() {
+    let mut sum = 0_usize;
+    let mut count = 0_usize;
+    for f in runs.iter().filter_map(|r| r.model_frames) {
+        sum += f;
+        count += 1;
+    }
+    if count == 0 {
         "-".to_string()
     } else {
-        let sum: usize = counted.iter().sum();
-        format!("{:.1}", sum as f64 / counted.len() as f64)
+        format!("{:.1}", sum as f64 / count as f64)
     }
 }
 
@@ -2294,9 +2428,12 @@ pub fn format_speed_table(results: &BTreeMap<String, Vec<SpeedRunResult>>) -> St
         format!("|---|{}", "---:|".repeat(cols.len() + 3)),
     ];
     for (name, runs) in results {
-        let cell = |vals: Vec<f64>| match (pct(&vals, 0.5), pct(&vals, 0.95)) {
-            (Some(m), Some(p)) => format!("{m:.0} / {p:.0}"),
-            _ => "-".to_string(),
+        let cell = |vals: Vec<f64>| {
+            let sorted = collect_sorted_finite(&vals);
+            match (pct_sorted(&sorted, 0.5), pct_sorted(&sorted, 0.95)) {
+                (Some(m), Some(p)) => format!("{m:.0} / {p:.0}"),
+                _ => "-".to_string(),
+            }
         };
         let cells = [
             cell(runs.iter().filter_map(|r| r.endpoint_ms).collect()),
@@ -2467,11 +2604,12 @@ pub fn format_launch_table(runs: &[LaunchRunResult]) -> String {
         ),
     ];
     for (label, xs) in entries {
+        let sorted = collect_sorted_finite(&xs);
         let f = |v: Option<f64>| v.map_or_else(|| "-".to_string(), |x| format!("{x:.0}"));
         rows.push(format!(
             "| {label} | {} | {} | {}/{} |",
-            f(pct(&xs, 0.5)),
-            f(pct(&xs, 0.9)),
+            f(pct_sorted(&sorted, 0.5)),
+            f(pct_sorted(&sorted, 0.9)),
             xs.len(),
             runs.len()
         ));
@@ -3128,9 +3266,12 @@ pub fn run_fixed_wait(sc: &WaitScenario) -> (f64, String) {
     if let Some(ms) = sc.wait_ms {
         return (ms as f64 / 1000.0, "fixed wait".to_string());
     }
-    let mut sorted: Vec<&SettleFrame> = sc.frames.iter().map(|wf| &wf.frame).collect();
-    sorted.sort_by(|a, b| a.t.total_cmp(&b.t));
-    let first = sorted.into_iter().find(|f| f.changed && f.t > 0.0);
+    let first = sc
+        .frames
+        .iter()
+        .map(|wf| &wf.frame)
+        .filter(|f| f.changed && f.t > 0.0)
+        .min_by(|a, b| a.t.total_cmp(&b.t));
     match first {
         Some(f) if f.t <= WAIT_REACT_S => (f.t, "first change".to_string()),
         _ => (WAIT_REACT_S, "no_change".to_string()),
@@ -3144,6 +3285,17 @@ fn eval_act_or_wait(
     flip: usize,
     requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
 ) -> (f64, String, usize, Vec<String>) {
+    if let Some(wait_ms) = sc.wait_ms
+        && sc.after != WaitAfter::Element
+    {
+        return (
+            wait_ms as f64 / 1000.0,
+            "full wait".to_string(),
+            0,
+            Vec::new(),
+        );
+    }
+
     let clock = VirtualClock::new(0.0);
     let mut sorted = sc.frames.clone();
     sorted.sort_by(|a, b| a.frame.t.total_cmp(&b.frame.t));
@@ -3156,14 +3308,9 @@ fn eval_act_or_wait(
         frames.push(wf.frame);
     }
 
-    let ring = VirtualRing::new(frames.clone(), clock.clone(), 8);
-    let stub = StubWaitDecider::new(
-        clock.clone(),
-        decide_ms,
-        flip,
-        requests,
-        truth_by_seq.clone(),
-    );
+    let hybrid_frames = (approach == "hybrid").then(|| frames.clone());
+    let ring = VirtualRing::new(frames, clock.clone(), 8);
+    let stub = StubWaitDecider::new(clock.clone(), decide_ms, flip, requests, truth_by_seq);
 
     let table_spec = sc.table.clone();
     let table_clock = clock.clone();
@@ -3186,14 +3333,6 @@ fn eval_act_or_wait(
     let is_acting = move || acting_until.is_some_and(|u| acting_clock.now() < u);
 
     if let Some(wait_ms) = sc.wait_ms {
-        if sc.after != WaitAfter::Element {
-            return (
-                wait_ms as f64 / 1000.0,
-                "full wait".to_string(),
-                0,
-                Vec::new(),
-            );
-        }
         let rule = wait_line_rule(wait_ms as f64 / 1000.0);
         let out = if approach == "decision" {
             ActOrWait::new(ring, DecisionJudge::new(stub), clock.clone())
@@ -3229,6 +3368,7 @@ fn eval_act_or_wait(
             .with_other_acting(is_acting.clone());
         let out = aow.wait(0.0, rule, None);
         if approach == "hybrid" && out.reason != StepEndReason::NoChange {
+            let frames = hybrid_frames.as_deref().unwrap_or(&[]);
             let mut asks = out.asks;
             let mut waits: Vec<String> = out.waits.iter().map(|w| w.as_str().to_string()).collect();
             let mut stub_hybrid = stub;
@@ -3258,7 +3398,7 @@ fn eval_act_or_wait(
                 waits.push(format!("early:{}", reason_kind.as_str()));
                 let mut early_judge = DecisionJudge::new(stub_hybrid.clone());
                 early_judge.seed(frame.seq, &answers);
-                let early_ring = VirtualRing::new(frames.clone(), clock.clone(), 8);
+                let early_ring = VirtualRing::new(frames.to_vec(), clock.clone(), 8);
                 let step = ActOrWait::new(early_ring, early_judge, clock.clone())
                     .with_table(make_table.clone())
                     .with_other_acting(is_acting.clone())
@@ -3291,43 +3431,58 @@ fn eval_act_or_wait(
 
 fn summarize_wait_rows(
     rows: &[WaitRow],
+    filter: impl Fn(&WaitRow) -> bool,
     base: &BTreeMap<String, f64>,
     turn_s: f64,
 ) -> BTreeMap<String, WaitApproachSummary> {
-    let mut out = BTreeMap::new();
-    for approach in WAIT_APPROACHES {
-        let mine: Vec<&WaitRow> = rows.iter().filter(|r| r.approach == approach).collect();
-        if mine.is_empty() {
+    #[derive(Default)]
+    struct Acc {
+        steps: usize,
+        false_acts: usize,
+        false_waits: usize,
+        ok: usize,
+        sum_t: f64,
+        sum_saved: f64,
+        reqs: usize,
+    }
+    let mut accs: [Acc; 4] = Default::default();
+    for r in rows {
+        if !filter(r) {
             continue;
         }
-        let n = mine.len() as f64;
-        let false_acts = mine
-            .iter()
-            .filter(|r| r.verdict == WaitVerdict::FalseAct)
-            .count();
-        let false_waits = mine
-            .iter()
-            .filter(|r| r.verdict == WaitVerdict::FalseWait)
-            .count();
-        let ok = mine.iter().filter(|r| r.verdict == WaitVerdict::Ok).count();
-        let mean = mine.iter().map(|r| r.act_t).sum::<f64>() / n;
-        let saved = mine
-            .iter()
-            .map(|r| base.get(&r.scenario).copied().unwrap_or(r.act_t) - r.act_t)
-            .sum::<f64>()
-            / n;
-        let reqs = mine.iter().map(|r| r.asks).sum();
+        let Some(idx) = WAIT_APPROACHES.iter().position(|&a| a == r.approach) else {
+            continue;
+        };
+        let a = &mut accs[idx];
+        a.steps += 1;
+        match r.verdict {
+            WaitVerdict::FalseAct => a.false_acts += 1,
+            WaitVerdict::FalseWait => a.false_waits += 1,
+            WaitVerdict::Ok => a.ok += 1,
+        }
+        a.sum_t += r.act_t;
+        a.sum_saved += base.get(&r.scenario).copied().unwrap_or(r.act_t) - r.act_t;
+        a.reqs += r.asks;
+    }
+    let mut out = BTreeMap::new();
+    for (approach, a) in WAIT_APPROACHES.into_iter().zip(accs) {
+        if a.steps == 0 {
+            continue;
+        }
+        let n = a.steps as f64;
+        let mean = a.sum_t / n;
+        let saved = a.sum_saved / n;
         out.insert(
             approach.to_string(),
             WaitApproachSummary {
-                steps: mine.len(),
+                steps: a.steps,
                 mean_wait_s: round_to(mean, 3),
                 saved_per_step_s: round_to(saved, 3),
-                false_act: false_acts,
-                false_wait: false_waits,
-                ok,
-                decider_requests: reqs,
-                effective_mean_s: round_to(mean + false_acts as f64 * turn_s / n, 3),
+                false_act: a.false_acts,
+                false_wait: a.false_waits,
+                ok: a.ok,
+                decider_requests: a.reqs,
+                effective_mean_s: round_to(mean + a.false_acts as f64 * turn_s / n, 3),
             },
         );
     }
@@ -3379,17 +3534,6 @@ pub fn run_wait_bench(decide_ms: f64, flip: usize, tolerance: f64, turn_s: f64) 
         }
     }
 
-    let settle_rows: Vec<WaitRow> = rows
-        .iter()
-        .filter(|r| !wait_line_names.contains(r.scenario.as_str()))
-        .cloned()
-        .collect();
-    let wait_rows: Vec<WaitRow> = rows
-        .iter()
-        .filter(|r| wait_line_names.contains(r.scenario.as_str()))
-        .cloned()
-        .collect();
-
     WaitBenchResult {
         params: WaitBenchParams {
             decide_ms,
@@ -3398,9 +3542,19 @@ pub fn run_wait_bench(decide_ms: f64, flip: usize, tolerance: f64, turn_s: f64) 
             turn_s,
             fps: WAIT_FPS,
         },
-        summary: summarize_wait_rows(&rows, &base, turn_s),
-        settle_steps: summarize_wait_rows(&settle_rows, &base, turn_s),
-        wait_lines: summarize_wait_rows(&wait_rows, &base, turn_s),
+        summary: summarize_wait_rows(&rows, |_| true, &base, turn_s),
+        settle_steps: summarize_wait_rows(
+            &rows,
+            |r| !wait_line_names.contains(r.scenario.as_str()),
+            &base,
+            turn_s,
+        ),
+        wait_lines: summarize_wait_rows(
+            &rows,
+            |r| wait_line_names.contains(r.scenario.as_str()),
+            &base,
+            turn_s,
+        ),
         rows,
     }
 }
@@ -3981,13 +4135,15 @@ pub fn alternate_verdict(
         (Some(b), Some(h)) => Some(b - h),
         _ => None,
     };
-    let known: Vec<f64> = ref_rounds.iter().filter_map(|r| r.step_ms.p50).collect();
-    let spread = if known.is_empty() {
-        None
-    } else {
-        let min = known.iter().copied().reduce(f64::min).unwrap();
-        let max = known.iter().copied().reduce(f64::max).unwrap();
-        Some(max - min)
+    let mut min_p50: Option<f64> = None;
+    let mut max_p50: Option<f64> = None;
+    for p in ref_rounds.iter().filter_map(|r| r.step_ms.p50) {
+        min_p50 = Some(min_p50.map_or(p, |m| m.min(p)));
+        max_p50 = Some(max_p50.map_or(p, |m| m.max(p)));
+    }
+    let spread = match (min_p50, max_p50) {
+        (Some(lo), Some(hi)) => Some(hi - lo),
+        _ => None,
     };
     let mut gaps = check_faster(pooled_ref, pooled_head);
     if rounds > 0 && wins < rounds.saturating_sub(1) {

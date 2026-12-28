@@ -210,15 +210,19 @@ pub struct TdtStepDecision {
 
 #[inline]
 fn argmax_f32(slice: &[f32]) -> Option<usize> {
-    let mut best_idx = None;
+    let mut best_idx = 0usize;
     let mut best_val = f32::NEG_INFINITY;
     for (idx, &val) in slice.iter().enumerate() {
-        if val > best_val || (best_idx.is_none() && !val.is_nan()) {
+        if val > best_val {
             best_val = val;
-            best_idx = Some(idx);
+            best_idx = idx;
         }
     }
-    best_idx
+    if best_val > f32::NEG_INFINITY {
+        Some(best_idx)
+    } else {
+        slice.iter().position(|v| !v.is_nan())
+    }
 }
 
 /// Evaluates one greedy TDT decoding step from flat joint-network `logits`.
@@ -412,24 +416,37 @@ impl FastParakeetV3 {
             ensure_ort_initialized()?;
         }
 
-        let preprocessor = build_cpu_session(
-            &preprocessor_path,
-            threads.preprocessor_intra,
-            threads.inter_threads,
-            "preprocessor",
-        )?;
-        let encoder = build_cpu_session(
-            &encoder_path,
-            threads.encoder_intra,
-            threads.inter_threads,
-            "encoder",
-        )?;
-        let decoder_joint = build_cpu_session(
-            &decoder_path,
-            threads.decoder_intra,
-            threads.inter_threads,
-            "decoder_joint",
-        )?;
+        let (preprocessor, encoder, decoder_joint) = std::thread::scope(|s| {
+            let pre_handle = s.spawn(|| {
+                build_cpu_session(
+                    &preprocessor_path,
+                    threads.preprocessor_intra,
+                    threads.inter_threads,
+                    "preprocessor",
+                )
+            });
+            let dec_handle = s.spawn(|| {
+                build_cpu_session(
+                    &decoder_path,
+                    threads.decoder_intra,
+                    threads.inter_threads,
+                    "decoder_joint",
+                )
+            });
+            let enc_res = build_cpu_session(
+                &encoder_path,
+                threads.encoder_intra,
+                threads.inter_threads,
+                "encoder",
+            );
+            let pre_res = pre_handle.join().map_err(|_| {
+                VoiceError::Bridge("Parakeet preprocessor load thread panicked".into())
+            })?;
+            let dec_res = dec_handle.join().map_err(|_| {
+                VoiceError::Bridge("Parakeet decoder_joint load thread panicked".into())
+            })?;
+            Ok::<_, VoiceError>((pre_res?, enc_res?, dec_res?))
+        })?;
 
         let state1_shape = read_decoder_state_shape(&decoder_joint, "input_states_1")?;
         let state2_shape = read_decoder_state_shape(&decoder_joint, "input_states_2")?;
@@ -989,6 +1006,18 @@ bad_id not_a_number\n\
         }
         assert_eq!(emitted, vec![1, 2, 1]);
         assert_eq!(steps, 6, "TDT jumps should finish 12 frames in 6 steps");
+    }
+
+    #[test]
+    fn argmax_f32_handles_empty_nan_infinities_and_ties() {
+        assert_eq!(argmax_f32(&[]), None);
+        assert_eq!(argmax_f32(&[f32::NAN, f32::NAN]), None);
+        assert_eq!(argmax_f32(&[f32::NEG_INFINITY, f32::NEG_INFINITY]), Some(0));
+        assert_eq!(argmax_f32(&[f32::NAN, f32::NEG_INFINITY]), Some(1));
+        assert_eq!(argmax_f32(&[f32::NEG_INFINITY, f32::NAN]), Some(0));
+        assert_eq!(argmax_f32(&[f32::NAN, 1.0, 2.0, 2.0]), Some(2));
+        assert_eq!(argmax_f32(&[f32::INFINITY, 1.0]), Some(0));
+        assert_eq!(argmax_f32(&[-10.0, -5.0, -7.0]), Some(1));
     }
 
     #[test]

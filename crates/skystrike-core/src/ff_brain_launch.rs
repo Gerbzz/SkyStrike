@@ -5,9 +5,9 @@
 //! `FreefallCore/BrainLogs.swift`. Reuses [`crate::types::AgentMode`] and the
 //! owner-proof primitives in [`crate::ff_c_owner`].
 
+use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
-use std::collections::{BTreeSet, HashMap};
-use std::fmt;
+use std::fmt::{self, Write};
 use std::fs;
 use std::hash::Hasher;
 use std::path::{Path, PathBuf};
@@ -187,10 +187,9 @@ pub fn effective_mode(requested: AgentMode, provider_name: &str, drive_consent: 
 
 /// Looks up a provider by name (case-insensitive), falling back to the first provider (`OpenRouter`).
 pub fn provider_named(name: &str) -> &'static Provider {
-    let lower = name.to_lowercase();
     PROVIDERS
         .iter()
-        .find(|p| p.name.to_lowercase() == lower)
+        .find(|p| p.name.eq_ignore_ascii_case(name))
         .unwrap_or(&PROVIDERS[0])
 }
 
@@ -203,17 +202,21 @@ pub fn key_accounts() -> Vec<&'static str> {
 /// key, the Live model's key (if mapped), and `OPENAI_API_KEY` (used for STT and
 /// the safety checker). Deduplicated in insertion order.
 pub fn brain_key_accounts(provider_name: &str, live_provider: &str) -> Vec<&'static str> {
-    let live_vendor = live_provider
-        .split(':')
-        .next()
-        .map(str::to_lowercase)
-        .unwrap_or_default();
-    let live_key = match live_vendor.as_str() {
-        "gemini-live" | "gemini" | "gemini-duplex" => Some("GEMINI_API_KEY"),
-        "openai-realtime" | "realtime" | "openai" => Some("OPENAI_API_KEY"),
-        _ => None,
+    let live_vendor = live_provider.split(':').next().unwrap_or("");
+    let live_key = if live_vendor.eq_ignore_ascii_case("gemini-live")
+        || live_vendor.eq_ignore_ascii_case("gemini")
+        || live_vendor.eq_ignore_ascii_case("gemini-duplex")
+    {
+        Some("GEMINI_API_KEY")
+    } else if live_vendor.eq_ignore_ascii_case("openai-realtime")
+        || live_vendor.eq_ignore_ascii_case("realtime")
+        || live_vendor.eq_ignore_ascii_case("openai")
+    {
+        Some("OPENAI_API_KEY")
+    } else {
+        None
     };
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(3);
     for account in [
         provider_named(provider_name).key_account,
         live_key,
@@ -232,8 +235,11 @@ pub fn brain_key_accounts(provider_name: &str, live_provider: &str) -> Vec<&'sta
 /// True when `name` is an inherited model API key env var (`*_API_KEY` or any
 /// known Keychain account name, case-insensitively).
 pub fn is_inherited_api_key_env(name: &str) -> bool {
-    let upper = name.to_uppercase();
-    upper.ends_with("_API_KEY") || key_accounts().contains(&upper.as_str())
+    (name.len() >= 8 && name.as_bytes()[name.len() - 8..].eq_ignore_ascii_case(b"_API_KEY"))
+        || PROVIDERS
+            .iter()
+            .filter_map(|p| p.key_account)
+            .any(|acct| acct.eq_ignore_ascii_case(name))
 }
 
 /// Builds the child environment for a brain started by the app:
@@ -247,13 +253,14 @@ pub fn child_environment(
     keys: &HashMap<String, String>,
     owner_token: Option<&str>,
 ) -> HashMap<String, String> {
-    let mut env: HashMap<String, String> = base
-        .iter()
-        .filter(|(k, _)| !is_inherited_api_key_env(k) && k.as_str() != OWNER_TOKEN_ENV)
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect();
+    let mut env = HashMap::with_capacity(base.len() + keys.len() + 4);
+    for (k, v) in base {
+        if !is_inherited_api_key_env(k) && k.as_str() != OWNER_TOKEN_ENV {
+            env.insert(k.clone(), v.clone());
+        }
+    }
 
-    let mut given_names: Vec<&str> = Vec::new();
+    let mut given_names: Vec<&str> = Vec::with_capacity(keys.len());
     for (k, v) in keys {
         if !v.is_empty() {
             env.insert(k.clone(), v.clone());
@@ -305,11 +312,12 @@ pub fn ports_taken_message(port: u16, count: usize) -> String {
 
 /// In-memory fingerprint of the non-empty keys a brain was started with.
 pub fn fingerprint(keys: &HashMap<String, String>) -> u64 {
-    let mut entries: Vec<(&str, &str)> = keys
-        .iter()
-        .filter(|(_, v)| !v.is_empty())
-        .map(|(k, v)| (k.as_str(), v.as_str()))
-        .collect();
+    let mut entries: Vec<(&str, &str)> = Vec::with_capacity(keys.len());
+    for (k, v) in keys {
+        if !v.is_empty() {
+            entries.push((k.as_str(), v.as_str()));
+        }
+    }
     entries.sort_unstable_by_key(|(k, _)| *k);
 
     let mut hasher = DefaultHasher::new();
@@ -458,9 +466,10 @@ pub fn scrub_url_credentials(text: &str) -> String {
         return text.to_string();
     }
     let mut out = String::with_capacity(text.len());
-    let mut token = String::new();
+    let mut tok_start: Option<usize> = None;
 
-    let flush = |tok: &mut String, dst: &mut String| {
+    let flush = |start: usize, end: usize, dst: &mut String| {
+        let tok = &text[start..end];
         if let Some(scheme_pos) = tok.find("://") {
             let scheme_end = scheme_pos + 3;
             if let Some(at_pos) = tok.rfind('@')
@@ -469,23 +478,25 @@ pub fn scrub_url_credentials(text: &str) -> String {
                 dst.push_str(&tok[..scheme_end]);
                 dst.push_str(REDACTED);
                 dst.push_str(&tok[at_pos..]);
-                tok.clear();
                 return;
             }
         }
         dst.push_str(tok);
-        tok.clear();
     };
 
-    for ch in text.chars() {
+    for (idx, ch) in text.char_indices() {
         if ch.is_whitespace() {
-            flush(&mut token, &mut out);
+            if let Some(start) = tok_start.take() {
+                flush(start, idx, &mut out);
+            }
             out.push(ch);
-        } else {
-            token.push(ch);
+        } else if tok_start.is_none() {
+            tok_start = Some(idx);
         }
     }
-    flush(&mut token, &mut out);
+    if let Some(start) = tok_start {
+        flush(start, text.len(), &mut out);
+    }
     out
 }
 
@@ -494,16 +505,24 @@ pub fn scrub_url_credentials(text: &str) -> String {
 pub fn redact(text: &str, secrets: &[&str]) -> String {
     let mut t = text.to_string();
 
-    let mut unique: Vec<&str> = secrets
-        .iter()
-        .copied()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
-        .filter(|s| s.chars().count() >= 8)
-        .collect();
-    unique.sort_unstable_by_key(|s| std::cmp::Reverse(s.chars().count()));
-    for secret in unique {
-        t = t.replace(secret, REDACTED);
+    if !secrets.is_empty() {
+        let mut unique: Vec<&str> = secrets
+            .iter()
+            .copied()
+            .filter(|s| s.chars().count() >= 8)
+            .collect();
+        unique.sort_unstable_by(|a, b| {
+            b.chars()
+                .count()
+                .cmp(&a.chars().count())
+                .then_with(|| a.cmp(b))
+        });
+        unique.dedup();
+        for secret in unique {
+            if t.contains(secret) {
+                t = t.replace(secret, REDACTED);
+            }
+        }
     }
 
     t = scrub_url_credentials(&t);
@@ -870,17 +889,17 @@ pub enum HostKind {
 
 /// Classifies a host string (optionally bracketed IPv6, optional trailing dot).
 pub fn host_kind(raw_host: &str) -> HostKind {
-    let mut host = raw_host.to_lowercase();
+    let mut host = raw_host;
     if let Some(inner) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
-        host = inner.to_string();
+        host = inner;
     }
     if let Some(stripped) = host.strip_suffix('.') {
-        host = stripped.to_string();
+        host = stripped;
     }
-    if host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1" {
+    if host.eq_ignore_ascii_case("localhost") || host == "::1" || host == "0:0:0:0:0:0:0:1" {
         return HostKind::Loopback;
     }
-    if let Some(o) = ipv4_octets(&host) {
+    if let Some(o) = ipv4_octets(host) {
         return match (o[0], o[1]) {
             (127, _) => HostKind::Loopback,
             (10, _) | (192, 168) | (169, 254) => HostKind::Lan,
@@ -898,8 +917,8 @@ pub fn host_kind(raw_host: &str) -> HostKind {
         }
         return HostKind::Remote;
     }
-    if host.ends_with(".local")
-        && host.len() > ".local".len()
+    if host.len() > ".local".len()
+        && host.as_bytes()[host.len() - ".local".len()..].eq_ignore_ascii_case(b".local")
         && host
             .chars()
             .all(|c| c.is_alphanumeric() || c == '-' || c == '.')
@@ -911,12 +930,10 @@ pub fn host_kind(raw_host: &str) -> HostKind {
 
 /// Strict dotted-quad IPv4 parser (rejects shorthand like `127.1`, hex `0x7f.0.0.1`, leading zeros).
 pub fn ipv4_octets(host: &str) -> Option<[u8; 4]> {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() != 4 {
-        return None;
-    }
+    let mut parts = host.split('.');
     let mut out = [0u8; 4];
-    for (slot, part) in out.iter_mut().zip(parts) {
+    for slot in &mut out {
+        let part = parts.next()?;
         if part.is_empty()
             || part.len() > 3
             || !part.bytes().all(|b| b.is_ascii_digit())
@@ -924,8 +941,10 @@ pub fn ipv4_octets(host: &str) -> Option<[u8; 4]> {
         {
             return None;
         }
-        let n: u8 = part.parse().ok()?;
-        *slot = n;
+        *slot = part.parse().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
     }
     Some(out)
 }
@@ -1045,14 +1064,6 @@ impl BrainUrl {
     pub fn fragment(&self) -> Option<&str> {
         self.fragment.as_deref()
     }
-
-    fn formatted_host(&self) -> String {
-        if self.host_bracketed {
-            format!("[{}]", self.host)
-        } else {
-            self.host.clone()
-        }
-    }
 }
 
 impl fmt::Display for BrainUrl {
@@ -1168,8 +1179,7 @@ pub fn check_session_url(value: &str, allowed_lan_host: Option<&str>) -> UrlChec
     match host_kind(url.host()) {
         HostKind::Loopback => UrlCheck::Ok(url),
         HostKind::Lan => {
-            let allowed =
-                allowed_lan_host.is_some_and(|a| a.to_lowercase() == url.host().to_lowercase());
+            let allowed = allowed_lan_host.is_some_and(|a| a.eq_ignore_ascii_case(url.host()));
             if allowed {
                 UrlCheck::Ok(url)
             } else {
@@ -1210,10 +1220,19 @@ pub fn refusal(check: &UrlCheck) -> Option<String> {
 /// Formats `url` for display: scheme, host, optional port, and path only.
 /// User name, password, query, and fragment are stripped.
 pub fn display_url(url: &BrainUrl) -> String {
-    let mut out = format!("{}://{}", url.scheme(), url.formatted_host());
+    let mut out =
+        String::with_capacity(url.scheme().len() + url.host().len() + url.path().len() + 11);
+    out.push_str(url.scheme());
+    out.push_str("://");
+    if url.host_bracketed {
+        out.push('[');
+        out.push_str(url.host());
+        out.push(']');
+    } else {
+        out.push_str(url.host());
+    }
     if let Some(port) = url.port() {
-        out.push(':');
-        out.push_str(&port.to_string());
+        let _ = write!(&mut out, ":{port}");
     }
     out.push_str(url.path());
     out
@@ -1275,13 +1294,19 @@ pub fn scrub(text: &str, url: &BrainUrl) -> String {
     let mut t = text.replace(url.as_str(), &display_url(url));
     let mut secrets: Vec<String> = url_secrets(url)
         .into_iter()
-        .collect::<BTreeSet<_>>()
-        .into_iter()
         .filter(|s| s.chars().count() >= 4)
         .collect();
-    secrets.sort_unstable_by_key(|s| std::cmp::Reverse(s.chars().count()));
+    secrets.sort_unstable_by(|a, b| {
+        b.chars()
+            .count()
+            .cmp(&a.chars().count())
+            .then_with(|| a.cmp(b))
+    });
+    secrets.dedup();
     for secret in secrets {
-        t = t.replace(&secret, REDACTED);
+        if t.contains(&secret) {
+            t = t.replace(&secret, REDACTED);
+        }
     }
     redact(&t, &[])
 }
@@ -1290,14 +1315,13 @@ pub fn scrub(text: &str, url: &BrainUrl) -> String {
 /// `localhost`, or `::1`). Maps `localhost` to `127.0.0.1`; defaults port to `8765`.
 pub fn local_endpoint(url_string: &str) -> Option<(String, u16)> {
     let url = BrainUrl::parse(url_string)?;
-    let host = url.host().to_lowercase();
-    if !matches!(host.as_str(), "127.0.0.1" | "localhost" | "::1") {
-        return None;
-    }
-    let normalized = if host == "localhost" {
+    let host = url.host();
+    let normalized = if host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" {
         "127.0.0.1".to_string()
+    } else if host == "::1" {
+        "::1".to_string()
     } else {
-        host
+        return None;
     };
     Some((normalized, url.port().unwrap_or(8765)))
 }
@@ -1557,16 +1581,16 @@ pub fn previous_logs(log: &Path, keep: usize) -> Vec<PathBuf> {
         .extension()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    (1..=keep)
-        .map(|i| {
-            let name = if ext.is_empty() {
-                format!("{stem}.{i}")
-            } else {
-                format!("{stem}.{i}.{ext}")
-            };
-            dir.join(name)
-        })
-        .collect()
+    let mut out = Vec::with_capacity(keep);
+    for i in 1..=keep {
+        let name = if ext.is_empty() {
+            format!("{stem}.{i}")
+        } else {
+            format!("{stem}.{i}.{ext}")
+        };
+        out.push(dir.join(name));
+    }
+    out
 }
 
 /// Rotates `log` aside when non-empty (`brain.log -> brain.1.log -> ... -> brain.<keep>.log`)

@@ -143,7 +143,9 @@ pub fn flush_file_durable(path: &Path) -> io::Result<()> {
 /// Returns `file` with `".part"` appended directly to its OS string
 /// (matching OpenSky's `file + ".part"` rather than replacing extensions).
 pub fn part_path(file: &Path) -> PathBuf {
-    let mut path: OsString = file.as_os_str().to_os_string();
+    let os = file.as_os_str();
+    let mut path = OsString::with_capacity(os.len() + ".part".len());
+    path.push(os);
     path.push(".part");
     PathBuf::from(path)
 }
@@ -180,10 +182,14 @@ pub enum HashAlgorithm {
 impl HashAlgorithm {
     /// Parses an algorithm identifier (`"sha256"` or `"sha512"`, case-insensitive).
     pub fn from_id(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "sha256" | "sha-256" => Some(Self::Sha256),
-            "sha512" | "sha-512" => Some(Self::Sha512),
-            _ => None,
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("sha256") || trimmed.eq_ignore_ascii_case("sha-256") {
+            Some(Self::Sha256)
+        } else if trimmed.eq_ignore_ascii_case("sha512") || trimmed.eq_ignore_ascii_case("sha-512")
+        {
+            Some(Self::Sha512)
+        } else {
+            None
         }
     }
 
@@ -208,10 +214,13 @@ pub enum DigestEncoding {
 impl DigestEncoding {
     /// Parses an encoding identifier (`"hex"` or `"base64"`, case-insensitive).
     pub fn from_id(value: &str) -> Option<Self> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "hex" => Some(Self::Hex),
-            "base64" => Some(Self::Base64),
-            _ => None,
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("hex") {
+            Some(Self::Hex)
+        } else if trimmed.eq_ignore_ascii_case("base64") {
+            Some(Self::Base64)
+        } else {
+            None
         }
     }
 
@@ -1061,13 +1070,15 @@ impl DigestHasher {
     }
 
     fn finish_encoded(self, encoding: DigestEncoding) -> String {
-        let bytes = match self {
-            Self::Sha256(h) => h.finalize().to_vec(),
-            Self::Sha512(h) => h.finalize().to_vec(),
-        };
-        match encoding {
-            DigestEncoding::Hex => encode_hex_lower(&bytes),
-            DigestEncoding::Base64 => encode_base64(&bytes),
+        fn encode(bytes: &[u8], encoding: DigestEncoding) -> String {
+            match encoding {
+                DigestEncoding::Hex => encode_hex_lower(bytes),
+                DigestEncoding::Base64 => encode_base64(bytes),
+            }
+        }
+        match self {
+            Self::Sha256(h) => encode(&h.finalize(), encoding),
+            Self::Sha512(h) => encode(&h.finalize(), encoding),
         }
     }
 }
@@ -1131,11 +1142,9 @@ impl Sha256 {
                 self.block_len = 0;
             }
         }
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            self.compress(&block);
-            data = &data[64..];
+        while let Some((block, rest)) = data.split_first_chunk::<64>() {
+            self.compress(block);
+            data = rest;
         }
         if !data.is_empty() {
             self.block[..data.len()].copy_from_slice(data);
@@ -1354,11 +1363,9 @@ impl Sha512 {
                 self.block_len = 0;
             }
         }
-        while data.len() >= 128 {
-            let mut block = [0u8; 128];
-            block.copy_from_slice(&data[..128]);
-            self.compress(&block);
-            data = &data[128..];
+        while let Some((block, rest)) = data.split_first_chunk::<128>() {
+            self.compress(block);
+            data = rest;
         }
         if !data.is_empty() {
             self.block[..data.len()].copy_from_slice(data);

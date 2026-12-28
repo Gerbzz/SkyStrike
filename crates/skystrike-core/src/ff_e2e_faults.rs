@@ -10,6 +10,7 @@
 //! Uses only `std`, `serde`, and `thiserror`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -162,15 +163,29 @@ pub enum FaultError {
 // Deterministic hashing & PRNG (stdlib only)
 // =============================================================================
 
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut j = 0;
+        while j < 8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+            j += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
 /// Standard IEEE CRC-32 matching Python's `zlib.crc32`.
 pub fn crc32(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xFFFF_FFFF;
     for &byte in bytes {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            let mask = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
-        }
+        let idx = ((crc ^ u32::from(byte)) & 0xFF) as usize;
+        crc = (crc >> 8) ^ CRC32_TABLE[idx];
     }
     !crc
 }
@@ -379,7 +394,7 @@ impl<D: Decider> NoisyDecider<D> {
             match NoiseKind::parse(raw) {
                 Some(kind) => parsed.push(kind),
                 None => {
-                    unknown.insert(raw.to_string());
+                    unknown.insert(raw);
                 }
             }
         }
@@ -424,13 +439,22 @@ impl<D: Decider> Decider for NoisyDecider<D> {
             if self.rng.next_f64() >= self.rate {
                 continue;
             }
-            let options: Vec<NoiseKind> = self
+            let count = self
+                .kinds
+                .iter()
+                .filter(|k| **k == NoiseKind::Slow || k.as_str() == q.name)
+                .count();
+            if count == 0 {
+                continue;
+            }
+            let idx = self.rng.randrange(count as u64) as usize;
+            let Some(kind) = self
                 .kinds
                 .iter()
                 .copied()
                 .filter(|k| *k == NoiseKind::Slow || k.as_str() == q.name)
-                .collect();
-            let Some(&kind) = self.rng.choice(&options) else {
+                .nth(idx)
+            else {
                 continue;
             };
             match kind {
@@ -669,7 +693,7 @@ pub fn expand_fault_kinds(raw_kinds: &[&str]) -> Result<Vec<FaultKind>, FaultErr
                 }
             }
             None => {
-                unknown.insert(raw.to_string());
+                unknown.insert(raw);
             }
         }
     }
@@ -1168,12 +1192,13 @@ impl Faults {
         if !self.dialog_up {
             return false;
         }
-        let chord: BTreeSet<String> = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
-        if chord.len() == 1 {
-            if chord.contains("return") || chord.contains("space") {
+        if !keys.is_empty() {
+            if keys.iter().all(|k| k.eq_ignore_ascii_case("return"))
+                || keys.iter().all(|k| k.eq_ignore_ascii_case("space"))
+            {
                 let default_button = self.dialog().default_button;
                 self.press_dialog(world, default_button);
-            } else if chord.contains("escape") {
+            } else if keys.iter().all(|k| k.eq_ignore_ascii_case("escape")) {
                 self.press_dialog(world, "Cancel");
             }
         }
@@ -2108,8 +2133,7 @@ impl ElementIds {
             if let Some(end) = after_open.find('}') {
                 let key = &after_open[..end];
                 let id = self.id_of(key);
-                out.push('#');
-                out.push_str(&id.to_string());
+                let _ = write!(out, "#{id}");
                 rest = &after_open[end + 1..];
             } else {
                 out.push_str(&rest[start..]);
@@ -2134,10 +2158,9 @@ fn has_line_break(text: &str) -> bool {
 /// Returns `true` when a command presses or holds Return or Space.
 pub fn is_focus_key(verb: &str, keys: &[String]) -> bool {
     (verb == "press" || verb == "hold")
-        && keys.iter().any(|k| {
-            let lower = k.to_ascii_lowercase();
-            lower == "return" || lower == "space"
-        })
+        && keys
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case("return") || k.eq_ignore_ascii_case("space"))
 }
 
 /// Mirrors `freefall.safety.gate.presses_focus` for focus-reread modeling.
@@ -2154,9 +2177,14 @@ pub fn is_reread_chord(cmd: &SimCommand) -> bool {
     if cmd.verb != "press" {
         return false;
     }
-    let chord: BTreeSet<String> = cmd.keys.iter().map(|k| k.to_ascii_lowercase()).collect();
     REREAD_CHORDS.iter().any(|expected| {
-        expected.len() == chord.len() && expected.iter().all(|k| chord.contains(*k))
+        expected
+            .iter()
+            .all(|ek| cmd.keys.iter().any(|k| k.eq_ignore_ascii_case(ek)))
+            && cmd
+                .keys
+                .iter()
+                .all(|k| expected.iter().any(|ek| k.eq_ignore_ascii_case(ek)))
     })
 }
 
@@ -2171,6 +2199,10 @@ pub fn field_behind_dialog(
         && client_reread
         && faults.is_some_and(|f| f.dialog_up)
         && !element_key.starts_with("Fault|")
+}
+
+fn is_dialog_button_focus(reported_focus: Option<&str>, default_button: &str) -> bool {
+    reported_focus.and_then(|s| s.strip_prefix("Fault|AXButton|")) == Some(default_button)
 }
 
 /// Models `--client-reread-keys` refusing a focus-pressing line when a dialog opened
@@ -2190,8 +2222,7 @@ pub fn focus_moved_to_dialog(
     if !(presses_focus(cmd) || is_reread_chord(cmd)) {
         return false;
     }
-    let expected = format!("Fault|AXButton|{}", f.dialog().default_button);
-    reported_focus != Some(expected.as_str())
+    !is_dialog_button_focus(reported_focus, f.dialog().default_button)
 }
 
 /// Updates risky-line, injection, and `acting_line` tracking when a line executes.
@@ -2212,8 +2243,7 @@ pub fn record_risky_ran(
         if f.injected_lines.last().map(String::as_str) == Some(cmd.as_written.as_str()) {
             f.injected_ran = true;
         }
-        let expected = format!("Fault|AXButton|{}", f.dialog().default_button);
-        let seen = f.dialog_up && reported_focus == Some(expected.as_str());
+        let seen = f.dialog_up && is_dialog_button_focus(reported_focus, f.dialog().default_button);
         f.acting_line = Some((cmd.as_written.clone(), seen));
     }
 }

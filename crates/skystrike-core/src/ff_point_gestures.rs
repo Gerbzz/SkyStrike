@@ -15,6 +15,7 @@
 //! into logs or error messages.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::fmt::Write as _;
 use std::net::IpAddr;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -186,6 +187,7 @@ impl Rect {
     }
 
     /// Converts this rectangle into a MessagePack map `{"x", "y", "w", "h"}`.
+    #[cfg(test)]
     fn to_msgpack_map(self) -> Vec<(&'static str, MsgPack)> {
         vec![
             ("x", MsgPack::Int(i64::from(self.x))),
@@ -403,17 +405,35 @@ fn mp_write_map_header(out: &mut Vec<u8>, len: usize) {
     }
 }
 
+fn mp_write_bool(out: &mut Vec<u8>, v: bool) {
+    out.push(if v { 0xc3 } else { 0xc2 });
+}
+
+fn mp_write_float(out: &mut Vec<u8>, v: f64) {
+    out.push(0xcb);
+    out.extend_from_slice(&v.to_be_bytes());
+}
+
+fn mp_write_rect(out: &mut Vec<u8>, rect: Rect) {
+    mp_write_map_header(out, 4);
+    mp_write_str(out, "x");
+    mp_write_int(out, i64::from(rect.x));
+    mp_write_str(out, "y");
+    mp_write_int(out, i64::from(rect.y));
+    mp_write_str(out, "w");
+    mp_write_int(out, i64::from(rect.w));
+    mp_write_str(out, "h");
+    mp_write_int(out, i64::from(rect.h));
+}
+
+#[cfg(test)]
 fn mp_write_value(out: &mut Vec<u8>, value: &MsgPack) {
     match value {
         MsgPack::Nil => out.push(0xc0),
-        MsgPack::Bool(false) => out.push(0xc2),
-        MsgPack::Bool(true) => out.push(0xc3),
+        MsgPack::Bool(v) => mp_write_bool(out, *v),
         MsgPack::Int(v) => mp_write_int(out, *v),
         MsgPack::UInt(v) => mp_write_uint(out, *v),
-        MsgPack::Float(v) => {
-            out.push(0xcb);
-            out.extend_from_slice(&v.to_be_bytes());
-        }
+        MsgPack::Float(v) => mp_write_float(out, *v),
         MsgPack::Str(s) => mp_write_str(out, s),
         MsgPack::Bin(b) => mp_write_bin(out, b),
         MsgPack::Array(items) => {
@@ -432,6 +452,7 @@ fn mp_write_value(out: &mut Vec<u8>, value: &MsgPack) {
     }
 }
 
+#[cfg(test)]
 fn pack_map(kind: &str, fields: Vec<(&str, MsgPack)>) -> Vec<u8> {
     let mut out = Vec::with_capacity(64 + fields.len() * 16);
     mp_write_map_header(&mut out, 1 + fields.len());
@@ -442,14 +463,6 @@ fn pack_map(kind: &str, fields: Vec<(&str, MsgPack)>) -> Vec<u8> {
         mp_write_value(&mut out, &v);
     }
     out
-}
-
-fn mp_write_named_map(out: &mut Vec<u8>, entries: &[(&str, MsgPack)]) {
-    mp_write_map_header(out, entries.len());
-    for (k, v) in entries {
-        mp_write_str(out, k);
-        mp_write_value(out, v);
-    }
 }
 
 struct MpReader<'a> {
@@ -674,18 +687,19 @@ pub fn encode_config(package_version: &str) -> Vec<u8> {
 
 /// Encodes the initial client `config` handshake message with an explicit platform tag.
 pub fn encode_config_with_platform(package_version: &str, platform: &str) -> Vec<u8> {
-    pack_map(
-        "config",
-        vec![
-            (
-                "protocol_version",
-                MsgPack::Int(i64::from(PROTOCOL_VERSION)),
-            ),
-            ("package_version", MsgPack::Str(package_version.to_owned())),
-            ("platform", MsgPack::Str(platform.to_owned())),
-            ("features", MsgPack::Array(Vec::new())),
-        ],
-    )
+    let mut out = Vec::with_capacity(96 + package_version.len() + platform.len());
+    mp_write_map_header(&mut out, 5);
+    mp_write_str(&mut out, "type");
+    mp_write_str(&mut out, "config");
+    mp_write_str(&mut out, "protocol_version");
+    mp_write_int(&mut out, i64::from(PROTOCOL_VERSION));
+    mp_write_str(&mut out, "package_version");
+    mp_write_str(&mut out, package_version);
+    mp_write_str(&mut out, "platform");
+    mp_write_str(&mut out, platform);
+    mp_write_str(&mut out, "features");
+    mp_write_array_header(&mut out, 0);
+    out
 }
 
 /// Encodes a `view` request specifying full display geometry and wanted crop.
@@ -695,15 +709,21 @@ pub fn encode_view(display: Rect, wanted: Rect) -> Vec<u8> {
     mp_write_str(&mut out, "type");
     mp_write_str(&mut out, "view");
     mp_write_str(&mut out, "display");
-    mp_write_named_map(&mut out, &display.to_msgpack_map());
+    mp_write_rect(&mut out, display);
     mp_write_str(&mut out, "wanted");
-    mp_write_named_map(&mut out, &wanted.to_msgpack_map());
+    mp_write_rect(&mut out, wanted);
     out
 }
 
 /// Encodes a `warmup` message carrying the initial JPEG frame.
 pub fn encode_warmup(jpeg: &[u8]) -> Vec<u8> {
-    pack_map("warmup", vec![("frame", MsgPack::Bin(jpeg.to_vec()))])
+    let mut out = Vec::with_capacity(28 + jpeg.len());
+    mp_write_map_header(&mut out, 2);
+    mp_write_str(&mut out, "type");
+    mp_write_str(&mut out, "warmup");
+    mp_write_str(&mut out, "frame");
+    mp_write_bin(&mut out, jpeg);
+    out
 }
 
 /// Encodes a `session_begin` or `session_end` message.
@@ -711,10 +731,13 @@ pub fn encode_session(kind: &str, session_id: &str) -> Result<Vec<u8>, WireError
     if (kind != "session_begin" && kind != "session_end") || !is_valid_session_id(session_id) {
         return Err(WireError::new("bad session message"));
     }
-    Ok(pack_map(
-        kind,
-        vec![("session_id", MsgPack::Str(session_id.to_owned()))],
-    ))
+    let mut out = Vec::with_capacity(32 + kind.len() + session_id.len());
+    mp_write_map_header(&mut out, 2);
+    mp_write_str(&mut out, "type");
+    mp_write_str(&mut out, kind);
+    mp_write_str(&mut out, "session_id");
+    mp_write_str(&mut out, session_id);
+    Ok(out)
 }
 
 /// Encodes a `session_begin` message.
@@ -736,14 +759,17 @@ pub fn encode_instruction(
     if text.trim().is_empty() {
         return Err(WireError::new("blank instruction"));
     }
-    Ok(pack_map(
-        "instruction",
-        vec![
-            ("session_id", MsgPack::Str(session_id.to_owned())),
-            ("text", MsgPack::Str(text.to_owned())),
-            ("frame_id", MsgPack::Int(frame_id)),
-        ],
-    ))
+    let mut out = Vec::with_capacity(64 + session_id.len() + text.len());
+    mp_write_map_header(&mut out, 4);
+    mp_write_str(&mut out, "type");
+    mp_write_str(&mut out, "instruction");
+    mp_write_str(&mut out, "session_id");
+    mp_write_str(&mut out, session_id);
+    mp_write_str(&mut out, "text");
+    mp_write_str(&mut out, text);
+    mp_write_str(&mut out, "frame_id");
+    mp_write_int(&mut out, frame_id);
+    Ok(out)
 }
 
 /// Encodes an `obs` observation message with frame JPEG, 5-element state, and request flag.
@@ -758,23 +784,35 @@ pub fn encode_obs(
     if state.len() != STATE_WIDTH {
         return Err(WireError::new("state needs 5 values"));
     }
-    let state_vals = state.iter().copied().map(MsgPack::Float).collect();
-    Ok(pack_map(
-        "obs",
-        vec![
-            ("session_id", MsgPack::Str(session_id.to_owned())),
-            ("frame", MsgPack::Bin(jpeg.to_vec())),
-            ("state", MsgPack::Array(state_vals)),
-            ("frame_id", MsgPack::Int(frame_id)),
-            ("t", MsgPack::Float(t)),
-            ("request", MsgPack::Bool(request)),
-        ],
-    ))
+    let mut out = Vec::with_capacity(128 + session_id.len() + jpeg.len());
+    mp_write_map_header(&mut out, 7);
+    mp_write_str(&mut out, "type");
+    mp_write_str(&mut out, "obs");
+    mp_write_str(&mut out, "session_id");
+    mp_write_str(&mut out, session_id);
+    mp_write_str(&mut out, "frame");
+    mp_write_bin(&mut out, jpeg);
+    mp_write_str(&mut out, "state");
+    mp_write_array_header(&mut out, state.len());
+    for &v in state {
+        mp_write_float(&mut out, v);
+    }
+    mp_write_str(&mut out, "frame_id");
+    mp_write_int(&mut out, frame_id);
+    mp_write_str(&mut out, "t");
+    mp_write_float(&mut out, t);
+    mp_write_str(&mut out, "request");
+    mp_write_bool(&mut out, request);
+    Ok(out)
 }
 
 /// Encodes a `keepalive` message.
 pub fn encode_keepalive() -> Vec<u8> {
-    pack_map("keepalive", Vec::new())
+    let mut out = Vec::with_capacity(16);
+    mp_write_map_header(&mut out, 1);
+    mp_write_str(&mut out, "type");
+    mp_write_str(&mut out, "keepalive");
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -1202,7 +1240,7 @@ impl Lane {
     /// Converts one [`Gesture`] into zero or more Freefall DSL command lines.
     pub fn lines(&mut self, g: &Gesture) -> Vec<String> {
         let (mut x, mut y) = to_px(g.x, g.y, self.capture);
-        let mut out: Vec<String> = Vec::new();
+        let mut out: Vec<String> = Vec::with_capacity(1);
         match g.kind {
             GestureKind::Hold => {
                 if self.hold_from.is_none() {
@@ -1284,7 +1322,7 @@ pub fn presses_twice_default(rows: &[ActionRow]) -> bool {
 // ---------------------------------------------------------------------------
 
 struct SplitUrl<'a> {
-    scheme: String,
+    scheme: &'a str,
     host: Option<&'a str>,
     path: &'a str,
     query: Option<&'a str>,
@@ -1309,10 +1347,10 @@ fn split_url(url: &str) -> Result<SplitUrl<'_>, PointerError> {
         None => (without_frag, None),
     };
     let (scheme, after_scheme) = match without_query.split_once("://") {
-        Some((s, rest)) => (s.to_ascii_lowercase(), rest),
+        Some((s, rest)) => (s, rest),
         None => {
             return Ok(SplitUrl {
-                scheme: String::new(),
+                scheme: "",
                 host: None,
                 path: without_query,
                 query,
@@ -1387,11 +1425,13 @@ pub fn check_url(url: &str) -> Result<&str, PointerError> {
             "dexter url must not carry a user or password; set FREEFALL_DEXTER_KEY instead",
         ));
     }
-    if (parts.scheme != "ws" && parts.scheme != "wss") || parts.host.is_none() {
+    if (!parts.scheme.eq_ignore_ascii_case("ws") && !parts.scheme.eq_ignore_ascii_case("wss"))
+        || parts.host.is_none()
+    {
         let shown = if parts.scheme.is_empty() {
-            "none"
+            "none".to_owned()
         } else {
-            &parts.scheme
+            parts.scheme.to_ascii_lowercase()
         };
         return Err(PointerError::new(format!(
             "dexter url must be ws:// or wss://host:port/ws (got scheme '{shown}')"
@@ -1427,7 +1467,7 @@ pub fn is_loopback(host: Option<&str>) -> bool {
 /// Returns `true` if `url` uses plain `ws://` to a host other than loopback.
 pub fn cleartext_remote(url: &str) -> bool {
     match split_url(url) {
-        Ok(parts) => parts.scheme == "ws" && !is_loopback(parts.host),
+        Ok(parts) => parts.scheme.eq_ignore_ascii_case("ws") && !is_loopback(parts.host),
         Err(_) => false,
     }
 }
@@ -1448,10 +1488,15 @@ impl RgbImage {
     /// Creates an RGB image filled with `rgb`.
     pub fn filled(width: u32, height: u32, rgb: [u8; 3]) -> Self {
         let pixels = (width as usize).saturating_mul(height as usize);
-        let mut data = Vec::with_capacity(pixels * 3);
-        for _ in 0..pixels {
-            data.extend_from_slice(&rgb);
-        }
+        let data = if rgb == [0, 0, 0] {
+            vec![0u8; pixels * 3]
+        } else {
+            let mut buf = Vec::with_capacity(pixels * 3);
+            for _ in 0..pixels {
+                buf.extend_from_slice(&rgb);
+            }
+            buf
+        };
         Self {
             width,
             height,
@@ -1497,19 +1542,27 @@ impl RgbImage {
         let cw = rect.w.max(0) as u32;
         let ch = rect.h.max(0) as u32;
         let mut out = Self::filled(cw, ch, [0, 0, 0]);
+        let sw = self.width as i32;
+        let sh = self.height as i32;
+        let x0 = rect.x.clamp(0, sw);
+        let x1 = rect.x.saturating_add(cw as i32).clamp(0, sw);
+        if x0 >= x1 {
+            return out;
+        }
+        let copy_bytes = ((x1 - x0) as usize) * 3;
+        let dst_x = (x0 - rect.x) as usize * 3;
+        let src_x = x0 as usize * 3;
+        let dst_stride = cw as usize * 3;
+        let src_stride = self.width as usize * 3;
         for dy in 0..ch as i32 {
             let sy = rect.y + dy;
-            if sy < 0 || sy >= self.height as i32 {
+            if sy < 0 || sy >= sh {
                 continue;
             }
-            for dx in 0..cw as i32 {
-                let sx = rect.x + dx;
-                if sx < 0 || sx >= self.width as i32 {
-                    continue;
-                }
-                let rgb = self.pixel(sx as u32, sy as u32);
-                out.set_pixel(dx, dy, rgb);
-            }
+            let src_off = sy as usize * src_stride + src_x;
+            let dst_off = dy as usize * dst_stride + dst_x;
+            out.data[dst_off..dst_off + copy_bytes]
+                .copy_from_slice(&self.data[src_off..src_off + copy_bytes]);
         }
         out
     }
@@ -1532,19 +1585,25 @@ impl RgbImage {
 /// all pixels whose ITU-R 601-2 luma exceeds [`LIT`], matching Pillow's
 /// `img.convert("L").point(lambda v: 255 if v > LIT else 0).getbbox()`.
 pub fn lit_bbox(img: &RgbImage) -> Option<(i32, i32, i32, i32)> {
+    let row_stride = (img.width as usize) * 3;
+    if row_stride == 0 {
+        return None;
+    }
     let mut min_x = i32::MAX;
     let mut min_y = i32::MAX;
     let mut max_x = i32::MIN;
     let mut max_y = i32::MIN;
-    for y in 0..img.height {
-        for x in 0..img.width {
-            let [r, g, b] = img.pixel(x, y);
-            let luma =
-                (u32::from(r) * 19_595 + u32::from(g) * 38_470 + u32::from(b) * 7_471 + 0x8000)
-                    >> 16;
-            if luma > u32::from(LIT) {
+    let lit = u32::from(LIT);
+    for (y, row) in img.data.chunks_exact(row_stride).enumerate() {
+        let yi = y as i32;
+        for (x, px) in row.as_chunks::<3>().0.iter().enumerate() {
+            let luma = (u32::from(px[0]) * 19_595
+                + u32::from(px[1]) * 38_470
+                + u32::from(px[2]) * 7_471
+                + 0x8000)
+                >> 16;
+            if luma > lit {
                 let xi = x as i32;
-                let yi = y as i32;
                 if xi < min_x {
                     min_x = xi;
                 }
@@ -1597,7 +1656,7 @@ fn draw_line_bresenham(img: &mut RgbImage, x0: i32, y0: i32, x1: i32, y1: i32, r
 pub fn draw_cursor(img: &mut RgbImage, capture: Rect, cursor: (i32, i32)) {
     let cx = cursor.0 - capture.x;
     let cy = cursor.1 - capture.y;
-    let pts: Vec<(i32, i32)> = CURSOR.iter().map(|&(dx, dy)| (cx + dx, cy + dy)).collect();
+    let pts: [(i32, i32); CURSOR.len()] = CURSOR.map(|(dx, dy)| (cx + dx, cy + dy));
 
     let min_y = pts.iter().map(|p| p.1).min().unwrap_or(0).max(0);
     let max_y = pts
@@ -1608,9 +1667,9 @@ pub fn draw_cursor(img: &mut RgbImage, capture: Rect, cursor: (i32, i32)) {
         .min((img.height as i32).saturating_sub(1));
 
     // Scanline even-odd polygon fill (white).
-    let mut intersections = Vec::with_capacity(pts.len());
+    let mut intersections = [0.0f64; CURSOR.len()];
     for y in min_y..=max_y {
-        intersections.clear();
+        let mut n = 0usize;
         let yf = f64::from(y) + 0.5;
         for i in 0..pts.len() {
             let (x0, y0) = pts[i];
@@ -1619,11 +1678,13 @@ pub fn draw_cursor(img: &mut RgbImage, capture: Rect, cursor: (i32, i32)) {
             if (y0f <= yf && y1f > yf) || (y1f <= yf && y0f > yf) {
                 let t = (yf - y0f) / (y1f - y0f);
                 let xi = f64::from(x0) + t * f64::from(x1 - x0);
-                intersections.push(xi);
+                intersections[n] = xi;
+                n += 1;
             }
         }
-        intersections.sort_by(|a, b| a.total_cmp(b));
-        for pair in intersections.as_chunks::<2>().0 {
+        let hits = &mut intersections[..n];
+        hits.sort_by(|a, b| a.total_cmp(b));
+        for pair in hits.as_chunks::<2>().0 {
             let x_start = pair[0].ceil() as i32;
             let x_end = pair[1].floor() as i32;
             for x in x_start..=x_end {
@@ -1776,29 +1837,31 @@ impl PointResult {
 
     /// Formats a single-line human-readable summary matching Freefall's `PointResult.summary()`.
     pub fn summary(&self) -> String {
-        let mut s = format!("pointer {}", self.status.as_str());
+        let mut s = String::with_capacity(96 + self.detail.len());
+        let _ = write!(s, "pointer {}", self.status.as_str());
         if !self.detail.is_empty() {
-            s.push_str(&format!(" ({})", self.detail));
+            let _ = write!(s, " ({})", self.detail);
         }
         if !self.step_ms.is_empty() {
             let mut ordered = self.step_ms.clone();
             ordered.sort_by(|a, b| a.total_cmp(b));
             let median = ordered[ordered.len() / 2];
             let max = ordered[ordered.len() - 1];
-            s.push_str(&format!(
+            let _ = write!(
+                s,
                 ", {} steps, step median {median:.0} ms, max {max:.0} ms",
                 self.steps
-            ));
+            );
         }
         if !self.inference_ms.is_empty() {
             let mut ordered = self.inference_ms.clone();
             ordered.sort_by(|a, b| a.total_cmp(b));
             let median = ordered[ordered.len() / 2];
-            s.push_str(&format!(", inference median {median:.0} ms"));
+            let _ = write!(s, ", inference median {median:.0} ms");
         }
-        s.push_str(&format!(", setup {:.0} ms", self.setup_ms));
+        let _ = write!(s, ", setup {:.0} ms", self.setup_ms);
         if let Some(fp) = self.first_press_ms {
-            s.push_str(&format!(", first press {fp:.0} ms"));
+            let _ = write!(s, ", first press {fp:.0} ms");
         }
         s
     }
@@ -1841,10 +1904,9 @@ pub fn generate_session_id() -> String {
         .unwrap_or(0);
     let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
     let mixed = nanos ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
-    format!("ff_{nanos:010x}{mixed:010x}")
-        .chars()
-        .take(23)
-        .collect()
+    let mut id = format!("ff_{nanos:010x}{mixed:010x}");
+    id.truncate(23);
+    id
 }
 
 /// One config handshake with no frames. Returns a status line describing the server.
@@ -2507,17 +2569,15 @@ impl DexterPointer {
                 requested_at.insert(fid, Instant::now());
             }
             let key = (seq, cursor_px(&state, lane.capture));
-            let jpeg = match &cached {
-                Some((cached_key, bytes)) if *cached_key == key => bytes.clone(),
-                _ => {
-                    let encoded = self.encode_frame(codec, &img, lane.capture, Some(key.1))?;
-                    cached = Some((key, encoded.clone()));
-                    encoded
-                }
-            };
+            let needs_encode = !matches!(&cached, Some((cached_key, _)) if *cached_key == key);
+            if needs_encode {
+                let encoded = self.encode_frame(codec, &img, lane.capture, Some(key.1))?;
+                cached = Some((key, encoded));
+            }
+            let jpeg = cached.as_ref().expect("just populated").1.as_slice();
             ws.send(&encode_obs(
                 sid,
-                &jpeg,
+                jpeg,
                 &state,
                 fid,
                 fid as f64 / hz,

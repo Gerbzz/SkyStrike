@@ -5,6 +5,7 @@
 //! display's top-left, Y increasing downward, and secondary displays positioned at
 //! their virtual-desktop bounds origin (which may be negative).
 
+use std::borrow::Cow;
 use std::f64::consts::PI;
 
 use serde::{Deserialize, Serialize};
@@ -921,14 +922,10 @@ impl DrawGeometry {
     #[inline]
     pub fn head_corners(tip: Point2D, angle: f64, size: f64) -> (Point2D, Point2D) {
         let spread = PI / 7.0;
-        let left = Point2D::new(
-            tip.x - (angle - spread).cos() * size,
-            tip.y - (angle - spread).sin() * size,
-        );
-        let right = Point2D::new(
-            tip.x - (angle + spread).cos() * size,
-            tip.y - (angle + spread).sin() * size,
-        );
+        let (sin_l, cos_l) = (angle - spread).sin_cos();
+        let (sin_r, cos_r) = (angle + spread).sin_cos();
+        let left = Point2D::new(tip.x - cos_l * size, tip.y - sin_l * size);
+        let right = Point2D::new(tip.x - cos_r * size, tip.y - sin_r * size);
         (left, right)
     }
 
@@ -942,10 +939,12 @@ impl DrawGeometry {
         let cy = s.y + s.height / 2.0;
         let rx = s.width / 2.0;
         let ry = s.height / 2.0;
+        let step = 2.0 * PI / (n as f64);
         let mut pts = Vec::with_capacity(n + 1);
         for i in 0..=n {
-            let a = -PI / 2.0 + 2.0 * PI * (i as f64) / (n as f64);
-            pts.push(Point2D::new(cx + rx * a.cos(), cy + ry * a.sin()));
+            let a = -PI / 2.0 + step * (i as f64);
+            let (sin_a, cos_a) = a.sin_cos();
+            pts.push(Point2D::new(cx + rx * cos_a, cy + ry * sin_a));
         }
         pts
     }
@@ -1151,22 +1150,51 @@ pub struct DrawColor;
 impl DrawColor {
     /// Looks up one of Freefall's 15 named palette colors (case-insensitive) as `0xRRGGBB`.
     pub fn named(name: &str) -> Option<u32> {
-        match name.to_ascii_lowercase().as_str() {
-            "red" => Some(0xFF3B30),
-            "orange" => Some(0xFF9500),
-            "yellow" => Some(0xFFCC00),
-            "green" => Some(0x34C759),
-            "mint" => Some(0x00C7BE),
-            "teal" => Some(0x30B0C7),
-            "cyan" => Some(0x32ADE6),
-            "blue" => Some(0x007AFF),
-            "indigo" => Some(0x5856D6),
-            "purple" => Some(0xAF52DE),
-            "pink" => Some(0xFF2D55),
-            "brown" => Some(0xA2845E),
-            "gray" => Some(0x8E8E93),
-            "white" => Some(0xFFFFFF),
-            "black" => Some(0x000000),
+        match name.len() {
+            3 if name.eq_ignore_ascii_case("red") => Some(0xFF3B30),
+            4 => {
+                if name.eq_ignore_ascii_case("mint") {
+                    Some(0x00C7BE)
+                } else if name.eq_ignore_ascii_case("teal") {
+                    Some(0x30B0C7)
+                } else if name.eq_ignore_ascii_case("cyan") {
+                    Some(0x32ADE6)
+                } else if name.eq_ignore_ascii_case("blue") {
+                    Some(0x007AFF)
+                } else if name.eq_ignore_ascii_case("pink") {
+                    Some(0xFF2D55)
+                } else if name.eq_ignore_ascii_case("gray") {
+                    Some(0x8E8E93)
+                } else {
+                    None
+                }
+            }
+            5 => {
+                if name.eq_ignore_ascii_case("green") {
+                    Some(0x34C759)
+                } else if name.eq_ignore_ascii_case("brown") {
+                    Some(0xA2845E)
+                } else if name.eq_ignore_ascii_case("white") {
+                    Some(0xFFFFFF)
+                } else if name.eq_ignore_ascii_case("black") {
+                    Some(0x000000)
+                } else {
+                    None
+                }
+            }
+            6 => {
+                if name.eq_ignore_ascii_case("orange") {
+                    Some(0xFF9500)
+                } else if name.eq_ignore_ascii_case("yellow") {
+                    Some(0xFFCC00)
+                } else if name.eq_ignore_ascii_case("indigo") {
+                    Some(0x5856D6)
+                } else if name.eq_ignore_ascii_case("purple") {
+                    Some(0xAF52DE)
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -1211,16 +1239,16 @@ pub struct DrawWords;
 
 impl DrawWords {
     pub fn done(d: &DrawSpec) -> String {
-        let what = match d.shape {
-            DrawShape::Box | DrawShape::Highlight => "Highlighted".to_string(),
-            DrawShape::Circle | DrawShape::Ellipse => "Circled".to_string(),
-            DrawShape::Line => "Drew a line".to_string(),
-            DrawShape::Arrow => "Drew an arrow".to_string(),
-            DrawShape::Stroke | DrawShape::Pen => "Drew".to_string(),
-            DrawShape::Marker => "Marked".to_string(),
-            DrawShape::Step => format!("Showed step {}", d.step.unwrap_or(1)),
-            DrawShape::Label | DrawShape::Text => "Labelled".to_string(),
-            DrawShape::Card => "Showed a note".to_string(),
+        let what: Cow<'static, str> = match d.shape {
+            DrawShape::Box | DrawShape::Highlight => Cow::Borrowed("Highlighted"),
+            DrawShape::Circle | DrawShape::Ellipse => Cow::Borrowed("Circled"),
+            DrawShape::Line => Cow::Borrowed("Drew a line"),
+            DrawShape::Arrow => Cow::Borrowed("Drew an arrow"),
+            DrawShape::Stroke | DrawShape::Pen => Cow::Borrowed("Drew"),
+            DrawShape::Marker => Cow::Borrowed("Marked"),
+            DrawShape::Step => Cow::Owned(format!("Showed step {}", d.step.unwrap_or(1))),
+            DrawShape::Label | DrawShape::Text => Cow::Borrowed("Labelled"),
+            DrawShape::Card => Cow::Borrowed("Showed a note"),
             DrawShape::Erase => return "Erased a drawing".to_string(),
             DrawShape::Answer => return "Answered".to_string(),
         };
@@ -1228,10 +1256,13 @@ impl DrawWords {
             && !t.is_empty()
             && d.shape != DrawShape::Card
         {
-            let prefix: String = t.chars().take(40).collect();
+            let prefix = match t.char_indices().nth(40) {
+                Some((idx, _)) => &t[..idx],
+                None => t,
+            };
             return format!("{what} \"{prefix}\"");
         }
-        what
+        what.into_owned()
     }
 }
 
@@ -1428,19 +1459,12 @@ impl DrawBoard {
 
     /// Erases every drawing whose bounds (padded by 2 pt) intersect `rect` or whose anchor lies in `rect`.
     pub fn erase_touching(&mut self, rect: Rect2D) -> Vec<DrawItem> {
-        let mut hit = Vec::new();
-        let mut kept = Vec::with_capacity(self.items.len());
-        for item in self.items.drain(..) {
-            let touches = item.place.rect.inset_by(-2.0, -2.0).intersects(rect)
-                || rect.contains_point(item.place.anchor);
-            if touches {
-                hit.push(item);
-            } else {
-                kept.push(item);
-            }
-        }
-        self.items = kept;
-        hit
+        self.items
+            .extract_if(.., |item| {
+                item.place.rect.inset_by(-2.0, -2.0).intersects(rect)
+                    || rect.contains_point(item.place.anchor)
+            })
+            .collect()
     }
 
     /// Removes and returns the drawing matching unique `id`, if present.
@@ -1451,17 +1475,9 @@ impl DrawBoard {
 
     /// Removes and returns every drawing attached to `window`.
     pub fn dismiss_window(&mut self, window: u32) -> Vec<DrawItem> {
-        let mut hit = Vec::new();
-        let mut remaining = Vec::with_capacity(self.items.len());
-        for item in self.items.drain(..) {
-            if item.window == Some(window) {
-                hit.push(item);
-            } else {
-                remaining.push(item);
-            }
-        }
-        self.items = remaining;
-        hit
+        self.items
+            .extract_if(.., |item| item.window == Some(window))
+            .collect()
     }
 
     /// Clears all drawings and returns how many were removed.
@@ -1473,9 +1489,7 @@ impl DrawBoard {
 
     /// Drops drawings that have completed fading out by timestamp `t`.
     pub fn expire(&mut self, t: f64) {
-        if self.items.iter().any(|it| it.is_gone(t)) {
-            self.items.retain(|it| !it.is_gone(t));
-        }
+        self.items.retain(|it| !it.is_gone(t));
     }
 
     /// Translates all non-element-bound drawings on `window` by `(dx, dy)` and returns their IDs.
@@ -1483,7 +1497,11 @@ impl DrawBoard {
         let mut moved = Vec::new();
         for item in &mut self.items {
             if item.window == Some(window) && !item.on_element {
-                item.place = item.place.offset_by(dx, dy);
+                item.place.rect = item.place.rect.offset_by(dx, dy);
+                for p in &mut item.place.points {
+                    *p = p.offset_by(dx, dy);
+                }
+                item.place.anchor = item.place.anchor.offset_by(dx, dy);
                 moved.push(item.id.clone());
             }
         }
@@ -1679,6 +1697,12 @@ impl OverlayGeometry {
             total
         };
 
+        let mut best = Self::place_card(size, anchor, pointer, bounds, margin, top_inset);
+        let mut best_cost = overlap_cost(best);
+        if best_cost == 0.0 && area.contains_rect(best) {
+            return best;
+        }
+
         let mut candidates: Vec<Rect2D> = Vec::with_capacity(12 + obstacles.len() * 2);
 
         if let Some(a) = anchor {
@@ -1776,12 +1800,6 @@ impl OverlayGeometry {
             }
         }
 
-        let mut best = Self::place_card(size, anchor, pointer, bounds, margin, top_inset);
-        let mut best_cost = overlap_cost(best);
-        if best_cost == 0.0 && area.contains_rect(best) {
-            return best;
-        }
-
         for cand in candidates {
             let cost = overlap_cost(cand);
             if cost == 0.0 {
@@ -1851,17 +1869,21 @@ impl AnswerBlock {
     /// numbered steps (`1.`/`1)`), fenced code blocks (`` ``` ``), and paragraphs.
     pub fn parse(text: &str) -> Vec<Self> {
         let mut out = Vec::new();
-        let mut para: Vec<String> = Vec::new();
-        let mut code: Option<Vec<String>> = None;
+        let mut para: Vec<&str> = Vec::new();
+        let mut code: Option<Vec<&str>> = None;
 
-        let flush = |para: &mut Vec<String>, out: &mut Vec<Self>| {
+        fn flush(para: &mut Vec<&str>, out: &mut Vec<AnswerBlock>) {
             if !para.is_empty() {
-                out.push(Self::Paragraph(para.join(" ")));
+                out.push(AnswerBlock::Paragraph(para.join(" ")));
                 para.clear();
             }
-        };
+        }
 
-        let normalized = text.replace("\r\n", "\n");
+        let normalized = if text.contains("\r\n") {
+            Cow::Owned(text.replace("\r\n", "\n"))
+        } else {
+            Cow::Borrowed(text)
+        };
         for raw in normalized.split('\n') {
             let line = raw.trim_matches(|c: char| c.is_whitespace());
             if line.starts_with("```") {
@@ -1874,7 +1896,7 @@ impl AnswerBlock {
                 continue;
             }
             if let Some(ref mut c) = code {
-                c.push(raw.to_string());
+                c.push(raw);
                 continue;
             }
             if line.is_empty() {
@@ -1900,7 +1922,7 @@ impl AnswerBlock {
                     text: rest.to_string(),
                 });
             } else {
-                para.push(line.to_string());
+                para.push(line);
             }
         }
         if let Some(c) = code {

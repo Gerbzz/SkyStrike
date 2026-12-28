@@ -1009,9 +1009,25 @@ pub fn truncate_middle(text: &str, max_chars: usize) -> String {
     let keep = max_chars - 1;
     let head_len = keep.div_ceil(2);
     let tail_len = keep / 2;
-    let head: String = text.chars().take(head_len).collect();
-    let tail: String = text.chars().skip(count.saturating_sub(tail_len)).collect();
-    format!("{head}…{tail}")
+    let tail_start_char = count.saturating_sub(tail_len);
+    let mut head_end = 0;
+    let mut tail_start = text.len();
+    for (idx, (byte_pos, _)) in text.char_indices().enumerate() {
+        if idx == head_len {
+            head_end = byte_pos;
+        }
+        if idx == tail_start_char {
+            tail_start = byte_pos;
+            break;
+        }
+    }
+    let head = &text[..head_end];
+    let tail = &text[tail_start..];
+    let mut out = String::with_capacity(head.len() + '…'.len_utf8() + tail.len());
+    out.push_str(head);
+    out.push('…');
+    out.push_str(tail);
+    out
 }
 
 /// Clamps `text` to at most `max_lines` explicit lines (preserving `lineLimit(6)` on `answerCard`).
@@ -1019,25 +1035,27 @@ pub fn clamp_display_lines(text: &str, max_lines: usize) -> String {
     if max_lines == 0 {
         return String::new();
     }
-    let normalized = text.replace("\r\n", "\n");
-    let mut lines = normalized.split('\n');
-    let mut kept = Vec::with_capacity(max_lines);
-    for _ in 0..max_lines {
-        if let Some(line) = lines.next() {
-            kept.push(line);
-        } else {
-            return normalized;
-        }
-    }
-    if lines.next().is_some() {
-        let mut out = kept.join("\n");
-        if !out.ends_with('…') {
-            out.push('…');
-        }
-        out
+    let normalized: std::borrow::Cow<'_, str> = if text.contains("\r\n") {
+        std::borrow::Cow::Owned(text.replace("\r\n", "\n"))
     } else {
-        normalized
+        std::borrow::Cow::Borrowed(text)
+    };
+    let mut newline_count = 0usize;
+    for (idx, b) in normalized.bytes().enumerate() {
+        if b == b'\n' {
+            newline_count += 1;
+            if newline_count == max_lines {
+                let prefix = &normalized[..idx];
+                let mut out = String::with_capacity(prefix.len() + '…'.len_utf8());
+                out.push_str(prefix);
+                if !out.ends_with('…') {
+                    out.push('…');
+                }
+                return out;
+            }
+        }
     }
+    normalized.into_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -1140,31 +1158,36 @@ pub fn show_popover(
             render_header(ui, state, &pal, &mut actions);
 
             if state.shows_brain_problem()
-                && let Some(note) = state.brain_note.clone()
+                && let Some(note) = state.brain_note.as_deref()
             {
-                render_brain_problem(ui, &state.status, &note, &pal, &mut actions);
+                render_brain_problem(ui, &state.status, note, &pal, &mut actions);
             }
 
             if state.shows_sending() {
                 render_sending(ui, state, &pal);
             }
 
-            if let Some(offer) = state.model_offer.clone() {
-                render_model_offer(ui, &offer, &pal, &mut actions);
+            if let Some(offer) = state.model_offer.as_ref() {
+                render_model_offer(ui, offer, &pal, &mut actions);
             }
 
             render_ask_field(ui, state, view, &pal, &mut actions);
             render_talk_hint(ui, state, &pal);
 
-            if let Some((note, dismissable)) = state
-                .active_shortcut_notice()
-                .map(|(n, d)| (n.to_owned(), d))
-            {
-                render_shortcut_notice(ui, &note, dismissable, state, &pal, &mut actions);
+            let dismiss_talk_moved =
+                if let Some((note, dismissable)) = state.active_shortcut_notice() {
+                    render_shortcut_notice(ui, note, dismissable, &pal, &mut actions)
+                } else {
+                    false
+                };
+            if dismiss_talk_moved {
+                state.talk_moved_note = None;
             }
 
-            if let Some(note) = state.update_note.clone() {
-                render_update_notice(ui, &note, state, &pal, &mut actions);
+            if let Some(note) = state.update_note.as_deref()
+                && render_update_notice(ui, note, &pal, &mut actions)
+            {
+                state.update_note = None;
             }
 
             render_mode_section(ui, state, &pal, &mut actions);
@@ -1539,10 +1562,10 @@ fn render_shortcut_notice(
     ui: &mut Ui,
     note: &str,
     dismissable: bool,
-    state: &mut PopoverState,
     pal: &PopoverPalette,
     actions: &mut Vec<PopoverAction>,
-) {
+) -> bool {
+    let mut dismissed = false;
     egui::Frame::new()
         .inner_margin(Margin {
             left: POPOVER_HORIZONTAL_PADDING as i8,
@@ -1571,7 +1594,7 @@ fn render_shortcut_notice(
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     if dismissable {
                         if render_link_button(ui, "OK", pal.ink2).clicked() {
-                            state.talk_moved_note = None;
+                            dismissed = true;
                             actions.push(PopoverAction::DismissTalkMovedNote);
                         }
                     } else if render_link_button(ui, "Change", pal.ink2).clicked() {
@@ -1580,15 +1603,16 @@ fn render_shortcut_notice(
                 });
             });
         });
+    dismissed
 }
 
 fn render_update_notice(
     ui: &mut Ui,
     note: &str,
-    state: &mut PopoverState,
     pal: &PopoverPalette,
     actions: &mut Vec<PopoverAction>,
-) {
+) -> bool {
+    let mut dismissed = false;
     egui::Frame::new()
         .inner_margin(Margin {
             left: POPOVER_HORIZONTAL_PADDING as i8,
@@ -1616,7 +1640,7 @@ fn render_update_notice(
                 ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
                     if render_link_button(ui, "Later", pal.ink2).clicked() {
-                        state.update_note = None;
+                        dismissed = true;
                         actions.push(PopoverAction::DismissUpdateNote);
                     }
                     if render_link_button(ui, "Download…", pal.ink2).clicked() {
@@ -1625,6 +1649,7 @@ fn render_update_notice(
                 });
             });
         });
+    dismissed
 }
 
 fn render_live_toggle(
@@ -1777,22 +1802,34 @@ fn render_activity(
 ) {
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 0.0;
-        if let Some(answer) = state.answer.clone() {
+        if let Some(answer) = state.answer.as_deref() {
             paint_hairline_divider(ui, pal.hairline);
+            let mut dismissed = false;
             egui::Frame::new()
                 .inner_margin(Margin::same(POPOVER_HORIZONTAL_PADDING as i8))
                 .show(ui, |ui| {
-                    render_answer_card(ui, &answer, state, pal, actions);
+                    dismissed = render_answer_card(
+                        ui,
+                        answer,
+                        state.answer_is_problem,
+                        &state.diagnostic_report_help,
+                        state.answer_note.as_deref(),
+                        pal,
+                        actions,
+                    );
                 });
+            if dismissed {
+                state.answer = None;
+            }
         }
-        if let Some(task) = state.current.clone() {
+        if let Some(task) = state.current.as_ref() {
             paint_hairline_divider(ui, pal.hairline);
             egui::Frame::new()
                 .inner_margin(Margin::same(POPOVER_HORIZONTAL_PADDING as i8))
                 .show(ui, |ui| {
                     render_now_card(
                         ui,
-                        &task,
+                        task,
                         state.countdown_secs,
                         state.accessibility.reduce_motion,
                         pal,
@@ -1814,11 +1851,14 @@ fn render_activity(
 fn render_answer_card(
     ui: &mut Ui,
     text: &str,
-    state: &mut PopoverState,
+    answer_is_problem: bool,
+    diagnostic_report_help: &str,
+    answer_note: Option<&str>,
     pal: &PopoverPalette,
     actions: &mut Vec<PopoverAction>,
-) {
-    let header_title = if state.answer_is_problem {
+) -> bool {
+    let mut dismissed = false;
+    let header_title = if answer_is_problem {
         "What happened"
     } else {
         "Answer"
@@ -1833,7 +1873,7 @@ fn render_answer_card(
                 ui.spacing_mut().item_spacing.y = 8.0;
                 render_section_header(ui, header_title, pal, |ui| {
                     if render_link_button(ui, "Dismiss", pal.ink2).clicked() {
-                        state.answer = None;
+                        dismissed = true;
                         actions.push(PopoverAction::DismissAnswer);
                     }
                 });
@@ -1850,7 +1890,7 @@ fn render_answer_card(
                     if render_secondary_button(ui, "Copy", pal).clicked() {
                         actions.push(PopoverAction::CopyAnswer);
                     }
-                    if !state.answer_is_problem {
+                    if !answer_is_problem {
                         if render_secondary_button(ui, "Insert", pal)
                             .on_hover_text(INSERT_ANSWER_HELP)
                             .clicked()
@@ -1858,13 +1898,13 @@ fn render_answer_card(
                             actions.push(PopoverAction::InsertAnswer);
                         }
                     } else if render_secondary_button(ui, "Copy a report", pal)
-                        .on_hover_text(&state.diagnostic_report_help)
+                        .on_hover_text(diagnostic_report_help)
                         .clicked()
                     {
                         actions.push(PopoverAction::CopyReport);
                     }
 
-                    if let Some(note) = state.answer_note.as_deref() {
+                    if let Some(note) = answer_note {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.label(RichText::new(note).font(font_body(11.0)).color(pal.ink2));
                         });
@@ -1872,6 +1912,7 @@ fn render_answer_card(
                 });
             });
         });
+    dismissed
 }
 
 #[allow(clippy::too_many_arguments)]

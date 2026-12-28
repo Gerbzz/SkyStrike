@@ -158,7 +158,13 @@ impl Frame {
 
     /// Returns a `data:<mime>;base64,...` URI for diagnostics or compatible adapters.
     pub fn data_url(&self) -> String {
-        format!("data:{};base64,{}", self.mime, self.base64_data())
+        let b64_len = self.bytes.len().div_ceil(3) * 4;
+        let mut url = String::with_capacity(5 + self.mime.len() + 8 + b64_len);
+        url.push_str("data:");
+        url.push_str(&self.mime);
+        url.push_str(";base64,");
+        base64::engine::general_purpose::STANDARD.encode_string(&self.bytes, &mut url);
+        url
     }
 }
 
@@ -211,7 +217,7 @@ impl ComputerUseToolSpec {
 
     /// Serializes this specification into an Anthropic `tools` entry.
     pub fn to_anthropic_json(&self) -> Value {
-        let mut obj = Map::new();
+        let mut obj = Map::with_capacity(4 + usize::from(self.display_number.is_some()));
         obj.insert("type".to_string(), Value::String(self.tool_type.clone()));
         obj.insert("name".to_string(), Value::String("computer".to_string()));
         obj.insert(
@@ -563,16 +569,17 @@ pub fn build_payload_with_options(
     computer_use: Option<&ComputerUseToolSpec>,
     max_tokens: u32,
 ) -> Value {
-    let system_parts: Vec<&str> = messages
-        .iter()
-        .filter(|m| m.role == Role::System)
-        .map(|m| m.content.as_str())
-        .collect();
-    let system = system_parts.join("\n\n");
-
-    let mut convo: Vec<Value> = Vec::with_capacity(messages.len() + 1);
+    let mut system = String::new();
+    let mut has_system = false;
+    let mut convo: Vec<Value> =
+        Vec::with_capacity(messages.len() + usize::from(!images.is_empty()));
     for m in messages {
         if m.role == Role::System {
+            if has_system {
+                system.push_str("\n\n");
+            }
+            system.push_str(&m.content);
+            has_system = true;
             continue;
         }
         convo.push(json!({
@@ -594,19 +601,17 @@ pub fn build_payload_with_options(
             }));
         }
 
-        let mut blocks: Vec<Value> = images
-            .iter()
-            .map(|f| {
-                json!({
-                    "type": "image",
-                    "source": {
-                        "type": "base64",
-                        "media_type": f.mime,
-                        "data": f.base64_data(),
-                    }
-                })
+        let mut blocks: Vec<Value> = Vec::with_capacity(images.len() + 1);
+        blocks.extend(images.iter().map(|f| {
+            json!({
+                "type": "image",
+                "source": {
+                    "type": "base64",
+                    "media_type": f.mime,
+                    "data": f.base64_data(),
+                }
             })
-            .collect();
+        }));
 
         if let Some(last_content) = convo
             .last_mut()
@@ -618,7 +623,9 @@ pub fn build_payload_with_options(
         }
     }
 
-    let mut payload = Map::new();
+    let has_tools = !tools.is_empty() || computer_use.is_some();
+    let mut payload =
+        Map::with_capacity(4 + usize::from(!system.is_empty()) + usize::from(has_tools));
     payload.insert("model".to_string(), Value::String(model.to_string()));
     payload.insert(
         "max_tokens".to_string(),
@@ -631,8 +638,10 @@ pub fn build_payload_with_options(
         payload.insert("system".to_string(), Value::String(system));
     }
 
-    if !tools.is_empty() || computer_use.is_some() {
-        let mut tool_defs: Vec<Value> = tools.iter().map(ToolSpec::to_anthropic_json).collect();
+    if has_tools {
+        let mut tool_defs: Vec<Value> =
+            Vec::with_capacity(tools.len() + usize::from(computer_use.is_some()));
+        tool_defs.extend(tools.iter().map(ToolSpec::to_anthropic_json));
         if let Some(cu) = computer_use {
             tool_defs.push(cu.to_anthropic_json());
         }
@@ -649,9 +658,7 @@ pub fn build_payload_with_options(
 /// half-visible at the boundary.
 pub fn safe_error_text(body: &[u8]) -> String {
     let decoded = String::from_utf8_lossy(body);
-    let mut text = decoded.into_owned();
-
-    if let Ok(data) = serde_json::from_str::<Value>(&text) {
+    let text = if let Ok(data) = serde_json::from_str::<Value>(&decoded) {
         let mut err = match &data {
             Value::Object(map) => map.get("error").unwrap_or(&data),
             _ => &data,
@@ -663,13 +670,12 @@ pub fn safe_error_text(body: &[u8]) -> String {
         }
 
         if let Value::Object(map) = err {
-            let primary = map
+            let mut formatted = map
                 .get("message")
                 .or_else(|| map.get("type"))
                 .or_else(|| map.get("status"))
                 .map(json_scalar_to_string)
                 .unwrap_or_else(|| err.to_string());
-            let mut formatted = primary;
             let code = map.get("code").or_else(|| map.get("status"));
             if let Some(code_val) = code
                 && matches!(code_val, Value::String(_) | Value::Number(_))
@@ -677,14 +683,18 @@ pub fn safe_error_text(body: &[u8]) -> String {
                 let code_str = json_scalar_to_string(code_val);
                 if !code_str.is_empty() && !formatted.contains(&code_str) {
                     // Append code after message so `invalid_api_key: ...` doesn't trip key redaction.
-                    formatted = format!("{formatted} ({code_str})");
+                    formatted.push_str(" (");
+                    formatted.push_str(&code_str);
+                    formatted.push(')');
                 }
             }
-            text = formatted;
+            formatted
         } else {
-            text = json_scalar_to_string(err);
+            json_scalar_to_string(err)
         }
-    }
+    } else {
+        decoded.into_owned()
+    };
 
     let redacted = redact_provider_text(&text);
     redacted.chars().take(MAX_ERROR_BODY_CHARS).collect()
@@ -763,9 +773,21 @@ impl SseJsonParser {
 
         for (i, &b) in chunk.iter().enumerate() {
             if b == b'\n' {
-                self.append_line_slice(&chunk[start..i]);
-                let line = self.take_line();
-                self.process_line(&line, &mut events);
+                if self.line_buf.is_empty() {
+                    let mut raw = &chunk[start..i];
+                    if raw.len() > MAX_SSE_LINE_BYTES {
+                        raw = &raw[..MAX_SSE_LINE_BYTES];
+                    }
+                    if raw.last() == Some(&b'\r') {
+                        raw = &raw[..raw.len() - 1];
+                    }
+                    let line = String::from_utf8_lossy(raw);
+                    self.process_line(&line, &mut events);
+                } else {
+                    self.append_line_slice(&chunk[start..i]);
+                    let line = self.take_line();
+                    self.process_line(&line, &mut events);
+                }
                 start = i + 1;
                 if self.done {
                     return events;
@@ -959,7 +981,7 @@ impl AnthropicSseParser {
         &mut self,
         json_events: Vec<Value>,
     ) -> Result<Vec<AnthropicStreamEvent>, AnthropicError> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(json_events.len());
         for ev in json_events {
             if self.finished {
                 break;
@@ -1406,7 +1428,7 @@ fn build_request_headers(
     api_key: &str,
     computer_use: Option<&ComputerUseToolSpec>,
 ) -> Result<HeaderMap, AnthropicError> {
-    let mut headers = HeaderMap::new();
+    let mut headers = HeaderMap::with_capacity(3 + usize::from(computer_use.is_some()));
     let mut key_val = HeaderValue::from_str(api_key)
         .map_err(|_| AnthropicError::InvalidHeader("x-api-key contains invalid bytes".into()))?;
     key_val.set_sensitive(true);

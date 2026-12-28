@@ -6,6 +6,7 @@
 //! destination disclosure rules. Uses zero external regex or image crates.
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::net::IpAddr;
 use std::sync::{OnceLock, RwLock};
@@ -229,6 +230,12 @@ pub fn remember_env(name: &str) {
     }
 }
 
+#[inline]
+fn ends_with_ignore_ascii_case(s: &str, suffix: &str) -> bool {
+    s.len() >= suffix.len()
+        && s.as_bytes()[s.len() - suffix.len()..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
 /// Return all environment variable names currently treated as secrets.
 pub fn secret_env_names() -> HashSet<String> {
     let mut names: HashSet<String> = DEFAULT_KEY_ENVS
@@ -242,8 +249,10 @@ pub fn secret_env_names() -> HashSet<String> {
     }
 
     for (key, _) in std::env::vars() {
-        let upper = key.to_ascii_uppercase();
-        if SECRET_SUFFIXES.iter().any(|suffix| upper.ends_with(suffix)) {
+        if SECRET_SUFFIXES
+            .iter()
+            .any(|suffix| ends_with_ignore_ascii_case(&key, suffix))
+        {
             names.insert(key);
         }
     }
@@ -329,8 +338,7 @@ pub fn configured_secrets() -> Vec<String> {
 pub fn proxy_passwords() -> Vec<String> {
     let mut out: HashSet<String> = HashSet::new();
     for (key, url) in std::env::vars() {
-        let upper = key.to_ascii_uppercase();
-        if upper.ends_with("_PROXY")
+        if ends_with_ignore_ascii_case(&key, "_PROXY")
             && !url.is_empty()
             && let Some(password) = extract_url_password(&url)
             && !password.is_empty()
@@ -381,6 +389,9 @@ fn collect_secret_values(extra: &[&str]) -> Vec<String> {
 // ============================================================================
 
 fn split_at_chars(s: &str, max_chars: usize) -> (&str, &str) {
+    if s.len() <= max_chars {
+        return (s, "");
+    }
     match s.char_indices().nth(max_chars) {
         Some((byte_idx, _)) => (&s[..byte_idx], &s[byte_idx..]),
         None => (s, ""),
@@ -427,21 +438,22 @@ fn replace_case_insensitive(text: &str, needle: &str, replacement: &str) -> Stri
         if nlen > tb.len() {
             return text.to_string();
         }
+        let first_lower = nb[0].to_ascii_lowercase();
         let mut out = String::with_capacity(text.len());
+        let mut last = 0;
         let mut i = 0;
         while i + nlen <= tb.len() {
-            if tb[i..i + nlen].eq_ignore_ascii_case(nb) {
+            if tb[i].to_ascii_lowercase() == first_lower && tb[i..i + nlen].eq_ignore_ascii_case(nb)
+            {
+                out.push_str(&text[last..i]);
                 out.push_str(replacement);
                 i += nlen;
+                last = i;
             } else {
-                let ch = text[i..].chars().next().unwrap();
-                out.push(ch);
-                i += ch.len_utf8();
+                i += 1;
             }
         }
-        if i < tb.len() {
-            out.push_str(&text[i..]);
-        }
+        out.push_str(&text[last..]);
         return out;
     }
 
@@ -653,14 +665,15 @@ fn skip_opt_quote(bytes: &[u8], i: usize) -> usize {
 }
 
 /// Pattern 1: `\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=\-]{6,}` (case-insensitive)
-fn apply_bearer_basic(text: &str) -> String {
+fn apply_bearer_basic(text: String) -> String {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out: Option<String> = None;
+    let mut last = 0;
     let mut i = 0;
 
     while i < bytes.len() {
-        let mut matched = None;
-        if is_word_boundary_before(bytes, i) {
+        if matches!(bytes[i], b'b' | b'B') && is_word_boundary_before(bytes, i) {
+            let mut matched = None;
             for kw in [b"Bearer".as_slice(), b"Basic".as_slice()] {
                 if starts_with_ci(bytes, i, kw) {
                     let after_kw = i + kw.len();
@@ -671,36 +684,43 @@ fn apply_bearer_basic(text: &str) -> String {
                             tok_end += 1;
                         }
                         if tok_end - after_ws >= 6 {
-                            matched = Some((&text[i..after_kw], tok_end));
+                            matched = Some((after_kw, tok_end));
                             break;
                         }
                     }
                 }
             }
+            if let Some((after_kw, end)) = matched {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[last..i]);
+                buf.push_str(&text[i..after_kw]);
+                buf.push(' ');
+                buf.push_str(MARK);
+                i = end;
+                last = i;
+                continue;
+            }
         }
-        if let Some((scheme, end)) = matched {
-            out.push_str(scheme);
-            out.push(' ');
-            out.push_str(MARK);
-            i = end;
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
+        i += 1;
     }
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last..]);
+            buf
+        }
+        None => text,
+    }
 }
 
 /// Pattern 2: `(authorization["']?\s*[:=]\s*["']?<AUTH_SCHEMES>\s+)[^\s"',;&}]{6,}`
-fn apply_auth_known_scheme(text: &str) -> String {
+fn apply_auth_known_scheme(text: String) -> String {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out: Option<String> = None;
+    let mut last = 0;
     let mut i = 0;
 
     while i < bytes.len() {
-        let mut matched = None;
-        if starts_with_ci(bytes, i, b"authorization") {
+        if matches!(bytes[i], b'a' | b'A') && starts_with_ci(bytes, i, b"authorization") {
             let p = skip_opt_quote(bytes, i + "authorization".len());
             let p = skip_ascii_ws(bytes, p);
             if p < bytes.len() && (bytes[p] == b':' || bytes[p] == b'=') {
@@ -715,34 +735,37 @@ fn apply_auth_known_scheme(text: &str) -> String {
                             tok_end += 1;
                         }
                         if tok_end - after_ws >= 6 {
-                            matched = Some((after_ws, tok_end));
+                            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                            buf.push_str(&text[last..after_ws]);
+                            buf.push_str(MARK);
+                            i = tok_end;
+                            last = i;
+                            continue;
                         }
                     }
                 }
             }
         }
-        if let Some((prefix_end, end)) = matched {
-            out.push_str(&text[i..prefix_end]);
-            out.push_str(MARK);
-            i = end;
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
+        i += 1;
     }
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last..]);
+            buf
+        }
+        None => text,
+    }
 }
 
 /// Pattern 3: `(authorization["']?\s*[:=]\s*["']?)(?!\s*["']?\s*(?:Bearer|Basic|<AUTH_SCHEMES>)\b)[^\r\n"']+`
-fn apply_auth_unknown_scheme(text: &str) -> String {
+fn apply_auth_unknown_scheme(text: String) -> String {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out: Option<String> = None;
+    let mut last = 0;
     let mut i = 0;
 
     while i < bytes.len() {
-        let mut matched = None;
-        if starts_with_ci(bytes, i, b"authorization") {
+        if matches!(bytes[i], b'a' | b'A') && starts_with_ci(bytes, i, b"authorization") {
             let p = skip_opt_quote(bytes, i + "authorization".len());
             let p = skip_ascii_ws(bytes, p);
             if p < bytes.len() && (bytes[p] == b':' || bytes[p] == b'=') {
@@ -760,33 +783,37 @@ fn apply_auth_unknown_scheme(text: &str) -> String {
                         val_end += 1;
                     }
                     if val_end > prefix_end {
-                        matched = Some((prefix_end, val_end));
+                        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                        buf.push_str(&text[last..prefix_end]);
+                        buf.push_str(MARK);
+                        i = val_end;
+                        last = i;
+                        continue;
                     }
                 }
             }
         }
-        if let Some((prefix_end, end)) = matched {
-            out.push_str(&text[i..prefix_end]);
-            out.push_str(MARK);
-            i = end;
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
+        i += 1;
     }
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last..]);
+            buf
+        }
+        None => text,
+    }
 }
 
 /// Pattern 4: query/signed URL secret parameters (`?key=...`, `&sig=...`, etc.)
-fn apply_query_secrets(text: &str) -> String {
+fn apply_query_secrets(text: String) -> String {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out: Option<String> = None;
+    let mut last = 0;
     let mut i = 0;
 
     while i < bytes.len() {
-        let mut matched = None;
         if matches!(bytes[i], b'?' | b'&' | b';') {
+            let mut matched = None;
             for &key in QUERY_SECRET_KEYS {
                 let kb = key.as_bytes();
                 let eq_pos = i + 1 + kb.len();
@@ -805,70 +832,86 @@ fn apply_query_secrets(text: &str) -> String {
                     }
                 }
             }
+            if let Some((prefix_end, end)) = matched {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[last..prefix_end]);
+                buf.push_str(MARK);
+                i = end;
+                last = i;
+                continue;
+            }
         }
-        if let Some((prefix_end, end)) = matched {
-            out.push_str(&text[i..prefix_end]);
-            out.push_str(MARK);
-            i = end;
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
+        i += 1;
     }
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last..]);
+            buf
+        }
+        None => text,
+    }
 }
 
 /// Pattern 5: `((?:x-goog-api-key|x-api-key|api[_-]?key|access[_-]?token|authorization)["']?\s*[:=]\s*["']?)(?!Bearer\b|Basic\b|<AUTH_SCHEMES>\b)[^\s"',;&}]{6,}`
-fn apply_header_secrets(text: &str) -> String {
+fn apply_header_secrets(text: String) -> String {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out: Option<String> = None;
+    let mut last = 0;
     let mut i = 0;
 
     while i < bytes.len() {
-        let mut matched = None;
-        for &key in HEADER_SECRET_KEYS {
-            if starts_with_ci(bytes, i, key.as_bytes()) {
-                let p = skip_opt_quote(bytes, i + key.len());
-                let p = skip_ascii_ws(bytes, p);
-                if p < bytes.len() && (bytes[p] == b':' || bytes[p] == b'=') {
-                    let p = skip_ascii_ws(bytes, p + 1);
-                    let prefix_end = skip_opt_quote(bytes, p);
-                    if match_known_scheme_word(bytes, prefix_end).is_none() {
-                        let mut val_end = prefix_end;
-                        while val_end < bytes.len() && !is_token_delim(bytes[val_end]) {
-                            val_end += 1;
-                        }
-                        if val_end - prefix_end >= 6 {
-                            matched = Some((prefix_end, val_end));
-                            break;
+        if matches!(bytes[i], b'a' | b'A' | b'x' | b'X') {
+            let mut matched = None;
+            for &key in HEADER_SECRET_KEYS {
+                if starts_with_ci(bytes, i, key.as_bytes()) {
+                    let p = skip_opt_quote(bytes, i + key.len());
+                    let p = skip_ascii_ws(bytes, p);
+                    if p < bytes.len() && (bytes[p] == b':' || bytes[p] == b'=') {
+                        let p = skip_ascii_ws(bytes, p + 1);
+                        let prefix_end = skip_opt_quote(bytes, p);
+                        if match_known_scheme_word(bytes, prefix_end).is_none() {
+                            let mut val_end = prefix_end;
+                            while val_end < bytes.len() && !is_token_delim(bytes[val_end]) {
+                                val_end += 1;
+                            }
+                            if val_end - prefix_end >= 6 {
+                                matched = Some((prefix_end, val_end));
+                                break;
+                            }
                         }
                     }
                 }
             }
+            if let Some((prefix_end, end)) = matched {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[last..prefix_end]);
+                buf.push_str(MARK);
+                i = end;
+                last = i;
+                continue;
+            }
         }
-        if let Some((prefix_end, end)) = matched {
-            out.push_str(&text[i..prefix_end]);
-            out.push_str(MARK);
-            i = end;
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
+        i += 1;
     }
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last..]);
+            buf
+        }
+        None => text,
+    }
 }
 
 /// Pattern 6: AWS SigV4 `Signature=...` and Azure `AccountKey=` / `SharedAccessKey=` / `SharedAccessSignature=`
-fn apply_sig_and_azure_kv(text: &str) -> String {
+fn apply_sig_and_azure_kv(text: String) -> String {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out: Option<String> = None;
+    let mut last = 0;
     let mut i = 0;
 
     while i < bytes.len() {
-        let mut matched = None;
-        if is_word_boundary_before(bytes, i) {
+        if matches!(bytes[i], b's' | b'S' | b'a' | b'A') && is_word_boundary_before(bytes, i) {
+            let mut matched = None;
             for &key in KV_SECRET_KEYS {
                 if starts_with_ci(bytes, i, key.as_bytes()) {
                     let after_key = i + key.len();
@@ -892,117 +935,141 @@ fn apply_sig_and_azure_kv(text: &str) -> String {
                     }
                 }
             }
+            if let Some((prefix_end, end)) = matched {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[last..prefix_end]);
+                buf.push_str(MARK);
+                i = end;
+                last = i;
+                continue;
+            }
         }
-        if let Some((prefix_end, end)) = matched {
-            out.push_str(&text[i..prefix_end]);
-            out.push_str(MARK);
-            i = end;
-        } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-        }
+        i += 1;
     }
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last..]);
+            buf
+        }
+        None => text,
+    }
 }
 
 /// Patterns 7-11: known token prefixes (`sk-`, `xox[abposr]-`, `vck_`, `AIza`, JWT `eyJ...`).
-fn apply_known_token_shapes(text: &str) -> String {
+fn apply_known_token_shapes(text: String) -> String {
     let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
+    let mut out: Option<String> = None;
+    let mut last = 0;
     let mut i = 0;
 
     while i < bytes.len() {
         let mut matched_end = None;
-        if is_word_boundary_before(bytes, i) {
-            // \bsk-[A-Za-z0-9_\-]{8,}
-            if bytes[i..].starts_with(b"sk-") {
-                let mut e = i + 3;
-                while e < bytes.len()
-                    && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_' || bytes[e] == b'-')
-                {
-                    e += 1;
-                }
-                if e - (i + 3) >= 8 {
-                    matched_end = Some(e);
-                }
-            }
-            // \bxox[abposr]-[A-Za-z0-9\-]{8,}
-            if matched_end.is_none()
-                && i + 5 <= bytes.len()
-                && bytes[i..].starts_with(b"xox")
-                && matches!(bytes[i + 3], b'a' | b'b' | b'p' | b'o' | b's' | b'r')
-                && bytes[i + 4] == b'-'
-            {
-                let mut e = i + 5;
-                while e < bytes.len() && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'-') {
-                    e += 1;
-                }
-                if e - (i + 5) >= 8 {
-                    matched_end = Some(e);
-                }
-            }
-            // \bvck_[A-Za-z0-9_\-]{16,}
-            if matched_end.is_none() && bytes[i..].starts_with(b"vck_") {
-                let mut e = i + 4;
-                while e < bytes.len()
-                    && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_' || bytes[e] == b'-')
-                {
-                    e += 1;
-                }
-                if e - (i + 4) >= 16 {
-                    matched_end = Some(e);
-                }
-            }
-            // \bAIza[0-9A-Za-z_\-]{30,}
-            if matched_end.is_none() && bytes[i..].starts_with(b"AIza") {
-                let mut e = i + 4;
-                while e < bytes.len()
-                    && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'_' || bytes[e] == b'-')
-                {
-                    e += 1;
-                }
-                if e - (i + 4) >= 30 {
-                    matched_end = Some(e);
-                }
-            }
-            // \beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}
-            if matched_end.is_none() && bytes[i..].starts_with(b"eyJ") {
-                let is_b64url = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
-                let mut e = i + 3;
-                while e < bytes.len() && is_b64url(bytes[e]) {
-                    e += 1;
-                }
-                if e - (i + 3) >= 8 && e < bytes.len() && bytes[e] == b'.' {
-                    let s2 = e + 1;
-                    let mut e2 = s2;
-                    while e2 < bytes.len() && is_b64url(bytes[e2]) {
-                        e2 += 1;
+        if matches!(bytes[i], b's' | b'x' | b'v' | b'A' | b'e') && is_word_boundary_before(bytes, i)
+        {
+            match bytes[i] {
+                // \bsk-[A-Za-z0-9_\-]{8,}
+                b's' if bytes[i..].starts_with(b"sk-") => {
+                    let mut e = i + 3;
+                    while e < bytes.len()
+                        && (bytes[e].is_ascii_alphanumeric()
+                            || bytes[e] == b'_'
+                            || bytes[e] == b'-')
+                    {
+                        e += 1;
                     }
-                    if e2 - s2 >= 4 && e2 < bytes.len() && bytes[e2] == b'.' {
-                        let s3 = e2 + 1;
-                        let mut e3 = s3;
-                        while e3 < bytes.len() && is_b64url(bytes[e3]) {
-                            e3 += 1;
-                        }
-                        if e3 - s3 >= 4 {
-                            matched_end = Some(e3);
-                        }
+                    if e - (i + 3) >= 8 {
+                        matched_end = Some(e);
                     }
                 }
+                // \bxox[abposr]-[A-Za-z0-9\-]{8,}
+                b'x' if i + 5 <= bytes.len()
+                    && bytes[i..].starts_with(b"xox")
+                    && matches!(bytes[i + 3], b'a' | b'b' | b'p' | b'o' | b's' | b'r')
+                    && bytes[i + 4] == b'-' =>
+                {
+                    let mut e = i + 5;
+                    while e < bytes.len() && (bytes[e].is_ascii_alphanumeric() || bytes[e] == b'-')
+                    {
+                        e += 1;
+                    }
+                    if e - (i + 5) >= 8 {
+                        matched_end = Some(e);
+                    }
+                }
+                // \bvck_[A-Za-z0-9_\-]{16,}
+                b'v' if bytes[i..].starts_with(b"vck_") => {
+                    let mut e = i + 4;
+                    while e < bytes.len()
+                        && (bytes[e].is_ascii_alphanumeric()
+                            || bytes[e] == b'_'
+                            || bytes[e] == b'-')
+                    {
+                        e += 1;
+                    }
+                    if e - (i + 4) >= 16 {
+                        matched_end = Some(e);
+                    }
+                }
+                // \bAIza[0-9A-Za-z_\-]{30,}
+                b'A' if bytes[i..].starts_with(b"AIza") => {
+                    let mut e = i + 4;
+                    while e < bytes.len()
+                        && (bytes[e].is_ascii_alphanumeric()
+                            || bytes[e] == b'_'
+                            || bytes[e] == b'-')
+                    {
+                        e += 1;
+                    }
+                    if e - (i + 4) >= 30 {
+                        matched_end = Some(e);
+                    }
+                }
+                // \beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}
+                b'e' if bytes[i..].starts_with(b"eyJ") => {
+                    let is_b64url = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-';
+                    let mut e = i + 3;
+                    while e < bytes.len() && is_b64url(bytes[e]) {
+                        e += 1;
+                    }
+                    if e - (i + 3) >= 8 && e < bytes.len() && bytes[e] == b'.' {
+                        let s2 = e + 1;
+                        let mut e2 = s2;
+                        while e2 < bytes.len() && is_b64url(bytes[e2]) {
+                            e2 += 1;
+                        }
+                        if e2 - s2 >= 4 && e2 < bytes.len() && bytes[e2] == b'.' {
+                            let s3 = e2 + 1;
+                            let mut e3 = s3;
+                            while e3 < bytes.len() && is_b64url(bytes[e3]) {
+                                e3 += 1;
+                            }
+                            if e3 - s3 >= 4 {
+                                matched_end = Some(e3);
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
 
         if let Some(end) = matched_end {
-            out.push_str(MARK);
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[last..i]);
+            buf.push_str(MARK);
             i = end;
+            last = i;
         } else {
-            let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            i += 1;
         }
     }
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last..]);
+            buf
+        }
+        None => text,
+    }
 }
 
 fn scrub_internal(text: &str, values: &[String], lowered: &[String], keep_tail: bool) -> String {
@@ -1010,55 +1077,55 @@ fn scrub_internal(text: &str, values: &[String], lowered: &[String], keep_tail: 
         return String::new();
     }
 
-    let (head_slice, tail_slice) = if text.chars().count() > MAX_SCAN {
+    let (head_slice, tail_slice) = {
         let (h, t) = split_at_chars(text, MAX_SCAN);
         (h, if keep_tail { t } else { "" })
-    } else {
-        (text, "")
     };
 
     let mut head = head_slice.to_string();
     let mut rest = tail_slice.to_string();
 
-    let mut head_folded = head.to_lowercase();
-    let mut rest_folded = if rest.is_empty() {
-        String::new()
-    } else {
-        rest.to_lowercase()
-    };
+    if !values.is_empty() {
+        let mut head_folded = head.to_lowercase();
+        let mut rest_folded = if rest.is_empty() {
+            String::new()
+        } else {
+            rest.to_lowercase()
+        };
 
-    for (value, low) in values.iter().zip(lowered.iter()) {
-        if !low.is_empty() && head_folded.contains(low.as_str()) {
-            head = replace_case_insensitive(&head, value, MARK);
-            head_folded = head.to_lowercase();
+        for (value, low) in values.iter().zip(lowered.iter()) {
+            if !low.is_empty() && head_folded.contains(low.as_str()) {
+                head = replace_case_insensitive(&head, value, MARK);
+                head_folded = head.to_lowercase();
+            }
+            if !rest.is_empty() && !low.is_empty() && rest_folded.contains(low.as_str()) {
+                rest = replace_case_insensitive(&rest, value, MARK);
+                rest_folded = rest.to_lowercase();
+            }
         }
-        if !rest.is_empty() && !low.is_empty() && rest_folded.contains(low.as_str()) {
-            rest = replace_case_insensitive(&rest, value, MARK);
-            rest_folded = rest.to_lowercase();
-        }
-    }
 
-    for value in values {
-        if is_key_shaped(value) {
-            let prefix = &value[..CUT_LEN];
-            let suffix = &value[value.len() - CUT_LEN..];
-            if head.contains(prefix) || head.contains(suffix) {
-                head = scrub_cut(head, value);
+        for value in values {
+            if is_key_shaped(value) {
+                let prefix = &value[..CUT_LEN];
+                let suffix = &value[value.len() - CUT_LEN..];
+                if head.contains(prefix) || head.contains(suffix) {
+                    head = scrub_cut(head, value);
+                }
             }
         }
     }
 
-    if head.contains("://") {
+    if head.contains("://") && head.contains('@') {
         head = scrub_url_credentials_in_text(&head);
     }
 
-    head = apply_bearer_basic(&head);
-    head = apply_auth_known_scheme(&head);
-    head = apply_auth_unknown_scheme(&head);
-    head = apply_query_secrets(&head);
-    head = apply_header_secrets(&head);
-    head = apply_sig_and_azure_kv(&head);
-    head = apply_known_token_shapes(&head);
+    head = apply_bearer_basic(head);
+    head = apply_auth_known_scheme(head);
+    head = apply_auth_unknown_scheme(head);
+    head = apply_query_secrets(head);
+    head = apply_header_secrets(head);
+    head = apply_sig_and_azure_kv(head);
+    head = apply_known_token_shapes(head);
 
     if !rest.is_empty() {
         head.push_str(&rest);
@@ -1161,24 +1228,46 @@ fn looks_random(piece: &str) -> bool {
 }
 
 fn looks_base64(run: &str) -> bool {
-    let compact: String = run.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    if compact.len() < BASE64_MIN || !looks_random(&compact) {
-        return false;
+    let mut compact_len = 0usize;
+    let mut digits = 0usize;
+    let mut letters = 0usize;
+    let mut seen = [false; 128];
+    let mut distinct = 0usize;
+    let mut prev_kind: Option<u8> = None;
+    let mut switches = 0usize;
+
+    for b in run.bytes() {
+        if !b.is_ascii_alphanumeric() {
+            continue;
+        }
+        compact_len += 1;
+        let kind = if b.is_ascii_digit() {
+            digits += 1;
+            0
+        } else if b.is_ascii_uppercase() {
+            letters += 1;
+            1
+        } else {
+            letters += 1;
+            2
+        };
+        if !seen[b as usize] {
+            seen[b as usize] = true;
+            distinct += 1;
+        }
+        if let Some(prev) = prev_kind
+            && prev != kind
+        {
+            switches += 1;
+        }
+        prev_kind = Some(kind);
     }
-    let kinds: Vec<u8> = compact
-        .bytes()
-        .map(|b| {
-            if b.is_ascii_digit() {
-                0
-            } else if b.is_ascii_uppercase() {
-                1
-            } else {
-                2
-            }
-        })
-        .collect();
-    let switches = kinds.windows(2).filter(|w| w[0] != w[1]).count();
-    (switches as f64) >= 0.3 * (compact.len() as f64)
+
+    compact_len >= BASE64_MIN
+        && digits >= 2
+        && letters >= 2
+        && distinct >= 10
+        && (switches as f64) >= 0.3 * (compact_len as f64)
 }
 
 fn is_support_id_prefix(run: &str) -> bool {
@@ -1265,6 +1354,7 @@ pub fn scrub_long_tokens(text: &str) -> String {
     let (scan, _) = split_at_chars(text, MAX_SCAN);
     let bytes = scan.as_bytes();
     let mut out = String::with_capacity(scan.len());
+    let mut last = 0;
     let mut i = 0;
 
     while i < bytes.len() {
@@ -1286,26 +1376,23 @@ pub fn scrub_long_tokens(text: &str) -> String {
                 i += 1;
             }
             let run = &scan[start..i];
-            if run.len() >= 12 && !is_support_id_prefix(run) && !preceded_by_id_label(scan, start) {
-                let is_masked =
-                    run.contains("****") && run.bytes().any(|b| b.is_ascii_alphanumeric());
-                let has_random_piece = run.split(['-', '_', '*', '+', '/', '=']).any(looks_random);
-                let is_b64 =
-                    run.bytes().any(|b| matches!(b, b'+' | b'/' | b'=')) && looks_base64(run);
-
-                if is_masked || has_random_piece || is_b64 {
-                    out.push_str(MARK);
-                    continue;
-                }
+            if run.len() >= 12
+                && !is_support_id_prefix(run)
+                && ((run.contains("****") && run.bytes().any(|b| b.is_ascii_alphanumeric()))
+                    || run.split(['-', '_', '*', '+', '/', '=']).any(looks_random)
+                    || (run.bytes().any(|b| matches!(b, b'+' | b'/' | b'=')) && looks_base64(run)))
+                && !preceded_by_id_label(scan, start)
+            {
+                out.push_str(&scan[last..start]);
+                out.push_str(MARK);
+                last = i;
             }
-            out.push_str(run);
         } else {
-            let ch = scan[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
+            i += 1;
         }
     }
 
+    out.push_str(&scan[last..]);
     out
 }
 
@@ -1428,8 +1515,7 @@ fn format_url_origin(whole: &str) -> String {
         Some((scheme, host, port, has_rest)) => {
             let mut out = format!("{scheme}://{host}");
             if let Some(p) = port {
-                out.push(':');
-                out.push_str(&p.to_string());
+                let _ = write!(out, ":{p}");
             }
             if has_rest {
                 out.push_str("/\u{2026}");
@@ -1509,24 +1595,31 @@ pub fn error_text(
         trimmed.to_string()
     };
 
+    let needs_host = request_host.filter(|h| !h.is_empty() && !detail.contains(*h));
+
     let mut text = if type_name == "ProviderError" && !detail.is_empty() {
-        detail.clone()
+        detail
     } else if !detail.is_empty() {
         format!("{type_name}: {detail}")
     } else {
         type_name.to_string()
     };
 
-    if let Some(host) = request_host
-        && !host.is_empty()
-        && !detail.contains(host)
-    {
-        text.push_str(&format!(" ({host})"));
+    if let Some(host) = needs_host {
+        text.push_str(" (");
+        text.push_str(host);
+        text.push(')');
     }
 
     let redacted = redact(&text, &[]);
     let origin_only = scrub_urls_to_origin(&redacted);
-    let collapsed = origin_only.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut collapsed = String::with_capacity(origin_only.len());
+    for (idx, part) in origin_only.split_whitespace().enumerate() {
+        if idx > 0 {
+            collapsed.push(' ');
+        }
+        collapsed.push_str(part);
+    }
     let (head, _) = split_at_chars(&collapsed, limit);
     head.to_string()
 }
@@ -1541,8 +1634,9 @@ pub fn safe_error(
 ) -> String {
     let base = error_text(type_name, message, request_host, MAX_SCAN);
     let mut text = scrub_long_tokens(&base);
-    let prefix = format!("{type_name}:");
-    if text != type_name && !text.starts_with(&prefix) {
+    if text != type_name
+        && !(text.starts_with(type_name) && text.as_bytes().get(type_name.len()) == Some(&b':'))
+    {
         text = format!("{type_name}: {text}");
     }
     let (head, _) = split_at_chars(&text, limit);
@@ -1647,10 +1741,16 @@ pub fn box_around(
     if rects.is_empty() {
         return Err(PrivacyError::EmptyRects);
     }
-    let min_x = rects.iter().map(|r| r.x).min().unwrap();
-    let min_y = rects.iter().map(|r| r.y).min().unwrap();
-    let max_x = rects.iter().map(|r| r.x.saturating_add(r.w)).max().unwrap();
-    let max_y = rects.iter().map(|r| r.y.saturating_add(r.h)).max().unwrap();
+    let mut min_x = i32::MAX;
+    let mut min_y = i32::MAX;
+    let mut max_x = i32::MIN;
+    let mut max_y = i32::MIN;
+    for r in rects {
+        min_x = min_x.min(r.x);
+        min_y = min_y.min(r.y);
+        max_x = max_x.max(r.x.saturating_add(r.w));
+        max_y = max_y.max(r.y.saturating_add(r.h));
+    }
     BoxRect::new(
         min_x.saturating_sub(margin_x),
         min_y.saturating_sub(margin_y),
@@ -1748,6 +1848,30 @@ impl GrayFrame {
     }
 }
 
+#[inline]
+fn count_lit(slice: &[u8]) -> u64 {
+    slice.iter().filter(|&&p| p > LIT).count() as u64
+}
+
+fn count_lit_outside_clamped_box(
+    luma: &[u8],
+    w: usize,
+    h: usize,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+) -> u64 {
+    let mut lit_out = count_lit(&luma[..y0 * w]);
+    for y in y0..=y1 {
+        let row = &luma[y * w..(y + 1) * w];
+        lit_out += count_lit(&row[..x0]);
+        lit_out += count_lit(&row[x1 + 1..]);
+    }
+    lit_out += count_lit(&luma[(y1 + 1) * w..h * w]);
+    lit_out
+}
+
 /// Fraction of lit pixels (`luma > LIT`) outside the inclusive `box_rect`.
 pub fn lit_outside(frame: &GrayFrame, box_rect: BoxRect) -> Result<f64, PrivacyError> {
     let b = BoxRect::new(box_rect.x0, box_rect.y0, box_rect.x1, box_rect.y1)?;
@@ -1757,56 +1881,85 @@ pub fn lit_outside(frame: &GrayFrame, box_rect: BoxRect) -> Result<f64, PrivacyE
         return Ok(0.0);
     }
 
-    let mut lit_out = 0u64;
-    for y in 0..h {
-        let row_offset = (y as usize) * (frame.width as usize);
-        let y_inside = y >= b.y0 && y <= b.y1;
-        for x in 0..w {
-            let inside = y_inside && x >= b.x0 && x <= b.x1;
-            if !inside && frame.luma[row_offset + x as usize] > LIT {
-                lit_out += 1;
-            }
-        }
+    let wu = frame.width as usize;
+    let hu = frame.height as usize;
+    let total = (frame.width as u64) * (frame.height as u64);
+
+    if b.x1 < 0 || b.x0 >= w || b.y1 < 0 || b.y0 >= h {
+        let lit_out = count_lit(&frame.luma[..wu * hu]);
+        return Ok(lit_out as f64 / total.max(1) as f64);
     }
 
-    let inside_w = (b.x1.min(w - 1) - b.x0.max(0) + 1).max(0) as u64;
-    let inside_h = (b.y1.min(h - 1) - b.y0.max(0) + 1).max(0) as u64;
-    let total = (frame.width as u64) * (frame.height as u64);
+    let ix0 = b.x0.max(0) as usize;
+    let iy0 = b.y0.max(0) as usize;
+    let ix1 = b.x1.min(w - 1) as usize;
+    let iy1 = b.y1.min(h - 1) as usize;
+
+    let lit_out = count_lit_outside_clamped_box(&frame.luma, wu, hu, ix0, iy0, ix1, iy1);
+    let inside_w = (ix1 - ix0 + 1) as u64;
+    let inside_h = (iy1 - iy0 + 1) as u64;
     let outside = total.saturating_sub(inside_w * inside_h).max(1);
     Ok(lit_out as f64 / outside as f64)
 }
 
 /// Fraction of lit pixels (`luma > LIT`) outside the union of `rects`, each grown by `pad` px.
 pub fn lit_outside_rects(frame: &GrayFrame, rects: &[WindowRect], pad: i32) -> f64 {
-    let valid = sanitize_rects(rects);
     let w = frame.width as usize;
     let h = frame.height as usize;
     if w == 0 || h == 0 {
         return 0.0;
     }
 
+    let mut valid_iter = rects.iter().filter(|r| r.is_valid());
+    let Some(first) = valid_iter.next() else {
+        let total = (w * h) as u64;
+        let lit_out = count_lit(&frame.luma[..w * h]);
+        return lit_out as f64 / total.max(1) as f64;
+    };
+    let second = valid_iter.next();
+    if second.is_none() {
+        let x0 = (first.x - pad).max(0).min(w as i32 - 1);
+        let y0 = (first.y - pad).max(0).min(h as i32 - 1);
+        let x1 = (first.x + first.w + pad).max(0).min(w as i32 - 1);
+        let y1 = (first.y + first.h + pad).max(0).min(h as i32 - 1);
+        let total = (w * h) as u64;
+        if x1 >= x0 && y1 >= y0 && (first.x + first.w + pad) >= 0 && (first.y + first.h + pad) >= 0
+        {
+            let ux0 = x0 as usize;
+            let uy0 = y0 as usize;
+            let ux1 = x1 as usize;
+            let uy1 = y1 as usize;
+            let inside = ((ux1 - ux0 + 1) as u64) * ((uy1 - uy0 + 1) as u64);
+            let outside = total.saturating_sub(inside).max(1);
+            let lit_out = count_lit_outside_clamped_box(&frame.luma, w, h, ux0, uy0, ux1, uy1);
+            return lit_out as f64 / outside as f64;
+        }
+        let lit_out = count_lit(&frame.luma[..w * h]);
+        return lit_out as f64 / total.max(1) as f64;
+    }
+
     let mut keep = vec![true; w * h];
-    for r in &valid {
+    for r in std::iter::once(first).chain(second).chain(valid_iter) {
         let x0 = (r.x - pad).max(0).min(w as i32 - 1);
         let y0 = (r.y - pad).max(0).min(h as i32 - 1);
         let x1 = (r.x + r.w + pad).max(0).min(w as i32 - 1);
         let y1 = (r.y + r.h + pad).max(0).min(h as i32 - 1);
         if x1 >= x0 && y1 >= y0 && (r.x + r.w + pad) >= 0 && (r.y + r.h + pad) >= 0 {
+            let ux0 = x0 as usize;
+            let ux1 = x1 as usize;
             for y in y0..=y1 {
                 let row = (y as usize) * w;
-                for x in x0..=x1 {
-                    keep[row + x as usize] = false;
-                }
+                keep[row + ux0..=row + ux1].fill(false);
             }
         }
     }
 
     let mut outside = 0u64;
     let mut lit_out = 0u64;
-    for (idx, &is_out) in keep.iter().enumerate() {
+    for (&is_out, &px) in keep.iter().zip(frame.luma.iter()) {
         if is_out {
             outside += 1;
-            if frame.luma[idx] > LIT {
+            if px > LIT {
                 lit_out += 1;
             }
         }
@@ -2013,8 +2166,9 @@ pub fn is_password_manager_process(process_name: &str) -> bool {
 /// with mandatory [`PASSWORD_MANAGER_BUNDLE_IDS`]. Untrusted configs can only
 /// add exclusions, never remove built-in password-manager protections.
 pub fn merge_excluded_bundles(trusted: &[String], untrusted_extra: &[String]) -> Vec<String> {
-    let mut seen: HashSet<String> = HashSet::new();
-    let mut out: Vec<String> = Vec::new();
+    let cap = PASSWORD_MANAGER_BUNDLE_IDS.len() + trusted.len() + untrusted_extra.len();
+    let mut seen: HashSet<String> = HashSet::with_capacity(cap);
+    let mut out: Vec<String> = Vec::with_capacity(cap);
 
     for &pm in PASSWORD_MANAGER_BUNDLE_IDS {
         let lower = pm.to_ascii_lowercase();
@@ -2093,18 +2247,14 @@ pub fn split_spec(spec: &str) -> (String, String) {
 /// True when `spec` refers to an Ollama cloud tag (`:cloud` or `-cloud`), which
 /// forwards requests off-device even through a local Ollama server.
 pub fn is_ollama_cloud(spec: &str) -> bool {
-    let lower = spec.trim().to_ascii_lowercase();
-    lower.ends_with(":cloud") || lower.ends_with("-cloud")
+    let trimmed = spec.trim();
+    ends_with_ignore_ascii_case(trimmed, ":cloud") || ends_with_ignore_ascii_case(trimmed, "-cloud")
 }
 
 /// True when `host` is a loopback hostname or IP (`localhost`, `127.0.0.0/8`, `::1`).
 pub fn is_loopback_host(host: &str) -> bool {
-    let h = host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    if h == "localhost" {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if h.eq_ignore_ascii_case("localhost") {
         return true;
     }
     match h.parse::<IpAddr>() {

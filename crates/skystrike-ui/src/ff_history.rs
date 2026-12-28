@@ -5,6 +5,7 @@
 //! (`#f97316`) primary accents, Telemetry Sky (`#38bdf8`), and Amber (`#fbbf24`) confirmation-wait
 //! hatching.
 
+use std::fmt::Write as _;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use eframe::egui::{
@@ -57,13 +58,19 @@ pub enum HistoryTaskState {
 impl HistoryTaskState {
     /// Parses a Freefall history state string into a typed enum.
     pub fn from_label(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "active" => Self::Active,
-            "queued" => Self::Queued,
-            "done" => Self::Done,
-            "stopped" => Self::Stopped,
-            "interrupted" => Self::Interrupted,
-            _ => Self::Other(raw.to_owned()),
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("active") {
+            Self::Active
+        } else if trimmed.eq_ignore_ascii_case("queued") {
+            Self::Queued
+        } else if trimmed.eq_ignore_ascii_case("done") {
+            Self::Done
+        } else if trimmed.eq_ignore_ascii_case("stopped") {
+            Self::Stopped
+        } else if trimmed.eq_ignore_ascii_case("interrupted") {
+            Self::Interrupted
+        } else {
+            Self::Other(raw.to_owned())
         }
     }
 
@@ -159,12 +166,14 @@ impl SixClocks {
     /// Tooltip string matching Freefall's `See 12 ms  Send 4 ms  ...` format.
     pub fn tooltip_text(&self) -> String {
         let vals = self.values();
-        CLOCK_NAMES
-            .iter()
-            .zip(vals)
-            .map(|(name, ms)| format!("{name} {} ms", ms.round() as i64))
-            .collect::<Vec<_>>()
-            .join("  ")
+        let mut out = String::with_capacity(80);
+        for (idx, (name, ms)) in CLOCK_NAMES.iter().zip(vals).enumerate() {
+            if idx > 0 {
+                out.push_str("  ");
+            }
+            let _ = write!(out, "{name} {} ms", ms.round() as i64);
+        }
+        out
     }
 }
 
@@ -230,10 +239,15 @@ impl HistoryStep {
         };
         let n = payload.chars().count();
         let unit = if n == 1 { "char" } else { "chars" };
-        let mut copy = self.clone();
-        copy.line = format!("{prefix} [typed {n} {unit}]");
-        copy.text = format!("Typed {n} {unit}");
-        copy
+        Self {
+            id: self.id.clone(),
+            line: format!("{prefix} [typed {n} {unit}]"),
+            text: format!("Typed {n} {unit}"),
+            status: self.status,
+            ok: self.ok,
+            via: self.via.clone(),
+            clocks: self.clocks,
+        }
     }
 }
 
@@ -316,48 +330,82 @@ impl HistoryTaskRecord {
             .iter()
             .filter_map(HistoryStep::typed_text)
             .collect();
+        if typed_values.is_empty() {
+            return self.clone();
+        }
 
-        let mut kept = self.clone();
-        kept.steps = self
+        let candidates = prepare_scrub_candidates(&typed_values);
+
+        let steps = self
             .steps
             .iter()
             .map(|step| {
-                if step.typed_text().is_some() {
-                    step.persisted()
+                if let Some((prefix, payload)) = parse_type_command(&step.line) {
+                    let n = payload.chars().count();
+                    let unit = if n == 1 { "char" } else { "chars" };
+                    HistoryStep {
+                        id: step.id.clone(),
+                        line: format!("{prefix} [typed {n} {unit}]"),
+                        text: format!("Typed {n} {unit}"),
+                        status: step.status,
+                        ok: step.ok,
+                        via: step.via.clone(),
+                        clocks: step.clocks,
+                    }
                 } else {
-                    let mut clean = step.clone();
-                    clean.line = scrub_typed_values(&step.line, &typed_values);
-                    clean.text = scrub_typed_values(&step.text, &typed_values);
-                    clean
+                    HistoryStep {
+                        id: step.id.clone(),
+                        line: scrub_with_candidates(&step.line, &candidates),
+                        text: scrub_with_candidates(&step.text, &candidates),
+                        status: step.status,
+                        ok: step.ok,
+                        via: step.via.clone(),
+                        clocks: step.clocks,
+                    }
                 }
             })
             .collect();
 
-        kept.notes = self
+        let notes = self
             .notes
             .iter()
-            .map(|note| scrub_typed_values(note, &typed_values))
+            .map(|note| scrub_with_candidates(note, &candidates))
             .collect();
 
-        if let Some(value) = extract_typed_request(&self.title)
+        let title = if let Some(value) = extract_typed_request(&self.title)
             && typed_values.iter().any(|typed| typed == &value)
             && let Some(verb) = self.title.split_whitespace().next()
         {
-            kept.title = format!("{verb} {}", redacted_length_tag(&value));
-        }
+            format!("{verb} {}", redacted_length_tag(&value))
+        } else {
+            self.title.clone()
+        };
 
-        kept
+        Self {
+            id: self.id.clone(),
+            run: self.run.clone(),
+            title,
+            state: self.state.clone(),
+            started_unix_ms: self.started_unix_ms,
+            ended_unix_ms: self.ended_unix_ms,
+            mode: self.mode.clone(),
+            notes,
+            steps,
+        }
     }
 
     /// Builds the clipboard-safe tab-separated action log matching Freefall's `HistoryView.copyLog`:
     /// one redacted line per step with its total duration in seconds (`"{line}\t{secs:.2} s"`).
     pub fn copy_log(&self) -> String {
-        self.persisted()
-            .steps
-            .iter()
-            .map(|step| format!("{}\t{:.2} s", step.line, step.total_ms() / 1000.0))
-            .collect::<Vec<_>>()
-            .join("\n")
+        let persisted = self.persisted();
+        let mut out = String::with_capacity(persisted.steps.len() * 48);
+        for (idx, step) in persisted.steps.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            let _ = write!(out, "{}\t{:.2} s", step.line, step.total_ms() / 1000.0);
+        }
+        out
     }
 
     /// Converts an existing SkyStrike `SessionTurnRecord` into a `HistoryTaskRecord`
@@ -450,6 +498,14 @@ impl HistoryDayBucket {
             Self::Today => "Today",
             Self::Yesterday => "Yesterday",
             Self::Earlier => "Earlier",
+        }
+    }
+
+    fn upper_label(self) -> &'static str {
+        match self {
+            Self::Today => "TODAY",
+            Self::Yesterday => "YESTERDAY",
+            Self::Earlier => "EARLIER",
         }
     }
 }
@@ -651,10 +707,42 @@ pub fn filter_tasks<'a>(tasks: &'a [HistoryTaskRecord], query: &str) -> Vec<&'a 
         return tasks.iter().collect();
     }
     let needle = term.to_lowercase();
+    let needle_is_ascii = needle.is_ascii();
     tasks
         .iter()
-        .filter(|task| task.title.to_lowercase().contains(&needle))
+        .filter(|task| contains_case_insensitive(&task.title, &needle, needle_is_ascii))
         .collect()
+}
+
+fn contains_case_insensitive(haystack: &str, needle_lower: &str, needle_is_ascii: bool) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    if needle_is_ascii && haystack.is_ascii() {
+        let needle_bytes = needle_lower.as_bytes();
+        haystack
+            .as_bytes()
+            .windows(needle_bytes.len())
+            .any(|window| window.eq_ignore_ascii_case(needle_bytes))
+    } else {
+        haystack.to_lowercase().contains(needle_lower)
+    }
+}
+
+fn pick_detail_task<'a>(
+    visible: &[&'a HistoryTaskRecord],
+    selection: Option<&str>,
+) -> Option<&'a HistoryTaskRecord> {
+    if let Some(selected_id) = selection
+        && let Some(found) = visible.iter().copied().find(|t| t.id == selected_id)
+    {
+        return Some(found);
+    }
+    visible
+        .iter()
+        .copied()
+        .find(|t| t.state != HistoryTaskState::Active)
+        .or_else(|| visible.first().copied())
 }
 
 /// Resolves the task shown in the detail pane using Freefall's selection fallback order:
@@ -666,17 +754,34 @@ pub fn detail_task<'a>(
     query: &str,
     selection: Option<&str>,
 ) -> Option<&'a HistoryTaskRecord> {
-    let visible = filter_tasks(tasks, query);
-    if let Some(selected_id) = selection
-        && let Some(found) = visible.iter().copied().find(|t| t.id == selected_id)
-    {
-        return Some(found);
+    let term = search_term(query);
+    let needle = (!term.is_empty()).then(|| term.to_lowercase());
+    let needle_is_ascii = needle.as_deref().is_some_and(str::is_ascii);
+
+    let mut first_visible: Option<&'a HistoryTaskRecord> = None;
+    let mut first_non_active: Option<&'a HistoryTaskRecord> = None;
+
+    for task in tasks {
+        if let Some(needle_lower) = needle.as_deref()
+            && !contains_case_insensitive(&task.title, needle_lower, needle_is_ascii)
+        {
+            continue;
+        }
+        if selection == Some(task.id.as_str()) {
+            return Some(task);
+        }
+        if first_visible.is_none() {
+            first_visible = Some(task);
+        }
+        if first_non_active.is_none() && task.state != HistoryTaskState::Active {
+            first_non_active = Some(task);
+            if selection.is_none() {
+                return first_non_active;
+            }
+        }
     }
-    visible
-        .iter()
-        .copied()
-        .find(|t| t.state != HistoryTaskState::Active)
-        .or_else(|| visible.first().copied())
+
+    first_non_active.or(first_visible)
 }
 
 /// Groups filtered tasks into non-empty `Today`, `Yesterday`, and `Earlier` sections.
@@ -717,28 +822,26 @@ pub fn group_tasks_by_day<'a>(
 /// Retains the newest [`MAX_RETAINED_HISTORY`] finished/stale records plus all active/queued
 /// records belonging to `active_session` (mirroring Freefall's `TaskBook.retainingHistory`).
 pub fn retain_history(
-    tasks: Vec<HistoryTaskRecord>,
+    mut tasks: Vec<HistoryTaskRecord>,
     active_session: Option<&str>,
 ) -> Vec<HistoryTaskRecord> {
-    let prefix = format!("{}/", active_session.unwrap_or(""));
+    let session = active_session.unwrap_or("");
     let mut kept_finished = 0usize;
+    tasks.retain(|task| {
+        let is_live_in_session = matches!(
+            task.state,
+            HistoryTaskState::Active | HistoryTaskState::Queued
+        ) && task.run.as_deref().is_some_and(|run| {
+            run.strip_prefix(session)
+                .is_some_and(|rest| rest.starts_with('/'))
+        });
+        if is_live_in_session {
+            return true;
+        }
+        kept_finished += 1;
+        kept_finished <= MAX_RETAINED_HISTORY
+    });
     tasks
-        .into_iter()
-        .filter(|task| {
-            let is_live_in_session = matches!(
-                task.state,
-                HistoryTaskState::Active | HistoryTaskState::Queued
-            ) && task
-                .run
-                .as_deref()
-                .is_some_and(|run| run.starts_with(&prefix));
-            if is_live_in_session {
-                return true;
-            }
-            kept_finished += 1;
-            kept_finished <= MAX_RETAINED_HISTORY
-        })
-        .collect()
 }
 
 /// Formats a compact human-readable duration matching Freefall's `formatDuration`.
@@ -798,10 +901,11 @@ pub fn format_day_label(unix_ms: i64, now_unix_ms: i64, tz_offset_secs: i32) -> 
 pub fn format_task_meta(task: &HistoryTaskRecord, now_unix_ms: i64, tz_offset_secs: i32) -> String {
     let day = format_day_label(task.started_unix_ms, now_unix_ms, tz_offset_secs);
     let time = format_short_time(task.started_unix_ms, tz_offset_secs);
-    let mode = capitalize_first(if task.mode.trim().is_empty() {
+    let trimmed_mode = task.mode.trim();
+    let mode = capitalize_first(if trimmed_mode.is_empty() {
         "guide"
     } else {
-        task.mode.trim()
+        trimmed_mode
     });
     let action_word = if task.steps.len() == 1 {
         "action"
@@ -816,10 +920,11 @@ pub fn format_task_meta(task: &HistoryTaskRecord, now_unix_ms: i64, tz_offset_se
         task.steps.len()
     );
     if waited_ms > 0.0 {
-        summary.push_str(&format!(
+        let _ = write!(
+            summary,
             ", {:.1} s of it waiting for you",
             waited_ms / 1000.0
-        ));
+        );
     }
     summary
 }
@@ -835,8 +940,7 @@ pub fn redacted_length_tag(value: &str) -> String {
 pub fn extract_typed_request(title: &str) -> Option<String> {
     let trimmed = title.trim();
     let (verb, rest) = trimmed.split_once(char::is_whitespace)?;
-    let verb_lower = verb.to_ascii_lowercase();
-    if verb_lower != "type" && verb_lower != "write" {
+    if !verb.eq_ignore_ascii_case("type") && !verb.eq_ignore_ascii_case("write") {
         return None;
     }
     let rest = rest.trim_start();
@@ -851,24 +955,39 @@ pub fn extract_typed_request(title: &str) -> Option<String> {
     }
 }
 
-/// Replaces every typed value (`>= 3` Unicode scalar chars, longest first) inside `input`
-/// with its `[typed N chars]` length placeholder.
-pub fn scrub_typed_values(input: &str, values: &[String]) -> String {
-    let mut candidates: Vec<&str> = values
+fn prepare_scrub_candidates(values: &[String]) -> Vec<(&str, usize)> {
+    let mut candidates: Vec<(&str, usize)> = values
         .iter()
-        .map(String::as_str)
-        .filter(|v| v.chars().count() >= 3)
+        .filter_map(|v| {
+            let char_len = v.chars().count();
+            (char_len >= 3).then_some((v.as_str(), char_len))
+        })
         .collect();
-    candidates.sort_by_key(|b| std::cmp::Reverse(b.chars().count()));
-    candidates.dedup();
+    candidates.sort_by_key(|&(_, len)| std::cmp::Reverse(len));
+    candidates.dedup_by(|a, b| a.0 == b.0);
+    candidates
+}
 
+fn scrub_with_candidates(input: &str, candidates: &[(&str, usize)]) -> String {
     let mut out = input.to_owned();
-    for secret in candidates {
+    for &(secret, char_len) in candidates {
         if out.contains(secret) {
-            out = out.replace(secret, &redacted_length_tag(secret));
+            let unit = if char_len == 1 { "char" } else { "chars" };
+            let tag = format!("[typed {char_len} {unit}]");
+            out = out.replace(secret, &tag);
         }
     }
     out
+}
+
+/// Replaces every typed value (`>= 3` Unicode scalar chars, longest first) inside `input`
+/// with its `[typed N chars]` length placeholder.
+pub fn scrub_typed_values(input: &str, values: &[String]) -> String {
+    if values.is_empty() {
+        return input.to_owned();
+    }
+    let candidates = prepare_scrub_candidates(values);
+    scrub_with_candidates(input, &candidates)
 }
 
 /// Renders the expandable conversation & action history drawer.
@@ -978,14 +1097,16 @@ pub fn show_history_split_view(
     tasks: &[HistoryTaskRecord],
     now_unix_ms: i64,
 ) -> HistoryDrawerResponse {
-    state.ensure_selection(tasks);
+    let filtered = filter_tasks(tasks, &state.query);
+    if state.selection.is_none() {
+        state.selection = pick_detail_task(&filtered, None).map(|record| record.id.clone());
+    }
 
     let visuals = HistoryVisuals::for_dark(ui.visuals().dark_mode);
     let time_secs = ui.ctx().input(|i| i.time);
-    let filtered = filter_tasks(tasks, &state.query);
     let groups = group_tasks_by_day(&filtered, now_unix_ms, state.tz_offset_secs);
-    let active_detail = detail_task(tasks, &state.query, state.selection.as_deref());
-    let active_detail_id = active_detail.map(|t| t.id.clone());
+    let active_detail = pick_detail_task(&filtered, state.selection.as_deref());
+    let active_detail_id = active_detail.map(|t| t.id.as_str());
 
     if tasks.iter().any(|t| {
         t.state == HistoryTaskState::Active
@@ -998,7 +1119,7 @@ pub fn show_history_split_view(
 
     let mut response = HistoryDrawerResponse {
         actions: Vec::new(),
-        selected_task_id: active_detail_id.clone(),
+        selected_task_id: active_detail_id.map(str::to_owned),
         visible_count: filtered.len(),
     };
 
@@ -1011,6 +1132,8 @@ pub fn show_history_split_view(
     };
     let sidebar_width = HISTORY_SIDEBAR_WIDTH.min((total_width * 0.34).max(180.0));
     let detail_width = (total_width - sidebar_width - 1.0).max(260.0);
+
+    let mut query_changed = false;
 
     ui.horizontal_top(|ui| {
         ui.spacing_mut().item_spacing = Vec2::ZERO;
@@ -1028,7 +1151,7 @@ pub fn show_history_split_view(
                             (sidebar_width - 20.0).max(140.0),
                             (total_height - 20.0).max(180.0),
                         ));
-                        render_sidebar_search(ui, state, &visuals);
+                        query_changed = render_sidebar_search(ui, state, &visuals);
                         ui.add_space(8.0);
 
                         egui::ScrollArea::vertical()
@@ -1051,15 +1174,15 @@ pub fn show_history_split_view(
                                     for (bucket, records) in &groups {
                                         ui.add_space(4.0);
                                         ui.label(
-                                            RichText::new(bucket.label().to_uppercase())
+                                            RichText::new(bucket.upper_label())
                                                 .font(ui_font_semibold(ui, 10.5))
                                                 .color(visuals.ink3),
                                         );
                                         ui.add_space(4.0);
 
                                         for &task in records {
-                                            let is_selected = active_detail_id.as_deref()
-                                                == Some(task.id.as_str());
+                                            let is_selected =
+                                                active_detail_id == Some(task.id.as_str());
                                             if render_sidebar_row(
                                                 ui,
                                                 task,
@@ -1106,7 +1229,11 @@ pub fn show_history_split_view(
                             (detail_width - 40.0).max(200.0),
                             (total_height - 40.0).max(180.0),
                         ));
-                        let selected = detail_task(tasks, &state.query, state.selection.as_deref());
+                        let selected = if query_changed {
+                            detail_task(tasks, &state.query, state.selection.as_deref())
+                        } else {
+                            pick_detail_task(&filtered, state.selection.as_deref())
+                        };
                         match selected {
                             Some(task) => {
                                 render_detail_pane(
@@ -1231,7 +1358,8 @@ fn render_sidebar_search(
     ui: &mut egui::Ui,
     state: &mut HistoryDrawerState,
     visuals: &HistoryVisuals,
-) {
+) -> bool {
+    let mut changed = false;
     egui::Frame::new()
         .fill(visuals.glass_bg)
         .stroke(Stroke::new(1.0, visuals.hairline_strong))
@@ -1242,7 +1370,7 @@ fn render_sidebar_search(
                 ui.spacing_mut().item_spacing.x = 4.0;
                 let has_query = !state.query.is_empty();
                 let edit_w = (ui.available_width() - if has_query { 22.0 } else { 0.0 }).max(80.0);
-                ui.add_sized(
+                let edit_resp = ui.add_sized(
                     [edit_w, 20.0],
                     egui::TextEdit::singleline(&mut state.query)
                         .frame(egui::Frame::NONE)
@@ -1250,6 +1378,9 @@ fn render_sidebar_search(
                         .font(theme::font_body(12.5))
                         .text_color(visuals.ink),
                 );
+                if edit_resp.changed() {
+                    changed = true;
+                }
                 if has_query {
                     let clear = ui.add(
                         egui::Button::new(
@@ -1261,10 +1392,12 @@ fn render_sidebar_search(
                     );
                     if clear.on_hover_text("Clear search").clicked() {
                         state.query.clear();
+                        changed = true;
                     }
                 }
             });
         });
+    changed
 }
 
 fn render_sidebar_row(
@@ -1978,10 +2111,13 @@ fn capitalize_first(input: &str) -> String {
 fn parse_type_command(line: &str) -> Option<(String, String)> {
     let trimmed = line.trim();
     let (cmd, rest) = trimmed.split_once(char::is_whitespace)?;
-    let cmd_lower = cmd.to_ascii_lowercase();
-    if cmd_lower != "type" && cmd_lower != "type_el" {
+    let canonical_cmd = if cmd.eq_ignore_ascii_case("type") {
+        "type"
+    } else if cmd.eq_ignore_ascii_case("type_el") {
+        "type_el"
+    } else {
         return None;
-    }
+    };
     let rest = rest.trim_start();
     if rest.is_empty() {
         return None;
@@ -1992,8 +2128,8 @@ fn parse_type_command(line: &str) -> Option<(String, String)> {
         if el_id.is_empty() || !el_id.chars().all(|c| c.is_ascii_digit()) {
             return None;
         }
-        (format!("{cmd_lower} #{el_id}"), after_el.trim_start())
-    } else if cmd_lower == "type_el" {
+        (format!("{canonical_cmd} #{el_id}"), after_el.trim_start())
+    } else if canonical_cmd == "type_el" {
         return None;
     } else {
         ("type".to_owned(), rest)

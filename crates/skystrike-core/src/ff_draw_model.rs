@@ -30,6 +30,7 @@
 //! `@id` / `id=NAME`, `color=NAME|#RRGGBB[AA]` (or a bare colour name), `keep`,
 //! `icon=NAME`, `width=N`, `speed=N|slow|normal|fast`, `straight`.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::fmt;
 use std::str::FromStr;
@@ -125,9 +126,7 @@ impl DrawShape {
 
     /// Parses a shape verb case-insensitively, resolving known aliases (e.g. `rect` -> `Box`).
     pub fn from_verb_or_alias(verb: &str) -> Option<Self> {
-        let lower = verb.to_ascii_lowercase();
-        let canonical = DrawParser::resolve_alias(&lower);
-        Self::from_verb(canonical)
+        canonical_draw_verb(verb).and_then(Self::from_verb)
     }
 
     /// Shapes that also accept `#N` (an element reference from the turn's accessibility table).
@@ -420,47 +419,55 @@ impl DrawSpec {
     /// Formats this spec back into its canonical single-line DSL representation
     /// (mirror of `freefall/draw.py:format_line`).
     pub fn format_line(&self) -> String {
-        let mut parts: Vec<String> = Vec::with_capacity(8);
-        parts.push(self.shape.as_str().to_string());
+        use std::fmt::Write as _;
+
+        let mut out = String::with_capacity(
+            32 + self.nums.len() * 5 + self.text.as_ref().map_or(0, |t| t.len() + 3),
+        );
+        out.push_str(self.shape.as_str());
         if self.shape == DrawShape::Step
             && let Some(k) = self.step
         {
-            parts.push(k.to_string());
+            let _ = write!(out, " {k}");
         }
         if let Some(el) = self.element {
-            parts.push(format!("#{el}"));
+            let _ = write!(out, " #{el}");
         } else {
             for n in &self.nums {
-                parts.push(n.to_string());
+                let _ = write!(out, " {n}");
             }
         }
         if let Some(text) = &self.text
             && !text.is_empty()
         {
-            parts.push(quote_dsl_string(text));
+            out.push(' ');
+            push_quoted_dsl_string(&mut out, text);
         }
         if let Some(id) = &self.id {
-            parts.push(format!("@{id}"));
+            out.push_str(" @");
+            out.push_str(id);
         }
         if let Some(color) = &self.color {
-            parts.push(format!("color={color}"));
+            out.push_str(" color=");
+            out.push_str(color);
         }
         if let Some(icon) = &self.icon {
-            parts.push(format!("icon={icon}"));
+            out.push_str(" icon=");
+            out.push_str(icon);
         }
         if let Some(width) = self.width {
-            parts.push(format!("width={width}"));
+            let _ = write!(out, " width={width}");
         }
         if let Some(speed) = self.speed {
-            parts.push(format!("speed={speed}"));
+            let _ = write!(out, " speed={speed}");
         }
         if self.straight {
-            parts.push("straight".to_string());
+            out.push_str(" straight");
         }
         if self.keep {
-            parts.push("keep".to_string());
+            out.push_str(" keep");
         }
-        parts.join(" ")
+        out
     }
 
     /// Converts a drawing written on the normalized `0..=1000` grid into physical
@@ -485,7 +492,10 @@ impl DrawSpec {
                 let y = grid_to_px(self.nums[1], height);
                 let w = grid_len_to_px(self.nums[2], width).min((width - x).max(1));
                 let h = grid_len_to_px(self.nums[3], height).min((height - y).max(1));
-                out.nums = vec![x, y, w, h];
+                out.nums[0] = x;
+                out.nums[1] = y;
+                out.nums[2] = w;
+                out.nums[3] = h;
             }
             DrawShape::Circle if self.nums.len() == 3 => {
                 let x = grid_to_px(self.nums[0], width);
@@ -493,7 +503,9 @@ impl DrawSpec {
                 let mean_side =
                     ((f64::from(width) + f64::from(height)) / 2.0).round_ties_even() as i32;
                 let r = grid_len_to_px(self.nums[2], mean_side);
-                out.nums = vec![x, y, r];
+                out.nums[0] = x;
+                out.nums[1] = y;
+                out.nums[2] = r;
             }
             DrawShape::Line | DrawShape::Arrow if self.nums.len() == 4 => {
                 let x1 = grid_to_px(self.nums[0], width);
@@ -506,28 +518,30 @@ impl DrawSpec {
                         self.shape.as_str()
                     ));
                 }
-                out.nums = vec![x1, y1, x2, y2];
+                out.nums[0] = x1;
+                out.nums[1] = y1;
+                out.nums[2] = x2;
+                out.nums[3] = y2;
             }
             DrawShape::Stroke => {
-                let mut scaled = Vec::with_capacity(self.nums.len());
-                for pair in self.nums.as_chunks::<2>().0 {
-                    scaled.push(grid_to_px(pair[0], width));
-                    scaled.push(grid_to_px(pair[1], height));
+                out.nums.truncate(out.nums.len() & !1);
+                for pair in out.nums.as_chunks_mut::<2>().0 {
+                    pair[0] = grid_to_px(pair[0], width);
+                    pair[1] = grid_to_px(pair[1], height);
                 }
-                out.nums = scaled;
             }
             DrawShape::Pen | DrawShape::Marker if self.nums.len() >= 4 => {
                 // Scale each cumulative endpoint before taking deltas so rounding
                 // does not accumulate drift or push the path outside the frame.
-                let mut gx = i64::from(self.nums[0]);
-                let mut gy = i64::from(self.nums[1]);
-                let mut x = grid_to_px(self.nums[0], width);
-                let mut y = grid_to_px(self.nums[1], height);
-                let mut scaled = Vec::with_capacity(self.nums.len());
-                scaled.push(x);
-                scaled.push(y);
+                out.nums.truncate(out.nums.len() & !1);
+                let mut gx = i64::from(out.nums[0]);
+                let mut gy = i64::from(out.nums[1]);
+                let mut x = grid_to_px(out.nums[0], width);
+                let mut y = grid_to_px(out.nums[1], height);
+                out.nums[0] = x;
+                out.nums[1] = y;
                 let mut any_nonzero = false;
-                for pair in self.nums[2..].as_chunks::<2>().0 {
+                for pair in out.nums[2..].as_chunks_mut::<2>().0 {
                     gx += i64::from(pair[0]);
                     gy += i64::from(pair[1]);
                     let nx = grid_to_px(
@@ -543,8 +557,8 @@ impl DrawSpec {
                     if dx != 0 || dy != 0 {
                         any_nonzero = true;
                     }
-                    scaled.push(dx);
-                    scaled.push(dy);
+                    pair[0] = dx;
+                    pair[1] = dy;
                     x = nx;
                     y = ny;
                 }
@@ -554,7 +568,6 @@ impl DrawSpec {
                         self.shape.as_str()
                     ));
                 }
-                out.nums = scaled;
             }
             DrawShape::Step
             | DrawShape::Label
@@ -563,9 +576,8 @@ impl DrawSpec {
             | DrawShape::Answer
                 if self.nums.len() == 2 =>
             {
-                let x = grid_to_px(self.nums[0], width);
-                let y = grid_to_px(self.nums[1], height);
-                out.nums = vec![x, y];
+                out.nums[0] = grid_to_px(self.nums[0], width);
+                out.nums[1] = grid_to_px(self.nums[1], height);
             }
             _ => {}
         }
@@ -618,10 +630,9 @@ impl DrawLimits {
 
     /// Looks up a speed preset (`slow`, `normal`, `fast`) case-insensitively.
     pub fn speed_preset(name: &str) -> Option<u32> {
-        let lower = name.to_ascii_lowercase();
         Self::SPEED_PRESETS
             .iter()
-            .find(|(k, _)| *k == lower)
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, v)| *v)
     }
 
@@ -687,10 +698,9 @@ impl DrawColor {
 
     /// Looks up the packed `0xRRGGBB` hex value for a named colour (case-insensitive).
     pub fn named_hex(name: &str) -> Option<u32> {
-        let lower = name.to_ascii_lowercase();
         Self::NAMED_RGB
             .iter()
-            .find(|(k, _)| *k == lower)
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
             .map(|(_, rgb)| *rgb)
     }
 
@@ -699,8 +709,8 @@ impl DrawColor {
     /// Enforces [`DrawLimits::MIN_ALPHA`] (`0x40`) even if an unchecked hex colour reaches
     /// the renderer, so overlay marks are never rendered near-invisible.
     pub fn rgba(spec: Option<&str>) -> Option<RgbaColor> {
-        let raw = spec?.to_ascii_lowercase();
-        if let Some(rgb) = Self::named_hex(&raw) {
+        let raw = spec?;
+        if let Some(rgb) = Self::named_hex(raw) {
             return Some(Self::from_rgb_u32(rgb, 1.0));
         }
         let hex = raw.strip_prefix('#')?;
@@ -845,27 +855,43 @@ pub struct DrawWords;
 impl DrawWords {
     /// Produces a short past-tense summary (e.g. `Highlighted "Save"`, `Showed step 2`).
     pub fn done(spec: &DrawSpec) -> String {
-        let what = match spec.shape {
-            DrawShape::Box | DrawShape::Highlight => "Highlighted".to_string(),
-            DrawShape::Circle | DrawShape::Ellipse => "Circled".to_string(),
-            DrawShape::Line => "Drew a line".to_string(),
-            DrawShape::Arrow => "Drew an arrow".to_string(),
-            DrawShape::Stroke | DrawShape::Pen => "Drew".to_string(),
-            DrawShape::Marker => "Marked".to_string(),
-            DrawShape::Step => format!("Showed step {}", spec.step.unwrap_or(1)),
-            DrawShape::Label | DrawShape::Text => "Labelled".to_string(),
-            DrawShape::Card => "Showed a note".to_string(),
+        let prefix = match spec.shape {
+            DrawShape::Box | DrawShape::Highlight => "Highlighted",
+            DrawShape::Circle | DrawShape::Ellipse => "Circled",
+            DrawShape::Line => "Drew a line",
+            DrawShape::Arrow => "Drew an arrow",
+            DrawShape::Stroke | DrawShape::Pen => "Drew",
+            DrawShape::Marker => "Marked",
+            DrawShape::Step => "",
+            DrawShape::Label | DrawShape::Text => "Labelled",
+            DrawShape::Card => return "Showed a note".to_string(),
             DrawShape::Erase => return "Erased a drawing".to_string(),
             DrawShape::Answer => return "Answered".to_string(),
         };
-        if spec.shape != DrawShape::Card
-            && let Some(text) = &spec.text
-            && !text.is_empty()
-        {
-            let truncated: String = text.chars().take(40).collect();
-            return format!("{what} \"{truncated}\"");
+        let truncated = spec.text.as_deref().filter(|t| !t.is_empty()).map(|t| {
+            match t.char_indices().nth(40) {
+                Some((idx, _)) => &t[..idx],
+                None => t,
+            }
+        });
+        if spec.shape == DrawShape::Step {
+            let step = spec.step.unwrap_or(1);
+            return match truncated {
+                Some(t) => format!("Showed step {step} \"{t}\""),
+                None => format!("Showed step {step}"),
+            };
         }
-        what
+        match truncated {
+            Some(t) => {
+                let mut out = String::with_capacity(prefix.len() + t.len() + 3);
+                out.push_str(prefix);
+                out.push_str(" \"");
+                out.push_str(t);
+                out.push('"');
+                out
+            }
+            None => prefix.to_string(),
+        }
     }
 }
 
@@ -1029,14 +1055,6 @@ pub enum DrawEventKind {
 impl DrawEventKind {
     /// Formats a planner feedback sentence for a client `draw.event`.
     pub fn feedback_line(self, ids: &[&str], by_user: bool) -> String {
-        let names = if ids.is_empty() {
-            "a drawing".to_string()
-        } else {
-            ids.iter()
-                .map(|id| format!("@{id}"))
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
         match self {
             Self::Cleared => {
                 if by_user {
@@ -1046,23 +1064,45 @@ impl DrawEventKind {
                     "Your drawings were cleared.".to_string()
                 }
             }
-            Self::Dismissed => {
-                if by_user {
-                    format!("The user dismissed {names}. Do not draw it again unless asked.")
-                } else {
-                    format!("The client removed {names}.")
-                }
-            }
-            Self::Moved => {
-                format!(
-                    "{names} moved with its window or element: the screen changed, look again before clicking."
-                )
-            }
             Self::Paused => {
                 "The user paused drawing: draw lines are not shown until they turn it back on. Answer with say."
                     .to_string()
             }
             Self::Resumed => "Drawing is back on.".to_string(),
+            Self::Dismissed | Self::Moved => {
+                let mut names_buf = String::new();
+                let names: &str = if ids.is_empty() {
+                    "a drawing"
+                } else {
+                    let cap = ids.iter().map(|id| id.len() + 3).sum();
+                    names_buf.reserve(cap);
+                    for (i, id) in ids.iter().enumerate() {
+                        if i > 0 {
+                            names_buf.push_str(", ");
+                        }
+                        names_buf.push('@');
+                        names_buf.push_str(id);
+                    }
+                    &names_buf
+                };
+                match self {
+                    Self::Dismissed => {
+                        if by_user {
+                            format!(
+                                "The user dismissed {names}. Do not draw it again unless asked."
+                            )
+                        } else {
+                            format!("The client removed {names}.")
+                        }
+                    }
+                    Self::Moved => {
+                        format!(
+                            "{names} moved with its window or element: the screen changed, look again before clicking."
+                        )
+                    }
+                    _ => unreachable!(),
+                }
+            }
         }
     }
 }
@@ -1127,57 +1167,27 @@ impl DrawParser {
     ///
     /// Nothing on the overlay is a clickable hyperlink (mirror of `DrawParser.stripLinks`).
     pub fn strip_links(s: &str) -> String {
+        let has_md = s.contains("](");
+        let has_auto = s.as_bytes().contains(&b'<');
+        if !has_md && !has_auto {
+            return s.to_string();
+        }
         let pats = patterns();
-        let pass1 = replace_with_group1(&pats.md_link, s);
-        replace_with_group1(&pats.autolink, &pass1)
+        if has_md && has_auto {
+            let pass1 = replace_with_group1(&pats.md_link, s);
+            replace_with_group1(&pats.autolink, &pass1)
+        } else if has_md {
+            replace_with_group1(&pats.md_link, s)
+        } else {
+            replace_with_group1(&pats.autolink, s)
+        }
     }
 
     /// Splits `rest` on spaces, tabs, newlines, and commas outside single/double quotes.
     ///
     /// Returns `None` if a quoted string is never closed (mirror of `DrawParser.tokens`).
     pub fn tokenize(rest: &str) -> Option<Vec<String>> {
-        let chars: Vec<char> = rest.chars().collect();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < chars.len() {
-            while i < chars.len() && matches!(chars[i], ' ' | '\t' | ',' | '\n' | '\r') {
-                i += 1;
-            }
-            if i >= chars.len() {
-                return Some(out);
-            }
-            if chars[i] == '"' || chars[i] == '\'' {
-                let q = chars[i];
-                let mut j = i + 1;
-                let mut closed = false;
-                while j < chars.len() {
-                    if chars[j] == '\\' {
-                        j += 2;
-                        continue;
-                    }
-                    if chars[j] == q {
-                        closed = true;
-                        break;
-                    }
-                    j += 1;
-                }
-                if !closed || j >= chars.len() {
-                    return None;
-                }
-                out.push(chars[i..=j].iter().collect());
-                i = j + 1;
-            } else {
-                let mut j = i;
-                while j < chars.len()
-                    && !matches!(chars[j], ' ' | '\t' | '\n' | '\r' | ',' | '"' | '\'')
-                {
-                    j += 1;
-                }
-                out.push(chars[i..j].iter().collect());
-                i = j;
-            }
-        }
-        Some(out)
+        tokenize_slices(rest).map(|toks| toks.into_iter().map(str::to_string).collect())
     }
 
     /// Parses one raw DSL line (handling smart quotes, bullets/numbering, backticks,
@@ -1211,8 +1221,6 @@ impl DrawParser {
             return None;
         }
         let mut rest = after_verb.trim_matches(|c| c == ' ' || c == '\t');
-        let verb_raw = verb_word.to_ascii_lowercase();
-        let mut verb = Self::resolve_alias(&verb_raw).to_string();
 
         let in_bounds = |x: i32, y: i32| -> bool {
             match (width, height) {
@@ -1221,20 +1229,22 @@ impl DrawParser {
             }
         };
 
-        if verb == "ink" {
+        let is_ink = verb_word.eq_ignore_ascii_case("ink");
+        let verb = if is_ink {
             let sub_len = rest
                 .bytes()
                 .take_while(|b| b.is_ascii_alphabetic() || *b == b'_')
                 .count();
             let sub_word = &rest[..sub_len];
-            let sub_lower = sub_word.to_ascii_lowercase();
-            let sub_verb = Self::resolve_alias(&sub_lower);
             let sub_after = &rest[sub_len..];
             let boundary_ok = sub_after
                 .chars()
                 .next()
                 .is_none_or(|c| !c.is_alphanumeric());
-            if sub_len == 0 || !Self::is_draw_verb(sub_verb) || !boundary_ok {
+            let Some(sub_verb) = (sub_len > 0 && boundary_ok)
+                .then(|| canonical_draw_verb(sub_word))
+                .flatten()
+            else {
                 return if verb_word.chars().next().is_some_and(|c| c.is_uppercase()) {
                     None
                 } else {
@@ -1242,16 +1252,14 @@ impl DrawParser {
                         "ink needs a shape: box, circle, arrow, line, pen, clear...".to_string(),
                     ))
                 };
-            }
-            verb = sub_verb.to_string();
+            };
             rest = sub_after.trim_matches(|c| c == ' ' || c == '\t');
-        }
-
-        if !Self::is_draw_verb(&verb) {
-            return None;
-        }
-        let effective_word = if verb_raw == "ink" { "ink" } else { verb_word };
-        Self::parse_verb(&verb, effective_word, rest, width, height, in_bounds)
+            sub_verb
+        } else {
+            canonical_draw_verb(verb_word)?
+        };
+        let effective_word = if is_ink { "ink" } else { verb_word };
+        Self::parse_verb(verb, effective_word, rest, width, height, in_bounds)
     }
 
     /// Parses one draw line whose `verb` is already lowercased and de-aliased.
@@ -1287,7 +1295,8 @@ impl DrawParser {
         }
 
         let shape = DrawShape::from_verb(verb)?;
-        let Some(mut toks) = Self::tokenize(rest) else {
+        let mut owned_answer = String::new();
+        let Some(mut toks) = tokenize_slices(rest) else {
             return bad("unterminated quoted string".to_string());
         };
 
@@ -1295,13 +1304,13 @@ impl DrawParser {
             && let Some(first_tok) = toks.first_mut()
             && let Some(stripped) = first_tok.strip_prefix(':')
         {
-            *first_tok = stripped.to_string();
+            *first_tok = stripped;
             if toks[0].is_empty() {
                 toks.remove(0);
             }
         }
 
-        let first = toks.first().map(String::as_str).unwrap_or("");
+        let first = toks.first().copied().unwrap_or("");
         let mut starts = !first.is_empty()
             && (parse_number(first).is_some()
                 || parse_element_ref(first).is_some()
@@ -1314,8 +1323,18 @@ impl DrawParser {
             if let Some(stripped) = body.strip_prefix(':') {
                 body = stripped.trim_matches(|c| c == ' ' || c == '\t');
             }
-            let escaped = body.replace('"', "\\\"");
-            toks = vec![format!("\"{escaped}\"")];
+            owned_answer.reserve(body.len() + 2);
+            owned_answer.push('"');
+            for ch in body.chars() {
+                if ch == '"' {
+                    owned_answer.push_str("\\\"");
+                } else {
+                    owned_answer.push(ch);
+                }
+            }
+            owned_answer.push('"');
+            toks.clear();
+            toks.push(owned_answer.as_str());
             starts = true;
         }
 
@@ -1328,7 +1347,7 @@ impl DrawParser {
         let mut nums: Vec<i32> = Vec::new();
 
         if shape == DrawShape::Step {
-            let Some(k) = parse_number(&toks[0]) else {
+            let Some(k) = parse_number(toks[0]) else {
                 return bad(shape.needs_message().to_string());
             };
             if !(1..=DrawLimits::MAX_STEP as i32).contains(&k) {
@@ -1339,7 +1358,7 @@ impl DrawParser {
         }
 
         if i < toks.len()
-            && let Some(n) = parse_element_ref(&toks[i])
+            && let Some(n) = parse_element_ref(toks[i])
         {
             if !shape.takes_element() {
                 return bad(format!("{verb} takes coordinates, not #N"));
@@ -1351,7 +1370,7 @@ impl DrawParser {
             i += 1;
         } else {
             while i < toks.len() {
-                if let Some(v) = parse_number(&toks[i]) {
+                if let Some(v) = parse_number(toks[i]) {
                     nums.push(v);
                     i += 1;
                 } else {
@@ -1360,8 +1379,8 @@ impl DrawParser {
             }
         }
 
-        if i < toks.len() && is_quoted(&toks[i]) {
-            let parsed_text = match parse_text(&toks[i], shape) {
+        if i < toks.len() && is_quoted(toks[i]) {
+            let parsed_text = match parse_text(toks[i], shape) {
                 Ok(t) => t,
                 Err(reason) => return bad(reason),
             };
@@ -1434,33 +1453,115 @@ fn replace_with_group1(re: &Regex, input: &str) -> String {
     out
 }
 
-fn clean_line(line: &str) -> String {
-    let mut s = line
-        .replace(['\u{201C}', '\u{201D}', '\u{201E}'], "\"")
-        .replace(['\u{2018}', '\u{2019}'], "'");
-    s = s.trim_matches(|c| c == ' ' || c == '\t').to_string();
+fn canonical_draw_verb(word: &str) -> Option<&'static str> {
+    if word.len() > 11 {
+        return None;
+    }
+    let mut buf = [0u8; 11];
+    for (dst, &src) in buf.iter_mut().zip(word.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let lower = std::str::from_utf8(&buf[..word.len()]).ok()?;
+    let resolved = DrawParser::resolve_alias(lower);
+    DrawParser::VERBS.iter().copied().find(|&v| v == resolved)
+}
+
+fn tokenize_slices(rest: &str) -> Option<Vec<&str>> {
+    let bytes = rest.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b',' | b'\n' | b'\r') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            return Some(out);
+        }
+        if bytes[i] == b'"' || bytes[i] == b'\'' {
+            let q = bytes[i];
+            let mut j = i + 1;
+            let mut closed = false;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' {
+                    j += 1;
+                    if j < bytes.len() {
+                        j += rest[j..].chars().next().map_or(0, char::len_utf8);
+                    }
+                    continue;
+                }
+                if bytes[j] == q {
+                    closed = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !closed || j >= bytes.len() {
+                return None;
+            }
+            out.push(&rest[i..=j]);
+            i = j + 1;
+        } else {
+            let mut j = i;
+            while j < bytes.len()
+                && !matches!(bytes[j], b' ' | b'\t' | b'\n' | b'\r' | b',' | b'"' | b'\'')
+            {
+                j += 1;
+            }
+            out.push(&rest[i..j]);
+            i = j;
+        }
+    }
+    Some(out)
+}
+
+fn replace_smart_quotes(s: &str) -> Cow<'_, str> {
+    if s.is_ascii()
+        || !s.chars().any(|c| {
+            matches!(
+                c,
+                '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{2018}' | '\u{2019}'
+            )
+        })
+    {
+        return Cow::Borrowed(s);
+    }
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '\u{201C}' | '\u{201D}' | '\u{201E}' => out.push('"'),
+            '\u{2018}' | '\u{2019}' => out.push('\''),
+            _ => out.push(c),
+        }
+    }
+    Cow::Owned(out)
+}
+
+fn clean_line(line: &str) -> Cow<'_, str> {
+    let mut s = line.trim_matches(|c| c == ' ' || c == '\t');
 
     // Strip a leading bullet (`- * • >`) or list number (`1. ` / `1) `), then any wrapping backticks.
-    if let Some(rest) = strip_list_prefix(&s) {
-        s = rest.to_string();
+    if let Some(rest) = strip_list_prefix(s) {
+        s = rest;
     }
-    s = s
-        .trim_matches('`')
-        .trim_matches(|c| c == ' ' || c == '\t')
-        .to_string();
+    s = s.trim_matches('`').trim_matches(|c| c == ' ' || c == '\t');
 
     // Call syntax `box(10, 10, 50, 20);` -> `box 10, 10, 50, 20`
-    let trimmed_semi = s.strip_suffix(';').unwrap_or(&s).trim_end();
+    let trimmed_semi = s.strip_suffix(';').unwrap_or(s).trim_end();
     if trimmed_semi.ends_with(')')
         && let Some(open) = trimmed_semi.find('(')
     {
         let prefix = &trimmed_semi[..open];
         if !prefix.is_empty() && prefix.bytes().all(|b| b.is_ascii_alphabetic() || b == b'_') {
             let inner = &trimmed_semi[open + 1..trimmed_semi.len() - 1];
-            return format!("{prefix} {inner}");
+            let inner_replaced = replace_smart_quotes(inner);
+            let mut out = String::with_capacity(prefix.len() + 1 + inner_replaced.len());
+            out.push_str(prefix);
+            out.push(' ');
+            out.push_str(&inner_replaced);
+            return Cow::Owned(out);
         }
     }
-    s
+    replace_smart_quotes(s)
 }
 
 fn strip_list_prefix(s: &str) -> Option<&str> {
@@ -1494,37 +1595,40 @@ fn is_quoted(token: &str) -> bool {
         && bytes[bytes.len() - 1] == bytes[0]
 }
 
-fn unquote(text: &str) -> String {
+fn unquote(text: &str) -> Cow<'_, str> {
     let s = text.trim_matches(|c| c == ' ' || c == '\t');
     if !is_quoted(s) {
-        return s.to_string();
+        return Cow::Borrowed(s);
     }
-    let inner: Vec<char> = s[1..s.len() - 1].chars().collect();
+    let inner = &s[1..s.len() - 1];
+    if !inner.as_bytes().contains(&b'\\') {
+        return Cow::Borrowed(inner);
+    }
     let mut out = String::with_capacity(inner.len());
-    let mut i = 0;
-    while i < inner.len() {
-        let ch = inner[i];
-        if ch == '\\' && i + 1 < inner.len() {
-            match inner[i + 1] {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                c @ ('"' | '\'' | '\\') => out.push(c),
-                other => {
-                    out.push('\\');
-                    out.push(other);
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                match next {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    c @ ('"' | '\'' | '\\') => out.push(c),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
                 }
+            } else {
+                out.push('\\');
             }
-            i += 2;
             continue;
         }
         out.push(ch);
-        i += 1;
     }
-    out
+    Cow::Owned(out)
 }
 
-fn quote_dsl_string(text: &str) -> String {
-    let mut out = String::with_capacity(text.len() + 2);
+fn push_quoted_dsl_string(out: &mut String, text: &str) {
     out.push('"');
     for ch in text.chars() {
         match ch {
@@ -1536,7 +1640,6 @@ fn quote_dsl_string(text: &str) -> String {
         }
     }
     out.push('"');
-    out
 }
 
 fn is_number_str(t: &str) -> bool {
@@ -1572,6 +1675,9 @@ fn is_number_str(t: &str) -> bool {
 fn parse_number(t: &str) -> Option<i32> {
     if !is_number_str(t) {
         return None;
+    }
+    if !t.as_bytes().contains(&b'.') {
+        return t.parse::<i32>().ok();
     }
     let d: f64 = t.parse().ok()?;
     if !d.is_finite() || d < f64::from(i32::MIN) || d > f64::from(i32::MAX) {
@@ -1625,7 +1731,13 @@ fn parse_text(raw: &str, shape: DrawShape) -> Result<String, String> {
         return Ok(plain);
     }
 
-    let s = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut s = String::with_capacity(t.len());
+    for (idx, part) in t.split_whitespace().enumerate() {
+        if idx > 0 {
+            s.push(' ');
+        }
+        s.push_str(part);
+    }
     let limit = if shape == DrawShape::Text {
         DrawLimits::MAX_TEXT
     } else {
@@ -1669,51 +1781,58 @@ fn is_valid_icon(value: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'.')
 }
 
-fn parse_options(spec: &mut DrawSpec, opts: &[String]) -> Result<(), String> {
+fn parse_options(spec: &mut DrawSpec, opts: &[&str]) -> Result<(), String> {
     let verb = spec.shape.as_str();
-    for o in opts {
+    for &o in opts {
         let (raw_key, value_opt) = match o.split_once('=') {
             Some((k, v)) => (k, Some(v)),
-            None => (o.as_str(), None),
+            None => (o, None),
         };
-        let key = raw_key.to_ascii_lowercase();
         let eq = value_opt.is_some();
         let value = value_opt.unwrap_or("");
 
-        if o.starts_with('@') || (key == "id" && eq) {
+        if o.starts_with('@') || (raw_key.eq_ignore_ascii_case("id") && eq) {
             let name = o.strip_prefix('@').unwrap_or(value);
             if !is_valid_id(name) {
                 return Err(format!("bad id '{o}': 1-24 letters, digits, - or _"));
             }
             spec.id = Some(name.to_string());
-        } else if key == "keep" && !eq {
+        } else if raw_key.eq_ignore_ascii_case("keep") && !eq {
             spec.keep = true;
-        } else if key == "straight" && !eq && spec.shape == DrawShape::Arrow {
-            spec.straight = true;
-        } else if ((key == "color" || key == "colour") && eq)
-            || (!eq && DrawLimits::is_named_color(&key))
+        } else if raw_key.eq_ignore_ascii_case("straight") && !eq && spec.shape == DrawShape::Arrow
         {
-            let c = if eq { value } else { key.as_str() };
-            let c_lower = c.to_ascii_lowercase();
-            if DrawLimits::is_named_color(&c_lower) {
-                spec.color = Some(c_lower);
-            } else if is_valid_hex_color(c) {
-                if c.len() == 9 {
-                    let alpha = u8::from_str_radix(&c[7..9], 16).unwrap_or(0);
+            spec.straight = true;
+        } else if (raw_key.eq_ignore_ascii_case("color") || raw_key.eq_ignore_ascii_case("colour"))
+            && eq
+        {
+            if let Some(&named) = DrawLimits::COLORS
+                .iter()
+                .find(|name| name.eq_ignore_ascii_case(value))
+            {
+                spec.color = Some(named.to_string());
+            } else if is_valid_hex_color(value) {
+                if value.len() == 9 {
+                    let alpha = u8::from_str_radix(&value[7..9], 16).unwrap_or(0);
                     if alpha < DrawLimits::MIN_ALPHA {
                         return Err(format!(
-                            "color '{c}' is nearly invisible: alpha at least {:02x}",
+                            "color '{value}' is nearly invisible: alpha at least {:02x}",
                             DrawLimits::MIN_ALPHA
                         ));
                     }
                 }
-                spec.color = Some(c_lower);
+                spec.color = Some(value.to_ascii_lowercase());
             } else {
                 return Err(format!(
-                    "unknown color '{c}': use a name (red, orange, yellow, green, mint, teal...) or #RRGGBB"
+                    "unknown color '{value}': use a name (red, orange, yellow, green, mint, teal...) or #RRGGBB"
                 ));
             }
-        } else if key == "icon" && eq && spec.shape.takes_icon() {
+        } else if !eq
+            && let Some(&named) = DrawLimits::COLORS
+                .iter()
+                .find(|name| name.eq_ignore_ascii_case(raw_key))
+        {
+            spec.color = Some(named.to_string());
+        } else if raw_key.eq_ignore_ascii_case("icon") && eq && spec.shape.takes_icon() {
             if !is_valid_icon(value) {
                 return Err(format!(
                     "bad icon '{value}': an SF Symbol name like star.fill"
@@ -1725,7 +1844,7 @@ fn parse_options(spec: &mut DrawSpec, opts: &[String]) -> Result<(), String> {
                 ));
             }
             spec.icon = Some(value.to_string());
-        } else if key == "width" && eq && spec.shape.takes_width() {
+        } else if raw_key.eq_ignore_ascii_case("width") && eq && spec.shape.takes_width() {
             let Some(w) = parse_number(value) else {
                 return Err(format!("width must be 1-{}", DrawLimits::MAX_WIDTH));
             };
@@ -1733,7 +1852,7 @@ fn parse_options(spec: &mut DrawSpec, opts: &[String]) -> Result<(), String> {
                 return Err(format!("width must be 1-{}", DrawLimits::MAX_WIDTH));
             }
             spec.width = Some(w as u32);
-        } else if key == "speed" && eq && spec.shape.is_paced() {
+        } else if raw_key.eq_ignore_ascii_case("speed") && eq && spec.shape.is_paced() {
             let parsed_speed = DrawLimits::speed_preset(value)
                 .or_else(|| parse_number(value).and_then(|v| u32::try_from(v).ok()));
             let Some(s) = parsed_speed else {

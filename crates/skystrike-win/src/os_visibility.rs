@@ -1402,7 +1402,7 @@ impl VisibilityWindow for Win32VisibilityWindow {
             HWND_BOTTOM, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SetWindowPos,
         };
 
-        if self.is_destroyed() || !self.is_focused() {
+        if !self.is_focused() {
             return;
         }
         // SAFETY: Non-activating z-order demotion; caller's `let_go` subsequently

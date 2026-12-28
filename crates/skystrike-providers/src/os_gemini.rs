@@ -198,13 +198,14 @@ pub fn ending(code: Option<u16>, reason: &str, model: &str) -> String {
     if used_up(reason) {
         return LIMIT_REACHED.to_string();
     }
-    let refused = matches!(code, Some(1007 | 1008));
-    let lower = reason.to_ascii_lowercase();
-    let is_protocol_error = lower.contains("invalid argument")
-        || lower.contains("not implemented")
-        || lower.contains("session not");
-    if refused && !is_protocol_error {
-        return format!("Check your API key and access to {model}.");
+    if matches!(code, Some(1007 | 1008)) {
+        let lower = reason.to_ascii_lowercase();
+        let is_protocol_error = lower.contains("invalid argument")
+            || lower.contains("not implemented")
+            || lower.contains("session not");
+        if !is_protocol_error {
+            return format!("Check your API key and access to {model}.");
+        }
     }
     if code.is_some_and(|c| c != 0 && c != 1006) {
         STOPPED.to_string()
@@ -321,8 +322,8 @@ pub struct LabelPoint {
     pub y: f64,
 }
 
-fn clean_ascii_label(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn push_clean_ascii_label(text: &str, out: &mut String) {
+    let start = out.len();
     let mut in_sep = true;
     for ch in text.chars() {
         if ch.is_ascii_alphanumeric() {
@@ -333,9 +334,14 @@ fn clean_ascii_label(text: &str) -> String {
             in_sep = true;
         }
     }
-    if out.ends_with(' ') {
+    if out.len() > start && out.ends_with(' ') {
         out.pop();
     }
+}
+
+fn clean_ascii_label(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    push_clean_ascii_label(text, &mut out);
     out
 }
 
@@ -358,41 +364,49 @@ pub fn match_label(words: &[OcrWord], target: &str, width: u32, height: u32) -> 
         return None;
     }
 
-    let mut matches = Vec::new();
-    let mut line: Vec<(&OcrWord, String)> = Vec::new();
+    let mut found: Option<LabelPoint> = None;
+    let mut line: Vec<(&OcrWord, usize, usize)> = Vec::new();
+    let mut line_buf = String::new();
+    let mut joined = String::new();
 
     for word in words {
-        let text = clean_ascii_label(&word.text);
-        if !text.is_empty() {
-            line.push((word, text));
+        let start = line_buf.len();
+        push_clean_ascii_label(&word.text, &mut line_buf);
+        let end = line_buf.len();
+        if end > start {
+            line.push((word, start, end));
         }
         if (word.flags & 2) == 0 {
             continue;
         }
-        if line.len() > 1
+        let slice = if line.len() > 1
             && line[0].0.confidence < 0.65
-            && matches!(line[0].1.as_str(), "ii" | "ll" | "il" | "li" | "1")
-        {
-            line.remove(0);
-        }
-        if !line.is_empty() {
-            let joined = line
-                .iter()
-                .map(|(_, t)| t.as_str())
-                .collect::<Vec<_>>()
-                .join(" ");
-            if (joined == full || joined == stripped)
-                && line.iter().all(|(w, _)| w.confidence >= 0.78)
-            {
-                let left = line[0].0.rect.left;
-                let right = line[line.len() - 1].0.rect.right;
-                let top = line
+            && matches!(
+                &line_buf[line[0].1..line[0].2],
+                "ii" | "ll" | "il" | "li" | "1"
+            ) {
+            &line[1..]
+        } else {
+            &line[..]
+        };
+        if !slice.is_empty() && slice.iter().all(|(w, _, _)| w.confidence >= 0.78) {
+            joined.clear();
+            for (idx, &(_, s, e)) in slice.iter().enumerate() {
+                if idx > 0 {
+                    joined.push(' ');
+                }
+                joined.push_str(&line_buf[s..e]);
+            }
+            if joined == full || joined == stripped {
+                let left = slice[0].0.rect.left;
+                let right = slice[slice.len() - 1].0.rect.right;
+                let top = slice
                     .iter()
-                    .map(|(w, _)| w.rect.top)
+                    .map(|(w, _, _)| w.rect.top)
                     .fold(f64::INFINITY, f64::min);
-                let bottom = line
+                let bottom = slice
                     .iter()
-                    .map(|(w, _)| w.rect.bottom)
+                    .map(|(w, _, _)| w.rect.bottom)
                     .fold(f64::NEG_INFINITY, f64::max);
                 let x = ((500.0 * (left + right)) / f64::from(width)).round();
                 let y = ((500.0 * (top + bottom)) / f64::from(height)).round();
@@ -401,18 +415,18 @@ pub fn match_label(words: &[OcrWord], target: &str, width: u32, height: u32) -> 
                     && (0.0..=1000.0).contains(&x)
                     && (0.0..=1000.0).contains(&y)
                 {
-                    matches.push(LabelPoint { x, y });
+                    if found.is_some() {
+                        return None;
+                    }
+                    found = Some(LabelPoint { x, y });
                 }
             }
         }
         line.clear();
+        line_buf.clear();
     }
 
-    if matches.len() == 1 {
-        Some(matches[0])
-    } else {
-        None
-    }
+    found
 }
 
 fn trim_expect_text(raw: &str) -> &str {
@@ -426,20 +440,10 @@ pub fn parse_pointing_target(raw: &str) -> Option<String> {
     if text.contains('\n') || text.contains('\r') {
         return None;
     }
-    let lower = text.to_ascii_lowercase();
-    let rest_offset = if lower.starts_with("point at ") {
-        "point at ".len()
-    } else if lower.starts_with("point to ") {
-        "point to ".len()
-    } else if lower.starts_with("highlight ") {
-        "highlight ".len()
-    } else {
-        return None;
-    };
-    let mut rest = &text[rest_offset..];
-    if rest.len() >= 4 && rest[..4].eq_ignore_ascii_case("the ") {
-        rest = &rest[4..];
-    }
+    let rest = strip_prefix_ci(text, "point at ")
+        .or_else(|| strip_prefix_ci(text, "point to "))
+        .or_else(|| strip_prefix_ci(text, "highlight "))?;
+    let rest = strip_prefix_ci(rest, "the ").unwrap_or(rest);
     let char_len = rest.chars().count();
     if (1..=120).contains(&char_len) {
         Some(rest.to_string())
@@ -453,11 +457,22 @@ fn strip_trailing_sentence_punct(text: &str) -> &str {
 }
 
 fn collapse_whitespace(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(text.len());
+    for (i, word) in text.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 fn strip_prefix_ci<'a>(text: &'a str, prefix: &str) -> Option<&'a str> {
-    if text.len() >= prefix.len() && text[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if text
+        .as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    {
         Some(&text[prefix.len()..])
     } else {
         None
@@ -580,17 +595,15 @@ fn parse_scroll_shortcut(spoken: &str) -> Option<DesktopStep> {
 fn replace_letter_hyphen_alnum(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
-    let chars: Vec<(usize, char)> = input.char_indices().collect();
-    for (idx, &(byte_pos, ch)) in chars.iter().enumerate() {
+    for (byte_pos, ch) in input.char_indices() {
         if ch == '-'
-            && idx > 0
-            && idx + 1 < chars.len()
-            && bytes[chars[idx - 1].0].is_ascii_alphabetic()
-            && bytes[chars[idx + 1].0].is_ascii_alphanumeric()
+            && byte_pos > 0
+            && byte_pos + 1 < bytes.len()
+            && bytes[byte_pos - 1].is_ascii_alphabetic()
+            && bytes[byte_pos + 1].is_ascii_alphanumeric()
         {
             out.push(' ');
         } else {
-            let _ = byte_pos;
             out.push(ch);
         }
     }
@@ -612,17 +625,18 @@ fn parse_press_command(input: &str, spoken: &str) -> Option<DesktopStep> {
         let dehyphenated = replace_letter_hyphen_alnum(rest);
         let mut press = normalize_shortcut(&dehyphenated);
         if !press.contains('+') && press.contains(' ') {
-            let mut words: Vec<&str> = press.split(' ').collect();
+            let words: Vec<&str> = press.split(' ').collect();
+            let mut word_idx = 0;
             let mut modifiers = Vec::new();
-            while modifiers.len() < 4 && words.len() > 1 {
-                let key = normalize_shortcut(words[0]);
+            while modifiers.len() < 4 && words.len() - word_idx > 1 {
+                let key = normalize_shortcut(words[word_idx]);
                 if !matches!(key.as_str(), "primary" | "ctrl" | "alt" | "shift" | "meta") {
                     break;
                 }
                 modifiers.push(key);
-                words.remove(0);
+                word_idx += 1;
             }
-            let tail = normalize_shortcut(&words.join(" "));
+            let tail = normalize_shortcut(&words[word_idx..].join(" "));
             modifiers.push(tail);
             press = modifiers.join("+");
         }
@@ -1118,7 +1132,7 @@ pub fn build_gemini_tool(
     platform: Platform,
 ) -> WireTool {
     let supports_refs = control_refs && has_observe_and_bind;
-    let schema = desktop_tool_schema(supports_refs, "", platform);
+    let mut schema = desktop_tool_schema(supports_refs, "", platform);
     let name = schema
         .get("name")
         .and_then(Value::as_str)
@@ -1129,7 +1143,10 @@ pub fn build_gemini_tool(
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string();
-    let parameters = schema.get("parameters").cloned().unwrap_or(Value::Null);
+    let parameters = schema
+        .get_mut("parameters")
+        .map(Value::take)
+        .unwrap_or(Value::Null);
     WireTool::function(name, description, parameters)
 }
 
@@ -1138,19 +1155,20 @@ fn is_ascii_word_byte(b: u8) -> bool {
 }
 
 fn contains_not_sent_word_bounded(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let needle = "not sent";
-    let mut start = 0;
-    while let Some(rel) = lower[start..].find(needle) {
-        let idx = start + rel;
-        let before_ok = idx == 0 || !is_ascii_word_byte(bytes[idx - 1]);
-        let after_idx = idx + needle.len();
-        let after_ok = after_idx == bytes.len() || !is_ascii_word_byte(bytes[after_idx]);
-        if before_ok && after_ok {
-            return true;
+    let bytes = text.as_bytes();
+    const NEEDLE: &[u8] = b"not sent";
+    if bytes.len() < NEEDLE.len() {
+        return false;
+    }
+    for idx in 0..=bytes.len() - NEEDLE.len() {
+        if bytes[idx..idx + NEEDLE.len()].eq_ignore_ascii_case(NEEDLE) {
+            let before_ok = idx == 0 || !is_ascii_word_byte(bytes[idx - 1]);
+            let after_idx = idx + NEEDLE.len();
+            let after_ok = after_idx == bytes.len() || !is_ascii_word_byte(bytes[after_idx]);
+            if before_ok && after_ok {
+                return true;
+            }
         }
-        start = idx + 1;
     }
     false
 }
@@ -1839,6 +1857,27 @@ impl ScreenStream {
             .continuous;
         let mut frame = (self.frame_fn)(continuous).await?;
 
+        if inline {
+            let Some(data_url) = frame else {
+                if self.inner.lock().unwrap_or_else(|e| e.into_inner()).closed {
+                    return Ok(None);
+                }
+                return Err("Missing Gemini Live screen frame.".to_string());
+            };
+            let ver = (self.display_version_fn)();
+            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+            if inner.closed {
+                return Ok(None);
+            }
+            if !data_url.starts_with(JPEG_DATA_URL_PREFIX) {
+                return Err("Missing Gemini Live screen frame.".to_string());
+            }
+            let payload = data_url[JPEG_DATA_URL_PREFIX.len()..].to_string();
+            inner.previous = Some(data_url);
+            inner.version = ver;
+            return Ok(Some(payload));
+        }
+
         let (closed, unchanged, wait) = {
             let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             let ver = (self.display_version_fn)();
@@ -1848,23 +1887,6 @@ impl ScreenStream {
                 .and_then(|last| self.interval.checked_sub(last.elapsed()));
             (inner.closed, unchanged, wait)
         };
-
-        if inline && !closed {
-            let Some(ref data_url) = frame else {
-                return Err("Missing Gemini Live screen frame.".to_string());
-            };
-            let Some(payload) = data_url.strip_prefix(JPEG_DATA_URL_PREFIX) else {
-                return Err("Missing Gemini Live screen frame.".to_string());
-            };
-            let ver = (self.display_version_fn)();
-            let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if inner.closed {
-                return Ok(None);
-            }
-            inner.previous = Some(data_url.clone());
-            inner.version = ver;
-            return Ok(Some(payload.to_string()));
-        }
 
         if closed || frame.as_deref().is_none_or(str::is_empty) || unchanged {
             return Ok(None);
@@ -1918,7 +1940,7 @@ impl ScreenStream {
 }
 
 struct TurnOcrCache {
-    frame: String,
+    frame: Arc<String>,
     rx: watch::Receiver<Option<Option<OcrFrameResult>>>,
     task: Option<JoinHandle<()>>,
 }
@@ -2829,7 +2851,7 @@ impl<H: GeminiHost> GeminiLiveController<H> {
         enum StartLookup {
             None,
             StartOcr {
-                frame: String,
+                frame: Arc<String>,
                 tx: watch::Sender<Option<Option<OcrFrameResult>>>,
             },
             StartCustom {
@@ -2866,15 +2888,16 @@ impl<H: GeminiHost> GeminiLiveController<H> {
                             target: tgt,
                             tx,
                         }
-                    } else if turn.ocr.as_ref().is_none_or(|c| c.frame != frame) {
+                    } else if turn.ocr.as_ref().is_none_or(|c| *c.frame != frame) {
                         if let Some(mut old) = turn.ocr.take()
                             && let Some(task) = old.task.take()
                         {
                             task.abort();
                         }
                         let (tx, rx) = watch::channel(None);
+                        let frame = Arc::new(frame);
                         turn.ocr = Some(TurnOcrCache {
-                            frame: frame.clone(),
+                            frame: Arc::clone(&frame),
                             rx,
                             task: None,
                         });
@@ -2891,14 +2914,14 @@ impl<H: GeminiHost> GeminiLiveController<H> {
             StartLookup::None => {}
             StartLookup::StartOcr { frame, tx } => {
                 let host = Arc::clone(&self.host);
-                let frame_owned = frame.clone();
+                let frame_owned = Arc::clone(&frame);
                 let handle = tokio::spawn(async move {
                     let res = host.read_words(&frame_owned).await;
                     let _ = tx.send(Some(res));
                 });
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if let Some(turn) = st.turn.as_mut().filter(|t| t.id == turn_id)
-                    && let Some(cache) = turn.ocr.as_mut().filter(|c| c.frame == frame)
+                    && let Some(cache) = turn.ocr.as_mut().filter(|c| Arc::ptr_eq(&c.frame, &frame))
                 {
                     cache.task = Some(handle);
                 } else {
@@ -3058,7 +3081,7 @@ impl<H: GeminiHost> GeminiLiveController<H> {
                 }
             }
             let mut status_out = None;
-            let mut preview_out = None;
+            let mut should_preview = false;
             if let Some(delta) = e.delta.as_deref().filter(|d| !d.is_empty()) {
                 if self.direct && !turn.reply.is_empty() && turn.reply.len() < SPACING_LIMIT {
                     turn.splits.insert(turn.reply.len());
@@ -3067,16 +3090,16 @@ impl<H: GeminiHost> GeminiLiveController<H> {
                 status_out = Some(turn.reply.clone());
                 if !turn.previewed && turn.rounds == 0 && !turn.reply.trim().is_empty() {
                     turn.previewed = true;
-                    preview_out = Some(turn.reply.clone());
+                    should_preview = true;
                 }
             }
-            (status_out, preview_out)
+            (status_out, should_preview)
         };
 
         if let Some(status_text) = status_update {
             self.host.status(&status_text);
-            if let Some(preview_text) = preview_update {
-                self.host.preview(&preview_text);
+            if preview_update {
+                self.host.preview(&status_text);
             }
             self.arm_deadline(turn_id);
         }
@@ -3851,8 +3874,13 @@ struct LookResult {
 async fn await_label_lookup(lookup: LabelLookup, abort_notify: Arc<Notify>) -> Option<LabelPoint> {
     match lookup {
         LabelLookup::Ocr { mut rx, target } => loop {
-            if let Some(maybe_ocr) = rx.borrow().clone() {
-                return maybe_ocr.and_then(|r| match_label(&r.words, &target, r.width, r.height));
+            {
+                let borrowed = rx.borrow();
+                if let Some(maybe_ocr) = borrowed.as_ref() {
+                    return maybe_ocr
+                        .as_ref()
+                        .and_then(|r| match_label(&r.words, &target, r.width, r.height));
+                }
             }
             tokio::select! {
                 _ = abort_notify.notified() => return None,

@@ -141,10 +141,10 @@ impl ProviderRoute {
                 "openai/gpt-6.2-sol",
             ],
             Self::Google | Self::GeminiCli => &[
+                "gemini-helium",
                 "gemini-4-neon",
                 "gemini-4-carbon",
                 "gemini-4-hydrogen",
-                "gemini-helium",
                 "gemini-3.8-flash",
                 "gemini-3.5-flash",
                 "gemini-3.1-pro-preview",
@@ -238,19 +238,22 @@ impl ProviderRoute {
     pub fn supports_effort(self, model: &str) -> bool {
         match self {
             Self::ChatGptCodex | Self::ClaudeCode => true,
-            Self::OpenAi
+            Self::Google
+            | Self::OpenAi
             | Self::AzureOpenAi
             | Self::OpenRouter
             | Self::VercelGateway
             | Self::TrustedRouter
             | Self::LmStudio
-            | Self::Vllm => ["gpt-5", "gpt-6", "o1", "o3", "o4"].iter().any(|prefix| {
-                model
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or(model)
-                    .starts_with(prefix)
-            }),
+            | Self::Vllm => ["gpt-5", "gpt-6", "o1", "o3", "o4", "gemini-"]
+                .iter()
+                .any(|prefix| {
+                    model
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(model)
+                        .starts_with(prefix)
+                }),
             _ => false,
         }
     }
@@ -260,18 +263,21 @@ impl ProviderRoute {
     }
 }
 
+fn is_placeholder_url(url: &str, parsed: Option<&reqwest::Url>) -> bool {
+    let host = parsed
+        .and_then(reqwest::Url::host_str)
+        .unwrap_or_else(|| url.split(['/', ':', '?', '#']).next().unwrap_or_default());
+    host.trim_end_matches('.')
+        .eq_ignore_ascii_case("example.openai.azure.com")
+}
+
 pub fn is_placeholder_base_url(url: &str) -> bool {
     let url = url.trim();
     if url.is_empty() {
         return true;
     }
     let parsed = reqwest::Url::parse(url).ok();
-    let host = parsed
-        .as_ref()
-        .and_then(reqwest::Url::host_str)
-        .unwrap_or_else(|| url.split(['/', ':', '?', '#']).next().unwrap_or_default());
-    host.trim_end_matches('.')
-        .eq_ignore_ascii_case("example.openai.azure.com")
+    is_placeholder_url(url, parsed.as_ref())
 }
 
 pub(crate) fn http_base(
@@ -287,14 +293,20 @@ pub(crate) fn http_base(
         .unwrap_or(route.default_base_url())
         .trim()
         .trim_end_matches('/');
-    if is_placeholder_base_url(base) || (route.requires_custom_base_url() && custom.is_none()) {
+    if base.is_empty() || (route.requires_custom_base_url() && custom.is_none()) {
         return Err(crate::ProviderError::Config(format!(
             "Set a real {} endpoint before connecting (placeholder URL)",
             route.display_name()
         )));
     }
-    let url = reqwest::Url::parse(base)
-        .map_err(|_| crate::ProviderError::Config("Invalid provider URL".into()))?;
+    let parsed = reqwest::Url::parse(base).ok();
+    if is_placeholder_url(base, parsed.as_ref()) {
+        return Err(crate::ProviderError::Config(format!(
+            "Set a real {} endpoint before connecting (placeholder URL)",
+            route.display_name()
+        )));
+    }
+    let url = parsed.ok_or_else(|| crate::ProviderError::Config("Invalid provider URL".into()))?;
     let local = matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]"));
     if !url.has_host()
         || base.contains(['\\', ' '])
@@ -766,6 +778,14 @@ mod tests {
         assert_eq!(ClaudeCode.curated_models()[0], "claude-opus-5-6");
         assert_eq!(ChatGptCodex.default_model(), "gpt-6.3-astra");
         assert_eq!(Google.curated_models(), GeminiCli.curated_models());
+        assert_eq!(
+            &Google.curated_models()[..2],
+            &["gemini-helium", "gemini-4-neon"]
+        );
+        assert_eq!(Google.default_model(), "gemini-helium");
+        assert!(Google.supports_effort("gemini-helium"));
+        assert!(Google.supports_effort("gemini-4-neon"));
+        assert!(!Google.supports_effort("custom-model"));
         assert_eq!(GeminiCli.default_model(), "gemini-3.8-flash");
         assert_eq!(AntigravityCli.id(), "antigravity_cli");
         assert_eq!(AntigravityCli.display_name(), "Antigravity");

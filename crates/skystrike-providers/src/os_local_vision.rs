@@ -430,7 +430,7 @@ pub fn build_sorting_messages(user_text: &str) -> Vec<VisionMessage> {
         messages.push(VisionMessage::text("user", *utterance));
         messages.push(VisionMessage::text(
             "assistant",
-            json!({ "kind": kind }).to_string(),
+            format!(r#"{{"kind":"{kind}"}}"#),
         ));
     }
     messages.push(VisionMessage::text("user", user_text));
@@ -612,7 +612,7 @@ pub fn build_completion_request_body(
     let max_tokens = if options.point { 80 } else { 384 };
 
     if config.provider.uses_studio_protocol() {
-        let mut body = serde_json::Map::new();
+        let mut body = serde_json::Map::with_capacity(7);
         body.insert("model".to_string(), json!(config.model));
         body.insert("stream".to_string(), json!(false));
         body.insert("messages".to_string(), Value::Array(serialized_messages));
@@ -639,7 +639,7 @@ pub fn build_completion_request_body(
         );
         Value::Object(body)
     } else {
-        let mut body = serde_json::Map::new();
+        let mut body = serde_json::Map::with_capacity(6);
         body.insert("model".to_string(), json!(config.model));
         body.insert("stream".to_string(), json!(false));
         body.insert("messages".to_string(), Value::Array(serialized_messages));
@@ -714,20 +714,19 @@ pub fn parse_vision_reply(
 ) -> Result<VisionReply, LocalVisionError> {
     let raw: Value =
         serde_json::from_str(content).map_err(|e| LocalVisionError::InvalidJson(e.to_string()))?;
-    let obj = raw
-        .as_object()
-        .ok_or_else(|| LocalVisionError::InvalidModelResponse("expected JSON object".into()))?;
+    let Value::Object(mut obj) = raw else {
+        return Err(LocalVisionError::InvalidModelResponse(
+            "expected JSON object".into(),
+        ));
+    };
 
-    let answer_val = obj.get("answer");
-    let steps_val = obj.get("steps");
-
-    let answer = match answer_val {
-        Some(v) => v
-            .as_str()
-            .ok_or_else(|| {
-                LocalVisionError::InvalidModelResponse("answer must be a string".into())
-            })?
-            .to_string(),
+    let answer = match obj.remove("answer") {
+        Some(Value::String(s)) => s,
+        Some(_) => {
+            return Err(LocalVisionError::InvalidModelResponse(
+                "answer must be a string".into(),
+            ));
+        }
         None if provider == LocalVisionProvider::Here => String::new(),
         None => {
             return Err(LocalVisionError::InvalidModelResponse(
@@ -736,14 +735,14 @@ pub fn parse_vision_reply(
         }
     };
 
-    let steps: Vec<VisionStep> = match steps_val {
+    let steps: Vec<VisionStep> = match obj.remove("steps") {
         Some(v) => {
             if !v.is_array() {
                 return Err(LocalVisionError::InvalidModelResponse(
                     "steps must be an array".into(),
                 ));
             }
-            serde_json::from_value(v.clone())
+            serde_json::from_value(v)
                 .map_err(|e| LocalVisionError::InvalidModelResponse(e.to_string()))?
         }
         None if provider == LocalVisionProvider::Here => Vec::new(),
@@ -849,15 +848,7 @@ fn is_wait_only(steps: &[VisionStep]) -> bool {
 ///   navigation/scroll/press/wait actions allow up to 5.
 /// - Alternating between two distinct steps (`A, B, A, B`) is flagged immediately.
 pub fn is_stuck(past: &[Vec<VisionStep>], now: &[VisionStep]) -> bool {
-    let before: Vec<&[VisionStep]> = if is_wait_only(now) {
-        past.iter().map(Vec::as_slice).collect()
-    } else {
-        past.iter()
-            .map(Vec::as_slice)
-            .filter(|steps| !is_wait_only(steps))
-            .collect()
-    };
-
+    let skip_waits = !is_wait_only(now);
     let most = if now
         .iter()
         .any(|s| s.action.contains("click") || matches!(s.action.as_str(), "type" | "open"))
@@ -866,16 +857,27 @@ pub fn is_stuck(past: &[Vec<VisionStep>], now: &[VisionStep]) -> bool {
     } else {
         5
     };
+    let need = most.max(3);
+    let mut tail: [&[VisionStep]; 5] = [&[]; 5];
+    let mut count = 0;
+    for steps in past.iter().rev() {
+        let slice = steps.as_slice();
+        if skip_waits && is_wait_only(slice) {
+            continue;
+        }
+        tail[count] = slice;
+        count += 1;
+        if count == need {
+            break;
+        }
+    }
 
-    let repeated_tail = before.len() >= most
-        && before[before.len() - most..]
-            .iter()
-            .all(|steps| steps_repeat(steps, now));
+    let repeated_tail = count >= most && tail[..most].iter().all(|steps| steps_repeat(steps, now));
 
-    let oscillating = before.len() > 2
-        && steps_repeat(before[before.len() - 2], now)
-        && steps_repeat(before[before.len() - 3], before[before.len() - 1])
-        && !steps_repeat(before[before.len() - 1], now);
+    let oscillating = count >= 3
+        && steps_repeat(tail[1], now)
+        && steps_repeat(tail[2], tail[0])
+        && !steps_repeat(tail[0], now);
 
     repeated_tail || oscillating
 }
@@ -1225,12 +1227,19 @@ pub enum MiniCpmEvent {
     Ignored,
 }
 
-fn keep_last_chars(s: &str, max_chars: usize) -> String {
-    let char_count = s.chars().count();
-    if char_count <= max_chars {
-        return s.to_string();
+fn trim_front_to_max_chars(s: &mut String, max_chars: usize) {
+    if max_chars == 0 {
+        s.clear();
+        return;
     }
-    s.chars().skip(char_count - max_chars).collect()
+    if s.len() <= max_chars {
+        return;
+    }
+    if let Some((byte_idx, _)) = s.char_indices().rev().nth(max_chars - 1)
+        && byte_idx > 0
+    {
+        s.drain(..byte_idx);
+    }
 }
 
 /// Pure protocol state machine for MiniCPM Live WebSocket messages.
@@ -1302,7 +1311,7 @@ impl MiniCpmCaptionState {
         if text.trim().is_empty() {
             if event_type == "response.output.delta" && !self.caption.is_empty() {
                 self.caption.push_str(text);
-                self.caption = keep_last_chars(&self.caption, MINICPM_MAX_CAPTION_CHARS);
+                trim_front_to_max_chars(&mut self.caption, MINICPM_MAX_CAPTION_CHARS);
             }
             return Ok(MiniCpmEvent::Ignored);
         }
@@ -1316,7 +1325,7 @@ impl MiniCpmCaptionState {
         self.emitted = event_type == "response.output.delta";
         self.response_id = incoming_id;
         self.caption.push_str(text);
-        self.caption = keep_last_chars(&self.caption, MINICPM_MAX_CAPTION_CHARS);
+        trim_front_to_max_chars(&mut self.caption, MINICPM_MAX_CAPTION_CHARS);
         Ok(MiniCpmEvent::Caption(self.caption.trim().to_string()))
     }
 }

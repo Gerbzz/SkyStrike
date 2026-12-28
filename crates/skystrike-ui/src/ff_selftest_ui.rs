@@ -11,6 +11,7 @@
 //!   credentials/queries, quoted text, and home paths while preserving allowlisted startup,
 //!   status, and error/traceback lines.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::net::TcpListener;
 use std::path::Path;
@@ -390,13 +391,13 @@ impl DiagnosticReport {
     /// Redacts secrets & tokens, shortens `home` to `~`, blanks quoted text (preserving
     /// traceback `File "..."` paths), and caps line length to [`DEFAULT_REPORT_LINE_LIMIT`].
     pub fn scrub(line: &str, secrets: &[String], home: &str) -> String {
-        let mut out = Self::redact(line, secrets);
-        if !home.is_empty() && home != "/" && home != "\\" {
-            out = out.replace(home, "~");
+        let mut out = redact_cow(line, secrets);
+        if !home.is_empty() && home != "/" && home != "\\" && out.contains(home) {
+            out = Cow::Owned(out.replace(home, "~"));
         }
         let is_frame = out.trim_start().starts_with("File \"");
-        if !is_frame {
-            out = Self::blank_quotes(&out);
+        if !is_frame && let Cow::Owned(s) = blank_quotes_cow(&out) {
+            out = Cow::Owned(s);
         }
         truncate_chars(&out, DEFAULT_REPORT_LINE_LIMIT)
     }
@@ -404,26 +405,7 @@ impl DiagnosticReport {
     /// Scrubs explicit saved `secrets` (longest-first, >= 8 chars), URL credentials, auth
     /// headers, sensitive query/key-value fields, and known API token/JWT shapes.
     pub fn redact(text: &str, secrets: &[String]) -> String {
-        let mut unique: Vec<&str> = Vec::new();
-        let mut seen: HashSet<&str> = HashSet::new();
-        for s in secrets {
-            if s.chars().count() >= 8 && seen.insert(s.as_str()) {
-                unique.push(s.as_str());
-            }
-        }
-        unique.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
-
-        let mut out = text.to_owned();
-        for secret in unique {
-            out = out.replace(secret, "[redacted]");
-        }
-        out = Self::scrub_url_credentials(&out);
-        out = redact_bearer_and_basic(&out);
-        out = redact_authorization_headers(&out);
-        out = redact_sensitive_query_params(&out);
-        out = redact_sensitive_kv_fields(&out);
-        out = redact_known_token_shapes(&out);
-        out
+        redact_cow(text, secrets).into_owned()
     }
 
     /// Replaces `scheme://user:password@host` with `scheme://[redacted]@host` across every
@@ -467,6 +449,9 @@ impl DiagnosticReport {
     /// Strips userinfo, query strings, and fragments from every `ws`, `wss`, `http`, or `https`
     /// URL in `text`, keeping `scheme://host:port/path`.
     pub fn without_url_secrets(text: &str) -> String {
+        if !text.contains("://") {
+            return text.to_owned();
+        }
         let mut out = String::with_capacity(text.len());
         let bytes = text.as_bytes();
         let mut i = 0;
@@ -495,9 +480,7 @@ impl DiagnosticReport {
     /// Blanks double-quoted (`"..."`), curly-quoted (`“...”`), and standalone single-quoted
     /// (`'...'`) strings, honoring backslash escapes and blanking unclosed quotes to EOL.
     pub fn blank_quotes(line: &str) -> String {
-        let step1 = blank_escaped_double_quotes(line);
-        let step2 = blank_curly_double_quotes(&step1);
-        blank_delimited_single_quotes(&step2)
+        blank_quotes_cow(line).into_owned()
     }
 }
 
@@ -1013,7 +996,7 @@ impl SelfTestUiState {
         self.run_count = self.run_count.saturating_add(1);
 
         for &kind in ProbeKind::ALL {
-            let _ = self.run_single_with(kind, backend);
+            let _ = self.run_single_inner(kind, backend);
         }
 
         let elapsed = (started.elapsed().as_secs_f64() * 10.0).round() / 10.0;
@@ -1078,6 +1061,16 @@ impl SelfTestUiState {
         kind: ProbeKind,
         backend: &mut B,
     ) -> ProbeOutcome {
+        let outcome = self.run_single_inner(kind, backend);
+        self.refresh_report_preview();
+        outcome
+    }
+
+    fn run_single_inner<B: SelfTestBackend>(
+        &mut self,
+        kind: ProbeKind,
+        backend: &mut B,
+    ) -> ProbeOutcome {
         let started = Instant::now();
         let outcome = match kind {
             ProbeKind::Microphone => self.execute_mic_probe(backend, started),
@@ -1088,7 +1081,6 @@ impl SelfTestUiState {
         };
         self.upsert_probe(outcome.clone());
         self.recompute_stage_from_probes();
-        self.refresh_report_preview();
         outcome
     }
 
@@ -2110,12 +2102,21 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    if s.chars().count() <= max_chars {
+    if s.len() <= max_chars {
         return s.to_owned();
     }
-    let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
-    out.push('…');
-    out
+    if let Some((byte_idx, _)) = s.char_indices().nth(max_chars) {
+        let cut = s[..byte_idx]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
+        let mut out = String::with_capacity(cut + '…'.len_utf8());
+        out.push_str(&s[..cut]);
+        out.push('…');
+        out
+    } else {
+        s.to_owned()
+    }
 }
 
 fn parse_allowed_task_line(line: &str) -> Option<String> {
@@ -2213,6 +2214,64 @@ fn address_only(url: &str) -> String {
     format!("{scheme}{rest}")
 }
 
+fn redact_cow<'a>(text: &'a str, secrets: &[String]) -> Cow<'a, str> {
+    let mut out: Cow<'a, str> = Cow::Borrowed(text);
+
+    if !secrets.is_empty() {
+        let mut unique: Vec<&str> = Vec::with_capacity(secrets.len());
+        let mut seen: HashSet<&str> = HashSet::with_capacity(secrets.len());
+        for s in secrets {
+            if s.len() >= 8 && s.chars().nth(7).is_some() && seen.insert(s.as_str()) {
+                unique.push(s.as_str());
+            }
+        }
+        unique.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+        for secret in unique {
+            if out.contains(secret) {
+                out = Cow::Owned(out.replace(secret, "[redacted]"));
+            }
+        }
+    }
+
+    if out.contains("://") {
+        let scrubbed = DiagnosticReport::scrub_url_credentials(&out);
+        if scrubbed != out.as_ref() {
+            out = Cow::Owned(scrubbed);
+        }
+    }
+    if let Cow::Owned(s) = redact_bearer_and_basic(&out) {
+        out = Cow::Owned(s);
+    }
+    if let Cow::Owned(s) = redact_authorization_headers(&out) {
+        out = Cow::Owned(s);
+    }
+    if let Cow::Owned(s) = redact_sensitive_query_params(&out) {
+        out = Cow::Owned(s);
+    }
+    if let Cow::Owned(s) = redact_sensitive_kv_fields(&out) {
+        out = Cow::Owned(s);
+    }
+    if let Cow::Owned(s) = redact_known_token_shapes(&out) {
+        out = Cow::Owned(s);
+    }
+    out
+}
+
+fn blank_quotes_cow(line: &str) -> Cow<'_, str> {
+    let mut out: Cow<'_, str> = Cow::Borrowed(line);
+    if out.contains('"') {
+        out = Cow::Owned(blank_escaped_double_quotes(&out));
+    }
+    if out.contains('“') {
+        out = Cow::Owned(blank_curly_double_quotes(&out));
+    }
+    if out.contains('\'') {
+        out = Cow::Owned(blank_delimited_single_quotes(&out));
+    }
+    out
+}
+
 fn blank_escaped_double_quotes(line: &str) -> String {
     let mut out = String::with_capacity(line.len());
     let mut chars = line.chars();
@@ -2292,8 +2351,8 @@ fn is_query_value_stop(ch: char) -> bool {
     ch.is_whitespace() || matches!(ch, '&' | '"' | '\'' | '<' | '>')
 }
 
-fn redact_bearer_and_basic(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn redact_bearer_and_basic(text: &str) -> Cow<'_, str> {
+    let mut out: Option<String> = None;
     let mut i = 0;
     while i < text.len() {
         let at_boundary = i == 0 || !is_word_char(text[..i].chars().next_back().unwrap());
@@ -2320,8 +2379,13 @@ fn redact_bearer_and_basic(text: &str) -> String {
                         tok_end += 1;
                     }
                     if tok_end - ws_end >= 6 {
-                        out.push_str(&text[i..after_kw]);
-                        out.push_str(" [redacted]");
+                        let buf = out.get_or_insert_with(|| {
+                            let mut s = String::with_capacity(text.len());
+                            s.push_str(&text[..i]);
+                            s
+                        });
+                        buf.push_str(&text[i..after_kw]);
+                        buf.push_str(" [redacted]");
                         i = tok_end;
                         continue;
                     }
@@ -2329,10 +2393,15 @@ fn redact_bearer_and_basic(text: &str) -> String {
             }
         }
         let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
+        if let Some(buf) = &mut out {
+            buf.push(ch);
+        }
         i += ch.len_utf8();
     }
-    out
+    match out {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(text),
+    }
 }
 
 fn match_auth_scheme_prefix(s: &str) -> Option<usize> {
@@ -2373,8 +2442,8 @@ fn starts_with_known_auth_scheme(s: &str) -> bool {
     match_auth_scheme_prefix(trimmed).is_some()
 }
 
-fn redact_authorization_headers(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn redact_authorization_headers(text: &str) -> Cow<'_, str> {
+    let mut out: Option<String> = None;
     let mut i = 0;
     const KEY: &str = "authorization";
 
@@ -2411,8 +2480,13 @@ fn redact_authorization_headers(text: &str) -> String {
                         tok_end += ch.len_utf8();
                     }
                     if tok_end - after_scheme >= 6 {
-                        out.push_str(&text[i..after_scheme]);
-                        out.push_str("[redacted]");
+                        let buf = out.get_or_insert_with(|| {
+                            let mut s = String::with_capacity(text.len());
+                            s.push_str(&text[..i]);
+                            s
+                        });
+                        buf.push_str(&text[i..after_scheme]);
+                        buf.push_str("[redacted]");
                         i = tok_end;
                         continue;
                     }
@@ -2426,8 +2500,13 @@ fn redact_authorization_headers(text: &str) -> String {
                         tok_end += ch.len_utf8();
                     }
                     if tok_end > cursor {
-                        out.push_str(&text[i..cursor]);
-                        out.push_str("[redacted]");
+                        let buf = out.get_or_insert_with(|| {
+                            let mut s = String::with_capacity(text.len());
+                            s.push_str(&text[..i]);
+                            s
+                        });
+                        buf.push_str(&text[i..cursor]);
+                        buf.push_str("[redacted]");
                         i = tok_end;
                         continue;
                     }
@@ -2435,14 +2514,22 @@ fn redact_authorization_headers(text: &str) -> String {
             }
         }
         let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
+        if let Some(buf) = &mut out {
+            buf.push(ch);
+        }
         i += ch.len_utf8();
     }
-    out
+    match out {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(text),
+    }
 }
 
-fn redact_sensitive_query_params(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn redact_sensitive_query_params(text: &str) -> Cow<'_, str> {
+    if !text.contains(['?', '&', ';']) {
+        return Cow::Borrowed(text);
+    }
+    let mut out: Option<String> = None;
     let mut i = 0;
 
     while i < text.len() {
@@ -2464,21 +2551,31 @@ fn redact_sensitive_query_params(text: &str) -> String {
                     val_end += c.len_utf8();
                 }
                 if val_end > val_start {
-                    out.push_str(&text[i..val_start]);
-                    out.push_str("[redacted]");
+                    let buf = out.get_or_insert_with(|| {
+                        let mut s = String::with_capacity(text.len());
+                        s.push_str(&text[..i]);
+                        s
+                    });
+                    buf.push_str(&text[i..val_start]);
+                    buf.push_str("[redacted]");
                     i = val_end;
                     continue;
                 }
             }
         }
-        out.push(ch);
+        if let Some(buf) = &mut out {
+            buf.push(ch);
+        }
         i += ch.len_utf8();
     }
-    out
+    match out {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(text),
+    }
 }
 
-fn redact_sensitive_kv_fields(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn redact_sensitive_kv_fields(text: &str) -> Cow<'_, str> {
+    let mut out: Option<String> = None;
     let mut i = 0;
 
     while i < text.len() {
@@ -2514,8 +2611,13 @@ fn redact_sensitive_kv_fields(text: &str) -> String {
                         val_end += c.len_utf8();
                     }
                     if val_end - cursor >= 6 {
-                        out.push_str(&text[i..cursor]);
-                        out.push_str("[redacted]");
+                        let buf = out.get_or_insert_with(|| {
+                            let mut s = String::with_capacity(text.len());
+                            s.push_str(&text[..i]);
+                            s
+                        });
+                        buf.push_str(&text[i..cursor]);
+                        buf.push_str("[redacted]");
                         i = val_end;
                         handled = true;
                     }
@@ -2554,8 +2656,13 @@ fn redact_sensitive_kv_fields(text: &str) -> String {
                         val_end += c.len_utf8();
                     }
                     if val_end - cursor >= 6 {
-                        out.push_str(&text[i..cursor]);
-                        out.push_str("[redacted]");
+                        let buf = out.get_or_insert_with(|| {
+                            let mut s = String::with_capacity(text.len());
+                            s.push_str(&text[..i]);
+                            s
+                        });
+                        buf.push_str(&text[i..cursor]);
+                        buf.push_str("[redacted]");
                         i = val_end;
                         handled = true;
                     }
@@ -2565,29 +2672,44 @@ fn redact_sensitive_kv_fields(text: &str) -> String {
 
         if !handled {
             let ch = text[i..].chars().next().unwrap();
-            out.push(ch);
+            if let Some(buf) = &mut out {
+                buf.push(ch);
+            }
             i += ch.len_utf8();
         }
     }
-    out
+    match out {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(text),
+    }
 }
 
-fn redact_known_token_shapes(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn redact_known_token_shapes(text: &str) -> Cow<'_, str> {
+    let mut out: Option<String> = None;
     let mut i = 0;
 
     while i < text.len() {
         let at_boundary = i == 0 || !is_word_char(text[..i].chars().next_back().unwrap());
         if at_boundary && let Some(end) = match_known_secret_token(&text[i..]) {
-            out.push_str("[redacted]");
+            let buf = out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(text.len());
+                s.push_str(&text[..i]);
+                s
+            });
+            buf.push_str("[redacted]");
             i += end;
             continue;
         }
         let ch = text[i..].chars().next().unwrap();
-        out.push(ch);
+        if let Some(buf) = &mut out {
+            buf.push(ch);
+        }
         i += ch.len_utf8();
     }
-    out
+    match out {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(text),
+    }
 }
 
 fn match_known_secret_token(s: &str) -> Option<usize> {

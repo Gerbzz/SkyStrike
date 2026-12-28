@@ -267,7 +267,9 @@ impl SpeechInstall {
     pub fn with_all_missing() -> Self {
         let mut install = Self::new();
         for model in LocalSpeechModel::ALL {
-            install.apply_status_line(&format!("{} missing", model.id));
+            install
+                .states
+                .insert(model.id.to_owned(), SpeechModelState::Missing);
         }
         install
     }
@@ -339,19 +341,23 @@ impl SpeechInstall {
     /// Download progress is strictly monotonic: a smaller ratio than the current one
     /// is ignored.
     pub fn apply_install_line(&mut self, line: &str) -> bool {
-        let Some(id) = self.working.clone() else {
+        let Some(id) = self.working.as_deref() else {
             return false;
         };
         let Some(next_state) = SpeechModelState::parse_line(line) else {
             return false;
         };
-        if let SpeechModelState::Downloading(p) = next_state
-            && let Some(SpeechModelState::Downloading(before)) = self.states.get(&id)
-            && p < *before
-        {
-            return false;
+        if let Some(existing) = self.states.get_mut(id) {
+            if let (SpeechModelState::Downloading(p), SpeechModelState::Downloading(before)) =
+                (&next_state, &*existing)
+                && *p < *before
+            {
+                return false;
+            }
+            *existing = next_state;
+        } else {
+            self.states.insert(id.to_owned(), next_state);
         }
-        self.states.insert(id, next_state);
         true
     }
 
@@ -392,7 +398,7 @@ impl SpeechInstall {
 
     /// Returns `0.0..=1.0` progress if `id` is currently downloading.
     pub fn progress(&self, id: &str) -> Option<f64> {
-        self.state(id).download_progress()
+        self.states.get(id)?.download_progress()
     }
 }
 
@@ -664,13 +670,13 @@ impl SpeechModelsController {
             SpeechModelOperation::Status => {
                 if cleaned == "unavailable" {
                     self.available = false;
-                }
-                if cleaned == "needs-runtime" {
+                } else if cleaned == "needs-runtime" {
                     self.needs_runtime = true;
-                }
-                if LocalSpeechModel::parse_status_line(cleaned).is_some() {
+                } else if let Some((id, state)) = LocalSpeechModel::parse_status_line(cleaned) {
                     self.available = true;
-                    self.flow.apply_status_line(cleaned);
+                    if self.flow.working.as_deref() != Some(id) {
+                        self.flow.states.insert(id.to_owned(), state);
+                    }
                 }
             }
             SpeechModelOperation::Install(_) => {
@@ -1076,7 +1082,14 @@ pub fn picker_models(
 ) -> Vec<&'static LocalSpeechModel> {
     LocalSpeechModel::ALL
         .iter()
-        .filter(|m| models.state(m.id).is_ready() || m.id == selected_speech_model)
+        .filter(|m| {
+            models
+                .flow
+                .states
+                .get(m.id)
+                .is_some_and(SpeechModelState::is_ready)
+                || m.id == selected_speech_model
+        })
         .collect()
 }
 
@@ -1136,7 +1149,7 @@ pub fn render_speech_recognition_section(
         };
 
         let choices = picker_models(models, selected_speech_model);
-        let before = selected_speech_model.clone();
+        let mut selection_changed = false;
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Understand speech with")
@@ -1148,18 +1161,22 @@ pub fn render_speech_recognition_section(
                     .selected_text(selected_label)
                     .width(220.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(selected_speech_model, String::new(), "Cloud");
+                        selection_changed |= ui
+                            .selectable_value(selected_speech_model, String::new(), "Cloud")
+                            .changed();
                         for m in &choices {
-                            ui.selectable_value(
-                                selected_speech_model,
-                                m.id.to_owned(),
-                                format!("{} (on this device)", m.name),
-                            );
+                            selection_changed |= ui
+                                .selectable_value(
+                                    selected_speech_model,
+                                    m.id.to_owned(),
+                                    format!("{} (on this device)", m.name),
+                                )
+                                .changed();
                         }
                     });
             });
         });
-        if *selected_speech_model != before {
+        if selection_changed {
             actions.push(SpeechPanelAction::SelectSpeechModel(
                 selected_speech_model.clone(),
             ));
@@ -1189,7 +1206,7 @@ pub fn render_speech_recognition_section(
                 );
                 ui.add_space(6.0);
             }
-            if let Some(err) = models.status_error().map(str::to_owned) {
+            if let Some(err) = models.status_error() {
                 ui.label(
                     RichText::new(err)
                         .font(font_body(12.5))
@@ -1240,7 +1257,11 @@ fn render_settings_model_row(
     model: &LocalSpeechModel,
     actions: &mut Vec<SpeechPanelAction>,
 ) {
-    let state = models.state(model.id);
+    let state = models
+        .flow
+        .states
+        .get(model.id)
+        .unwrap_or(&SpeechModelState::Checking);
     let busy = models.working().is_some();
 
     ui.vertical(|ui| {
@@ -1256,7 +1277,7 @@ fn render_settings_model_row(
                     .color(palette.weak_text),
             );
 
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| match &state {
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| match state {
                 SpeechModelState::Checking | SpeechModelState::Unavailable => {
                     if models.status_error().is_none() {
                         ui.add(egui::Spinner::new().size(14.0));
@@ -1306,7 +1327,7 @@ fn render_settings_model_row(
                 .font(font_body(12.5))
                 .color(palette.text_secondary),
         );
-        if let SpeechModelState::Failed(why) = &state {
+        if let SpeechModelState::Failed(why) = state {
             ui.label(
                 RichText::new(why)
                     .font(font_body(12.5))
@@ -1684,7 +1705,11 @@ fn render_onboarding_model_row(
     a11y: &mut SpeechA11yLog,
     actions: &mut Vec<VoiceStepAction>,
 ) {
-    let model_state = models.state(model.id);
+    let model_state = models
+        .flow
+        .states
+        .get(model.id)
+        .unwrap_or(&SpeechModelState::Checking);
     let in_use = state.selected_speech_model == model.id && model_state.is_ready();
 
     egui::Frame::new()
@@ -1724,7 +1749,7 @@ fn render_onboarding_model_row(
                         );
                     });
 
-                    match &model_state {
+                    match model_state {
                         SpeechModelState::Downloading(progress) => {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 8.0;
@@ -1767,7 +1792,7 @@ fn render_onboarding_model_row(
                         models,
                         state,
                         model,
-                        &model_state,
+                        model_state,
                         in_use,
                         a11y,
                         actions,

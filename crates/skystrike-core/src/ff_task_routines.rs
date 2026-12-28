@@ -5,6 +5,7 @@
 //! the original request, target app name, and portable `(action, role, label, word)`
 //! references validated against live element tables at replay time.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
 use std::sync::OnceLock;
@@ -494,7 +495,7 @@ impl Step {
             )));
         };
 
-        if obj.len() == 1 && obj.get("action") == Some(&RawValue::Str("plan".into())) {
+        if obj.len() == 1 && obj.get("action").and_then(RawValue::as_str) == Some("plan") {
             return Ok(Self::plan());
         }
 
@@ -681,9 +682,11 @@ impl Routine {
                 "{where_ctx}: a plan holds exactly request, target and steps"
             )));
         };
-        let expected: BTreeSet<&str> = ["request", "target", "steps"].into_iter().collect();
-        let actual: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
-        if actual != expected {
+        if obj.len() != 3
+            || !obj.contains_key("request")
+            || !obj.contains_key("target")
+            || !obj.contains_key("steps")
+        {
             return Err(RoutineError::new(format!(
                 "{where_ctx}: a plan holds exactly request, target and steps"
             )));
@@ -697,7 +700,7 @@ impl Routine {
                 )));
             }
         };
-        if readings(request).iter().any(|r| is_sensitive_field(r)) {
+        if any_sensitive_reading_normalized(&normalize(request)) {
             return Err(RoutineError::new(format!(
                 "{where_ctx}: the request reads like it holds a secret, so it is never saved"
             )));
@@ -868,7 +871,7 @@ pub fn valid_goal(request: &str, target: &str) -> bool {
 pub fn valid_goal_with_secrets(request: &str, target: &str, extra_secrets: &[&str]) -> bool {
     public_line_with_secrets(request, MAX_REQUEST_CHARS, extra_secrets)
         && public_line_with_secrets(target, MAX_TARGET_CHARS, extra_secrets)
-        && !readings(request).iter().any(|r| is_sensitive_field(r))
+        && !any_sensitive_reading_normalized(&normalize(request))
 }
 
 /// Returns `true` when `value` is 1..=`limit` printable characters, non-blank, and unredacted.
@@ -889,7 +892,7 @@ pub fn public_line_with_secrets(value: &str, limit: usize, extra_secrets: &[&str
 /// Returns `true` when `el` is an ordinary non-dialog search field safe for fast typing.
 pub fn is_search_field(el: &RoutineElement) -> bool {
     fast_field(el)
-        && (el.role == "AXSearchField" || element_name(el).to_lowercase().contains("search"))
+        && (el.role == "AXSearchField" || contains_ascii_ignore_case(element_name(el), "search"))
 }
 
 /// Returns `true` when a non-AX element's label looks like a generic dialog confirmation button.
@@ -902,9 +905,12 @@ pub fn fast_field(el: &RoutineElement) -> bool {
     if !FAST_INPUT_ROLES.contains(&el.role.as_str()) {
         return false;
     }
-    let role_and_sub =
-        format!("{} {}", el.role, el.subrole.as_deref().unwrap_or("")).to_lowercase();
-    if role_and_sub.contains("secure") {
+    if contains_ascii_ignore_case(&el.role, "secure")
+        || el
+            .subrole
+            .as_deref()
+            .is_some_and(|s| contains_ascii_ignore_case(s, "secure"))
+    {
         return false;
     }
     if element_name(el).is_empty() || !element_dialog(el).is_empty() {
@@ -920,14 +926,12 @@ pub fn extract_word(request: &str, index: Option<usize>) -> Result<String, Routi
 }
 
 fn extract_word_i64(request: &str, index: Option<i64>) -> Result<String, RoutineError> {
-    let words: Vec<&str> = request.split_whitespace().collect();
-    let Some(idx) = index else {
+    let Some(idx) = index.filter(|&i| i >= 1) else {
         return Err(RoutineError::new("invalid routine word"));
     };
-    if idx < 1 || idx as usize > words.len() {
+    let Some(word) = request.split_whitespace().nth((idx - 1) as usize) else {
         return Err(RoutineError::new("invalid routine word"));
-    }
-    let word = words[(idx - 1) as usize];
+    };
     if word.chars().count() > MAX_WORD_CHARS
         || !word.chars().all(char::is_alphabetic)
         || !fast_name_ok(word)
@@ -940,27 +944,49 @@ fn extract_word_i64(request: &str, index: Option<i64>) -> Result<String, Routine
 /// Returns `true` only for a field name the fast path understands and that names nothing sensitive.
 pub fn fast_name_ok(text: &str) -> bool {
     let n = normalize(text);
-    let letters: Vec<char> = n.chars().filter(|ch| ch.is_alphabetic()).collect();
-    if letters.len() < 2 || n.chars().any(is_decimal_digit) {
-        return false;
-    }
+    let mut letter_count = 0usize;
     let mut has_latin = false;
     let mut has_cyrillic = false;
-    for ch in letters {
-        match known_script(ch) {
-            Some(KnownScript::Latin) => has_latin = true,
-            Some(KnownScript::Cyrillic) => has_cyrillic = true,
-            Some(_) => {}
-            None => return false,
+    for ch in n.chars() {
+        if is_decimal_digit(ch) {
+            return false;
+        }
+        if ch.is_alphabetic() {
+            letter_count += 1;
+            match known_script(ch) {
+                Some(KnownScript::Latin) => has_latin = true,
+                Some(KnownScript::Cyrillic) => has_cyrillic = true,
+                Some(_) => {}
+                None => return false,
+            }
         }
     }
-    if has_latin && has_cyrillic {
+    if letter_count < 2 || (has_latin && has_cyrillic) {
         return false;
     }
-    if is_risky(text) {
+    if is_risky_normalized(&n) {
         return false;
     }
-    !readings(text).iter().any(|r| is_sensitive_field(r))
+    !any_sensitive_reading_normalized(&n)
+}
+
+fn any_sensitive_reading_normalized(n: &str) -> bool {
+    if is_sensitive_field(n) {
+        return true;
+    }
+    if n.is_ascii() {
+        return false;
+    }
+    let s = strip_marks(n);
+    if s != n && is_sensitive_field(&s) {
+        return true;
+    }
+    let n_look = map_lookalikes(n);
+    if n_look != n && is_sensitive_field(&n_look) {
+        return true;
+    }
+    let s_look = map_lookalikes(&s);
+    s_look != s && s_look != n_look && s_look != n && is_sensitive_field(&s_look)
 }
 
 /// Returns the four safety readings of `text`: normalized, marks-stripped,
@@ -980,12 +1006,36 @@ pub fn is_sensitive_field(text: &str) -> bool {
 
 /// Returns `true` if `text` matches Freefall's offline risk heuristics.
 pub fn is_risky(text: &str) -> bool {
-    let n = normalize(text).replace('_', " ");
-    let stripped_source = replace_all_plain(marked_safe_regex(), &n, " ");
+    is_risky_normalized(&normalize(text))
+}
+
+fn is_risky_normalized(normalized: &str) -> bool {
+    let n = if normalized.contains('_') {
+        Cow::Owned(normalized.replace('_', " "))
+    } else {
+        Cow::Borrowed(normalized)
+    };
+    if match_risky(&n) {
+        return true;
+    }
+    if n.is_ascii() {
+        return false;
+    }
+    let n_look = map_lookalikes(&n);
+    if n_look != n.as_ref() && match_risky(&n_look) {
+        return true;
+    }
+    let stripped_source = match replace_all_plain_if_matched(marked_safe_regex(), &n, " ") {
+        Some(replaced) => Cow::Owned(replaced),
+        None => Cow::Borrowed(n.as_ref()),
+    };
     let s = strip_marks(&stripped_source);
-    for copy in [n.as_str(), s.as_str()] {
-        let look = map_lookalikes(copy);
-        if match_risky(copy) || match_risky(&look) {
+    if s != n.as_ref() {
+        if match_risky(&s) {
+            return true;
+        }
+        let s_look = map_lookalikes(&s);
+        if s_look != s && s_look != n_look && match_risky(&s_look) {
             return true;
         }
     }
@@ -995,20 +1045,34 @@ pub fn is_risky(text: &str) -> bool {
 /// Normalizes text for safety checks: compatibility-folds common characters,
 /// drops invisible format characters, and casefolds.
 pub fn normalize(text: &str) -> String {
-    let mut folded = String::with_capacity(text.len());
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         if is_invisible_char(ch) {
             continue;
         }
-        compat_push(ch, &mut folded);
-    }
-    let mut out = String::with_capacity(folded.len());
-    for ch in folded.chars() {
-        if ch == 'ß' {
-            out.push_str("ss");
-        } else {
-            for lc in ch.to_lowercase() {
-                out.push(lc);
+        match ch {
+            '\u{fb00}' => out.push_str("ff"),
+            '\u{fb01}' => out.push_str("fi"),
+            '\u{fb02}' => out.push_str("fl"),
+            '\u{fb03}' => out.push_str("ffi"),
+            '\u{fb04}' => out.push_str("ffl"),
+            '\u{3000}' => out.push(' '),
+            '\u{ff01}'..='\u{ff5e}' => {
+                let ascii = (ch as u32 - 0xff01 + 0x21) as u8 as char;
+                out.push(ascii.to_ascii_lowercase());
+            }
+            'ß' => out.push_str("ss"),
+            other => {
+                if let Some(mapped) = fold_math_alpha(other) {
+                    out.push(mapped.to_ascii_lowercase());
+                } else {
+                    for lc in other.to_lowercase() {
+                        out.push(lc);
+                    }
+                }
             }
         }
     }
@@ -1041,28 +1105,22 @@ pub fn redact_with_secrets(text: &str, extra_secrets: &[&str]) -> String {
     }
     let mut out = truncate_utf8_prefix(text, MAX_REDACT_SCAN).to_string();
     let values = collect_secret_values(extra_secrets);
-    let mut folded = out.to_lowercase();
-
-    for value in &values {
-        let low = value.to_lowercase();
-        if folded.contains(&low) {
-            out = replace_case_insensitive(&out, value, REDACT_MARK);
-            folded = out.to_lowercase();
+    if !values.is_empty() {
+        let mut folded = out.to_lowercase();
+        for value in &values {
+            let low = value.to_lowercase();
+            if folded.contains(&low) {
+                out = replace_case_insensitive(&out, value, REDACT_MARK);
+                folded = out.to_lowercase();
+            }
         }
-    }
-    for value in &values {
-        if value.chars().count() >= CUT_SECRET_LEN && is_key_shaped(value) {
-            let head: String = value.chars().take(CUT_SECRET_LEN).collect();
-            let tail: String = value
-                .chars()
-                .rev()
-                .take(CUT_SECRET_LEN)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            if out.contains(&head) || out.contains(&tail) {
-                out = scrub_cut(&out, value);
+        for value in &values {
+            if is_key_shaped(value) {
+                let head = &value[..CUT_SECRET_LEN];
+                let tail = &value[value.len() - CUT_SECRET_LEN..];
+                if out.contains(head) || out.contains(tail) {
+                    out = scrub_cut(&out, value);
+                }
             }
         }
     }
@@ -1070,40 +1128,54 @@ pub fn redact_with_secrets(text: &str, extra_secrets: &[&str]) -> String {
         out = scrub_url_credentials(&out);
     }
     for (rx, repl) in redact_patterns() {
-        out = replace_all_group1(rx, &out, repl);
+        if let Some(replaced) = replace_all_group1_if_matched(rx, &out, repl) {
+            out = replaced;
+        }
     }
-    out = scrub_header_key_values(&out);
+    if let Some(replaced) = scrub_header_key_values_if_matched(&out) {
+        out = replaced;
+    }
     out
 }
 
-fn replace_all_plain(rx: &Regex, text: &str, replacement: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn replace_all_plain_if_matched(rx: &Regex, text: &str, replacement: &str) -> Option<String> {
+    let mut out: Option<String> = None;
     let mut cursor = 0;
     for m in rx.find_iter(text) {
-        out.push_str(&text[cursor..m.start()]);
-        out.push_str(replacement);
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[cursor..m.start()]);
+        buf.push_str(replacement);
         cursor = m.end();
     }
-    out.push_str(&text[cursor..]);
-    out
+    if let Some(mut buf) = out {
+        buf.push_str(&text[cursor..]);
+        Some(buf)
+    } else {
+        None
+    }
 }
 
-fn replace_all_group1(rx: &Regex, text: &str, suffix: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn replace_all_group1_if_matched(rx: &Regex, text: &str, suffix: &str) -> Option<String> {
+    let mut out: Option<String> = None;
     let mut cursor = 0;
     for caps in rx.captures_iter(text) {
         let Some(whole) = caps.get_match() else {
             continue;
         };
-        out.push_str(&text[cursor..whole.start()]);
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[cursor..whole.start()]);
         if let Some(g1) = caps.get_group(1) {
-            out.push_str(&text[g1.start..g1.end]);
+            buf.push_str(&text[g1.start..g1.end]);
         }
-        out.push_str(suffix);
+        buf.push_str(suffix);
         cursor = whole.end();
     }
-    out.push_str(&text[cursor..]);
-    out
+    if let Some(mut buf) = out {
+        buf.push_str(&text[cursor..]);
+        Some(buf)
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1246,26 +1318,21 @@ fn known_script(ch: char) -> Option<KnownScript> {
     }
 }
 
-fn compat_push(ch: char, out: &mut String) {
-    match ch {
-        '\u{fb00}' => out.push_str("ff"),
-        '\u{fb01}' => out.push_str("fi"),
-        '\u{fb02}' => out.push_str("fl"),
-        '\u{fb03}' => out.push_str("ffi"),
-        '\u{fb04}' => out.push_str("ffl"),
-        '\u{3000}' => out.push(' '),
-        '\u{ff01}'..='\u{ff5e}' => {
-            let ascii = (ch as u32 - 0xff01 + 0x21) as u8 as char;
-            out.push(ascii);
-        }
-        other => {
-            if let Some(mapped) = fold_math_alpha(other) {
-                out.push(mapped);
-            } else {
-                out.push(other);
-            }
-        }
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let needle_bytes = needle.as_bytes();
+    if needle_bytes.is_empty() {
+        return true;
     }
+    haystack
+        .as_bytes()
+        .windows(needle_bytes.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_bytes))
+}
+
+fn ends_with_ascii_ignore_case(haystack: &str, suffix: &str) -> bool {
+    let h = haystack.as_bytes();
+    let s = suffix.as_bytes();
+    h.len() >= s.len() && h[h.len() - s.len()..].eq_ignore_ascii_case(s)
 }
 
 fn fold_math_alpha(ch: char) -> Option<char> {
@@ -1586,7 +1653,7 @@ fn match_risky(text: &str) -> bool {
         return true;
     }
     for m in set.hinglish_order.find_iter(text) {
-        let prefix = text[..m.start()].to_lowercase();
+        let prefix = &text[..m.start()];
         let excluded = [
             "alphabetical ",
             "ascending ",
@@ -1598,13 +1665,13 @@ fn match_risky(text: &str) -> bool {
             "ulta ",
         ]
         .iter()
-        .any(|w| prefix.ends_with(w));
+        .any(|w| ends_with_ascii_ignore_case(prefix, w));
         if !excluded {
             return true;
         }
     }
     for m in set.hinglish_hata.find_iter(text) {
-        let prefix = text[..m.start()].to_lowercase();
+        let prefix = &text[..m.start()];
         let excluded = [
             "popup ",
             "pop-up ",
@@ -1618,7 +1685,7 @@ fn match_risky(text: &str) -> bool {
             "selection ",
         ]
         .iter()
-        .any(|w| prefix.ends_with(w));
+        .any(|w| ends_with_ascii_ignore_case(prefix, w));
         if !excluded {
             return true;
         }
@@ -1669,7 +1736,7 @@ fn redact_patterns() -> &'static [(Regex, &'static str)] {
     })
 }
 
-fn scrub_header_key_values(text: &str) -> String {
+fn scrub_header_key_values_if_matched(text: &str) -> Option<String> {
     static HEADER_RX: OnceLock<Regex> = OnceLock::new();
     static KNOWN_SCHEME_RX: OnceLock<Regex> = OnceLock::new();
     let header_rx = HEADER_RX.get_or_init(|| {
@@ -1683,7 +1750,7 @@ fn scrub_header_key_values(text: &str) -> String {
         )
     });
 
-    let mut out = String::with_capacity(text.len());
+    let mut out: Option<String> = None;
     let mut cursor = 0;
     for caps in header_rx.captures_iter(text) {
         let Some(full) = caps.get_match() else {
@@ -1704,24 +1771,35 @@ fn scrub_header_key_values(text: &str) -> String {
         }
         let prefix_str = &text[prefix.start..prefix.end];
         let mut end = full.end();
-        if prefix_str.to_ascii_lowercase().starts_with("authorization") {
+        if prefix_str
+            .as_bytes()
+            .get(..13)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"authorization"))
+        {
             let rest = &text[val.start..];
             let stop = rest.find(['\r', '\n', '"', '\'']).unwrap_or(rest.len());
             end = val.start + stop;
         }
-        out.push_str(&text[cursor..prefix.end]);
-        out.push_str(REDACT_MARK);
+        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+        buf.push_str(&text[cursor..prefix.end]);
+        buf.push_str(REDACT_MARK);
         cursor = end;
     }
-    out.push_str(&text[cursor..]);
-    out
+    if let Some(mut buf) = out {
+        buf.push_str(&text[cursor..]);
+        Some(buf)
+    } else {
+        None
+    }
 }
 
 fn collect_secret_values(extra: &[&str]) -> Vec<String> {
     let mut set = BTreeSet::new();
     for (name, val) in env::vars() {
-        let upper = name.to_ascii_uppercase();
-        if SECRET_ENV_SUFFIXES.iter().any(|s| upper.ends_with(s)) {
+        if SECRET_ENV_SUFFIXES
+            .iter()
+            .any(|s| ends_with_ascii_ignore_case(&name, s))
+        {
             push_secret_variants(&val, &mut set);
         }
     }
@@ -1737,33 +1815,48 @@ fn collect_secret_values(extra: &[&str]) -> Vec<String> {
 }
 
 fn push_secret_variants(raw: &str, set: &mut BTreeSet<String>) {
-    for v in [raw, raw.trim()] {
-        if v.chars().count() >= MIN_SECRET_LEN {
-            set.insert(v.to_string());
-            set.insert(percent_encode_all(v));
-        }
+    let trimmed = raw.trim();
+    if raw.chars().count() >= MIN_SECRET_LEN {
+        set.insert(raw.to_string());
+        set.insert(percent_encode_all(raw));
+    }
+    if trimmed != raw && trimmed.chars().count() >= MIN_SECRET_LEN {
+        set.insert(trimmed.to_string());
+        set.insert(percent_encode_all(trimmed));
     }
 }
 
 fn percent_encode_all(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
     for byte in input.bytes() {
         if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
             out.push(byte as char);
         } else {
-            out.push_str(&format!("%{byte:02X}"));
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0f) as usize] as char);
         }
     }
     out
 }
 
 fn is_key_shaped(value: &str) -> bool {
-    value.len() >= 16
-        && value.bytes().any(|b| b.is_ascii_digit())
-        && value.bytes().any(|b| b.is_ascii_alphabetic())
-        && value.bytes().all(|b| {
-            b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
-        })
+    if value.len() < 16 {
+        return false;
+    }
+    let mut has_digit = false;
+    let mut has_alpha = false;
+    for b in value.bytes() {
+        if b.is_ascii_digit() {
+            has_digit = true;
+        } else if b.is_ascii_alphabetic() {
+            has_alpha = true;
+        } else if !matches!(b, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-') {
+            return false;
+        }
+    }
+    has_digit && has_alpha
 }
 
 fn scrub_cut(text: &str, value: &str) -> String {

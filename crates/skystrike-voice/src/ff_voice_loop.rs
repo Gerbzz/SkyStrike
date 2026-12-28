@@ -21,7 +21,7 @@
 //! - Optional `EarlyTranscriber` starts final transcription during the VAD's hangover pause and
 //!   discards it if speech or above-floor sound resumes (including in an incomplete trailing window).
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::error::Error as StdError;
 use std::fmt;
 use std::future::Future;
@@ -562,8 +562,12 @@ fn closing_delimiter(open: char) -> Option<char> {
 }
 
 fn is_tag_word(word: &str) -> bool {
-    let lower = word.to_lowercase();
-    TAG_WORDS.iter().any(|&tag| tag == lower)
+    if word.is_ascii() {
+        TAG_WORDS.iter().any(|&tag| tag.eq_ignore_ascii_case(word))
+    } else {
+        let lower = word.to_lowercase();
+        TAG_WORDS.iter().any(|&tag| tag == lower)
+    }
 }
 
 fn replace_tag_group(group: &str) -> &str {
@@ -661,7 +665,16 @@ pub fn clean_transcript(text: &str) -> String {
             rebuilt.push_str(span);
         }
     }
-    rebuilt.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(rebuilt.len());
+    let mut first = true;
+    for word in rebuilt.split_whitespace() {
+        if !first {
+            out.push(' ');
+        }
+        first = false;
+        out.push_str(word);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -911,6 +924,8 @@ impl EnergyVad {
                 self.silent_samples = 0;
                 self.steady_samples = 0;
                 self.buf.clear();
+                let pre_len: usize = self.pre.iter().map(Vec::len).sum();
+                self.buf.reserve(pre_len);
                 for chunk in &self.pre {
                     self.buf.extend_from_slice(chunk);
                 }
@@ -1114,13 +1129,11 @@ impl EarlyTranscriber {
     where
         F: FnOnce() -> Vec<u8>,
     {
-        let mut data = Vec::with_capacity(self.rest.len() + chunk.len());
-        data.extend_from_slice(&self.rest);
+        let mut data = std::mem::take(&mut self.rest);
         data.extend_from_slice(chunk);
 
         let step = self.window_bytes();
         let whole = data.len() - (data.len() % step);
-        self.rest = data[whole..].to_vec();
 
         for window in data[..whole].chunks_exact(step) {
             let level = self.level(window);
@@ -1137,6 +1150,10 @@ impl EarlyTranscriber {
                 self.stats.discarded += 1;
             }
         }
+
+        // Reuse `data`'s buffer for the trailing incomplete window.
+        data.drain(..whole);
+        self.rest = data;
 
         let task_idle = self.task.as_ref().is_none_or(JoinHandle::is_finished);
         if self.heard
@@ -1568,14 +1585,14 @@ impl VoicePipeline {
                             if let Some(observer) = &self.snapshot_observer {
                                 observer(ev.pcm.len());
                             }
-                            if let Some(e) = early.as_mut()
-                                && !fed
-                            {
-                                let snap = ev.pcm.clone();
-                                e.feed(&chunk.pcm, move || snap);
-                                fed = true;
-                            }
                             if !has_end {
+                                if let Some(e) = early.as_mut()
+                                    && !fed
+                                {
+                                    let snap = ev.pcm.clone();
+                                    e.feed(&chunk.pcm, move || snap);
+                                    fed = true;
+                                }
                                 last_partial = self.clock.now_s();
                                 let utterance_gen = {
                                     let mut st =
@@ -1594,6 +1611,11 @@ impl VoicePipeline {
                                     start,
                                     utterance_gen,
                                 ));
+                            } else if let Some(e) = early.as_mut()
+                                && !fed
+                            {
+                                e.feed(&chunk.pcm, move || ev.pcm);
+                                fed = true;
                             }
                         }
                         VadEventKind::End => {
@@ -1874,24 +1896,38 @@ async fn evaluate_addressed(
     let Some(decider) = decider else {
         return (Some(1.0), 0.0);
     };
-    let mut questions = vec![addressed_to_agent_question()];
+    let mut questions = Vec::with_capacity(if partial { 2 } else { 1 });
+    questions.push(addressed_to_agent_question());
     if partial {
         questions.push(intent_complete_question());
     }
-    let expected: HashSet<(&str, DecisionKind)> = questions
-        .iter()
-        .map(|q| (q.name.as_str(), q.kind))
-        .collect();
+    let expected_len = questions.len();
     let t0 = Instant::now();
     let outcome = tokio::time::timeout(timeout, decider.decide(&questions, text)).await;
     let probability = match outcome {
-        Ok(Ok(answers)) if answers.len() == expected.len() => {
-            let mut seen = HashSet::with_capacity(answers.len());
+        Ok(Ok(answers)) if answers.len() == expected_len => {
+            let mut seen_addressed = false;
+            let mut seen_complete = false;
             let mut min_p = f64::INFINITY;
             let mut valid = true;
             for ans in &answers {
-                let key = (ans.name.as_str(), ans.kind);
-                if !expected.contains(&key) || !seen.insert(key) {
+                if ans.kind != DecisionKind::Predicate {
+                    valid = false;
+                    break;
+                }
+                if ans.name == ADDRESSED_TO_AGENT_NAME {
+                    if seen_addressed {
+                        valid = false;
+                        break;
+                    }
+                    seen_addressed = true;
+                } else if partial && ans.name == INTENT_COMPLETE_NAME {
+                    if seen_complete {
+                        valid = false;
+                        break;
+                    }
+                    seen_complete = true;
+                } else {
                     valid = false;
                     break;
                 }
@@ -1907,7 +1943,7 @@ async fn evaluate_addressed(
                     }
                 }
             }
-            if valid && seen.len() == expected.len() {
+            if valid && seen_addressed && (!partial || seen_complete) {
                 Some(min_p)
             } else {
                 None

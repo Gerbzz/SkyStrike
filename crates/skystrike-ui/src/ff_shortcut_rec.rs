@@ -25,6 +25,7 @@
 //! 6. Only one recorder per [`egui::Context`] may record at once, and hiding the
 //!    widget across frames or losing window focus stops recording cleanly.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::hash::Hash;
@@ -381,22 +382,28 @@ fn is_modifier_name(canonical_name: &str) -> bool {
 }
 
 fn normalize_key_name(name: &str) -> Option<&'static str> {
-    let trimmed = name.trim().to_lowercase();
+    let trimmed = name.trim();
     if trimmed.is_empty() {
         return None;
     }
-    if trimmed.chars().count() == 1
-        && let Some(&(canon, _)) = KEY_CODES.iter().find(|&&(k, _)| k == trimmed)
+    if trimmed.len() == 1
+        && let Some(&(canon, _)) = KEY_CODES
+            .iter()
+            .find(|&&(k, _)| k.eq_ignore_ascii_case(trimmed))
     {
         return Some(canon);
     }
-    let resolved = KEY_ALIASES
+    if let Some(&(_, target)) = KEY_ALIASES
         .iter()
-        .find_map(|&(alias, target)| (alias == trimmed).then_some(target))
-        .unwrap_or(trimmed.as_str());
+        .find(|&&(alias, _)| alias.eq_ignore_ascii_case(trimmed))
+    {
+        return KEY_CODES
+            .iter()
+            .find_map(|&(canon, _)| (canon == target).then_some(canon));
+    }
     KEY_CODES
         .iter()
-        .find_map(|&(canon, _)| (canon == resolved).then_some(canon))
+        .find_map(|&(canon, _)| canon.eq_ignore_ascii_case(trimmed).then_some(canon))
 }
 
 fn parse_combo_tokens(combo: &str) -> Option<Vec<&'static str>> {
@@ -404,7 +411,11 @@ fn parse_combo_tokens(combo: &str) -> Option<Vec<&'static str>> {
     if text.is_empty() || text == "+" {
         return None;
     }
-    let compact = text.replace(' ', "");
+    let compact: Cow<'_, str> = if text.contains(' ') {
+        Cow::Owned(text.replace(' ', ""))
+    } else {
+        Cow::Borrowed(text)
+    };
     let mut parts: Vec<&str> = compact.split('+').collect();
     if parts.len() >= 2 && parts.last() == Some(&"") && text.ends_with("++") {
         let new_len = parts.len() - 2;
@@ -419,6 +430,20 @@ fn parse_combo_tokens(combo: &str) -> Option<Vec<&'static str>> {
         keys.push(normalize_key_name(part)?);
     }
     (!keys.is_empty()).then_some(keys)
+}
+
+fn fmt_key_name(code: u16, f: &mut impl fmt::Write) -> fmt::Result {
+    if let Some(&(_, name)) = NAMED_KEYS.iter().find(|&&(c, _)| c == code) {
+        return f.write_str(name);
+    }
+    if let Some(&(k, _)) = KEY_CODES
+        .iter()
+        .find(|&&(k, c)| c == code && k.len() == 1 && k != "+")
+        && let Some(&b) = k.as_bytes().first()
+    {
+        return f.write_char(b.to_ascii_uppercase() as char);
+    }
+    write!(f, "Key {code}")
 }
 
 /// Returns `true` if `key` is a physical modifier key emitted by `egui` as an
@@ -773,9 +798,9 @@ impl Shortcut {
         }
         if let Some(&(k, _)) = KEY_CODES
             .iter()
-            .find(|&&(k, c)| c == code && k.chars().count() == 1 && k != "+")
+            .find(|&&(k, c)| c == code && k.len() == 1 && k != "+")
         {
-            return k.to_uppercase();
+            return k.to_ascii_uppercase();
         }
         format!("Key {code}")
     }
@@ -789,21 +814,21 @@ impl Shortcut {
     pub fn display_styled(&self, style: DisplayStyle) -> String {
         match style {
             DisplayStyle::Symbols => {
-                let mut out = String::new();
+                let mut out = String::with_capacity(self.modifiers.len() * 3 + 10);
                 for modifier in &self.modifiers {
                     out.push_str(modifier.symbol());
                 }
-                out.push_str(&Self::key_name(self.key_code));
+                let _ = fmt_key_name(self.key_code, &mut out);
                 out
             }
             DisplayStyle::PlatformWords => {
-                let mut parts: Vec<String> = self
-                    .modifiers
-                    .iter()
-                    .map(|m| m.windows_label().to_owned())
-                    .collect();
-                parts.push(Self::key_name(self.key_code));
-                parts.join("+")
+                let mut out = String::with_capacity(self.modifiers.len() * 6 + 10);
+                for modifier in &self.modifiers {
+                    out.push_str(modifier.windows_label());
+                    out.push('+');
+                }
+                let _ = fmt_key_name(self.key_code, &mut out);
+                out
             }
         }
     }
@@ -811,20 +836,28 @@ impl Shortcut {
     /// Spoken description for screen readers / VoiceOver, e.g.
     /// `"Control and Space"` or `"Option, Command and K"`.
     pub fn words(&self) -> String {
-        let mut parts: Vec<String> = self.modifiers.iter().map(|m| m.word().to_owned()).collect();
-        parts.push(Self::key_name(self.key_code));
-        if parts.len() == 1 {
-            parts.remove(0)
-        } else {
-            let last = parts.pop().unwrap_or_default();
-            format!("{} and {}", parts.join(", "), last)
+        if self.modifiers.is_empty() {
+            return Self::key_name(self.key_code);
         }
+        let mut out = String::with_capacity(self.modifiers.len() * 9 + 15);
+        for (i, modifier) in self.modifiers.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(modifier.word());
+        }
+        out.push_str(" and ");
+        let _ = fmt_key_name(self.key_code, &mut out);
+        out
     }
 }
 
 impl fmt::Display for Shortcut {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&self.display())
+        for modifier in &self.modifiers {
+            f.write_str(modifier.symbol())?;
+        }
+        fmt_key_name(self.key_code, f)
     }
 }
 
@@ -1132,11 +1165,7 @@ impl ShortcutRules {
         }
         if let Some(known) = known_shortcut_table().get(shortcut) {
             return Some(ShortcutConflict {
-                message: format!(
-                    "{} is used by macOS for {}.",
-                    shortcut.display(),
-                    known.name
-                ),
+                message: format!("{shortcut} is used by macOS for {}.", known.name),
                 blocking: known.blocking,
             });
         }
@@ -1160,8 +1189,7 @@ impl ShortcutRules {
         if shortcut.key_code != ESCAPE_KEY_CODE && others.contains(shortcut) {
             return Some(ShortcutConflict {
                 message: format!(
-                    "{} is already a Freefall shortcut. Each one needs its own keys.",
-                    shortcut.display()
+                    "{shortcut} is already a Freefall shortcut. Each one needs its own keys."
                 ),
                 blocking: true,
             });
@@ -1211,35 +1239,46 @@ impl ShortcutBindings {
         {
             self.stop = None;
         }
-        let open_others: Vec<Shortcut> = std::iter::once(self.talk.clone())
-            .chain(self.stop.clone())
-            .collect();
-        if self
-            .open
-            .as_ref()
-            .is_some_and(|open| !ShortcutRules::allowed_with_others(open, &open_others))
-        {
+        if self.open.as_ref().is_some_and(|open| {
+            open == &self.talk
+                || self.stop.as_ref() == Some(open)
+                || !ShortcutRules::allowed(open, None)
+        }) {
             self.open = None;
         }
     }
 
     /// Returns the `others` slice to pass when recording the `talk` shortcut.
     pub fn others_for_talk(&self) -> Vec<Shortcut> {
-        self.stop.iter().chain(self.open.iter()).cloned().collect()
+        let mut out =
+            Vec::with_capacity(usize::from(self.stop.is_some()) + usize::from(self.open.is_some()));
+        if let Some(stop) = &self.stop {
+            out.push(stop.clone());
+        }
+        if let Some(open) = &self.open {
+            out.push(open.clone());
+        }
+        out
     }
 
     /// Returns the `others` slice to pass when recording the `open` shortcut.
     pub fn others_for_open(&self) -> Vec<Shortcut> {
-        std::iter::once(self.talk.clone())
-            .chain(self.stop.clone())
-            .collect()
+        let mut out = Vec::with_capacity(1 + usize::from(self.stop.is_some()));
+        out.push(self.talk.clone());
+        if let Some(stop) = &self.stop {
+            out.push(stop.clone());
+        }
+        out
     }
 
     /// Returns the `others` slice to pass when recording the `stop` shortcut.
     pub fn others_for_stop(&self) -> Vec<Shortcut> {
-        std::iter::once(self.talk.clone())
-            .chain(self.open.clone())
-            .collect()
+        let mut out = Vec::with_capacity(1 + usize::from(self.open.is_some()));
+        out.push(self.talk.clone());
+        if let Some(open) = &self.open {
+            out.push(open.clone());
+        }
+        out
     }
 }
 
@@ -1378,17 +1417,20 @@ impl ShortcutRecorderState {
             return ShortcutRecorderAction::Cancelled;
         }
         let conflict = ShortcutRules::conflict_with_others(&shortcut, others);
-        let blocking = conflict.as_ref().is_some_and(|c| c.blocking);
-        self.problem = conflict.clone();
         self.stop();
-        if blocking {
-            ShortcutRecorderAction::Rejected {
-                attempted: shortcut,
-                conflict: conflict.expect("blocking flag implies conflict is Some"),
+        if let Some(conflict) = conflict {
+            if conflict.blocking {
+                self.problem = Some(conflict.clone());
+                return ShortcutRecorderAction::Rejected {
+                    attempted: shortcut,
+                    conflict,
+                };
             }
+            self.problem = Some(conflict);
         } else {
-            ShortcutRecorderAction::Changed(Some(shortcut))
+            self.problem = None;
         }
+        ShortcutRecorderAction::Changed(Some(shortcut))
     }
 
     /// Processes clicking `"Remove"` on a clearable recorder.
@@ -1402,7 +1444,7 @@ impl ShortcutRecorderState {
 fn format_live_modifiers(modifiers: &BTreeSet<ShortcutModifier>, style: DisplayStyle) -> String {
     match style {
         DisplayStyle::Symbols => {
-            let mut out = String::new();
+            let mut out = String::with_capacity(modifiers.len() * 3 + 3);
             for m in modifiers {
                 out.push_str(m.symbol());
             }
@@ -1410,9 +1452,13 @@ fn format_live_modifiers(modifiers: &BTreeSet<ShortcutModifier>, style: DisplayS
             out
         }
         DisplayStyle::PlatformWords => {
-            let mut parts: Vec<&str> = modifiers.iter().map(|m| m.windows_label()).collect();
-            parts.push("…");
-            parts.join("+")
+            let mut out = String::with_capacity(modifiers.len() * 6 + 3);
+            for m in modifiers {
+                out.push_str(m.windows_label());
+                out.push('+');
+            }
+            out.push('…');
+            out
         }
     }
 }
@@ -1695,6 +1741,8 @@ impl<'a> ShortcutRecorder<'a> {
             Align::Min
         };
 
+        let mut problem = None;
+
         ui.push_id(self.id, |ui| {
             ui.with_layout(Layout::top_down(outer_align), |ui| {
                 ui.spacing_mut().item_spacing.y = STACK_SPACING;
@@ -1763,7 +1811,8 @@ impl<'a> ShortcutRecorder<'a> {
                     ShortcutRecorderAction::Changed(next) => next.as_ref(),
                     _ => self.current,
                 };
-                if let Some(problem) = state.displayed_problem(effective_current, self.others) {
+                problem = state.displayed_problem(effective_current, self.others);
+                if let Some(problem) = &problem {
                     let color = if problem.blocking {
                         p.error_text
                     } else {
@@ -1791,11 +1840,6 @@ impl<'a> ShortcutRecorder<'a> {
             });
         });
 
-        let effective_current = match &action {
-            ShortcutRecorderAction::Changed(next) => next.as_ref(),
-            _ => self.current,
-        };
-        let problem = state.displayed_problem(effective_current, self.others);
         let changed_to = match &action {
             ShortcutRecorderAction::Changed(next) => Some(next.clone()),
             _ => None,

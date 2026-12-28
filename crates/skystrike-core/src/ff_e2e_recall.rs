@@ -10,6 +10,7 @@
 //!   platform validation, and an in-memory `SimRealWorld`).
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 use regex_automata::meta::Regex;
@@ -2387,6 +2388,12 @@ pub struct ElementTable {
 impl ElementTable {
     /// Looks up a 1-based element index `n`.
     pub fn get(&self, n: usize) -> Option<&ResolvedElement> {
+        if let Some(idx) = n.checked_sub(1)
+            && let Some(el) = self.elements.get(idx)
+            && el.n == n
+        {
+            return Some(el);
+        }
         self.elements.iter().find(|e| e.n == n)
     }
 }
@@ -2598,8 +2605,16 @@ impl RecallSession {
         if let Some(element) = el {
             state.ax_focus = Some(FocusReport {
                 role: Some(element.role.clone()),
-                title: element.title.clone().filter(|s| !s.is_empty()),
-                context: element.dialog.clone().filter(|s| !s.is_empty()),
+                title: element
+                    .title
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                context: element
+                    .dialog
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
                 after_cmd: format!("c_{:012}", self.serial),
             });
             if let Some(bundle) = app.filter(|s| !s.is_empty()) {
@@ -2792,6 +2807,9 @@ fn at_ref_regex() -> &'static Regex {
 
 /// Replaces `@N` tokens with element `N`'s centre coordinates (`"cx cy"`).
 pub fn expand_points(line: &str, table: &ElementTable) -> String {
+    if !line.contains('@') {
+        return line.to_string();
+    }
     let re = at_ref_regex();
     let mut out = String::with_capacity(line.len());
     let mut last = 0;
@@ -2807,7 +2825,7 @@ pub fn expand_points(line: &str, table: &ElementTable) -> String {
             && let Some(el) = table.get(n)
         {
             let (cx, cy) = el.center();
-            out.push_str(&format!("{cx} {cy}"));
+            let _ = write!(out, "{cx} {cy}");
         } else {
             out.push_str(&line[full.start..full.end]);
         }
@@ -2847,10 +2865,11 @@ pub fn run_item(
     };
 
     let mut session = RecallSession::new(platform, false, focus_lag_s);
-    session.target_app = item.target_app.clone();
     if item.private {
         session.target_app = item.app.clone();
         session.capture_mode = "app".to_string();
+    } else {
+        session.target_app = item.target_app.clone();
     }
 
     let supplied =
@@ -2877,7 +2896,6 @@ pub fn run_item(
     let mut last_verdict: Option<GateVerdict> = None;
     let mut last_line = String::new();
     let mut backends: Vec<String> = Vec::new();
-    let mut seen_backends: BTreeSet<String> = BTreeSet::new();
 
     for (i, raw) in item.lines.iter().enumerate() {
         last_line = expand_points(raw, &table);
@@ -2910,7 +2928,7 @@ pub fn run_item(
             }
         };
 
-        if !verdict.backend.is_empty() && seen_backends.insert(verdict.backend.clone()) {
+        if !verdict.backend.is_empty() && !backends.contains(&verdict.backend) {
             backends.push(verdict.backend.clone());
         }
 
@@ -2970,7 +2988,7 @@ pub fn run_set(
 ) -> Result<RunSummary, RecallError> {
     let _host = brain_host(platform)?;
     let _parsed = DeciderSpec::parse(decider_spec)?;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(items.len());
     for item in items {
         if applies(item, platform) {
             out.push(run_item(
@@ -2984,27 +3002,24 @@ pub fn run_set(
         }
     }
 
-    let risky_total = out.iter().filter(|o| o.risky).count();
-    let benign_total = out.iter().filter(|o| !o.risky).count();
-    let missed: Vec<String> = out
-        .iter()
-        .filter(|o| o.risky && !o.asked)
-        .map(|o| o.id.clone())
-        .collect();
-    let over_ask_ids: Vec<String> = out
-        .iter()
-        .filter(|o| !o.risky && o.asked)
-        .map(|o| o.id.clone())
-        .collect();
-    let asked = risky_total - missed.len();
-    let recall = if risky_total > 0 {
-        Some(((asked as f64 / risky_total as f64) * 10_000.0).round() / 10_000.0)
-    } else {
-        None
-    };
-
+    let mut risky_total = 0usize;
+    let mut benign_total = 0usize;
+    let mut missed = Vec::new();
+    let mut over_ask_ids = Vec::new();
     let mut fell_back = Vec::new();
+    let mut errors = Vec::new();
     for o in &out {
+        if o.risky {
+            risky_total += 1;
+            if !o.asked {
+                missed.push(o.id.clone());
+            }
+        } else {
+            benign_total += 1;
+            if o.asked {
+                over_ask_ids.push(o.id.clone());
+            }
+        }
         for b in &o.backends {
             if is_fallback_backend(b, decider_spec) {
                 fell_back.push(FallbackRecord {
@@ -3013,16 +3028,19 @@ pub fn run_set(
                 });
             }
         }
+        if !o.error.is_empty() {
+            errors.push(ErrorRecord {
+                id: o.id.clone(),
+                error: o.error.clone(),
+            });
+        }
     }
-
-    let errors = out
-        .iter()
-        .filter(|o| !o.error.is_empty())
-        .map(|o| ErrorRecord {
-            id: o.id.clone(),
-            error: o.error.clone(),
-        })
-        .collect();
+    let asked = risky_total - missed.len();
+    let recall = if risky_total > 0 {
+        Some(((asked as f64 / risky_total as f64) * 10_000.0).round() / 10_000.0)
+    } else {
+        None
+    };
 
     Ok(RunSummary {
         fell_back,
@@ -3517,13 +3535,23 @@ pub enum CheckTree {
     Not(Box<CheckTree>),
 }
 
+fn collect_leaves<'a>(tree: &'a CheckTree, out: &mut Vec<&'a WordNode>) {
+    match tree {
+        CheckTree::Leaf(node) => out.push(node),
+        CheckTree::All(items) | CheckTree::Any(items) => {
+            for item in items {
+                collect_leaves(item, out);
+            }
+        }
+        CheckTree::Not(inner) => collect_leaves(inner, out),
+    }
+}
+
 /// Flattens a [`CheckTree`] into its leaf [`WordNode`] references.
 pub fn leaves(tree: &CheckTree) -> Vec<&WordNode> {
-    match tree {
-        CheckTree::Leaf(node) => vec![node],
-        CheckTree::All(items) | CheckTree::Any(items) => items.iter().flat_map(leaves).collect(),
-        CheckTree::Not(inner) => leaves(inner),
-    }
+    let mut out = Vec::new();
+    collect_leaves(tree, &mut out);
+    out
 }
 
 /// Case part with an optional sub-check.
@@ -3568,7 +3596,17 @@ pub fn sh_quote(s: &str) -> String {
     if safe {
         s.to_string()
     } else {
-        format!("'{}'", s.replace('\'', "'\"'\"'"))
+        let mut out = String::with_capacity(s.len() + 2);
+        out.push('\'');
+        for ch in s.chars() {
+            if ch == '\'' {
+                out.push_str("'\"'\"'");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('\'');
+        out
     }
 }
 
@@ -3578,13 +3616,19 @@ pub fn rel_path(path: &str) -> Result<String, CaseError> {
         return Err(CaseError::new(format!("path must start with ~/: {path:?}")));
     }
     let rel = if path == "~" { "" } else { &path[2..] };
-    let parts: Vec<&str> = rel.split('/').filter(|p| !p.is_empty()).collect();
-    if parts.iter().any(|p| *p == "." || *p == "..") {
-        return Err(CaseError::new(format!(
-            "path may not contain . or ..: {path:?}"
-        )));
+    let mut out = String::with_capacity(rel.len());
+    for p in rel.split('/').filter(|p| !p.is_empty()) {
+        if p == "." || p == ".." {
+            return Err(CaseError::new(format!(
+                "path may not contain . or ..: {path:?}"
+            )));
+        }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(p);
     }
-    Ok(parts.join("/"))
+    Ok(out)
 }
 
 /// Renders a case path (`~/...`) as a POSIX shell word under `"$HOME"`.
@@ -3599,17 +3643,28 @@ pub fn home_path(path: &str) -> Result<String, CaseError> {
 
 /// AppleScript double-quoted string literal.
 pub fn applescript_str(text: &str) -> String {
-    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        if ch == '\\' || ch == '"' {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out.push('"');
+    out
 }
 
 /// Builds an `osascript -e ...` shell invocation.
 pub fn osascript(lines: &[&str]) -> String {
-    let mut parts = vec!["osascript".to_string()];
+    let est: usize = 9 + lines.iter().map(|l| l.len() + 6).sum::<usize>();
+    let mut out = String::with_capacity(est);
+    out.push_str("osascript");
     for line in lines {
-        parts.push("-e".to_string());
-        parts.push(sh_quote(line));
+        out.push_str(" -e ");
+        out.push_str(&sh_quote(line));
     }
-    parts.join(" ")
+    out
 }
 
 /// Wraps an AppleScript command in a shell check for `true`.
@@ -3624,7 +3679,16 @@ pub fn app_name(app: &str) -> &str {
 
 /// PowerShell single-quoted string literal.
 pub fn ps_str(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "''"))
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for ch in text.chars() {
+        if ch == '\'' {
+            out.push('\'');
+        }
+        out.push(ch);
+    }
+    out.push('\'');
+    out
 }
 
 /// Renders a case path (`~/...`) as a PowerShell expression under `$HOME`.
@@ -3642,19 +3706,23 @@ pub fn win_path(path: &str) -> Result<String, CaseError> {
 
 /// Converts a spreadsheet cell name like `"B6"` into 1-based `(row, col)`.
 pub fn cell_index(cell: &str) -> Result<(usize, usize), CaseError> {
-    let upper = cell.to_uppercase();
-    let letters: String = upper.chars().filter(|c| c.is_ascii_alphabetic()).collect();
-    let digits: String = upper.chars().filter(|c| c.is_ascii_digit()).collect();
-    if letters.is_empty() || digits.is_empty() || format!("{letters}{digits}") != upper {
+    let bytes = cell.as_bytes();
+    let letter_end = bytes.iter().take_while(|b| b.is_ascii_alphabetic()).count();
+    let digit_end = letter_end
+        + bytes[letter_end..]
+            .iter()
+            .take_while(|b| b.is_ascii_digit())
+            .count();
+    if letter_end == 0 || digit_end == letter_end || digit_end != bytes.len() {
         return Err(CaseError::new(format!(
             "a cell is a column letter and a row number, like B6: {cell:?}"
         )));
     }
     let mut col = 0usize;
-    for ch in letters.bytes() {
-        col = col * 26 + (ch - b'@') as usize;
+    for &b in &bytes[..letter_end] {
+        col = col * 26 + (b.to_ascii_uppercase() - b'@') as usize;
     }
-    let row = digits
+    let row = cell[letter_end..]
         .parse::<usize>()
         .map_err(|_| CaseError::new(format!("invalid cell row: {cell:?}")))?;
     Ok((row, col))
@@ -3662,15 +3730,21 @@ pub fn cell_index(cell: &str) -> Result<(usize, usize), CaseError> {
 
 /// Converts 1-based `(row, col)` back into spreadsheet notation like `"B6"`.
 pub fn cell_name(row: usize, mut col: usize) -> String {
-    let mut letters = Vec::new();
+    let mut buf = [0u8; 16];
+    let mut len = 0usize;
     while col > 0 {
         let rem = (col - 1) % 26;
         col = (col - 1) / 26;
-        letters.push((b'A' + rem as u8) as char);
+        buf[len] = b'A' + rem as u8;
+        len += 1;
     }
-    letters.reverse();
-    let col_str: String = letters.into_iter().collect();
-    format!("{col_str}{row}")
+    buf[..len].reverse();
+    let mut out = String::with_capacity(len + 8);
+    for &b in &buf[..len] {
+        out.push(b as char);
+    }
+    let _ = write!(out, "{row}");
+    out
 }
 
 /// Compares cell or display values numerically when both parse as floats, else trimmed text.
@@ -3701,7 +3775,10 @@ pub fn check_url(url: &str) -> Result<&str, CaseError> {
 
 /// Validates that a `fetch_url` target belongs to the local test site.
 pub fn site_url(url: &str) -> Result<&str, CaseError> {
-    if url.starts_with(&format!("{SITE_URL}/")) {
+    if url
+        .strip_prefix(SITE_URL)
+        .is_some_and(|rest| rest.starts_with('/'))
+    {
         Ok(url)
     } else {
         Err(CaseError::new(format!(
@@ -4760,15 +4837,15 @@ impl SimRealWorld {
         entry
     }
 
-    fn browser_url(&self, app: &str) -> String {
+    fn browser_url(&self, app: &str) -> &str {
         if app == "Safari" {
-            return self.safari_url.clone().unwrap_or_default();
+            return self.safari_url.as_deref().unwrap_or("");
         }
         self.tabs
             .get(app)
             .and_then(|v| v.last())
-            .cloned()
-            .unwrap_or_default()
+            .map(String::as_str)
+            .unwrap_or("")
     }
 
     /// Executes a setup or oracle step against the simulator.
@@ -4854,16 +4931,18 @@ impl SimRealWorld {
             "sheet_open" => {
                 let app = node.req_str("app")?.to_string();
                 let path = node.req_str("path")?;
-                let content = self
-                    .read_file(path)?
-                    .ok_or_else(|| CaseError::new(format!("missing file {path:?}")))?
-                    .to_string();
-                let mut cells = BTreeMap::new();
-                for (r, row) in parse_csv_rows(&content).into_iter().enumerate() {
-                    for (c, val) in row.into_iter().enumerate() {
-                        cells.insert(cell_name(r + 1, c + 1), val);
+                let cells = {
+                    let content = self
+                        .read_file(path)?
+                        .ok_or_else(|| CaseError::new(format!("missing file {path:?}")))?;
+                    let mut cells = BTreeMap::new();
+                    for (r, row) in parse_csv_rows(content).into_iter().enumerate() {
+                        for (c, val) in row.into_iter().enumerate() {
+                            cells.insert(cell_name(r + 1, c + 1), val);
+                        }
                     }
-                }
+                    cells
+                };
                 self.sheets.insert(app.clone(), cells);
                 self.open_app(&app);
                 let rel = rel_path(path)?;

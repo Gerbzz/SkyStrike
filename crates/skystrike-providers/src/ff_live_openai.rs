@@ -137,7 +137,13 @@ impl RealtimeFrame {
 
     /// Formats the frame as a `data:<mime>;base64,<b64>` URI.
     pub fn data_url(&self) -> String {
-        format!("data:{};base64,{}", self.mime, self.b64())
+        let b64_len = self.bytes.len().div_ceil(3) * 4;
+        let mut out = String::with_capacity(13 + self.mime.len() + b64_len);
+        out.push_str("data:");
+        out.push_str(&self.mime);
+        out.push_str(";base64,");
+        BASE64_STANDARD.encode_string(&self.bytes, &mut out);
+        out
     }
 
     /// Builds an OpenAI Realtime `input_image` content part.
@@ -337,10 +343,7 @@ pub fn resample_pcm16(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> {
     if sample_count == 0 {
         return Vec::new();
     }
-    let mut samples = Vec::with_capacity(sample_count);
-    for chunk in pcm[..sample_count * 2].as_chunks::<2>().0 {
-        samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
-    }
+    let chunks = pcm[..sample_count * 2].as_chunks::<2>().0;
 
     let out_len = (((sample_count as f64) * (dst_rate as f64) / (src_rate as f64)) as usize).max(1);
     let ratio = (src_rate as f64) / (dst_rate as f64);
@@ -351,12 +354,12 @@ pub fn resample_pcm16(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> {
         let j = x as usize;
         let f = x - (j as f64);
         let s0 = if j < sample_count {
-            samples[j] as f64
+            i16::from_le_bytes(chunks[j]) as f64
         } else {
-            samples[sample_count - 1] as f64
+            i16::from_le_bytes(chunks[sample_count - 1]) as f64
         };
         let s1 = if j + 1 < sample_count {
-            samples[j + 1] as f64
+            i16::from_le_bytes(chunks[j + 1]) as f64
         } else {
             s0
         };
@@ -510,12 +513,18 @@ impl PlaybackMatch {
             return pcm.to_vec();
         }
 
+        let mut strength_i64 = dot_i64(&ref_raw[..raw.len()], &ref_raw[..raw.len()]);
         for i in 0..=(ref_raw.len() - raw.len()) {
-            let part = &ref_raw[i..i + raw.len()];
-            let strength = dot_i64(part, part) as f64;
+            if i > 0 {
+                let add = ref_raw[i + raw.len() - 1];
+                let sub = ref_raw[i - 1];
+                strength_i64 += add * add - sub * sub;
+            }
+            let strength = strength_i64 as f64;
             if strength <= target {
                 continue;
             }
+            let part = &ref_raw[i..i + raw.len()];
             let d = dot_i64(&raw, part) as f64;
             let fit = d * d;
             let residual = target - fit / strength;
@@ -536,16 +545,17 @@ fn decode_pcm16_i64(pcm: &[u8]) -> Vec<i64> {
 }
 
 fn downsample_pcm16(pcm: &[u8]) -> Vec<i64> {
-    let samples = decode_pcm16_i64(pcm);
-    if samples.len() < ECHO_STRIDE {
+    let chunks = pcm.as_chunks::<2>().0;
+    if chunks.len() < ECHO_STRIDE {
         return Vec::new();
     }
-    let mut out = Vec::with_capacity(samples.len() / ECHO_STRIDE);
-    let mut i = 0;
-    while i + ECHO_STRIDE <= samples.len() {
-        let sum: i64 = samples[i..i + ECHO_STRIDE].iter().sum();
+    let mut out = Vec::with_capacity(chunks.len() / ECHO_STRIDE);
+    for group in chunks.as_chunks::<ECHO_STRIDE>().0 {
+        let mut sum = 0i64;
+        for c in group {
+            sum += i16::from_le_bytes(*c) as i64;
+        }
         out.push(sum);
-        i += ECHO_STRIDE;
     }
     out
 }
@@ -895,7 +905,17 @@ impl ImageContextBudget {
         }
         content.push(frame.image_content());
 
-        let mut payloads = vec![json!({
+        // Crops are relative to the previous update. Keep the whole chain
+        // from its full screen, then retire dependent crops before their base
+        // when a fresh full screen arrives.
+        let rebase = self.crops_since_full > 0 && !crop;
+        let expected_deletes = if rebase {
+            self.images.len()
+        } else {
+            (self.images.len() + 1).saturating_sub(self.keep_images)
+        };
+        let mut payloads = Vec::with_capacity(1 + expected_deletes);
+        payloads.push(json!({
             "type": "conversation.item.create",
             "item": {
                 "id": item_id,
@@ -903,12 +923,7 @@ impl ImageContextBudget {
                 "role": "user",
                 "content": content,
             }
-        })];
-
-        // Crops are relative to the previous update. Keep the whole chain
-        // from its full screen, then retire dependent crops before their base
-        // when a fresh full screen arrives.
-        let rebase = self.crops_since_full > 0 && !crop;
+        }));
         while !self.images.is_empty() && (rebase || self.images.len() >= self.keep_images) {
             let retired = if rebase {
                 self.images.pop()
@@ -1432,7 +1447,7 @@ impl OpenAIRealtimeTurnClient {
         messages: &[RealtimeMessage],
         images: &[RealtimeFrame],
     ) -> Vec<Value> {
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(messages.len() + images.len());
         for message in messages {
             if message.role == "system" || message.role == "developer" {
                 continue;
@@ -1543,9 +1558,10 @@ impl OpenAIRealtimeTurnClient {
             };
             let msg = msg_res
                 .map_err(|e| ProviderError::Transport(redact_provider_text(&e.to_string())))?;
-            let raw_text = match msg {
-                WsMessage::Text(t) => t.to_string(),
-                WsMessage::Binary(b) => String::from_utf8(b.to_vec())
+            let event: Value = match msg {
+                WsMessage::Text(t) => serde_json::from_str(t.as_str())
+                    .map_err(|e| ProviderError::Transport(e.to_string()))?,
+                WsMessage::Binary(b) => serde_json::from_slice(&b)
                     .map_err(|e| ProviderError::Transport(e.to_string()))?,
                 WsMessage::Ping(_) | WsMessage::Pong(_) | WsMessage::Frame(_) => continue,
                 WsMessage::Close(_) => {
@@ -1554,9 +1570,6 @@ impl OpenAIRealtimeTurnClient {
                     ));
                 }
             };
-
-            let event: Value = serde_json::from_str(&raw_text)
-                .map_err(|e| ProviderError::Transport(e.to_string()))?;
             match event.get("type").and_then(Value::as_str).unwrap_or("") {
                 "response.output_text.delta" => {
                     if let Some(delta) = event.get("delta").and_then(Value::as_str) {

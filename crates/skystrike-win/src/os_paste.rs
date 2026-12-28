@@ -66,9 +66,10 @@ pub fn raw_osclipboard_format(name: &str) -> String {
 /// Returns `true` if `format_type` is desktop clipboard bookkeeping metadata
 /// rather than user-copied content.
 pub fn is_bookkeeping_format(format_type: &str) -> bool {
-    BOOKKEEPING_FORMAT_NAMES
-        .iter()
-        .any(|name| raw_osclipboard_format(name) == format_type)
+    format_type
+        .strip_prefix(ELECTRON_OSCLIPBOARD_PREFIX)
+        .and_then(|rest| rest.strip_suffix('"'))
+        .is_some_and(|name| BOOKKEEPING_FORMAT_NAMES.contains(&name))
 }
 
 /// Boxed `Send` future alias used to avoid extra macro-crate dependencies.
@@ -432,7 +433,7 @@ async fn save_with_clock(
     clock: &dyn PasteClock,
 ) -> Result<Vec<ClipboardRecord>, PasteError> {
     let items = prompt_with_clock(limit, clock, || place.read()).await?;
-    let mut records = Vec::new();
+    let mut records = Vec::with_capacity(items.len());
     for item in items {
         let raw_types = item.types();
         let types: Vec<&str> = raw_types
@@ -621,15 +622,15 @@ async fn paste_with_clock(
         }
         options.abort.check()?;
 
-        let mut held = Vec::with_capacity(options.places.len());
+        let mut all_held = true;
         for place in options.places {
             let owned = owns_with_clock(place.as_ref(), &token, options.limit, clock)
                 .await
                 .unwrap_or(false);
-            held.push(owned);
+            all_held &= owned;
         }
         options.abort.check()?;
-        if !held.into_iter().all(|ok| ok) {
+        if !all_held {
             return Err(PasteError::ClipboardChanged);
         }
         (options.send)().await
@@ -637,13 +638,13 @@ async fn paste_with_clock(
     .await;
 
     let mut restored = true;
-    for (i, place) in options.places.iter().enumerate() {
+    for (place, saved_records) in options.places.iter().zip(saved) {
         match owns_with_clock(place.as_ref(), &token, options.limit, clock).await {
             Ok(true) => {
-                let res = if saved[i].is_empty() {
+                let res = if saved_records.is_empty() {
                     place.clear().await
                 } else {
-                    place.write(saved[i].clone()).await
+                    place.write(saved_records).await
                 };
                 if res.is_err() {
                     restored = false;
@@ -750,6 +751,7 @@ impl Default for Win32PasteConfig {
 mod win32 {
     use super::*;
     use std::ffi::c_void;
+    use std::sync::OnceLock;
     use windows::Win32::Foundation::{GetLastError, GlobalFree, HGLOBAL, HWND};
     use windows::Win32::System::Memory::{
         GMEM_MOVEABLE, GMEM_ZEROINIT, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
@@ -791,7 +793,20 @@ mod win32 {
     }
 
     fn to_wide_nul(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
+        let mut out = Vec::with_capacity(s.len() + 1);
+        out.extend(s.encode_utf16());
+        out.push(0);
+        out
+    }
+
+    fn mark_format_id() -> Result<u32, PasteError> {
+        static MARK_ID: OnceLock<u32> = OnceLock::new();
+        if let Some(&id) = MARK_ID.get() {
+            return Ok(id);
+        }
+        let id = register_format(MARK_FORMAT_NAME)?;
+        let _ = MARK_ID.set(id);
+        Ok(id)
     }
 
     fn register_format(name: &str) -> Result<u32, PasteError> {
@@ -868,8 +883,10 @@ mod win32 {
                     owned: false,
                 });
             }
-            let class_name = to_wide_nul("STATIC");
-            let window_name = to_wide_nul("SkyStrikeClipboardOwner");
+            static CLASS_NAME: OnceLock<Vec<u16>> = OnceLock::new();
+            static WINDOW_NAME: OnceLock<Vec<u16>> = OnceLock::new();
+            let class_name = CLASS_NAME.get_or_init(|| to_wide_nul("STATIC"));
+            let window_name = WINDOW_NAME.get_or_init(|| to_wide_nul("SkyStrikeClipboardOwner"));
             let hwnd = unsafe {
                 CreateWindowExW(
                     WINDOW_EX_STYLE(0),
@@ -962,7 +979,7 @@ mod win32 {
         owner_hwnd: Option<isize>,
         timeout: Duration,
     ) -> Result<Vec<ClipboardRecord>, PasteError> {
-        let mark_id = register_format(MARK_FORMAT_NAME)?;
+        let mark_id = mark_format_id()?;
         let owner = OwnerWindowGuard::acquire(owner_hwnd)?;
         let _lock = ClipboardLockGuard::open(owner.hwnd, timeout)?;
 
@@ -1019,7 +1036,7 @@ mod win32 {
         timeout: Duration,
         items: Vec<ClipboardRecord>,
     ) -> Result<u32, PasteError> {
-        let mark_id = register_format(MARK_FORMAT_NAME)?;
+        let mark_id = mark_format_id()?;
         let owner = OwnerWindowGuard::acquire(owner_hwnd)?;
         let _lock = ClipboardLockGuard::open(owner.hwnd, timeout)?;
 
@@ -1117,7 +1134,11 @@ mod win32 {
                 Ok(records
                     .into_iter()
                     .map(|rec| -> Box<dyn ClipboardItemHandle> {
-                        Box::new(StaticClipboardItem::from_record(&rec))
+                        let entries = rec
+                            .into_iter()
+                            .map(|(k, v)| (k, ClipboardBlob::from_bytes(v)))
+                            .collect();
+                        Box::new(StaticClipboardItem::new(entries))
                     })
                     .collect())
             })

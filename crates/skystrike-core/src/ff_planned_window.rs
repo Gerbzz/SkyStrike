@@ -40,7 +40,6 @@
 //!    [`ForegroundLock::verify_still_in_front`] re-verifies the exact window (and
 //!    optional [`WindowIdentity::creation_time_100ns`] to guard against HWND/PID reuse).
 
-use std::collections::HashSet;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -167,10 +166,20 @@ impl Platform {
     /// Unknown values default to [`Platform::Windows`] (using `control` as the shortcut modifier).
     #[must_use]
     pub fn parse(raw: &str) -> Self {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "macos" | "darwin" | "osx" | "mac" => Self::MacOs,
-            "linux" | "x11" | "wayland" => Self::Linux,
-            _ => Self::Windows,
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("macos")
+            || s.eq_ignore_ascii_case("darwin")
+            || s.eq_ignore_ascii_case("osx")
+            || s.eq_ignore_ascii_case("mac")
+        {
+            Self::MacOs
+        } else if s.eq_ignore_ascii_case("linux")
+            || s.eq_ignore_ascii_case("x11")
+            || s.eq_ignore_ascii_case("wayland")
+        {
+            Self::Linux
+        } else {
+            Self::Windows
         }
     }
 
@@ -202,11 +211,15 @@ impl TransientSurfaceKind {
     /// Parses `"search"`, `"menu"`, or `"popup"` (case-insensitive); returns `None` otherwise.
     #[must_use]
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "search" => Some(Self::Search),
-            "menu" => Some(Self::Menu),
-            "popup" => Some(Self::Popup),
-            _ => None,
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("search") {
+            Some(Self::Search)
+        } else if s.eq_ignore_ascii_case("menu") {
+            Some(Self::Menu)
+        } else if s.eq_ignore_ascii_case("popup") {
+            Some(Self::Popup)
+        } else {
+            None
         }
     }
 
@@ -240,14 +253,17 @@ pub fn classify_transient_executable(exe_name: &str) -> Option<TransientSurfaceK
         .rsplit(['\\', '/'])
         .next()
         .unwrap_or(exe_name)
-        .trim()
-        .to_ascii_lowercase();
-    match base.as_str() {
-        "searchhost.exe" | "searchapp.exe" | "searchui.exe" | "startmenuexperiencehost.exe" => {
-            Some(TransientSurfaceKind::Search)
-        }
-        "shellexperiencehost.exe" => Some(TransientSurfaceKind::Popup),
-        _ => None,
+        .trim();
+    if base.eq_ignore_ascii_case("searchhost.exe")
+        || base.eq_ignore_ascii_case("searchapp.exe")
+        || base.eq_ignore_ascii_case("searchui.exe")
+        || base.eq_ignore_ascii_case("startmenuexperiencehost.exe")
+    {
+        Some(TransientSurfaceKind::Search)
+    } else if base.eq_ignore_ascii_case("shellexperiencehost.exe") {
+        Some(TransientSurfaceKind::Popup)
+    } else {
+        None
     }
 }
 
@@ -256,11 +272,15 @@ pub fn classify_transient_executable(exe_name: &str) -> Option<TransientSurfaceK
 /// Mirrors Freefall's `MAC_TRANSIENT_BUNDLES`.
 #[must_use]
 pub fn classify_transient_bundle(bundle_id: &str) -> Option<TransientSurfaceKind> {
-    match bundle_id.trim().to_ascii_lowercase().as_str() {
-        "com.apple.spotlight" => Some(TransientSurfaceKind::Search),
-        "com.apple.controlcenter" => Some(TransientSurfaceKind::Menu),
-        "com.apple.notificationcenterui" => Some(TransientSurfaceKind::Popup),
-        _ => None,
+    let s = bundle_id.trim();
+    if s.eq_ignore_ascii_case("com.apple.spotlight") {
+        Some(TransientSurfaceKind::Search)
+    } else if s.eq_ignore_ascii_case("com.apple.controlcenter") {
+        Some(TransientSurfaceKind::Menu)
+    } else if s.eq_ignore_ascii_case("com.apple.notificationcenterui") {
+        Some(TransientSurfaceKind::Popup)
+    } else {
+        None
     }
 }
 
@@ -476,47 +496,183 @@ impl PlannedWindow {
     }
 }
 
+fn canonical_key_alias(trimmed: &str) -> Option<&'static str> {
+    match trimmed {
+        "\u{2318}" => return Some("cmd"),
+        "\u{2325}" => return Some("option"),
+        "\u{2303}" => return Some("control"),
+        "\u{21e7}" => return Some("shift"),
+        "\u{21a9}" => return Some("return"),
+        _ => {}
+    }
+    if !trimmed.is_ascii() {
+        return None;
+    }
+    let bytes = trimmed.as_bytes();
+    let canonical = match bytes.len() {
+        1 => {
+            if bytes[0].eq_ignore_ascii_case(&b'a') {
+                "a"
+            } else if bytes[0].eq_ignore_ascii_case(&b'c') {
+                "c"
+            } else if bytes[0].eq_ignore_ascii_case(&b'x') {
+                "x"
+            } else if bytes[0].eq_ignore_ascii_case(&b'v') {
+                "v"
+            } else if bytes[0].eq_ignore_ascii_case(&b'z') {
+                "z"
+            } else if bytes[0].eq_ignore_ascii_case(&b'l') {
+                "l"
+            } else {
+                return None;
+            }
+        }
+        2 if trimmed.eq_ignore_ascii_case("up") => "up",
+        3 => {
+            if trimmed.eq_ignore_ascii_case("cmd") || trimmed.eq_ignore_ascii_case("win") {
+                "cmd"
+            } else if trimmed.eq_ignore_ascii_case("alt") || trimmed.eq_ignore_ascii_case("opt") {
+                "option"
+            } else if trimmed.eq_ignore_ascii_case("ctl") {
+                "control"
+            } else if trimmed.eq_ignore_ascii_case("ret") {
+                "return"
+            } else if trimmed.eq_ignore_ascii_case("esc") {
+                "escape"
+            } else if trimmed.eq_ignore_ascii_case("del") {
+                "forwarddelete"
+            } else if trimmed.eq_ignore_ascii_case("end") {
+                "end"
+            } else if trimmed.eq_ignore_ascii_case("tab") {
+                "tab"
+            } else {
+                return None;
+            }
+        }
+        4 => {
+            if trimmed.eq_ignore_ascii_case("meta") {
+                "cmd"
+            } else if trimmed.eq_ignore_ascii_case("ctrl") {
+                "control"
+            } else if trimmed.eq_ignore_ascii_case("bksp") {
+                "delete"
+            } else if trimmed.eq_ignore_ascii_case("pgup") {
+                "pageup"
+            } else if trimmed.eq_ignore_ascii_case("pgdn") {
+                "pagedown"
+            } else if trimmed.eq_ignore_ascii_case("plus") {
+                "+"
+            } else if trimmed.eq_ignore_ascii_case("left") {
+                "left"
+            } else if trimmed.eq_ignore_ascii_case("down") {
+                "down"
+            } else if trimmed.eq_ignore_ascii_case("home") {
+                "home"
+            } else {
+                return None;
+            }
+        }
+        5 => {
+            if trimmed.eq_ignore_ascii_case("super") {
+                "cmd"
+            } else if trimmed.eq_ignore_ascii_case("shift") {
+                "shift"
+            } else if trimmed.eq_ignore_ascii_case("enter") {
+                "return"
+            } else if trimmed.eq_ignore_ascii_case("minus") {
+                "-"
+            } else if trimmed.eq_ignore_ascii_case("equal") {
+                "="
+            } else if trimmed.eq_ignore_ascii_case("comma") {
+                ","
+            } else if trimmed.eq_ignore_ascii_case("slash") {
+                "/"
+            } else if trimmed.eq_ignore_ascii_case("quote") {
+                "'"
+            } else if trimmed.eq_ignore_ascii_case("grave") {
+                "`"
+            } else if trimmed.eq_ignore_ascii_case("right") {
+                "right"
+            } else {
+                return None;
+            }
+        }
+        6 => {
+            if trimmed.eq_ignore_ascii_case("equals") {
+                "="
+            } else if trimmed.eq_ignore_ascii_case("period") {
+                "."
+            } else if trimmed.eq_ignore_ascii_case("delete") {
+                "delete"
+            } else {
+                return None;
+            }
+        }
+        7 => {
+            if trimmed.eq_ignore_ascii_case("command") {
+                "cmd"
+            } else if trimmed.eq_ignore_ascii_case("control") {
+                "control"
+            } else if trimmed.eq_ignore_ascii_case("page_up") {
+                "pageup"
+            } else if trimmed.eq_ignore_ascii_case("arrowup") {
+                "up"
+            } else {
+                return None;
+            }
+        }
+        8 => {
+            if trimmed.eq_ignore_ascii_case("rightwin") {
+                "rightcmd"
+            } else if trimmed.eq_ignore_ascii_case("rightalt") {
+                "rightoption"
+            } else if trimmed.eq_ignore_ascii_case("spacebar") {
+                "space"
+            } else if trimmed.eq_ignore_ascii_case("backtick") {
+                "`"
+            } else {
+                return None;
+            }
+        }
+        9 => {
+            if trimmed.eq_ignore_ascii_case("rightctrl") {
+                "rightcontrol"
+            } else if trimmed.eq_ignore_ascii_case("backspace") {
+                "delete"
+            } else if trimmed.eq_ignore_ascii_case("page_down") {
+                "pagedown"
+            } else if trimmed.eq_ignore_ascii_case("arrowleft") {
+                "left"
+            } else if trimmed.eq_ignore_ascii_case("arrowdown") {
+                "down"
+            } else if trimmed.eq_ignore_ascii_case("backslash") {
+                "\\"
+            } else if trimmed.eq_ignore_ascii_case("semicolon") {
+                ";"
+            } else {
+                return None;
+            }
+        }
+        10 if trimmed.eq_ignore_ascii_case("arrowright") => "right",
+        13 if trimmed.eq_ignore_ascii_case("forwarddelete") => "forwarddelete",
+        _ => return None,
+    };
+    Some(canonical)
+}
+
 /// Normalizes a single key token into Freefall's canonical lowercase key name.
 ///
 /// Mirrors the alias table in Freefall's `act/keys.py`. Returns `None` for empty tokens.
 #[must_use]
 pub fn normalize_key_token(token: &str) -> Option<String> {
-    let k = token.trim().to_lowercase();
-    if k.is_empty() {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
         return None;
     }
-    let canonical = match k.as_str() {
-        "command" | "meta" | "super" | "win" | "\u{2318}" => "cmd",
-        "rightwin" => "rightcmd",
-        "rightalt" => "rightoption",
-        "rightctrl" => "rightcontrol",
-        "alt" | "opt" | "\u{2325}" => "option",
-        "ctrl" | "ctl" | "\u{2303}" => "control",
-        "\u{21e7}" => "shift",
-        "enter" | "ret" | "\u{21a9}" => "return",
-        "esc" => "escape",
-        "backspace" | "bksp" => "delete",
-        "del" => "forwarddelete",
-        "pgup" | "page_up" => "pageup",
-        "pgdn" | "page_down" => "pagedown",
-        "arrowleft" => "left",
-        "arrowright" => "right",
-        "arrowup" => "up",
-        "arrowdown" => "down",
-        "spacebar" => "space",
-        "minus" => "-",
-        "equal" | "equals" => "=",
-        "comma" => ",",
-        "period" => ".",
-        "slash" => "/",
-        "backslash" => "\\",
-        "semicolon" => ";",
-        "quote" => "'",
-        "backtick" | "grave" => "`",
-        "plus" => "+",
-        other => return Some(other.to_owned()),
-    };
-    Some(canonical.to_owned())
+    if let Some(canonical) = canonical_key_alias(trimmed) {
+        return Some(canonical.to_owned());
+    }
+    Some(trimmed.to_lowercase())
 }
 
 /// Parses a `+`-delimited key combo (e.g. `"Ctrl+Shift+L"`, `"cmd++"`) into canonical
@@ -527,7 +683,16 @@ pub fn parse_key_combo(combo: &str) -> Option<Vec<String>> {
     if trimmed.is_empty() || trimmed == "+" {
         return None;
     }
-    let compact: String = trimmed.chars().filter(|c| !c.is_whitespace()).collect();
+    let compact_owned;
+    let compact = if trimmed.chars().any(char::is_whitespace) {
+        compact_owned = trimmed
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect::<String>();
+        compact_owned.as_str()
+    } else {
+        trimmed
+    };
     if compact.is_empty() || compact == "+" {
         return None;
     }
@@ -563,40 +728,45 @@ pub fn press_keys_keep_window<S: AsRef<str>>(keys: &[S], platform: Platform) -> 
     if keys.is_empty() {
         return false;
     }
-    let mut normalized = HashSet::with_capacity(keys.len());
-    for raw in keys {
-        let Some(k) = normalize_key_token(raw.as_ref()) else {
-            return false;
-        };
-        normalized.insert(k);
-    }
-    if normalized.is_empty() {
-        return false;
-    }
 
+    let modifier = platform.shortcut_modifier();
     let mut has_non_shift = false;
     let mut all_non_shift_in_window = true;
-    for key in &normalized {
-        if key != "shift" {
+    let mut has_modifier = false;
+    let mut shortcut_key: Option<&'static str> = None;
+    let mut invalid_for_shortcut = false;
+
+    for raw in keys {
+        let trimmed = raw.as_ref().trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let Some(k) = canonical_key_alias(trimmed) else {
+            return false;
+        };
+        if k != "shift" {
             has_non_shift = true;
-            if !IN_WINDOW_KEYS.contains(&key.as_str()) {
+            if !IN_WINDOW_KEYS.contains(&k) {
                 all_non_shift_in_window = false;
-                break;
             }
         }
+        if k == modifier {
+            has_modifier = true;
+        } else if IN_WINDOW_SHORTCUTS.contains(&k) {
+            match shortcut_key {
+                None => shortcut_key = Some(k),
+                Some(prev) if prev == k => {}
+                Some(_) => invalid_for_shortcut = true,
+            }
+        } else {
+            invalid_for_shortcut = true;
+        }
     }
+
     if has_non_shift && all_non_shift_in_window {
         return true;
     }
-
-    let modifier = platform.shortcut_modifier();
-    if normalized.len() == 2 && normalized.contains(modifier) {
-        return normalized
-            .iter()
-            .filter(|k| k.as_str() != modifier)
-            .all(|k| IN_WINDOW_SHORTCUTS.contains(&k.as_str()));
-    }
-    false
+    !invalid_for_shortcut && has_modifier && shortcut_key.is_some()
 }
 
 /// Parses `combo` and checks whether pressing it stays inside the focused window.
@@ -626,11 +796,15 @@ pub fn keeps_window_verb(
     keys: Option<&[&str]>,
     platform: Platform,
 ) -> bool {
-    match verb.trim().to_ascii_lowercase().as_str() {
-        "type" => type_text_keeps_window(text.unwrap_or("")),
-        "press" => keys.is_some_and(|ks| press_keys_keep_window(ks, platform)),
-        "move" | "scroll" => true,
-        other => NON_ACTING_VERBS.contains(&other),
+    let v = verb.trim();
+    if v.eq_ignore_ascii_case("type") {
+        type_text_keeps_window(text.unwrap_or(""))
+    } else if v.eq_ignore_ascii_case("press") {
+        keys.is_some_and(|ks| press_keys_keep_window(ks, platform))
+    } else if v.eq_ignore_ascii_case("move") || v.eq_ignore_ascii_case("scroll") {
+        true
+    } else {
+        NON_ACTING_VERBS.iter().any(|nv| v.eq_ignore_ascii_case(nv))
     }
 }
 
@@ -1058,22 +1232,45 @@ impl ForegroundLock {
 /// (strips control characters, collapses whitespace, caps to `max_chars` characters).
 #[must_use]
 pub fn sanitize_prompt_label(raw: &str, max_chars: usize) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     if max_chars == 0 {
         return String::new();
     }
-    let mut chars = collapsed.chars();
-    let truncated: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() && max_chars >= 2 {
-        let head: String = truncated.chars().take(max_chars - 1).collect();
-        format!("{head}\u{2026}")
-    } else {
-        truncated
+    let mut out = String::with_capacity(raw.len().min(max_chars.saturating_mul(4)));
+    let mut char_count = 0usize;
+    let mut in_word = false;
+    let mut need_space = false;
+    for c in raw.chars() {
+        if c.is_control() || c.is_whitespace() {
+            if in_word {
+                need_space = true;
+                in_word = false;
+            }
+            continue;
+        }
+        if need_space {
+            if char_count == max_chars {
+                if max_chars >= 2 {
+                    out.pop();
+                    out.push('\u{2026}');
+                }
+                return out;
+            }
+            out.push(' ');
+            char_count += 1;
+            need_space = false;
+        }
+        if char_count == max_chars {
+            if max_chars >= 2 {
+                out.pop();
+                out.push('\u{2026}');
+            }
+            return out;
+        }
+        out.push(c);
+        char_count += 1;
+        in_word = true;
     }
+    out
 }
 
 /// Formats `"{app}, {window_title}"` (or `"{app}, untitled window"`) for terminal
@@ -1106,6 +1303,8 @@ pub fn format_window_label(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     const TERMINAL_PID: u32 = 100;

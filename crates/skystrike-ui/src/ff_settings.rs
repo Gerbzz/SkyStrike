@@ -8,6 +8,7 @@
 //! All OS/network side effects are emitted as typed [`SettingsAction`] values so the drawer
 //! remains deterministic, pure, and headlessly testable.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 
 use egui::{
@@ -714,21 +715,21 @@ impl Shortcut {
 
     /// Human-readable display label (e.g. `"Ctrl+Space"`, `"Ctrl+Shift+Space"`).
     pub fn display(&self) -> String {
-        let mut parts: Vec<&str> = Vec::with_capacity(5);
+        let mut out = String::with_capacity(self.key.len() + 20);
         if self.modifiers.ctrl {
-            parts.push("Ctrl");
+            out.push_str("Ctrl+");
         }
         if self.modifiers.alt {
-            parts.push("Alt");
+            out.push_str("Alt+");
         }
         if self.modifiers.shift {
-            parts.push("Shift");
+            out.push_str("Shift+");
         }
         if self.modifiers.win {
-            parts.push("Win");
+            out.push_str("Win+");
         }
-        parts.push(&self.key);
-        parts.join("+")
+        out.push_str(&self.key);
+        out
     }
 }
 
@@ -1019,7 +1020,7 @@ pub fn app_choices(running: &[String], saved: &str) -> Vec<String> {
 /// Returns candidate app names for per-app notes, keeping `selected` first and deduplicating
 /// case-insensitively across running and saved apps (ported from `AppNotesModel.noteChoices`).
 pub fn note_choices(running: &[String], saved: &[String], selected: &str) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::with_capacity(running.len() + saved.len() + 1);
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut push_unique = |name: &str| {
         let trimmed = name.trim();
@@ -1470,7 +1471,7 @@ impl SettingsDrawerState {
                     .show(ui, |ui| {
                         ui.set_min_size(Vec2::new(target_w, target_h));
                         ui.set_max_size(Vec2::new(target_w, target_h));
-                        actions.extend(self.render_body(ui, p, &chrome, true));
+                        self.render_body(ui, p, &chrome, true, &mut actions);
                     });
             });
 
@@ -1490,7 +1491,7 @@ impl SettingsDrawerState {
             .corner_radius(CornerRadius::same(14))
             .inner_margin(Margin::ZERO)
             .show(ui, |ui| {
-                actions.extend(self.render_body(ui, p, &chrome, false));
+                self.render_body(ui, p, &chrome, false, &mut actions);
             });
         actions
     }
@@ -1509,8 +1510,8 @@ impl SettingsDrawerState {
         p: &Palette,
         c: &DrawerChrome,
         show_close_button: bool,
-    ) -> Vec<SettingsAction> {
-        let mut actions = Vec::new();
+        actions: &mut Vec<SettingsAction>,
+    ) {
         let total_height = ui.available_height().max(320.0);
 
         ui.horizontal_top(|ui| {
@@ -1614,25 +1615,17 @@ impl SettingsDrawerState {
                         egui::Frame::new()
                             .inner_margin(Margin::symmetric(20, 14))
                             .show(ui, |ui| match self.pane {
-                                SettingsPane::General => {
-                                    self.render_general(ui, p, c, &mut actions)
-                                }
-                                SettingsPane::Voice => self.render_voice(ui, p, c, &mut actions),
-                                SettingsPane::Models => self.render_models(ui, p, c, &mut actions),
-                                SettingsPane::Safety => self.render_safety(ui, p, c, &mut actions),
-                                SettingsPane::Shortcuts => {
-                                    self.render_shortcuts(ui, p, c, &mut actions)
-                                }
-                                SettingsPane::Privacy => {
-                                    self.render_privacy(ui, p, c, &mut actions)
-                                }
-                                SettingsPane::About => self.render_about(ui, p, c, &mut actions),
+                                SettingsPane::General => self.render_general(ui, p, c, actions),
+                                SettingsPane::Voice => self.render_voice(ui, p, c, actions),
+                                SettingsPane::Models => self.render_models(ui, p, c, actions),
+                                SettingsPane::Safety => self.render_safety(ui, p, c, actions),
+                                SettingsPane::Shortcuts => self.render_shortcuts(ui, p, c, actions),
+                                SettingsPane::Privacy => self.render_privacy(ui, p, c, actions),
+                                SettingsPane::About => self.render_about(ui, p, c, actions),
                             });
                     });
             });
         });
-
-        actions
     }
 
     fn render_general(
@@ -1642,7 +1635,7 @@ impl SettingsDrawerState {
         c: &DrawerChrome,
         actions: &mut Vec<SettingsAction>,
     ) {
-        section_card(ui, "Appearance", p, c, |ui| {
+        section_card(ui, "APPEARANCE", p, c, |ui| {
             labeled_row(ui, "Theme", p, |ui| {
                 let choices = [
                     (ThemeChoice::Dark, "Dark"),
@@ -1658,7 +1651,7 @@ impl SettingsDrawerState {
         });
 
         ui.add_space(12.0);
-        section_card(ui, "Behaviour", p, c, |ui| {
+        section_card(ui, "BEHAVIOUR", p, c, |ui| {
             labeled_row(ui, "Input mode", p, |ui| {
                 if let Some(next) = mode_segments(
                     ui,
@@ -1722,7 +1715,7 @@ impl SettingsDrawerState {
         });
 
         ui.add_space(12.0);
-        section_card(ui, "Drawing on screen", p, c, |ui| {
+        section_card(ui, "DRAWING ON SCREEN", p, c, |ui| {
             if toggle_row(
                 ui,
                 "Let SkyStrike draw on my screen",
@@ -1771,7 +1764,7 @@ impl SettingsDrawerState {
         });
 
         ui.add_space(12.0);
-        section_card(ui, "Startup", p, c, |ui| {
+        section_card(ui, "STARTUP", p, c, |ui| {
             if toggle_row(
                 ui,
                 "Open SkyStrike at login",
@@ -1805,7 +1798,7 @@ impl SettingsDrawerState {
         });
 
         ui.add_space(12.0);
-        section_card(ui, "Setup", p, c, |ui| {
+        section_card(ui, "SETUP", p, c, |ui| {
             labeled_row(ui, "Onboarding", p, |ui| {
                 if secondary_button(ui, "Run onboarding again", p, c).clicked() {
                     actions.push(SettingsAction::RunOnboarding);
@@ -1826,42 +1819,41 @@ impl SettingsDrawerState {
         c: &DrawerChrome,
         actions: &mut Vec<SettingsAction>,
     ) {
-        section_card(ui, "Voice", p, c, |ui| {
-            let selected_mic_label = match self.voice.microphone_uid.as_deref() {
-                None | Some("") => "System default".to_string(),
-                Some(uid) => resolve_microphone(Some(uid), &self.voice.microphones)
-                    .map(|d| d.name.clone())
-                    .unwrap_or_else(|| "Not connected (system default)".into()),
-            };
-
+        section_card(ui, "VOICE", p, c, |ui| {
             labeled_row(ui, "Microphone", p, |ui| {
-                let mut current = self.voice.microphone_uid.clone().unwrap_or_default();
-                let before = current.clone();
+                let selected_mic_label = match self.voice.microphone_uid.as_deref() {
+                    None | Some("") => "System default",
+                    Some(uid) => resolve_microphone(Some(uid), &self.voice.microphones)
+                        .map(|d| d.name.as_str())
+                        .unwrap_or("Not connected (system default)"),
+                };
+                let current_uid = self.voice.microphone_uid.as_deref().unwrap_or("");
+                let mut next_selection: Option<Option<String>> = None;
                 egui::ComboBox::from_id_salt("ff-settings-mic")
                     .selected_text(selected_mic_label)
                     .width(230.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut current, String::new(), "System default");
-                        for dev in &self.voice.microphones {
-                            ui.selectable_value(&mut current, dev.uid.clone(), &dev.name);
-                        }
-                        if let Some(uid) = self.voice.microphone_uid.as_deref()
-                            && !uid.is_empty()
-                            && resolve_microphone(Some(uid), &self.voice.microphones).is_none()
+                        if ui
+                            .selectable_label(current_uid.is_empty(), "System default")
+                            .clicked()
+                            && !current_uid.is_empty()
                         {
-                            ui.selectable_value(
-                                &mut current,
-                                uid.to_string(),
-                                "Not connected (system default)",
-                            );
+                            next_selection = Some(None);
+                        }
+                        for dev in &self.voice.microphones {
+                            let selected = current_uid == dev.uid;
+                            if ui.selectable_label(selected, &dev.name).clicked() && !selected {
+                                next_selection = Some(Some(dev.uid.clone()));
+                            }
+                        }
+                        if !current_uid.is_empty()
+                            && resolve_microphone(Some(current_uid), &self.voice.microphones)
+                                .is_none()
+                        {
+                            let _ = ui.selectable_label(true, "Not connected (system default)");
                         }
                     });
-                if current != before {
-                    let next = if current.is_empty() {
-                        None
-                    } else {
-                        Some(current)
-                    };
+                if let Some(next) = next_selection {
                     self.voice.microphone_uid = next.clone();
                     actions.push(SettingsAction::MicrophoneChanged(next));
                 }
@@ -1883,7 +1875,7 @@ impl SettingsDrawerState {
         });
 
         ui.add_space(12.0);
-        section_card(ui, "Voice engine & hardware", p, c, |ui| {
+        section_card(ui, "VOICE ENGINE & HARDWARE", p, c, |ui| {
             labeled_row(ui, "Speech engine", p, |ui| {
                 let before = self.voice.speech_engine;
                 egui::ComboBox::from_id_salt("ff-settings-speech-engine")
@@ -1924,7 +1916,7 @@ impl SettingsDrawerState {
         });
 
         ui.add_space(12.0);
-        section_card(ui, "Speech to text", p, c, |ui| {
+        section_card(ui, "SPEECH TO TEXT", p, c, |ui| {
             let local_note = format!(
                 "Your speech is turned into text locally ({}), never sent to a cloud service. The text of your request still goes to the model you picked. Live mode stays off while this is on.",
                 self.voice.local_whisper_url
@@ -1959,23 +1951,22 @@ impl SettingsDrawerState {
                 .map(|(_, name)| *name)
                 .unwrap_or("Auto-detect");
             labeled_row(ui, "Language", p, |ui| {
-                let before = self.voice.voice_language.clone();
+                let mut next_lang: Option<&str> = None;
                 egui::ComboBox::from_id_salt("ff-settings-voice-lang")
                     .selected_text(current_lang_label)
                     .width(180.0)
                     .show_ui(ui, |ui| {
                         for &(code, name) in VOICE_LANGUAGES {
-                            ui.selectable_value(
-                                &mut self.voice.voice_language,
-                                code.to_string(),
-                                name,
-                            );
+                            let selected = self.voice.voice_language == code;
+                            if ui.selectable_label(selected, name).clicked() && !selected {
+                                next_lang = Some(code);
+                            }
                         }
                     });
-                if self.voice.voice_language != before {
-                    actions.push(SettingsAction::VoiceLanguageChanged(
-                        self.voice.voice_language.clone(),
-                    ));
+                if let Some(code) = next_lang {
+                    self.voice.voice_language.clear();
+                    self.voice.voice_language.push_str(code);
+                    actions.push(SettingsAction::VoiceLanguageChanged(code.to_string()));
                 }
             });
             callout_label(
@@ -1986,44 +1977,42 @@ impl SettingsDrawerState {
         });
 
         ui.add_space(12.0);
-        section_card(ui, "Speech recognition", p, c, |ui| {
-            let selected_label = if self.voice.selected_speech_model.is_empty() {
-                "Cloud".to_string()
-            } else {
-                self.voice
-                    .speech_install
-                    .find(&self.voice.selected_speech_model)
-                    .map(|m| format!("{} (on this PC)", m.name))
-                    .unwrap_or_else(|| self.voice.selected_speech_model.clone())
-            };
-
+        section_card(ui, "SPEECH RECOGNITION", p, c, |ui| {
             labeled_row(ui, "Understand speech with", p, |ui| {
-                let before = self.voice.selected_speech_model.clone();
+                let selected_label: Cow<'_, str> = if self.voice.selected_speech_model.is_empty() {
+                    Cow::Borrowed("Cloud")
+                } else {
+                    self.voice
+                        .speech_install
+                        .find(&self.voice.selected_speech_model)
+                        .map(|m| Cow::Owned(format!("{} (on this PC)", m.name)))
+                        .unwrap_or_else(|| Cow::Borrowed(self.voice.selected_speech_model.as_str()))
+                };
+                let mut next_model: Option<String> = None;
                 egui::ComboBox::from_id_salt("ff-settings-speech-model")
-                    .selected_text(selected_label)
+                    .selected_text(selected_label.as_ref())
                     .width(230.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.voice.selected_speech_model,
-                            String::new(),
-                            "Cloud",
-                        );
+                        let is_cloud = self.voice.selected_speech_model.is_empty();
+                        if ui.selectable_label(is_cloud, "Cloud").clicked() && !is_cloud {
+                            next_model = Some(String::new());
+                        }
                         for m in &self.voice.speech_install.models {
-                            if matches!(m.state, SpeechModelState::Ready)
-                                || m.id == self.voice.selected_speech_model
+                            let selected = m.id == self.voice.selected_speech_model;
+                            if (matches!(m.state, SpeechModelState::Ready) || selected)
+                                && ui
+                                    .selectable_label(selected, format!("{} (on this PC)", m.name))
+                                    .clicked()
+                                && !selected
                             {
-                                ui.selectable_value(
-                                    &mut self.voice.selected_speech_model,
-                                    m.id.clone(),
-                                    format!("{} (on this PC)", m.name),
-                                );
+                                next_model = Some(m.id.clone());
                             }
                         }
                     });
-                if self.voice.selected_speech_model != before {
-                    actions.push(SettingsAction::SpeechModelSelected(
-                        self.voice.selected_speech_model.clone(),
-                    ));
+                drop(selected_label);
+                if let Some(next) = next_model {
+                    self.voice.selected_speech_model = next.clone();
+                    actions.push(SettingsAction::SpeechModelSelected(next));
                 }
             });
 
@@ -2036,7 +2025,7 @@ impl SettingsDrawerState {
         });
 
         ui.add_space(12.0);
-        section_card(ui, "Models on this PC", p, c, |ui| {
+        section_card(ui, "MODELS ON THIS PC", p, c, |ui| {
             if !self.voice.speech_install.available {
                 callout_label(
                     ui,
@@ -2052,7 +2041,7 @@ impl SettingsDrawerState {
                     p,
                 );
             }
-            if let Some(err) = self.voice.speech_install.status_error.clone() {
+            if let Some(err) = &self.voice.speech_install.status_error {
                 ui.label(RichText::new(err).font(font_body(12.0)).color(c.cutaway));
                 if secondary_button(ui, "Retry model check", p, c).clicked() {
                     actions.push(SettingsAction::RetrySpeechModelCheck);
@@ -2062,7 +2051,7 @@ impl SettingsDrawerState {
             let busy = self.voice.speech_install.busy_model().is_some();
             let needs_runtime = self.voice.speech_install.needs_runtime;
             let status_error_present = self.voice.speech_install.status_error.is_some();
-            let active_model = self.voice.selected_speech_model.clone();
+            let active_model = self.voice.selected_speech_model.as_str();
 
             let mut to_download: Option<String> = None;
             let mut to_remove: Option<String> = None;
@@ -2165,7 +2154,7 @@ impl SettingsDrawerState {
 
         if self.voice.voice_output_enabled {
             ui.add_space(12.0);
-            section_card(ui, "Spoken replies", p, c, |ui| {
+            section_card(ui, "SPOKEN REPLIES", p, c, |ui| {
                 if toggle_row(
                     ui,
                     "Speak replies",
@@ -2204,55 +2193,61 @@ impl SettingsDrawerState {
                     });
                     row_divider(ui, c);
 
-                    let voice_label = if self.voice.spoken_voice_id.is_empty() {
-                        "Default".to_string()
-                    } else if self.voice.spoken_engine == SpokenVoiceEngine::System {
-                        self.voice
-                            .system_voices
-                            .iter()
-                            .find(|v| v.id == self.voice.spoken_voice_id)
-                            .map(|v| v.name.clone())
-                            .unwrap_or_else(|| self.voice.spoken_voice_id.clone())
-                    } else {
-                        capitalize(&self.voice.spoken_voice_id)
-                    };
-
                     labeled_row(ui, "Voice", p, |ui| {
-                        let before = self.voice.spoken_voice_id.clone();
+                        let voice_label: Cow<'_, str> = if self.voice.spoken_voice_id.is_empty() {
+                            Cow::Borrowed("Default")
+                        } else if self.voice.spoken_engine == SpokenVoiceEngine::System {
+                            Cow::Borrowed(
+                                self.voice
+                                    .system_voices
+                                    .iter()
+                                    .find(|v| v.id == self.voice.spoken_voice_id)
+                                    .map(|v| v.name.as_str())
+                                    .unwrap_or(self.voice.spoken_voice_id.as_str()),
+                            )
+                        } else {
+                            Cow::Owned(capitalize(&self.voice.spoken_voice_id))
+                        };
+                        let mut next_voice: Option<String> = None;
                         egui::ComboBox::from_id_salt("ff-settings-tts-voice")
-                            .selected_text(voice_label)
+                            .selected_text(voice_label.as_ref())
                             .width(200.0)
                             .show_ui(ui, |ui| {
-                                ui.selectable_value(
-                                    &mut self.voice.spoken_voice_id,
-                                    String::new(),
-                                    "Default",
-                                );
+                                let is_default = self.voice.spoken_voice_id.is_empty();
+                                if ui.selectable_label(is_default, "Default").clicked()
+                                    && !is_default
+                                {
+                                    next_voice = Some(String::new());
+                                }
                                 match self.voice.spoken_engine {
                                     SpokenVoiceEngine::System => {
                                         for v in &self.voice.system_voices {
-                                            ui.selectable_value(
-                                                &mut self.voice.spoken_voice_id,
-                                                v.id.clone(),
-                                                &v.name,
-                                            );
+                                            let selected = self.voice.spoken_voice_id == v.id;
+                                            if ui.selectable_label(selected, &v.name).clicked()
+                                                && !selected
+                                            {
+                                                next_voice = Some(v.id.clone());
+                                            }
                                         }
                                     }
                                     SpokenVoiceEngine::OpenAi => {
                                         for &v in CLOUD_TTS_VOICES {
-                                            ui.selectable_value(
-                                                &mut self.voice.spoken_voice_id,
-                                                v.to_string(),
-                                                capitalize(v),
-                                            );
+                                            let selected = self.voice.spoken_voice_id == v;
+                                            if ui
+                                                .selectable_label(selected, capitalize(v))
+                                                .clicked()
+                                                && !selected
+                                            {
+                                                next_voice = Some(v.to_string());
+                                            }
                                         }
                                     }
                                 }
                             });
-                        if self.voice.spoken_voice_id != before {
-                            actions.push(SettingsAction::SpokenVoiceIdChanged(
-                                self.voice.spoken_voice_id.clone(),
-                            ));
+                        drop(voice_label);
+                        if let Some(next) = next_voice {
+                            self.voice.spoken_voice_id = next.clone();
+                            actions.push(SettingsAction::SpokenVoiceIdChanged(next));
                         }
                     });
                     row_divider(ui, c);
@@ -2310,7 +2305,7 @@ impl SettingsDrawerState {
         c: &DrawerChrome,
         actions: &mut Vec<SettingsAction>,
     ) {
-        section_card(ui, "Brain", p, c, |ui| {
+        section_card(ui, "BRAIN", p, c, |ui| {
             labeled_row(ui, "Brain", p, |ui| {
                 if self.models.offers_retry && secondary_button(ui, "Retry", p, c).clicked() {
                     actions.push(SettingsAction::RetryBrainConnection);
@@ -2387,25 +2382,26 @@ impl SettingsDrawerState {
                     });
                 }
 
-                let before_provider = self.models.provider.clone();
+                let mut next_provider: Option<(&str, &str)> = None;
                 egui::ComboBox::from_id_salt("ff-settings-provider")
                     .selected_text(&self.models.provider)
                     .width(108.0)
                     .show_ui(ui, |ui| {
-                        for &(name, _) in BRAIN_PROVIDERS {
-                            ui.selectable_value(&mut self.models.provider, name.to_string(), name);
+                        for &(name, default_model) in BRAIN_PROVIDERS {
+                            let selected = self.models.provider == name;
+                            if ui.selectable_label(selected, name).clicked() && !selected {
+                                next_provider = Some((name, default_model));
+                            }
                         }
                     });
-                if self.models.provider != before_provider {
-                    if let Some(&(_, default_model)) = BRAIN_PROVIDERS
-                        .iter()
-                        .find(|&&(n, _)| n == self.models.provider)
-                    {
-                        self.models.model = default_model.to_string();
-                    }
+                if let Some((provider, default_model)) = next_provider {
+                    self.models.provider.clear();
+                    self.models.provider.push_str(provider);
+                    self.models.model.clear();
+                    self.models.model.push_str(default_model);
                     actions.push(SettingsAction::BrainModelChanged {
-                        provider: self.models.provider.clone(),
-                        model: self.models.model.clone(),
+                        provider: provider.to_string(),
+                        model: default_model.to_string(),
                     });
                 }
             });
@@ -2419,22 +2415,30 @@ impl SettingsDrawerState {
         });
 
         ui.add_space(12.0);
-        section_card(ui, "API keys", p, c, |ui| {
+        section_card(ui, "API KEYS", p, c, |ui| {
             labeled_row(ui, "Key", p, |ui| {
-                let before = self.key_account.clone();
+                let mut next_account: Option<&str> = None;
                 egui::ComboBox::from_id_salt("ff-settings-key-account")
                     .selected_text(RichText::new(&self.key_account).font(font_mono(12.0)))
                     .width(220.0)
                     .show_ui(ui, |ui| {
                         for &acc in KEY_ACCOUNTS {
-                            ui.selectable_value(
-                                &mut self.key_account,
-                                acc.to_string(),
-                                RichText::new(acc).font(font_mono(12.0)),
-                            );
+                            let selected = self.key_account == acc;
+                            if ui
+                                .selectable_label(
+                                    selected,
+                                    RichText::new(acc).font(font_mono(12.0)),
+                                )
+                                .clicked()
+                                && !selected
+                            {
+                                next_account = Some(acc);
+                            }
                         }
                     });
-                if self.key_account != before {
+                if let Some(acc) = next_account {
+                    self.key_account.clear();
+                    self.key_account.push_str(acc);
                     self.key_draft.reset();
                 }
             });
@@ -2525,7 +2529,8 @@ impl SettingsDrawerState {
             }
         });
 
-        match self.models.chatgpt_sign_in_flow.clone() {
+        let mut cancel_sign_in = false;
+        match &self.models.chatgpt_sign_in_flow {
             ChatGptSignInFlow::Waiting { page_url } => {
                 ui.horizontal(|ui| {
                     ui.label(
@@ -2536,7 +2541,7 @@ impl SettingsDrawerState {
                         .color(p.text_secondary),
                     );
                     if link_button(ui, "Cancel", p.text_secondary).clicked() {
-                        self.models.chatgpt_sign_in_flow = ChatGptSignInFlow::Idle;
+                        cancel_sign_in = true;
                         actions.push(SettingsAction::CancelChatGptSignIn);
                     }
                 });
@@ -2544,7 +2549,7 @@ impl SettingsDrawerState {
                     && link_button(ui, "No page opened? Open the sign-in page", c.accent_hi)
                         .clicked()
                 {
-                    actions.push(SettingsAction::OpenUrl(url));
+                    actions.push(SettingsAction::OpenUrl(url.clone()));
                 }
             }
             ChatGptSignInFlow::Failed(why) => {
@@ -2565,6 +2570,9 @@ impl SettingsDrawerState {
                 }
             }
         }
+        if cancel_sign_in {
+            self.models.chatgpt_sign_in_flow = ChatGptSignInFlow::Idle;
+        }
     }
 
     fn render_safety(
@@ -2574,7 +2582,7 @@ impl SettingsDrawerState {
         c: &DrawerChrome,
         actions: &mut Vec<SettingsAction>,
     ) {
-        section_card(ui, "Safety", p, c, |ui| {
+        section_card(ui, "SAFETY", p, c, |ui| {
             if toggle_row(
                 ui,
                 "Ask before sending, deleting, paying or entering a password",
@@ -2692,14 +2700,18 @@ impl SettingsDrawerState {
                     actions.push(SettingsAction::PointerToleranceChanged(next));
                 }
             });
-            callout_label(
-                ui,
-                &format!(
-                    "{} Used in Drive and Dry-run.",
-                    self.safety.pointer_tolerance.note()
-                ),
-                p,
-            );
+            let tol_note = match self.safety.pointer_tolerance {
+                PointerTolerance::Strict => {
+                    "Any deliberate nudge stops the agent right away. Used in Drive and Dry-run."
+                }
+                PointerTolerance::Normal => {
+                    "Ignores tiny desk bumps; stops as soon as you move the mouse. Used in Drive and Dry-run."
+                }
+                PointerTolerance::Relaxed => {
+                    "Allows larger incidental pointer jitter before taking over. Used in Drive and Dry-run."
+                }
+            };
+            callout_label(ui, tol_note, p);
         });
     }
 
@@ -2749,7 +2761,7 @@ impl SettingsDrawerState {
             }
         }
 
-        section_card(ui, "Keys", p, c, |ui| {
+        section_card(ui, "KEYS", p, c, |ui| {
             self.render_shortcut_row(
                 ui,
                 "Push to talk (hold)",
@@ -2807,15 +2819,10 @@ impl SettingsDrawerState {
                 p,
             );
 
-            let default_talk = Shortcut::default_talk();
-            if self.shortcuts.talk != default_talk
-                && link_button(
-                    ui,
-                    &format!("Restore {}", default_talk.display()),
-                    c.accent_hi,
-                )
-                .clicked()
-            {
+            let is_default_talk = self.shortcuts.talk.modifiers == ShortcutModifiers::CTRL
+                && self.shortcuts.talk.key == "Space";
+            if !is_default_talk && link_button(ui, "Restore Ctrl+Space", c.accent_hi).clicked() {
+                let default_talk = Shortcut::default_talk();
                 self.shortcuts.talk = default_talk.clone();
                 self.shortcut_problem = None;
                 actions.push(SettingsAction::ShortcutChanged {
@@ -2838,19 +2845,18 @@ impl SettingsDrawerState {
         actions: &mut Vec<SettingsAction>,
     ) {
         let recording = self.recording_shortcut == Some(slot);
-        let current = self.shortcut_for_slot(slot).cloned();
-        let display_text = if recording {
-            "Press keys...".to_string()
+        let has_current = self.shortcut_for_slot(slot).is_some();
+        let display_text: Cow<'static, str> = if recording {
+            Cow::Borrowed("Press keys...")
         } else {
-            current
-                .as_ref()
-                .map(Shortcut::display)
-                .unwrap_or_else(|| "None".into())
+            self.shortcut_for_slot(slot)
+                .map(|s| Cow::Owned(s.display()))
+                .unwrap_or(Cow::Borrowed("None"))
         };
 
         labeled_row(ui, label, p, |ui| {
             if clearable
-                && current.is_some()
+                && has_current
                 && !recording
                 && secondary_button(ui, "Remove", p, c).clicked()
             {
@@ -2886,21 +2892,25 @@ impl SettingsDrawerState {
         });
 
         // Show active conflict (recorded refusal or soft warning on current binding).
-        let active_conflict = self
+        let stored_conflict = self
             .shortcut_problem
             .as_ref()
             .filter(|(s, _)| *s == slot)
-            .map(|(_, conflict)| conflict.clone())
-            .or_else(|| {
-                current
-                    .as_ref()
-                    .and_then(|s| self.validate_shortcut_for_slot(slot, s))
-            });
+            .map(|(_, conflict)| conflict);
+        let computed_conflict;
+        let active_conflict = if let Some(conflict) = stored_conflict {
+            Some(conflict)
+        } else {
+            computed_conflict = self
+                .shortcut_for_slot(slot)
+                .and_then(|s| self.validate_shortcut_for_slot(slot, s));
+            computed_conflict.as_ref()
+        };
 
         if let Some(conflict) = active_conflict {
             let color = if conflict.blocking { c.cutaway } else { c.hold };
             ui.label(
-                RichText::new(conflict.message)
+                RichText::new(&conflict.message)
                     .font(font_body(11.5))
                     .color(color),
             );
@@ -2932,21 +2942,25 @@ impl SettingsDrawerState {
         slot: ShortcutSlot,
         candidate: &Shortcut,
     ) -> Option<ShortcutConflict> {
-        let mut others: Vec<&Shortcut> = Vec::with_capacity(2);
+        let mut others: [&Shortcut; 2] = [&self.shortcuts.talk, &self.shortcuts.talk];
+        let mut len = 0;
         if slot != ShortcutSlot::Talk {
-            others.push(&self.shortcuts.talk);
+            others[len] = &self.shortcuts.talk;
+            len += 1;
         }
         if slot != ShortcutSlot::OpenCommandBox
             && let Some(ref s) = self.shortcuts.open_command_box
         {
-            others.push(s);
+            others[len] = s;
+            len += 1;
         }
         if slot != ShortcutSlot::ExtraStop
             && let Some(ref s) = self.shortcuts.extra_stop
         {
-            others.push(s);
+            others[len] = s;
+            len += 1;
         }
-        check_shortcut_conflict(candidate, &others)
+        check_shortcut_conflict(candidate, &others[..len])
     }
 
     fn render_privacy(
@@ -2956,7 +2970,7 @@ impl SettingsDrawerState {
         c: &DrawerChrome,
         actions: &mut Vec<SettingsAction>,
     ) {
-        section_card(ui, "What leaves your PC", p, c, |ui| {
+        section_card(ui, "WHAT LEAVES YOUR PC", p, c, |ui| {
             labeled_row(ui, "Share", p, |ui| {
                 let choices = [
                     (CaptureScope::WholeScreen, "Whole screen"),
@@ -2972,35 +2986,33 @@ impl SettingsDrawerState {
 
             if self.privacy.capture_scope == CaptureScope::SingleApp {
                 row_divider(ui, c);
-                let choices = app_choices(&self.privacy.running_apps, &self.privacy.private_app);
-                let selected_label = if self.privacy.private_app.is_empty() {
-                    "Pick an app".to_owned()
-                } else {
-                    self.privacy.private_app.clone()
-                };
                 labeled_row(ui, "App to share", p, |ui| {
-                    let before = self.privacy.private_app.clone();
+                    let selected_label = if self.privacy.private_app.is_empty() {
+                        "Pick an app"
+                    } else {
+                        self.privacy.private_app.as_str()
+                    };
+                    let mut next_app: Option<String> = None;
                     egui::ComboBox::from_id_salt("ff-settings-private-app")
                         .selected_text(selected_label)
                         .width(220.0)
                         .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.privacy.private_app,
-                                String::new(),
-                                "Pick an app",
-                            );
+                            let is_empty = self.privacy.private_app.is_empty();
+                            if ui.selectable_label(is_empty, "Pick an app").clicked() && !is_empty {
+                                next_app = Some(String::new());
+                            }
+                            let choices =
+                                app_choices(&self.privacy.running_apps, &self.privacy.private_app);
                             for app in &choices {
-                                ui.selectable_value(
-                                    &mut self.privacy.private_app,
-                                    app.clone(),
-                                    app,
-                                );
+                                let selected = self.privacy.private_app == *app;
+                                if ui.selectable_label(selected, app).clicked() && !selected {
+                                    next_app = Some(app.clone());
+                                }
                             }
                         });
-                    if self.privacy.private_app != before {
-                        actions.push(SettingsAction::PrivateAppChanged(
-                            self.privacy.private_app.clone(),
-                        ));
+                    if let Some(next) = next_app {
+                        self.privacy.private_app = next.clone();
+                        actions.push(SettingsAction::PrivateAppChanged(next));
                     }
                 });
             }
@@ -3043,7 +3055,7 @@ impl SettingsDrawerState {
         });
 
         ui.add_space(12.0);
-        section_card(ui, "What the model sees", p, c, |ui| {
+        section_card(ui, "WHAT THE MODEL SEES", p, c, |ui| {
             if toggle_row(
                 ui,
                 "Let the model see SkyStrike",
@@ -3077,7 +3089,7 @@ impl SettingsDrawerState {
         });
 
         ui.add_space(12.0);
-        section_card(ui, "Memory", p, c, |ui| {
+        section_card(ui, "MEMORY", p, c, |ui| {
             if toggle_row(
                 ui,
                 "Remember my recent tasks and preferences",
@@ -3134,7 +3146,7 @@ impl SettingsDrawerState {
         self.render_app_notes_section(ui, p, c, actions);
 
         ui.add_space(12.0);
-        section_card(ui, "Permissions", p, c, |ui| {
+        section_card(ui, "PERMISSIONS", p, c, |ui| {
             if permission_row(
                 ui,
                 "Screen Capture",
@@ -3150,10 +3162,9 @@ impl SettingsDrawerState {
             }
             row_divider(ui, c);
 
-            let control_name = self.privacy.permissions.control_permission_name.clone();
             if permission_row(
                 ui,
-                &control_name,
+                &self.privacy.permissions.control_permission_name,
                 self.privacy.permissions.accessibility_ok,
                 "Open",
                 true,
@@ -3200,7 +3211,7 @@ impl SettingsDrawerState {
         c: &DrawerChrome,
         actions: &mut Vec<SettingsAction>,
     ) {
-        section_card(ui, "Notes for one app", p, c, |ui| {
+        section_card(ui, "NOTES FOR ONE APP", p, c, |ui| {
             callout_label(
                 ui,
                 "Instructions the model follows in one app only, such as how to sign emails in your mail app. They never turn confirmations off.",
@@ -3216,18 +3227,10 @@ impl SettingsDrawerState {
                 );
             }
 
-            let saved_names: Vec<String> = self.privacy.app_notes.apps.keys().cloned().collect();
             let working = self.privacy.app_notes.working;
 
-            for app in &saved_names {
+            for (app, lines) in &self.privacy.app_notes.apps {
                 row_divider(ui, c);
-                let lines = self
-                    .privacy
-                    .app_notes
-                    .apps
-                    .get(app)
-                    .cloned()
-                    .unwrap_or_default();
                 ui.horizontal_top(|ui| {
                     ui.label(RichText::new(app).font(font_semibold(13.0)).color(p.text));
                     ui.with_layout(Layout::right_to_left(Align::Min), |ui| {
@@ -3237,7 +3240,7 @@ impl SettingsDrawerState {
                             }
                         });
                         ui.vertical(|ui| {
-                            for line in &lines {
+                            for line in lines {
                                 ui.label(
                                     RichText::new(line)
                                         .font(font_body(12.0))
@@ -3250,7 +3253,9 @@ impl SettingsDrawerState {
             }
 
             // Inline destructive confirmation prompt before deleting all notes for an app.
-            if let Some(target_app) = self.pending_remove_notes_app.clone() {
+            let mut confirm_remove = false;
+            let mut cancel_remove = false;
+            if let Some(target_app) = self.pending_remove_notes_app.as_deref() {
                 ui.add_space(6.0);
                 egui::Frame::new()
                     .fill(c.danger_soft)
@@ -3279,38 +3284,57 @@ impl SettingsDrawerState {
                             .corner_radius(CornerRadius::same(7))
                             .min_size(Vec2::new(112.0, 26.0));
                             if ui.add(del_btn).clicked() {
-                                self.privacy.app_notes.apps.remove(&target_app);
-                                self.pending_remove_notes_app = None;
-                                actions.push(SettingsAction::RemoveAppNotes { app: target_app });
+                                confirm_remove = true;
                             }
                             if secondary_button(ui, "Cancel", p, c).clicked() {
-                                self.pending_remove_notes_app = None;
+                                cancel_remove = true;
                             }
                         });
                     });
             }
+            if confirm_remove {
+                if let Some(target_app) = self.pending_remove_notes_app.take() {
+                    self.privacy.app_notes.apps.remove(&target_app);
+                    actions.push(SettingsAction::RemoveAppNotes { app: target_app });
+                }
+            } else if cancel_remove {
+                self.pending_remove_notes_app = None;
+            }
 
             row_divider(ui, c);
-            let choices = note_choices(&self.privacy.running_apps, &saved_names, &self.note_app);
-            let app_label = if self.note_app.is_empty() {
-                "Choose a running app".to_owned()
-            } else {
-                self.note_app.clone()
-            };
             labeled_row(ui, "App", p, |ui| {
+                let app_label = if self.note_app.is_empty() {
+                    "Choose a running app"
+                } else {
+                    self.note_app.as_str()
+                };
+                let mut next_note_app: Option<String> = None;
                 egui::ComboBox::from_id_salt("ff-settings-note-app")
                     .selected_text(app_label)
                     .width(220.0)
                     .show_ui(ui, |ui| {
-                        ui.selectable_value(
-                            &mut self.note_app,
-                            String::new(),
-                            "Choose a running app",
-                        );
+                        let is_empty = self.note_app.is_empty();
+                        if ui
+                            .selectable_label(is_empty, "Choose a running app")
+                            .clicked()
+                            && !is_empty
+                        {
+                            next_note_app = Some(String::new());
+                        }
+                        let saved_names: Vec<String> =
+                            self.privacy.app_notes.apps.keys().cloned().collect();
+                        let choices =
+                            note_choices(&self.privacy.running_apps, &saved_names, &self.note_app);
                         for app in &choices {
-                            ui.selectable_value(&mut self.note_app, app.clone(), app);
+                            let selected = self.note_app == *app;
+                            if ui.selectable_label(selected, app).clicked() && !selected {
+                                next_note_app = Some(app.clone());
+                            }
                         }
                     });
+                if let Some(next) = next_note_app {
+                    self.note_app = next;
+                }
             });
 
             ui.add(
@@ -3373,7 +3397,7 @@ impl SettingsDrawerState {
         });
 
         ui.add_space(12.0);
-        section_card(ui, "Something not working?", p, c, |ui| {
+        section_card(ui, "SOMETHING NOT WORKING?", p, c, |ui| {
             ui.horizontal(|ui| {
                 if secondary_button(ui, "Copy a report", p, c).clicked() {
                     actions.push(SettingsAction::CopyDiagnosticReport);
@@ -3467,7 +3491,7 @@ fn section_card(
 ) {
     if !title.is_empty() {
         ui.label(
-            RichText::new(title.to_uppercase())
+            RichText::new(title)
                 .font(font_semibold(11.0))
                 .color(p.weak_text),
         );
@@ -3907,7 +3931,14 @@ fn draw_drop_mark(ui: &mut egui::Ui, size: f32, c: &DrawerChrome) {
 fn capitalize(s: &str) -> String {
     let mut chars = s.chars();
     match chars.next() {
-        Some(first) => first.to_uppercase().collect::<String>() + chars.as_str(),
+        Some(first) => {
+            let mut out = String::with_capacity(s.len());
+            for c in first.to_uppercase() {
+                out.push(c);
+            }
+            out.push_str(chars.as_str());
+            out
+        }
         None => String::new(),
     }
 }

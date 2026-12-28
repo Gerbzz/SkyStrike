@@ -1002,13 +1002,21 @@ impl StreamingHasher {
     }
 
     fn finish_encoded(self, encoding: DigestEncoding) -> String {
-        let raw: Vec<u8> = match self {
-            Self::Sha256(h) => h.finalize().to_vec(),
-            Self::Sha512(h) => h.finalize().to_vec(),
-        };
-        match encoding {
-            DigestEncoding::Base64 => base64::engine::general_purpose::STANDARD.encode(raw),
-            DigestEncoding::Hex => encode_hex_lower(&raw),
+        match self {
+            Self::Sha256(h) => {
+                let raw = h.finalize();
+                match encoding {
+                    DigestEncoding::Base64 => base64::engine::general_purpose::STANDARD.encode(raw),
+                    DigestEncoding::Hex => encode_hex_lower(&raw),
+                }
+            }
+            Self::Sha512(h) => {
+                let raw = h.finalize();
+                match encoding {
+                    DigestEncoding::Base64 => base64::engine::general_purpose::STANDARD.encode(raw),
+                    DigestEncoding::Hex => encode_hex_lower(&raw),
+                }
+            }
         }
     }
 }
@@ -1330,18 +1338,24 @@ impl HuffmanTable {
         })
     }
 
-    fn fixed_lit_len() -> Self {
-        let mut lengths = [0u8; 288];
-        lengths[0..=143].fill(8);
-        lengths[144..=255].fill(9);
-        lengths[256..=279].fill(7);
-        lengths[280..=287].fill(8);
-        Self::from_lengths(&lengths).expect("RFC 1951 fixed lit/len table is valid")
+    fn fixed_lit_len() -> &'static Self {
+        static TABLE: OnceLock<HuffmanTable> = OnceLock::new();
+        TABLE.get_or_init(|| {
+            let mut lengths = [0u8; 288];
+            lengths[0..=143].fill(8);
+            lengths[144..=255].fill(9);
+            lengths[256..=279].fill(7);
+            lengths[280..=287].fill(8);
+            Self::from_lengths(&lengths).expect("RFC 1951 fixed lit/len table is valid")
+        })
     }
 
-    fn fixed_dist() -> Self {
-        let lengths = [5u8; 32];
-        Self::from_lengths(&lengths).expect("RFC 1951 fixed dist table is valid")
+    fn fixed_dist() -> &'static Self {
+        static TABLE: OnceLock<HuffmanTable> = OnceLock::new();
+        TABLE.get_or_init(|| {
+            let lengths = [5u8; 32];
+            Self::from_lengths(&lengths).expect("RFC 1951 fixed dist table is valid")
+        })
     }
 
     fn decode<R: Read>(&self, br: &mut BitReader<R>) -> Result<u16, ConnectorError> {
@@ -1623,7 +1637,7 @@ where
                         out.push_byte(b)?;
                     }
                 }
-                1 => decode_huffman_block(&mut br, &fixed_lit_len, &fixed_dist, &mut out)?,
+                1 => decode_huffman_block(&mut br, fixed_lit_len, fixed_dist, &mut out)?,
                 2 => {
                     let (dyn_lit, dyn_dist) = read_dynamic_tables(&mut br)?;
                     decode_huffman_block(&mut br, &dyn_lit, &dyn_dist, &mut out)?;
@@ -1654,10 +1668,21 @@ where
 // Single-Entry Streaming TAR Extractor (exact port of `connector.js::Extract`)
 // ---------------------------------------------------------------------------
 
-fn tar_header_text(header: &[u8], from: usize, to: usize) -> String {
+fn tar_header_text(header: &[u8], from: usize, to: usize) -> std::borrow::Cow<'_, str> {
     let slice = &header[from..to];
     let end = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
-    String::from_utf8_lossy(&slice[..end]).into_owned()
+    String::from_utf8_lossy(&slice[..end])
+}
+
+fn tar_name_matches(prefix: &str, base: &str, wanted: &str) -> bool {
+    if prefix.is_empty() {
+        base == wanted
+    } else {
+        wanted.len() == prefix.len() + 1 + base.len()
+            && wanted.starts_with(prefix)
+            && wanted.as_bytes()[prefix.len()] == b'/'
+            && wanted.ends_with(base)
+    }
 }
 
 fn parse_tar_octal(text: &str) -> Option<u64> {
@@ -1778,30 +1803,26 @@ impl TarStreamExtractor {
                 ));
             }
 
-            let prefix = tar_header_text(header, 345, 500);
-            let base = tar_header_text(header, 0, 100);
-            let name = if prefix.is_empty() {
-                base
-            } else {
-                format!("{prefix}/{base}")
-            };
-
             self.left = size;
             self.padding = (512 - (size % 512)) % 512;
 
             let typeflag = header[156];
             let is_regular = typeflag == b'0' || typeflag == 0;
-            if name == self.wanted && is_regular {
-                if size == 0 || self.found {
-                    return Err(ConnectorError::with_detail(
-                        DownloadErrorKind::Changed,
-                        false,
-                        "tar entry empty or duplicated",
-                    ));
+            if is_regular {
+                let prefix = tar_header_text(header, 345, 500);
+                let base = tar_header_text(header, 0, 100);
+                if tar_name_matches(&prefix, &base, &self.wanted) {
+                    if size == 0 || self.found {
+                        return Err(ConnectorError::with_detail(
+                            DownloadErrorKind::Changed,
+                            false,
+                            "tar entry empty or duplicated",
+                        ));
+                    }
+                    let file = open_exclusive_executable(&self.output_tmp)
+                        .map_err(|e| ConnectorError::from_io(&e, DownloadErrorKind::Failed))?;
+                    self.file = Some(file);
                 }
-                let file = open_exclusive_executable(&self.output_tmp)
-                    .map_err(|e| ConnectorError::from_io(&e, DownloadErrorKind::Failed))?;
-                self.file = Some(file);
             }
         }
 
@@ -2092,18 +2113,14 @@ async fn download_attempt(
             .map_err(|e| ConnectorError::from_io(&e, DownloadErrorKind::Failed))?;
     }
 
-    if file.exists() && file_size_if_exists(file) == spec.size {
+    if fs::metadata(file).is_ok_and(|m| m.len() == spec.size) {
         if let Some(progress) = options.progress.as_ref() {
             progress(spec.size, spec.size);
         }
         return Ok(file.to_path_buf());
     }
 
-    let mut have = if part.exists() {
-        file_size_if_exists(part)
-    } else {
-        0
-    };
+    let mut have = file_size_if_exists(part);
     if have > spec.size {
         remove_file_if_exists(part);
         have = 0;

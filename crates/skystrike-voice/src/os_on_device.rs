@@ -15,7 +15,7 @@ use std::collections::hash_map::RandomState;
 use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
-use std::io::{self, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -430,6 +430,14 @@ fn hex_encode_lower(bytes: &[u8]) -> String {
     out
 }
 
+fn contains_ascii_case_insensitive(haystack: &str, needle_lower: &str) -> bool {
+    let needle = needle_lower.as_bytes();
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
 /// Returns true if an error message or TLS code indicates an untrusted certificate.
 pub fn is_certificate_refusal(code_or_msg: &str) -> bool {
     const CODES: &[&str] = &[
@@ -446,21 +454,23 @@ pub fn is_certificate_refusal(code_or_msg: &str) -> bool {
         "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
         "ERR_TLS_CERT_ALTNAME_INVALID",
     ];
-    if CODES.iter().any(|code| code_or_msg.contains(code)) {
-        return true;
-    }
-    let lower = code_or_msg.to_ascii_lowercase();
-    lower.contains("invalid peer certificate")
-        || lower.contains("unknownissuer")
-        || lower.contains("unknown issuer")
-        || lower.contains("certificate verify failed")
-        || lower.contains("certificate expired")
-        || lower.contains("not valid for name")
-        || lower.contains("self-signed certificate")
-        || lower.contains("bad certificate")
-        || lower.contains("certexpired")
-        || lower.contains("certrevoked")
-        || lower.contains("invalidcertificate")
+    const PHRASES: &[&str] = &[
+        "invalid peer certificate",
+        "unknownissuer",
+        "unknown issuer",
+        "certificate verify failed",
+        "certificate expired",
+        "not valid for name",
+        "self-signed certificate",
+        "bad certificate",
+        "certexpired",
+        "certrevoked",
+        "invalidcertificate",
+    ];
+    CODES.iter().any(|code| code_or_msg.contains(code))
+        || PHRASES
+            .iter()
+            .any(|phrase| contains_ascii_case_insensitive(code_or_msg, phrase))
 }
 
 /// Returns true when an HTTP status code from a file download is transient.
@@ -589,16 +599,19 @@ pub fn volume_free_bytes(existing_dir: &Path) -> Option<u64> {
     }
 }
 
-/// Walks upward from `folder` until an existing ancestor is found.
-pub fn nearest_existing_dir(folder: &Path) -> PathBuf {
-    let mut dir = folder.to_path_buf();
+fn nearest_existing_dir_ref(mut dir: &Path) -> &Path {
     while !dir.exists() {
         match dir.parent() {
-            Some(parent) if parent != dir => dir = parent.to_path_buf(),
+            Some(parent) if parent != dir => dir = parent,
             _ => break,
         }
     }
     dir
+}
+
+/// Walks upward from `folder` until an existing ancestor is found.
+pub fn nearest_existing_dir(folder: &Path) -> PathBuf {
+    nearest_existing_dir_ref(folder).to_path_buf()
 }
 
 /// Flushes file contents to stable storage before atomic rename, ignoring
@@ -650,8 +663,7 @@ pub struct OsSpaceProbe;
 
 impl SpaceProbe for OsSpaceProbe {
     fn free_bytes(&self, path: &Path) -> Option<u64> {
-        let dir = nearest_existing_dir(path);
-        volume_free_bytes(&dir)
+        volume_free_bytes(nearest_existing_dir_ref(path))
     }
 }
 
@@ -697,9 +709,13 @@ impl ModelServerConfig {
         let dir = dir.into();
         let models_dir = models_dir.into();
         let primary = program(platform).to_string();
-        let arm_name = for_arm_program(&primary);
-        let programs = if translated && arm_name != primary && dir.join(&arm_name).exists() {
-            vec![arm_name, primary]
+        let programs = if translated {
+            let arm_name = for_arm_program(&primary);
+            if arm_name != primary && dir.join(&arm_name).exists() {
+                vec![arm_name, primary]
+            } else {
+                vec![primary]
+            }
         } else {
             vec![primary]
         };
@@ -1022,6 +1038,11 @@ impl ModelServer {
         url: &str,
         cancel: &CancelSignal,
     ) -> Result<(), OnDeviceError> {
+        #[derive(Deserialize)]
+        struct HealthStatus {
+            status: Option<String>,
+        }
+
         let deadline = Instant::now() + self.timeout;
         let health_url = format!("{url}/health");
 
@@ -1057,13 +1078,11 @@ impl ModelServer {
                 _ = tokio::time::sleep(remaining) => return Err(OnDeviceError::Timeout),
                 res = req_future => {
                     match res {
-                        Ok(resp) if resp.status().is_success() => {
-                            resp.json::<serde_json::Value>()
-                                .await
-                                .ok()
-                                .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(|s| s == "ok"))
-                                .unwrap_or(false)
-                        }
+                        Ok(resp) if resp.status().is_success() => resp
+                            .json::<HealthStatus>()
+                            .await
+                            .ok()
+                            .is_some_and(|v| v.status.as_deref() == Some("ok")),
                         _ => false,
                     }
                 }
@@ -1338,7 +1357,7 @@ async fn download_attempt(
         OnDeviceError::download(kind, false, err.to_string())
     })?;
 
-    if dest.exists() && file_len_or_zero(dest) == expected_size {
+    if fs::metadata(dest).is_ok_and(|meta| meta.len() == expected_size) {
         progress(expected_size, expected_size);
         return Ok(());
     }
@@ -1357,6 +1376,8 @@ async fn download_attempt(
     {
         return Err(OnDeviceError::download_default(DownloadErrorKind::Space));
     }
+
+    let mut inline_hasher: Option<Sha256> = None;
 
     if have < expected_size {
         let mut response = transport
@@ -1414,6 +1435,11 @@ async fn download_attempt(
             ));
         }
 
+        if have == 0 {
+            inline_hasher = Some(Sha256::new());
+        }
+
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
         progress(have, expected_size);
 
         let stream_result: Result<(), OnDeviceError> = async {
@@ -1451,7 +1477,7 @@ async fn download_attempt(
                     ));
                 }
 
-                if let Err(err) = file.write_all(&chunk) {
+                if let Err(err) = writer.write_all(&chunk) {
                     let kind = if is_enospc(&err) {
                         DownloadErrorKind::Space
                     } else {
@@ -1463,14 +1489,29 @@ async fn download_attempt(
                         err.to_string(),
                     ));
                 }
+                if let Some(hasher) = inline_hasher.as_mut() {
+                    hasher.update(&chunk);
+                }
                 progress(have, expected_size);
+            }
+            if let Err(err) = writer.flush() {
+                let kind = if is_enospc(&err) {
+                    DownloadErrorKind::Space
+                } else {
+                    DownloadErrorKind::Stopped
+                };
+                return Err(OnDeviceError::download(
+                    kind,
+                    kind == DownloadErrorKind::Stopped,
+                    err.to_string(),
+                ));
             }
             Ok(())
         }
         .await;
 
-        let _ = file.flush();
-        drop(file);
+        let _ = writer.flush();
+        drop(writer);
 
         // An overlong response is corrupt even if a previous chunk ended at expected_size.
         if have > expected_size {
@@ -1499,7 +1540,10 @@ async fn download_attempt(
     }
 
     // Verify SHA-256 digest before promoting `.part` to its final name.
-    let actual_digest = hash_file_sha256_cancellable(part_path, cancel)?;
+    let actual_digest = match inline_hasher {
+        Some(hasher) => hex_encode_lower(&hasher.finalize()),
+        None => hash_file_sha256_cancellable(part_path, cancel)?,
+    };
     if cancel.is_cancelled() {
         return Err(OnDeviceError::download_default(
             DownloadErrorKind::Cancelled,
@@ -1705,11 +1749,16 @@ impl OnDevice {
     pub fn saved(&self) -> OnDeviceSaved {
         let mut finished = 0u64;
         let mut partial = 0u64;
+        let mut path = PathBuf::with_capacity(self.folder.as_os_str().len() + 64);
         for file in self.model.files {
-            if self.size(file.name) == file.size {
+            path.as_mut_os_string().clear();
+            path.push(&self.folder);
+            path.push(file.name);
+            if file_len_or_zero(&path) == file.size {
                 finished = finished.saturating_add(file.size);
             } else {
-                let bytes = self.size(&format!("{}.part", file.name));
+                path.as_mut_os_string().push(".part");
+                let bytes = file_len_or_zero(&path);
                 if bytes <= file.size {
                     partial = partial.saturating_add(bytes);
                 }
@@ -1723,14 +1772,25 @@ impl OnDevice {
 
     /// Returns true when every pinned model file is present at its exact final size.
     pub fn complete(&self) -> bool {
-        self.saved().finished == self.total_bytes
+        let mut finished = 0u64;
+        let mut path = PathBuf::with_capacity(self.folder.as_os_str().len() + 64);
+        for file in self.model.files {
+            path.as_mut_os_string().clear();
+            path.push(&self.folder);
+            path.push(file.name);
+            if file_len_or_zero(&path) != file.size {
+                return false;
+            }
+            finished = finished.saturating_add(file.size);
+        }
+        finished == self.total_bytes
     }
 
     /// Returns free disk space on the model folder's volume in decimal GB, or `0.0` on failure.
     pub fn free(&self) -> f64 {
-        let dir = nearest_existing_dir(&self.folder);
+        let dir = nearest_existing_dir_ref(&self.folder);
         self.space_probe
-            .free_bytes(&dir)
+            .free_bytes(dir)
             .map(|bytes| bytes as f64 / 1e9)
             .unwrap_or(0.0)
     }

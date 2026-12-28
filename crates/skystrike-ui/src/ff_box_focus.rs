@@ -1253,36 +1253,39 @@ impl EguiBoxFocus {
             app_key_window,
         };
 
-        let mut effects = Vec::new();
-        if !self.was_app_active && app_active {
-            effects.extend(self.tracker.notify_app_became_active(probe));
-        }
-        self.was_app_active = app_active;
-        effects.extend(self.tracker.tick(now_secs, probe));
-
         let mut output = EguiBoxFocusOutput {
             focus_window: false,
             activate_app: false,
             keyboard_missed: false,
             has_keyboard: has_kbd,
-            active_session: self.tracker.is_active(),
+            active_session: false,
         };
 
-        for effect in effects {
-            match effect {
-                FocusEffect::FocusWindow(_) => {
-                    output.focus_window = true;
-                    ask_response.request_focus();
-                }
-                FocusEffect::ActivateApp => {
-                    output.activate_app = true;
-                }
-                FocusEffect::ReportKeyboardMissed => {
-                    self.missed_count = self.missed_count.saturating_add(1);
-                    output.keyboard_missed = true;
+        let mut apply_effects = |effects: Vec<FocusEffect>, missed_count: &mut usize| {
+            for effect in effects {
+                match effect {
+                    FocusEffect::FocusWindow(_) => {
+                        output.focus_window = true;
+                        ask_response.request_focus();
+                    }
+                    FocusEffect::ActivateApp => {
+                        output.activate_app = true;
+                    }
+                    FocusEffect::ReportKeyboardMissed => {
+                        *missed_count = missed_count.saturating_add(1);
+                        output.keyboard_missed = true;
+                    }
                 }
             }
+        };
+
+        if !self.was_app_active && app_active {
+            let active_effects = self.tracker.notify_app_became_active(probe);
+            apply_effects(active_effects, &mut self.missed_count);
         }
+        self.was_app_active = app_active;
+        let tick_effects = self.tracker.tick(now_secs, probe);
+        apply_effects(tick_effects, &mut self.missed_count);
 
         if let Some(delay) = self.tracker.next_wake_delay_secs(now_secs) {
             if delay <= 0.0 {
