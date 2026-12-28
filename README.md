@@ -1,4 +1,4 @@
-# SkyStrike v0.3.1
+# SkyStrike
 
 SkyStrike is a native Windows voice companion for operating desktop apps by speech or text. Start in Dry-Run, preview a command, and switch to Drive when you want SkyStrike to act.
 
@@ -52,6 +52,12 @@ $env:STRIKE_REQUIRE_ICON = "1"
 cargo build --locked --release
 python scripts/verify_branding.py --root . --exe target\release\skystrike.exe
 ```
+
+## Code Signing & Security
+
+Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
+
+Official Windows release binaries are built exclusively on GitHub-hosted runners and governed by our public [Code Signing Policy](CODE_SIGNING_POLICY.md).
 
 ## License & Attribution
 
