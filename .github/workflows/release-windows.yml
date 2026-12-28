@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       require_signed:
-        description: "Fail build if Azure Artifact Signing secrets are missing"
+        description: "Fail build if code signing secrets (SignPath Foundation or Azure Artifact Signing) are missing"
         type: boolean
         default: false
 
@@ -95,6 +95,13 @@ jobs:
           check_pe('target/release/skystrike.exe', 2)
           check_pe('target/release/skystrike-cli.exe', 3)
           "@
+          foreach ($bin in @("target\release\skystrike.exe", "target\release\skystrike-cli.exe")) {
+            $vi = (Get-Item $bin).VersionInfo
+            if ($vi.ProductName -ne "SkyStrike" -or [string]::IsNullOrWhiteSpace($vi.FileVersion)) {
+              throw "$bin missing PE VersionInfo metadata (ProductName='$($vi.ProductName)', FileVersion='$($vi.FileVersion)')"
+            }
+            Write-Host "Verified PE VersionInfo for ${bin}: ProductName=$($vi.ProductName), FileVersion=$($vi.FileVersion), Description=$($vi.FileDescription)"
+          }
 
       - name: Run CLI runtime smoke tests
         shell: pwsh
@@ -222,11 +229,18 @@ jobs:
           path: dist/screenshots/*.png
           if-no-files-found: error
 
-      - name: Check Azure Artifact Signing availability
+      - name: Check code signing availability (SignPath Foundation or Azure Artifact Signing)
         id: sign_cfg
         shell: pwsh
         run: |
-          $ready = (
+          $isReleaseRef = ("${{ github.ref }}".StartsWith("refs/tags/v") -or "${{ github.event_name }}" -eq "workflow_dispatch")
+          $signpathConfigured = (
+            -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN) -and
+            -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_ORGANIZATION_ID) -and
+            -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_PROJECT_SLUG) -and
+            -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_SIGNING_POLICY_SLUG)
+          )
+          $azureConfigured = (
             -not [string]::IsNullOrWhiteSpace($env:AZURE_TENANT_ID) -and
             -not [string]::IsNullOrWhiteSpace($env:AZURE_CLIENT_ID) -and
             -not [string]::IsNullOrWhiteSpace($env:AZURE_SUBSCRIPTION_ID) -and
@@ -234,15 +248,29 @@ jobs:
             -not [string]::IsNullOrWhiteSpace($env:AZURE_CODESIGN_PROFILE_NAME) -and
             -not [string]::IsNullOrWhiteSpace($env:AZURE_CODESIGN_ENDPOINT)
           )
+          $provider = "none"
+          if ($signpathConfigured -and $isReleaseRef) {
+            $provider = "signpath"
+          } elseif ($azureConfigured) {
+            $provider = "azure"
+          }
+          $enabled = ($provider -ne "none")
           $requireSigned = ("${{ inputs.require_signed }}" -eq "true")
-          if (-not $ready -and $requireSigned) {
-            throw "Azure Artifact Signing secrets/variables missing while require_signed=true"
+          if (-not $enabled -and $requireSigned) {
+            throw "Code signing secrets/variables missing (configure SignPath Foundation or Azure Artifact Signing) while require_signed=true"
           }
-          if (-not $ready) {
-            Write-Warning "Azure Artifact Signing configuration not set; continuing unsigned."
+          if (-not $enabled) {
+            Write-Warning "No active code signing provider for this run (SignPath signs tag/dispatch releases once configured; Azure not set); continuing unsigned."
+          } else {
+            Write-Host "Code signing enabled via provider: $provider"
           }
-          "enabled=$($ready.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "enabled=$($enabled.ToString().ToLowerInvariant())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "provider=$provider" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
         env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          SIGNPATH_SIGNING_POLICY_SLUG: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
           AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
           AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
           AZURE_SUBSCRIPTION_ID: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
@@ -250,8 +278,47 @@ jobs:
           AZURE_CODESIGN_PROFILE_NAME: ${{ vars.AZURE_CODESIGN_PROFILE_NAME }}
           AZURE_CODESIGN_ENDPOINT: ${{ vars.AZURE_CODESIGN_ENDPOINT }}
 
+      - name: Upload unsigned binaries for SignPath Foundation signing
+        if: steps.sign_cfg.outputs.provider == 'signpath'
+        id: upload_unsigned_bins
+        uses: actions/upload-artifact@v7
+        with:
+          name: skystrike-unsigned-binaries
+          path: |
+            target/release/skystrike.exe
+            target/release/skystrike-cli.exe
+          if-no-files-found: error
+
+      - name: Sign binaries with SignPath Foundation
+        if: steps.sign_cfg.outputs.provider == 'signpath'
+        uses: signpath/github-action-submit-signing-request@v2
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIGURATION_SLUG }}
+          github-artifact-id: ${{ steps.upload_unsigned_bins.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: dist/signed
+          skip-decompress: false
+
+      - name: Stage SignPath-signed binaries
+        if: steps.sign_cfg.outputs.provider == 'signpath'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($name in @("skystrike.exe", "skystrike-cli.exe")) {
+            $signedFile = Get-ChildItem -Path dist/signed -Recurse -File -Filter $name | Select-Object -First 1
+            if ($null -eq $signedFile) {
+              throw "SignPath output missing signed $name under dist/signed"
+            }
+            Copy-Item -Path $signedFile.FullName -Destination "target/release/$name" -Force
+            Write-Host "Staged SignPath-signed $name from $($signedFile.FullName)"
+          }
+
       - name: Azure Login (OIDC)
-        if: steps.sign_cfg.outputs.enabled == 'true'
+        if: steps.sign_cfg.outputs.provider == 'azure'
         uses: azure/login@v2
         with:
           client-id: ${{ secrets.AZURE_CLIENT_ID }}
@@ -259,7 +326,7 @@ jobs:
           subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
 
       - name: Sign binaries with Azure Artifact Signing
-        if: steps.sign_cfg.outputs.enabled == 'true'
+        if: steps.sign_cfg.outputs.provider == 'azure'
         uses: azure/artifact-signing-action@v2
         with:
           command: sign
@@ -295,10 +362,12 @@ jobs:
           Copy-Item target/release/skystrike-cli.exe dist/stage/skystrike-cli.exe
           Copy-Item LICENSE dist/stage/LICENSE
           Copy-Item ATTRIBUTION.md dist/stage/ATTRIBUTION.md
+          Copy-Item CODE_SIGNING_POLICY.md dist/stage/CODE_SIGNING_POLICY.md
           Copy-Item strike-app.json dist/stage/strike-app.json
           Copy-Item README.md dist/stage/README.md
 
           $signed = ("${{ steps.sign_cfg.outputs.enabled }}" -eq "true")
+          $signingProvider = "${{ steps.sign_cfg.outputs.provider }}"
           $filesMeta = @()
           foreach ($item in Get-ChildItem dist/stage -File | Sort-Object Name) {
             $hash = (Get-FileHash $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
@@ -313,6 +382,7 @@ jobs:
             version = "${{ github.ref_name }}"
             commit = "${{ github.sha }}"
             signed = $signed
+            signing_provider = $signingProvider
             files = $filesMeta
           }
           $manifest | ConvertTo-Json -Depth 5 | Out-File -FilePath dist/stage/build-manifest.json -Encoding utf8
