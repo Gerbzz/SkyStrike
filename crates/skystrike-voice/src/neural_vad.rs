@@ -118,6 +118,14 @@ impl HybridVoiceDetector {
         }
     }
 
+    /// Configures the silence hangover and steady-noise escape durations (in milliseconds)
+    /// used to finalize an utterance without splitting natural mid-sentence pauses.
+    pub fn set_hangover_ms(&mut self, hangover_ms: u32, noise_escape_ms: u32) {
+        let hangover_ms = hangover_ms.max(200);
+        self.energy.hangover_ms = hangover_ms;
+        self.energy.noise_escape_ms = noise_escape_ms.max(hangover_ms);
+    }
+
     /// Attaches an initialized ONNX `SileroNeuralVad` instance when available.
     pub fn attach_silero(&mut self, silero: SileroNeuralVad) {
         self.reset();
@@ -322,5 +330,63 @@ mod tests {
         }
         assert!(hybrid.is_active());
         assert!(hybrid.last_vu_level() > 0.5);
+    }
+
+    #[test]
+    fn set_hangover_ms_survives_mid_sentence_pause_and_fires_after_configured_silence() {
+        let mut detector = HybridVoiceDetector::new(16_000);
+        detector.set_hangover_ms(1_450, 2_000);
+
+        let speech = vec![7_500i16; 320]; // 20 ms speech chunk
+        let silence = vec![0i16; 320]; // 20 ms silence chunk
+
+        // 200 ms of speech activates VAD.
+        for _ in 0..10 {
+            let _ = detector.feed(&speech);
+        }
+        assert!(detector.is_active());
+
+        // 700 ms mid-sentence pause (35 * 20 ms) must not split the utterance.
+        for _ in 0..35 {
+            let signals = detector.feed(&silence);
+            assert!(
+                !signals
+                    .iter()
+                    .any(|s| matches!(s, VadSignal::SpeechEnd { .. })),
+                "SpeechEnd fired prematurely during 700 ms mid-sentence pause"
+            );
+        }
+        assert!(detector.is_active());
+
+        // Resuming speech resets silence hangover cleanly.
+        for _ in 0..10 {
+            let signals = detector.feed(&speech);
+            assert!(
+                !signals
+                    .iter()
+                    .any(|s| matches!(s, VadSignal::SpeechEnd { .. }))
+            );
+        }
+        assert!(detector.is_active());
+
+        // 1,440 ms of silence (72 * 20 ms) is still just below the 1,450 ms hangover.
+        for _ in 0..72 {
+            let signals = detector.feed(&silence);
+            assert!(
+                !signals
+                    .iter()
+                    .any(|s| matches!(s, VadSignal::SpeechEnd { .. }))
+            );
+        }
+        assert!(detector.is_active());
+
+        // Crossing 1,450 ms (1,460 ms total) finalizes the utterance.
+        let end_signals = detector.feed(&silence);
+        assert!(
+            end_signals
+                .iter()
+                .any(|s| matches!(s, VadSignal::SpeechEnd { .. }))
+        );
+        assert!(!detector.is_active());
     }
 }

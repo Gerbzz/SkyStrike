@@ -2168,25 +2168,46 @@ impl SkyStrikeApp {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
 
+                let display_summary = format_answer_display(&turn.action_summary);
+                let display_reply = turn
+                    .spoken_reply
+                    .as_deref()
+                    .map(format_answer_display)
+                    .filter(|r| !r.is_empty());
+
+                let header_w = ui.available_width();
+                let header_spacing = ui.spacing().item_spacing.x;
+                const ANSWER_ACTIONS_W: f32 = 98.0;
+                let left_w = (header_w - ANSWER_ACTIONS_W - header_spacing)
+                    .max(120.0)
+                    .min((header_w - ANSWER_ACTIONS_W).max(0.0));
                 ui.horizontal(|ui| {
-                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                    ui.painter().circle_filled(dot_rect.center(), 3.5, p.accent);
-                    ui.label(
-                        RichText::new("SkyStrike")
-                            .font(font_semibold(12.5))
-                            .color(p.text),
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(left_w, 28.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_max_width(left_w);
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter().circle_filled(dot_rect.center(), 3.5, p.accent);
+                            ui.label(
+                                RichText::new("SkyStrike")
+                                    .font(font_semibold(12.5))
+                                    .color(p.text),
+                            );
+                            if !turn.transcript.trim().is_empty() && ui.available_width() > 24.0 {
+                                ui.label(RichText::new("·").color(p.weak_text));
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&turn.transcript)
+                                            .font(font_body(12.0))
+                                            .color(p.weak_text),
+                                    )
+                                    .truncate(),
+                                );
+                            }
+                        },
                     );
-                    if !turn.transcript.trim().is_empty() {
-                        ui.label(RichText::new("·").color(p.weak_text));
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&turn.transcript)
-                                    .font(font_body(12.0))
-                                    .color(p.weak_text),
-                            )
-                            .truncate(),
-                        );
-                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         if icon_square_button(ui, p, glass, Icon::Close, false, "Dismiss answer")
@@ -2224,12 +2245,9 @@ impl SkyStrikeApp {
                             .on_hover_text("Copy reply to clipboard")
                             .clicked()
                         {
-                            let copy_text = turn
-                                .spoken_reply
-                                .as_deref()
-                                .filter(|r| !r.trim().is_empty())
-                                .unwrap_or(&turn.action_summary)
-                                .to_string();
+                            let copy_text = display_reply
+                                .clone()
+                                .unwrap_or_else(|| display_summary.clone());
                             ui.ctx().copy_text(copy_text);
                             self.copied_until = Some(now + 2.0);
                         }
@@ -2237,13 +2255,13 @@ impl SkyStrikeApp {
                 });
 
                 ui.label(
-                    RichText::new(&turn.action_summary)
+                    RichText::new(&display_summary)
                         .font(font_body(14.5))
                         .color(p.text),
                 );
 
-                if let Some(reply) = &turn.spoken_reply
-                    && reply.trim() != turn.action_summary.trim()
+                if let Some(reply) = &display_reply
+                    && reply != &display_summary
                 {
                     ui.label(
                         RichText::new(format!("Voice: “{reply}”"))
@@ -2307,8 +2325,13 @@ impl SkyStrikeApp {
             });
         });
 
+        const RUN_AGAIN_W: f32 = 74.0;
         let mut replay_prompt: Option<String> = None;
         for turn in s.turn_log.iter().skip(start_idx).take(4) {
+            let summary_preview = format_answer_display(&turn.action_summary)
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ");
             let row_resp = egui::Frame::new()
                 .fill(glass.pill_bg)
                 .stroke(Stroke::new(1.0, glass.border))
@@ -2316,26 +2339,40 @@ impl SkyStrikeApp {
                 .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
+                    let row_w = ui.available_width();
+                    let spacing = ui.spacing().item_spacing.x;
+                    let right_w = RUN_AGAIN_W
+                        .max(measure_text_width(ui, "Run again", font_body(11.5)).ceil() + 12.0);
+                    let left_w = (row_w - right_w - spacing)
+                        .max(120.0)
+                        .min((row_w - right_w).max(0.0));
                     ui.horizontal(|ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&turn.transcript)
-                                    .font(font_semibold(12.5))
-                                    .color(p.text),
-                            )
-                            .truncate(),
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(left_w, 20.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(left_w);
+                                let mut job = egui::text::LayoutJob::default();
+                                job.append(
+                                    &turn.transcript,
+                                    0.0,
+                                    egui::TextFormat::simple(font_semibold(12.5), p.text),
+                                );
+                                if !summary_preview.is_empty() {
+                                    job.append(
+                                        " — ",
+                                        0.0,
+                                        egui::TextFormat::simple(font_body(12.0), p.weak_text),
+                                    );
+                                    job.append(
+                                        &summary_preview,
+                                        0.0,
+                                        egui::TextFormat::simple(font_body(12.0), p.text_secondary),
+                                    );
+                                }
+                                ui.add(egui::Label::new(job).truncate());
+                            },
                         );
-                        if !turn.action_summary.is_empty() {
-                            ui.label(RichText::new("—").color(p.weak_text));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&turn.action_summary)
-                                        .font(font_body(12.0))
-                                        .color(p.text_secondary),
-                                )
-                                .truncate(),
-                            );
-                        }
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .add(
@@ -2398,8 +2435,10 @@ impl SkyStrikeApp {
                 let needle = self.history_query.trim().to_ascii_lowercase();
                 let mut shown = 0usize;
                 for turn in &s.turn_log {
+                    let display_summary = format_answer_display(&turn.action_summary);
                     if !needle.is_empty()
                         && !turn.transcript.to_ascii_lowercase().contains(&needle)
+                        && !display_summary.to_ascii_lowercase().contains(&needle)
                         && !turn.action_summary.to_ascii_lowercase().contains(&needle)
                     {
                         continue;
@@ -2412,14 +2451,31 @@ impl SkyStrikeApp {
                         .inner_margin(Margin::symmetric(10, 8))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            let row_w = ui.available_width();
+                            let spacing = ui.spacing().item_spacing.x;
+                            const HISTORY_RUN_AGAIN_W: f32 = 92.0;
+                            let right_w = HISTORY_RUN_AGAIN_W.max(
+                                measure_text_width(ui, "Run again", font_semibold(12.5)).ceil()
+                                    + 28.0,
+                            );
+                            let left_w = (row_w - right_w - spacing)
+                                .max(120.0)
+                                .min((row_w - right_w).max(0.0));
                             ui.horizontal(|ui| {
-                                ui.add(
-                                    egui::Label::new(
-                                        RichText::new(&turn.transcript)
-                                            .font(font_semibold(13.0))
-                                            .color(p.text),
-                                    )
-                                    .truncate(),
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(left_w, 28.0),
+                                    Layout::left_to_right(Align::Center),
+                                    |ui| {
+                                        ui.set_max_width(left_w);
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(&turn.transcript)
+                                                    .font(font_semibold(13.0))
+                                                    .color(p.text),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if quiet_pill_button(ui, p, "Run again", false).clicked() {
@@ -2427,9 +2483,9 @@ impl SkyStrikeApp {
                                     }
                                 });
                             });
-                            if !turn.action_summary.is_empty() {
+                            if !display_summary.is_empty() {
                                 ui.label(
-                                    RichText::new(&turn.action_summary)
+                                    RichText::new(&display_summary)
                                         .font(font_body(12.5))
                                         .color(p.text_secondary),
                                 );
@@ -4934,6 +4990,35 @@ fn paint_mini_mic_waveform(ui: &mut egui::Ui, p: &Palette, vu_rms: f32, time_sec
     }
 }
 
+fn format_answer_display(raw: &str) -> String {
+    let mut text = raw.trim();
+    if let Some(rest) = text.strip_prefix("Model note (no action run):") {
+        text = rest.trim_start();
+    }
+    let dry_run_note = if let Some(rest) = text.strip_prefix("Dry-Run preview (model note):") {
+        text = rest.trim_start();
+        true
+    } else {
+        false
+    };
+    let cleaned = text
+        .replace("***", "")
+        .replace("**", "")
+        .replace("___", "")
+        .replace("__", "")
+        .replace('`', "");
+    let cleaned = cleaned.trim();
+    if dry_run_note {
+        if cleaned.is_empty() {
+            "Dry-Run preview".to_string()
+        } else {
+            format!("Dry-Run preview: {cleaned}")
+        }
+    } else {
+        cleaned.to_string()
+    }
+}
+
 fn format_turn_caption(turn: &SessionTurnRecord) -> String {
     if let Some((provider, id)) = turn.path_summary.split_once(" / ") {
         format!("{provider} · {}", friendly_name(id))
@@ -6312,5 +6397,176 @@ mod tests {
                 .any(|c| matches!(c, ViewportCommand::InnerSize(_))),
             "--capture mode must never emit InnerSize"
         );
+    }
+
+    #[test]
+    fn format_answer_display_strips_model_note_prefix_and_inline_markdown() {
+        assert_eq!(
+            format_answer_display(
+                "Model note (no action run): Use **Giant's Blood** for **Two-Hander + Shield** or **dual-wield**."
+            ),
+            "Use Giant's Blood for Two-Hander + Shield or dual-wield."
+        );
+        assert_eq!(
+            format_answer_display(
+                "Dry-Run preview (model note): Run `cargo test` with __strict__ checks."
+            ),
+            "Dry-Run preview: Run cargo test with strict checks."
+        );
+        assert_eq!(
+            format_answer_display("Dry-Run preview (model note):   "),
+            "Dry-Run preview"
+        );
+        assert_eq!(
+            format_answer_display("  ***Triple*** and `inline` and __double__  "),
+            "Triple and inline and double"
+        );
+        assert_eq!(
+            format_answer_display("2 * 3 = 6 and snake_case_var stays intact"),
+            "2 * 3 = 6 and snake_case_var stays intact"
+        );
+        assert_eq!(format_answer_display("You mean this?"), "You mean this?");
+    }
+
+    #[test]
+    fn recent_turns_and_history_never_collide_with_run_again_or_show_raw_markdown() {
+        let ctx = egui::Context::default();
+        apply_studio_visuals(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+
+        let make_turn =
+            |id: u64, transcript: &str, summary: &str, spoken: Option<&str>| SessionTurnRecord {
+                id,
+                transcript: transcript.into(),
+                action_summary: summary.into(),
+                attribution_line: "Parakeet V3 · Antigravity".into(),
+                commands_executed: 0,
+                latency: TurnLatencyMetrics::default(),
+                spoken_reply: spoken.map(Into::into),
+                speech: crate::session::SpeechState::Spoken,
+                served_model: Some("gemini-4-neon-medium".into()),
+                path_summary: "Antigravity / gemini-4-neon-medium".into(),
+            };
+
+        let mut snap = LiveSessionSnapshot::new(default_models_root(), None, None, false);
+        snap.settings.onboarding_completed = true;
+        snap.turn_log.push_back(make_turn(
+            2,
+            "Explain the best warrior keystone passives for two-handed weapons and shields in detail",
+            "Model note (no action run): Take **Giant's Blood** to equip a **Two-Hander + Shield** or **dual-wield** two-handed weapons using `Strength`.",
+            Some("Take **Giant's Blood** to equip a **Two-Hander + Shield** or **dual-wield** two-handed weapons using `Strength`."),
+        ));
+        snap.turn_log.push_back(make_turn(
+            1,
+            "How does Giant's Blood interact with attribute requirements and dual wielding?",
+            "Model note (no action run): **Giant's Blood** triples attribute requirements for **Two-Hander + Shield** and **dual-wield** builds so stack `Strength` on gear.",
+            None,
+        ));
+
+        let mut app = SkyStrikeApp::new(HudLaunchConfig::default());
+        app.session = LiveSessionHandle::start(app.safety_hooks.clone(), snap, false, false);
+
+        for width in [480.0, 640.0, 760.0] {
+            let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 600.0));
+            for history_open in [false, true] {
+                app.history_open = history_open;
+                let mut last_out = None;
+                for _ in 0..3 {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| eframe::App::ui(&mut app, ui, &mut frame),
+                    );
+                    out.textures_delta.clear();
+                    last_out = Some(out);
+                }
+                let out = last_out.expect("rendered frame");
+                let text_shapes: Vec<(String, Rect)> = out
+                    .shapes
+                    .iter()
+                    .filter_map(|s| {
+                        let egui::Shape::Text(t) = &s.shape else {
+                            return None;
+                        };
+                        Some((t.galley.text().to_string(), t.visual_bounding_rect()))
+                    })
+                    .collect();
+
+                assert!(
+                    text_shapes
+                        .iter()
+                        .any(|(txt, _)| txt.contains("Giant's Blood")),
+                    "expected cleaned answer text at width {width} (history={history_open})"
+                );
+
+                for (txt, _) in &text_shapes {
+                    assert!(
+                        !txt.contains("Model note (no action run):"),
+                        "raw debug prefix leaked at width {width} (history={history_open}): {txt}"
+                    );
+                    assert!(
+                        !txt.contains("**") && !txt.contains('`'),
+                        "raw markdown leaked at width {width} (history={history_open}): {txt}"
+                    );
+                }
+
+                // Verify every "Run again" button has zero horizontal overlap with any text on the same row.
+                let run_again_rects: Vec<Rect> = text_shapes
+                    .iter()
+                    .filter(|(txt, _)| txt == "Run again")
+                    .map(|(_, rect)| *rect)
+                    .collect();
+                assert!(
+                    !run_again_rects.is_empty(),
+                    "expected Run again button at width {width} (history={history_open})"
+                );
+                for btn_rect in &run_again_rects {
+                    for (txt, rect) in &text_shapes {
+                        if txt == "Run again" {
+                            continue;
+                        }
+                        let y_overlap =
+                            rect.bottom() > btn_rect.top() && rect.top() < btn_rect.bottom();
+                        if y_overlap {
+                            assert!(
+                                rect.right() <= btn_rect.left() - 2.0,
+                                "text {:?} ({rect:?}) collided with Run again ({btn_rect:?}) at width {width} (history={history_open})",
+                                txt
+                            );
+                        }
+                    }
+                }
+
+                // When Answer Card is visible, verify Copy button has zero overlap with header transcript
+                // and that identical spoken_reply is not duplicated as "Voice: ...".
+                if !history_open {
+                    assert!(
+                        !text_shapes.iter().any(|(txt, _)| txt.starts_with("Voice:")),
+                        "duplicate Voice line should be suppressed when cleaned summary matches spoken_reply"
+                    );
+                    let copy_rect = text_shapes
+                        .iter()
+                        .find(|(txt, _)| txt == "Copy")
+                        .map(|(_, r)| *r)
+                        .expect("Copy button on Answer Card");
+                    for (txt, rect) in &text_shapes {
+                        if txt == "Copy" {
+                            continue;
+                        }
+                        let y_overlap =
+                            rect.bottom() > copy_rect.top() && rect.top() < copy_rect.bottom();
+                        if y_overlap {
+                            assert!(
+                                rect.right() <= copy_rect.left() - 2.0,
+                                "header text {:?} ({rect:?}) collided with Copy ({copy_rect:?}) at width {width}",
+                                txt
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }
