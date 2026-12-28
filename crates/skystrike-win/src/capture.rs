@@ -1,13 +1,27 @@
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use skystrike_core::CapturedFrame;
 use skystrike_core::patch::{PATCH_HEIGHT, PATCH_WIDTH, patch_matches};
+use skystrike_core::{CapturedFrame, CoordinateSpace};
 
 use crate::WinError;
 
 /// Maximum single drift-patch edge length (px) accepted by [`capture_target_patch`].
 pub const MAX_PATCH_EDGE_PX: u32 = 4096;
+/// Maximum edge length (px) accepted for full-monitor / zoom GDI capture buffers.
+const MAX_CAPTURE_EDGE_PX: u32 = 16_384;
+/// Default vision frame maximum width (px), preserving aspect ratio.
+pub const DEFAULT_VISION_MAX_WIDTH: u32 = MAX_CAPTURE_WIDTH_PX;
+/// Default JPEG encoding quality `[1..=100]` for desktop vision frames and zoom crops.
+pub const DEFAULT_VISION_JPEG_QUALITY: u8 = 78;
+/// Default polling cadence (ms) for [`wait_for_visual_settle`].
+pub const SETTLE_POLL_CADENCE_MS: u64 = 35;
+/// Default quiet window (ms) after a visual reaction before declaring settled.
+pub const DEFAULT_SETTLE_QUIET_MS: u64 = 90;
+/// Minimum consecutive identical frames required after a reaction to count as visually quiet.
+const MIN_QUIET_CONSECUTIVE_FRAMES: u32 = 2;
 
 /// Screen-space rectangle in physical virtual desktop pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -146,6 +160,111 @@ pub fn extract_bgra_patch(
     PatchDigest::from_bgra(rect, out).ok()
 }
 
+/// Captures a raw `BGRA8888` screen rectangle via Win32 GDI `BitBlt` into a top-down 32-bit DIB.
+/// When `include_layered` is `true`, uses `SRCCOPY | CAPTUREBLT` so layered Win11 windows/popups
+/// are captured cleanly while still honoring `WDA_EXCLUDEFROMCAPTURE` on excluded overlays.
+#[cfg(windows)]
+fn capture_bgra_gdi(rect: CaptureRect, include_layered: bool) -> Result<Vec<u8>, WinError> {
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
+        CreateDIBSection, DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HGDIOBJ,
+        ROP_CODE, ReleaseDC, SRCCOPY, SelectObject,
+    };
+
+    if rect.width == 0 || rect.height == 0 {
+        return Err(WinError::Os(
+            "GDI capture requires non-zero width and height".into(),
+        ));
+    }
+    if rect.width > MAX_CAPTURE_EDGE_PX || rect.height > MAX_CAPTURE_EDGE_PX {
+        return Err(WinError::Os(format!(
+            "GDI capture dimensions {}x{} exceed max {}px",
+            rect.width, rect.height, MAX_CAPTURE_EDGE_PX
+        )));
+    }
+
+    let w = rect.width as i32;
+    let h = rect.height as i32;
+    let byte_len = (rect.width as usize)
+        .saturating_mul(rect.height as usize)
+        .saturating_mul(4);
+    let rop = if include_layered {
+        ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0)
+    } else {
+        SRCCOPY
+    };
+
+    unsafe {
+        let screen_dc = GetDC(None);
+        if screen_dc.is_invalid() {
+            return Err(WinError::Os("GetDC(None) failed".into()));
+        }
+        let mem_dc = CreateCompatibleDC(Some(screen_dc));
+        if mem_dc.is_invalid() {
+            let _ = ReleaseDC(None, screen_dc);
+            return Err(WinError::Os("CreateCompatibleDC failed".into()));
+        }
+
+        let bmi = BITMAPINFO {
+            bmiHeader: BITMAPINFOHEADER {
+                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                biWidth: w,
+                biHeight: -h, // top-down DIB
+                biPlanes: 1,
+                biBitCount: 32,
+                biCompression: BI_RGB.0,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+        let dib = match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0) {
+            Ok(bmp) => bmp,
+            Err(e) => {
+                let _ = DeleteDC(mem_dc);
+                let _ = ReleaseDC(None, screen_dc);
+                return Err(WinError::Os(format!("CreateDIBSection failed: {e}")));
+            }
+        };
+        if dib.is_invalid() || bits.is_null() {
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return Err(WinError::Os(
+                "CreateDIBSection returned invalid bitmap".into(),
+            ));
+        }
+
+        let old_obj = SelectObject(mem_dc, HGDIOBJ(dib.0));
+        if old_obj.is_invalid() {
+            let _ = DeleteObject(HGDIOBJ(dib.0));
+            let _ = DeleteDC(mem_dc);
+            let _ = ReleaseDC(None, screen_dc);
+            return Err(WinError::Os("Could not select the capture bitmap".into()));
+        }
+        let blit_res = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), rect.x, rect.y, rop);
+        let bgra = if blit_res.is_ok() && GdiFlush().as_bool() {
+            let src = std::slice::from_raw_parts(bits as *const u8, byte_len);
+            let mut buf = src.to_vec();
+            for px in buf.as_chunks_mut::<4>().0 {
+                px[3] = 0xFF;
+            }
+            Ok(buf)
+        } else {
+            Err(WinError::Os(format!(
+                "BitBlt ({}, {}, {}x{}) failed",
+                rect.x, rect.y, rect.width, rect.height
+            )))
+        };
+
+        let _ = SelectObject(mem_dc, old_obj);
+        let _ = DeleteObject(HGDIOBJ(dib.0));
+        let _ = DeleteDC(mem_dc);
+        let _ = ReleaseDC(None, screen_dc);
+
+        bgra
+    }
+}
+
 /// Captures a lightweight screen-space `BGRA8888` [`PatchDigest`] via Win32 GDI `BitBlt` into a
 /// top-down 32-bit DIB section, redacting any overlapping visible password-manager windows.
 /// Works reliably even on completely static desktops where DXGI returns `IdleSkipped`.
@@ -163,88 +282,8 @@ pub fn capture_target_patch(rect: CaptureRect) -> Result<PatchDigest, WinError> 
     }
     #[cfg(windows)]
     {
-        use windows::Win32::Graphics::Gdi::{
-            BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CreateCompatibleDC, CreateDIBSection,
-            DIB_RGB_COLORS, DeleteDC, DeleteObject, GdiFlush, GetDC, HGDIOBJ, ReleaseDC, SRCCOPY,
-            SelectObject,
-        };
-
-        let w = rect.width as i32;
-        let h = rect.height as i32;
-        let byte_len = (rect.width as usize)
-            .saturating_mul(rect.height as usize)
-            .saturating_mul(4);
-
-        unsafe {
-            let screen_dc = GetDC(None);
-            if screen_dc.is_invalid() {
-                return Err(WinError::Os("GetDC(None) failed".into()));
-            }
-            let mem_dc = CreateCompatibleDC(Some(screen_dc));
-            if mem_dc.is_invalid() {
-                let _ = ReleaseDC(None, screen_dc);
-                return Err(WinError::Os("CreateCompatibleDC failed".into()));
-            }
-
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: w,
-                    biHeight: -h, // top-down DIB
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    biCompression: BI_RGB.0,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let dib = match CreateDIBSection(Some(mem_dc), &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
-            {
-                Ok(bmp) => bmp,
-                Err(e) => {
-                    let _ = DeleteDC(mem_dc);
-                    let _ = ReleaseDC(None, screen_dc);
-                    return Err(WinError::Os(format!("CreateDIBSection failed: {e}")));
-                }
-            };
-            if dib.is_invalid() || bits.is_null() {
-                let _ = DeleteDC(mem_dc);
-                let _ = ReleaseDC(None, screen_dc);
-                return Err(WinError::Os(
-                    "CreateDIBSection returned invalid bitmap".into(),
-                ));
-            }
-
-            let old_obj = SelectObject(mem_dc, HGDIOBJ(dib.0));
-            if old_obj.is_invalid() {
-                let _ = DeleteObject(HGDIOBJ(dib.0));
-                let _ = DeleteDC(mem_dc);
-                let _ = ReleaseDC(None, screen_dc);
-                return Err(WinError::Os("Could not select the capture bitmap".into()));
-            }
-            let blit_res = BitBlt(mem_dc, 0, 0, w, h, Some(screen_dc), rect.x, rect.y, SRCCOPY);
-            let bgra = if blit_res.is_ok() && GdiFlush().as_bool() {
-                let src = std::slice::from_raw_parts(bits as *const u8, byte_len);
-                let mut buf = src.to_vec();
-                for px in buf.as_chunks_mut::<4>().0 {
-                    px[3] = 0xFF;
-                }
-                Ok(buf)
-            } else {
-                Err(WinError::Os(format!(
-                    "BitBlt patch ({}, {}, {}x{}) failed",
-                    rect.x, rect.y, rect.width, rect.height
-                )))
-            };
-
-            let _ = SelectObject(mem_dc, old_obj);
-            let _ = DeleteObject(HGDIOBJ(dib.0));
-            let _ = DeleteDC(mem_dc);
-            let _ = ReleaseDC(None, screen_dc);
-
-            masked_patch(rect, bgra?, visible_password_manager_rects_win())
-        }
+        let bgra = capture_bgra_gdi(rect, false)?;
+        masked_patch(rect, bgra, visible_password_manager_rects_win())
     }
     #[cfg(not(windows))]
     {
@@ -498,6 +537,558 @@ pub fn apply_and_verify_capture_exclusion(hwnd_raw: isize) -> bool {
         let _ = hwnd_raw;
         false
     }
+}
+
+/// Full-desktop vision frame paired with its physical Win32 monitor bounds
+/// (`[left, top, right, bottom]`) so normalized `[0..=1000]` coordinates map
+/// cleanly back to exact physical screen pixels on multi-monitor setups.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DesktopVisionCapture {
+    pub frame: CapturedFrame,
+    pub monitor_rect: [i32; 4],
+}
+
+impl DesktopVisionCapture {
+    /// Physical `(width, height)` in pixels of the captured monitor.
+    pub fn monitor_size(&self) -> (u32, u32) {
+        monitor_rect_size(self.monitor_rect)
+    }
+
+    /// Maps normalized `[0..=1000]` coordinates to exact physical Win32 screen pixels
+    /// inside `self.monitor_rect` (clamped so `1000` stays on the last pixel of this monitor).
+    pub fn map_norm1000_to_screen(&self, x_norm: i32, y_norm: i32) -> (i32, i32) {
+        map_norm1000_to_monitor_rect(self.monitor_rect, x_norm, y_norm)
+    }
+
+    /// Maps downscaled JPEG frame pixel coordinates `(frame_x, frame_y)` back to exact
+    /// physical Win32 screen pixels inside `self.monitor_rect`.
+    pub fn map_frame_px_to_screen(&self, frame_x: i32, frame_y: i32) -> (i32, i32) {
+        map_frame_px_to_monitor_rect(
+            self.monitor_rect,
+            self.frame.width,
+            self.frame.height,
+            frame_x,
+            frame_y,
+        )
+    }
+
+    /// Converts an OpenSky-style normalized `[0..=1000]` zoom rectangle `(x, y, w, h)`
+    /// into a physical [`CaptureRect`] strictly inside `self.monitor_rect`.
+    pub fn map_norm1000_zoom_box(
+        &self,
+        x_norm: i32,
+        y_norm: i32,
+        w_norm: u32,
+        h_norm: u32,
+    ) -> CaptureRect {
+        map_norm1000_box_to_monitor_rect(self.monitor_rect, x_norm, y_norm, w_norm, h_norm)
+    }
+}
+
+/// Returns `(width, height)` for `[left, top, right, bottom]`, clamping degenerate rects to `>= 1`.
+fn monitor_rect_size(monitor_rect: [i32; 4]) -> (u32, u32) {
+    let w = (i64::from(monitor_rect[2]) - i64::from(monitor_rect[0])).max(1) as u32;
+    let h = (i64::from(monitor_rect[3]) - i64::from(monitor_rect[1])).max(1) as u32;
+    (w, h)
+}
+
+/// Maps normalized `[0..=1000]` coordinates into physical Win32 screen pixels inside `monitor_rect`.
+pub fn map_norm1000_to_monitor_rect(
+    monitor_rect: [i32; 4],
+    x_norm: i32,
+    y_norm: i32,
+) -> (i32, i32) {
+    let (w, h) = monitor_rect_size(monitor_rect);
+    let (dx, dy) =
+        CoordinateSpace::Norm1000.to_pixels(x_norm.clamp(0, 1000), y_norm.clamp(0, 1000), w, h);
+    (
+        monitor_rect[0].saturating_add(dx),
+        monitor_rect[1].saturating_add(dy),
+    )
+}
+
+/// Maps pixel coordinates from a downscaled frame `(frame_w, frame_h)` back to physical screen
+/// pixels inside `monitor_rect`.
+pub fn map_frame_px_to_monitor_rect(
+    monitor_rect: [i32; 4],
+    frame_w: u32,
+    frame_h: u32,
+    frame_x: i32,
+    frame_y: i32,
+) -> (i32, i32) {
+    let (mon_w, mon_h) = monitor_rect_size(monitor_rect);
+    let fw = i64::from(frame_w.max(1));
+    let fh = i64::from(frame_h.max(1));
+    let fx = i64::from(frame_x).clamp(0, fw - 1);
+    let fy = i64::from(frame_y).clamp(0, fh - 1);
+    let dx = ((fx * i64::from(mon_w) + fw / 2) / fw).clamp(0, i64::from(mon_w) - 1) as i32;
+    let dy = ((fy * i64::from(mon_h) + fh / 2) / fh).clamp(0, i64::from(mon_h) - 1) as i32;
+    (
+        monitor_rect[0].saturating_add(dx),
+        monitor_rect[1].saturating_add(dy),
+    )
+}
+
+/// Maps an OpenSky-style normalized `[0..=1000]` crop box into physical pixels inside `monitor_rect`.
+pub fn map_norm1000_box_to_monitor_rect(
+    monitor_rect: [i32; 4],
+    x_norm: i32,
+    y_norm: i32,
+    w_norm: u32,
+    h_norm: u32,
+) -> CaptureRect {
+    let (mon_w, mon_h) = monitor_rect_size(monitor_rect);
+    let xn = x_norm.clamp(0, 999);
+    let yn = y_norm.clamp(0, 999);
+    let wn = w_norm.clamp(1, (1000 - xn) as u32);
+    let hn = h_norm.clamp(1, (1000 - yn) as u32);
+    let (left, top) = map_norm1000_to_monitor_rect(monitor_rect, xn, yn);
+    let crop_w = (((u64::from(wn) * u64::from(mon_w)) + 500) / 1000)
+        .max(1)
+        .min(u64::from(mon_w)) as u32;
+    let crop_h = (((u64::from(hn) * u64::from(mon_h)) + 500) / 1000)
+        .max(1)
+        .min(u64::from(mon_h)) as u32;
+    clamp_zoom_crop_rect(monitor_rect, left, top, crop_w, crop_h).unwrap_or(CaptureRect {
+        x: monitor_rect[0],
+        y: monitor_rect[1],
+        width: mon_w,
+        height: mon_h,
+    })
+}
+
+/// Clamps a physical close-up zoom crop `(x, y, w, h)` strictly inside `monitor_rect` while
+/// preserving its requested size whenever possible.
+pub fn clamp_zoom_crop_rect(
+    monitor_rect: [i32; 4],
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+) -> Result<CaptureRect, WinError> {
+    if monitor_rect[2] <= monitor_rect[0] || monitor_rect[3] <= monitor_rect[1] {
+        return Err(WinError::Os(format!(
+            "invalid monitor_rect: {monitor_rect:?}"
+        )));
+    }
+    if w == 0 || h == 0 {
+        return Err(WinError::Os(
+            "capture_zoom_crop requires non-zero width and height".into(),
+        ));
+    }
+    let mon_left = i64::from(monitor_rect[0]);
+    let mon_top = i64::from(monitor_rect[1]);
+    let mon_right = i64::from(monitor_rect[2]);
+    let mon_bottom = i64::from(monitor_rect[3]);
+    let mon_w = (mon_right - mon_left) as u32;
+    let mon_h = (mon_bottom - mon_top) as u32;
+
+    let crop_w = w.min(mon_w).max(1);
+    let crop_h = h.min(mon_h).max(1);
+    let crop_x = i64::from(x).clamp(mon_left, mon_right - i64::from(crop_w)) as i32;
+    let crop_y = i64::from(y).clamp(mon_top, mon_bottom - i64::from(crop_h)) as i32;
+
+    Ok(CaptureRect {
+        x: crop_x,
+        y: crop_y,
+        width: crop_w,
+        height: crop_h,
+    })
+}
+
+/// Returns `true` when every pixel in `bgra` has `B == 0 && G == 0 && R == 0` (or buffer is empty),
+/// used to catch hybrid-GPU DXGI black-frame failures and trigger GDI `BitBlt` fallback.
+pub fn is_all_black_bgra(bgra: &[u8]) -> bool {
+    if bgra.len() < 4 {
+        return true;
+    }
+    !bgra
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[0] != 0 || px[1] != 0 || px[2] != 0)
+}
+
+/// Computes the downscaled dimensions `(out_w, out_h)` for `(width, height)` under `max_width`
+/// matching [`downscale_bgra_bilinear_into`].
+pub fn compute_scaled_dimensions(width: u32, height: u32, max_width: u32) -> (u32, u32) {
+    let effective_max = if max_width == 0 {
+        DEFAULT_VISION_MAX_WIDTH
+    } else {
+        max_width
+    };
+    if width <= effective_max || width == 0 || height == 0 {
+        (width, height)
+    } else {
+        let dst_w = effective_max;
+        let dst_h = ((u64::from(height) * u64::from(dst_w)) / u64::from(width)).max(1) as u32;
+        (dst_w, dst_h)
+    }
+}
+
+#[cfg(windows)]
+fn shared_dxgi_capturer() -> &'static Mutex<DxgiScreenCapture> {
+    static SHARED: OnceLock<Mutex<DxgiScreenCapture>> = OnceLock::new();
+    SHARED.get_or_init(|| Mutex::new(DxgiScreenCapture::new(0)))
+}
+
+/// Captures the active/primary monitor into a redacted, aspect-preserving downscaled JPEG frame
+/// together with its exact physical Win32 `monitor_rect`.
+///
+/// Tries [`DxgiScreenCapture`] first when the active monitor matches DXGI output 0, and instantly
+/// falls back to Win32 GDI `BitBlt` (`SRCCOPY | CAPTUREBLT`) on any DXGI init error, timeout,
+/// `DXGI_ERROR_ACCESS_LOST`, multi-monitor mismatch, or hybrid-GPU black-frame failure.
+pub fn capture_desktop_vision(
+    max_width: u32,
+    jpeg_quality: u8,
+) -> Result<DesktopVisionCapture, WinError> {
+    #[cfg(windows)]
+    {
+        let monitor_rect = crate::input::primary_or_cursor_monitor_rect();
+        let (mon_w, mon_h) = monitor_rect_size(monitor_rect);
+        let region = CaptureRect {
+            x: monitor_rect[0],
+            y: monitor_rect[1],
+            width: mon_w,
+            height: mon_h,
+        };
+        let effective_max_w = if max_width == 0 {
+            DEFAULT_VISION_MAX_WIDTH
+        } else {
+            max_width
+        };
+        let effective_quality = if jpeg_quality == 0 {
+            DEFAULT_VISION_JPEG_QUALITY
+        } else {
+            jpeg_quality.clamp(1, 100)
+        };
+
+        let mut bgra = None;
+        if let Ok(mut dxgi) = shared_dxgi_capturer().lock() {
+            match dxgi.capture_redacted_bgra_for_monitor(monitor_rect) {
+                Ok(Some(buf)) => bgra = Some((buf, true)),
+                Ok(None) => {}
+                Err(WinError::PrivacyBlocked(msg)) => return Err(WinError::PrivacyBlocked(msg)),
+                Err(_) => {}
+            }
+        }
+
+        let raw_bgra = match bgra {
+            Some((buf, true)) => buf,
+            _ => {
+                let mut gdi_bgra = capture_bgra_gdi(region, true)?;
+                let masks =
+                    visible_password_manager_rects_win().map_err(WinError::PrivacyBlocked)?;
+                let local_masks: Vec<[i32; 4]> = masks
+                    .into_iter()
+                    .map(|r| {
+                        [
+                            r[0].saturating_sub(monitor_rect[0]),
+                            r[1].saturating_sub(monitor_rect[1]),
+                            r[2].saturating_sub(monitor_rect[0]),
+                            r[3].saturating_sub(monitor_rect[1]),
+                        ]
+                    })
+                    .collect();
+                redact_password_rects(&mut gdi_bgra, mon_w, mon_h, &local_masks);
+                gdi_bgra
+            }
+        };
+
+        let mut scaled_buf = Vec::new();
+        let mut bgr_buf = Vec::new();
+        let (out_w, out_h, jpeg_bytes) = encode_bgra_jpeg_wic_with_options(
+            &raw_bgra,
+            mon_w,
+            mon_h,
+            Some(effective_max_w),
+            effective_quality,
+            &mut scaled_buf,
+            &mut bgr_buf,
+        )
+        .map_err(WinError::Os)?;
+
+        Ok(DesktopVisionCapture {
+            frame: CapturedFrame {
+                width: out_w,
+                height: out_h,
+                jpeg_bytes,
+                secure_desktop_active: false,
+                is_private_mode: false,
+            },
+            monitor_rect,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (max_width, jpeg_quality);
+        Err(WinError::Os(
+            "capture_desktop_vision requires Windows".into(),
+        ))
+    }
+}
+
+/// Captures the active/primary monitor into a redacted, aspect-preserving downscaled
+/// [`CapturedFrame`]. See [`capture_desktop_vision`] when you also need `monitor_rect`.
+pub fn capture_desktop_vision_frame(
+    max_width: u32,
+    jpeg_quality: u8,
+) -> Result<CapturedFrame, WinError> {
+    capture_desktop_vision(max_width, jpeg_quality).map(|cap| cap.frame)
+}
+
+/// Captures an OpenSky-style close-up zoom crop `(x, y, w, h)` clamped strictly inside
+/// `monitor_rect`, redacting visible password-manager windows and encoding to crisp JPEG.
+pub fn capture_zoom_crop(
+    monitor_rect: [i32; 4],
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    jpeg_quality: u8,
+) -> Result<CapturedFrame, WinError> {
+    let crop = clamp_zoom_crop_rect(monitor_rect, x, y, w, h)?;
+    let effective_quality = if jpeg_quality == 0 {
+        DEFAULT_VISION_JPEG_QUALITY
+    } else {
+        jpeg_quality.clamp(1, 100)
+    };
+    #[cfg(windows)]
+    {
+        let mut bgra = capture_bgra_gdi(crop, true)?;
+        let masks = visible_password_manager_rects_win().map_err(WinError::PrivacyBlocked)?;
+        let _ = redact_region(&mut bgra, crop, &masks);
+
+        let mut scaled_buf = Vec::new();
+        let mut bgr_buf = Vec::new();
+        let (out_w, out_h, jpeg_bytes) = encode_bgra_jpeg_wic_with_options(
+            &bgra,
+            crop.width,
+            crop.height,
+            Some(MAX_CAPTURE_WIDTH_PX),
+            effective_quality,
+            &mut scaled_buf,
+            &mut bgr_buf,
+        )
+        .map_err(WinError::Os)?;
+
+        Ok(CapturedFrame {
+            width: out_w,
+            height: out_h,
+            jpeg_bytes,
+            secure_desktop_active: false,
+            is_private_mode: false,
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (crop, effective_quality);
+        Err(WinError::Os("capture_zoom_crop requires Windows".into()))
+    }
+}
+
+/// Outcome returned by [`wait_for_visual_settle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SettleReport {
+    pub reacted: bool,
+    pub settled: bool,
+    pub elapsed_ms: u64,
+    pub frames_checked: u32,
+}
+
+/// Pure Freefall-style visual settle state machine (no clock or OS I/O).
+#[derive(Debug, Clone)]
+struct VisualSettleMachine {
+    baseline_hash: u64,
+    quiet_ms: u64,
+    reacted: bool,
+    settled: bool,
+    last_hash: u64,
+    last_change_ms: u64,
+    quiet_consecutive: u32,
+    frames_checked: u32,
+}
+
+impl VisualSettleMachine {
+    fn new(baseline_hash: u64, quiet_ms: u64) -> Self {
+        Self {
+            baseline_hash,
+            quiet_ms,
+            reacted: false,
+            settled: false,
+            last_hash: baseline_hash,
+            last_change_ms: 0,
+            quiet_consecutive: 0,
+            frames_checked: 0,
+        }
+    }
+
+    /// Feeds one sampled `(now_ms, hash)` and returns `true` when the screen has both reacted
+    /// and stayed visually quiet for at least `MIN_QUIET_CONSECUTIVE_FRAMES` consecutive polls
+    /// spanning `>= quiet_ms`.
+    fn observe(&mut self, now_ms: u64, sample_hash: u64) -> bool {
+        self.frames_checked = self.frames_checked.saturating_add(1);
+        if !self.reacted {
+            if sample_hash != self.baseline_hash {
+                self.reacted = true;
+                self.last_hash = sample_hash;
+                self.last_change_ms = now_ms;
+                self.quiet_consecutive = 0;
+            }
+            return false;
+        }
+        if sample_hash != self.last_hash {
+            self.last_hash = sample_hash;
+            self.last_change_ms = now_ms;
+            self.quiet_consecutive = 0;
+            return false;
+        }
+        self.quiet_consecutive = self.quiet_consecutive.saturating_add(1);
+        if self.quiet_consecutive >= MIN_QUIET_CONSECUTIVE_FRAMES
+            && now_ms.saturating_sub(self.last_change_ms) >= self.quiet_ms
+        {
+            self.settled = true;
+            return true;
+        }
+        false
+    }
+
+    /// Suggests the next sleep interval (ms) so we poll at `cadence_ms` and land cleanly on
+    /// `quiet_ms` once at least one quiet frame has already matched.
+    fn next_poll_delay_ms(&self, now_ms: u64, cadence_ms: u64) -> u64 {
+        let cadence = cadence_ms.max(1);
+        if self.reacted && self.quiet_consecutive >= 1 {
+            let elapsed_quiet = now_ms.saturating_sub(self.last_change_ms);
+            let remaining_quiet = self.quiet_ms.saturating_sub(elapsed_quiet);
+            if remaining_quiet > 0 && remaining_quiet < cadence {
+                return remaining_quiet;
+            }
+        }
+        cadence
+    }
+
+    fn report(&self, elapsed_ms: u64) -> SettleReport {
+        SettleReport {
+            reacted: self.reacted,
+            settled: self.settled,
+            elapsed_ms,
+            frames_checked: self.frames_checked,
+        }
+    }
+}
+
+/// Captures a baseline FNV-1a hash for `region` (or the active/primary monitor when `None`)
+/// using the exact same redacted GDI sampler as [`wait_for_visual_settle`].
+pub fn capture_settle_baseline_hash(region: Option<CaptureRect>) -> Result<u64, WinError> {
+    #[cfg(windows)]
+    {
+        let rect = match region {
+            Some(r) => r,
+            None => {
+                let mon = crate::input::primary_or_cursor_monitor_rect();
+                let (w, h) = monitor_rect_size(mon);
+                CaptureRect {
+                    x: mon[0],
+                    y: mon[1],
+                    width: w,
+                    height: h,
+                }
+            }
+        };
+        let mut bgra = capture_bgra_gdi(rect, false)?;
+        let masks = visible_password_manager_rects_win().map_err(WinError::PrivacyBlocked)?;
+        let _ = redact_region(&mut bgra, rect, &masks);
+        Ok(compute_patch_hash(&bgra))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = region;
+        Err(WinError::Os(
+            "capture_settle_baseline_hash requires Windows".into(),
+        ))
+    }
+}
+
+struct SettleParams {
+    baseline_hash: u64,
+    max_wait_ms: u64,
+    quiet_ms: u64,
+    cadence_ms: u64,
+}
+
+fn wait_for_visual_settle_with(
+    params: SettleParams,
+    abort: &AtomicBool,
+    mut elapsed_ms_fn: impl FnMut() -> u64,
+    mut sample_fn: impl FnMut() -> Result<u64, WinError>,
+    mut sleep_ms_fn: impl FnMut(u64),
+) -> SettleReport {
+    let SettleParams {
+        baseline_hash,
+        max_wait_ms,
+        quiet_ms,
+        cadence_ms,
+    } = params;
+    let mut machine = VisualSettleMachine::new(baseline_hash, quiet_ms);
+    if abort.load(Ordering::Acquire) || max_wait_ms == 0 {
+        return machine.report(elapsed_ms_fn());
+    }
+
+    loop {
+        if abort.load(Ordering::Acquire) {
+            return machine.report(elapsed_ms_fn());
+        }
+        let now_ms = elapsed_ms_fn();
+        if now_ms >= max_wait_ms {
+            return machine.report(now_ms);
+        }
+        if let Ok(hash) = sample_fn() {
+            let sample_ms = elapsed_ms_fn();
+            if machine.observe(sample_ms, hash) {
+                return machine.report(sample_ms);
+            }
+        }
+        let after_sample_ms = elapsed_ms_fn();
+        if abort.load(Ordering::Acquire) || after_sample_ms >= max_wait_ms {
+            return machine.report(after_sample_ms);
+        }
+        let desired_wait = machine.next_poll_delay_ms(after_sample_ms, cadence_ms);
+        let remaining_budget = max_wait_ms.saturating_sub(after_sample_ms);
+        let mut wait_left = desired_wait.min(remaining_budget);
+        while wait_left > 0 {
+            if abort.load(Ordering::Acquire) {
+                return machine.report(elapsed_ms_fn());
+            }
+            let slice = wait_left.min(10);
+            sleep_ms_fn(slice);
+            wait_left = wait_left.saturating_sub(slice);
+        }
+    }
+}
+
+/// Polls fast screen/region hashes at a ~35 ms cadence, detects when pixels react after an
+/// action, and returns the millisecond 2 consecutive frames stay visually quiet (`quiet_ms`),
+/// or aborts immediately when `abort` is set (`Esc` / `Stop`).
+pub fn wait_for_visual_settle(
+    region: Option<CaptureRect>,
+    baseline_hash: u64,
+    max_wait_ms: u64,
+    quiet_ms: u64,
+    abort: &AtomicBool,
+) -> SettleReport {
+    let start = Instant::now();
+    wait_for_visual_settle_with(
+        SettleParams {
+            baseline_hash,
+            max_wait_ms,
+            quiet_ms,
+            cadence_ms: SETTLE_POLL_CADENCE_MS,
+        },
+        abort,
+        || start.elapsed().as_millis() as u64,
+        || capture_settle_baseline_hash(region),
+        |ms| std::thread::sleep(Duration::from_millis(ms)),
+    )
 }
 
 /// Capture frame result from [`DxgiScreenCapture::capture_once`].
@@ -981,6 +1572,229 @@ impl DxgiScreenCapture {
         }
         result
     }
+
+    /// Attempts a fast DXGI capture for `monitor_rect`, returning redacted `BGRA8888` pixels
+    /// without redundant JPEG encoding. Returns `Ok(None)` when DXGI is unavailable, output 0
+    /// does not match `monitor_rect`, `AcquireNextFrame` times out without cached pixels,
+    /// `DXGI_ERROR_ACCESS_LOST` occurs, or the raw frame is all-black (hybrid-GPU bug), allowing
+    /// the caller to fall back immediately to Win32 GDI `BitBlt`.
+    #[cfg(windows)]
+    fn capture_redacted_bgra_for_monitor(
+        &mut self,
+        monitor_rect: [i32; 4],
+    ) -> Result<Option<Vec<u8>>, WinError> {
+        use windows::Win32::Graphics::Direct3D11::{
+            D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC,
+            D3D11_USAGE_STAGING, ID3D11Texture2D,
+        };
+        use windows::Win32::Graphics::Dxgi::Common::{
+            DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_SAMPLE_DESC,
+        };
+        use windows::Win32::Graphics::Dxgi::{
+            DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+        };
+        use windows::core::Interface;
+
+        let (mon_w, mon_h) = monitor_rect_size(monitor_rect);
+        if self.ensure_initialized().is_err() {
+            return Ok(None);
+        }
+        let Some(state) = self.state.as_mut() else {
+            return Ok(None);
+        };
+        if state.origin != [monitor_rect[0], monitor_rect[1]]
+            || state.width != mon_w
+            || state.height != mon_h
+        {
+            return Ok(None);
+        }
+
+        let mut frame_info = DXGI_OUTDUPL_FRAME_INFO::default();
+        let mut desktop_resource = None;
+        let acquire_res = unsafe {
+            state.duplication.AcquireNextFrame(
+                self.acquire_timeout_ms,
+                &mut frame_info,
+                &mut desktop_resource,
+            )
+        };
+
+        if let Err(err) = acquire_res {
+            let code = err.code();
+            if code == DXGI_ERROR_WAIT_TIMEOUT {
+                let expected = (state.width as usize)
+                    .saturating_mul(state.height as usize)
+                    .saturating_mul(4);
+                if expected == 0 || state.bgra_buf.len() < expected {
+                    return Ok(None);
+                }
+                let mut cached = state.bgra_buf[..expected].to_vec();
+                let masks =
+                    visible_password_manager_rects_win().map_err(WinError::PrivacyBlocked)?;
+                let local_masks: Vec<[i32; 4]> = masks
+                    .into_iter()
+                    .map(|r| {
+                        [
+                            r[0].saturating_sub(state.origin[0]),
+                            r[1].saturating_sub(state.origin[1]),
+                            r[2].saturating_sub(state.origin[0]),
+                            r[3].saturating_sub(state.origin[1]),
+                        ]
+                    })
+                    .collect();
+                redact_password_rects(&mut cached, state.width, state.height, &local_masks);
+                return Ok(Some(cached));
+            }
+            if code == DXGI_ERROR_ACCESS_LOST {
+                self.state = None;
+                self.force_next_frame = true;
+            }
+            return Ok(None);
+        }
+
+        let copy_result = (|| -> Result<Option<Vec<u8>>, WinError> {
+            let Some(resource) = desktop_resource else {
+                return Ok(None);
+            };
+            let Ok(frame_tex) = resource.cast::<ID3D11Texture2D>() else {
+                return Ok(None);
+            };
+            let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe { frame_tex.GetDesc(&mut tex_desc) };
+            let width = tex_desc.Width;
+            let height = tex_desc.Height;
+            if width != mon_w || height != mon_h {
+                return Ok(None);
+            }
+
+            if state.staging.is_none()
+                || state.width != width
+                || state.height != height
+                || state.staging_fmt != tex_desc.Format
+            {
+                let staging_desc = D3D11_TEXTURE2D_DESC {
+                    Width: width,
+                    Height: height,
+                    MipLevels: 1,
+                    ArraySize: 1,
+                    Format: tex_desc.Format,
+                    SampleDesc: DXGI_SAMPLE_DESC {
+                        Count: 1,
+                        Quality: 0,
+                    },
+                    Usage: D3D11_USAGE_STAGING,
+                    BindFlags: 0,
+                    CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                    MiscFlags: 0,
+                };
+                let mut staging_tex = None;
+                if unsafe {
+                    state
+                        .device
+                        .CreateTexture2D(&staging_desc, None, Some(&mut staging_tex))
+                }
+                .is_err()
+                {
+                    return Ok(None);
+                }
+                state.staging = staging_tex;
+                state.staging_fmt = tex_desc.Format;
+                state.width = width;
+                state.height = height;
+            }
+
+            let Some(staging) = state.staging.as_ref() else {
+                return Ok(None);
+            };
+            unsafe { state.context.CopyResource(staging, &frame_tex) };
+            let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+            if unsafe {
+                state
+                    .context
+                    .Map(staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
+            }
+            .is_err()
+            {
+                return Ok(None);
+            }
+
+            let bgra_stride = (width as usize) * 4;
+            state.bgra_buf.resize(bgra_stride * (height as usize), 0);
+
+            if tex_desc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                let src_row_bytes = (width as usize) * 8;
+                state.hdr_raw_buf.resize(src_row_bytes, 0);
+                let lut = state
+                    .hdr_lut
+                    .get_or_insert_with(|| crate::hdr::SdrLookup::new(1.0));
+                unsafe {
+                    let base = mapped.pData as *const u8;
+                    let pitch = mapped.RowPitch as usize;
+                    for y in 0..(height as usize) {
+                        let src = std::slice::from_raw_parts(base.add(y * pitch), src_row_bytes);
+                        state.hdr_raw_buf.copy_from_slice(src);
+                        let dst = &mut state.bgra_buf[y * bgra_stride..(y + 1) * bgra_stride];
+                        lut.convert_row(&state.hdr_raw_buf, dst);
+                    }
+                    state.context.Unmap(staging, 0);
+                }
+            } else {
+                unsafe {
+                    let base = mapped.pData as *const u8;
+                    let pitch = mapped.RowPitch as usize;
+                    for y in 0..(height as usize) {
+                        let src = std::slice::from_raw_parts(base.add(y * pitch), bgra_stride);
+                        let dst = &mut state.bgra_buf[y * bgra_stride..(y + 1) * bgra_stride];
+                        dst.copy_from_slice(src);
+                    }
+                    state.context.Unmap(staging, 0);
+                }
+            }
+
+            // Catch hybrid-GPU DXGI black-frame failures before redaction so GDI takes over.
+            if is_all_black_bgra(&state.bgra_buf) {
+                state.bgra_buf.clear();
+                return Ok(None);
+            }
+
+            let mut local_redactions: Vec<[i32; 4]> = Vec::new();
+            {
+                let pw_rects = self
+                    .password_rects
+                    .read()
+                    .map_err(|_| WinError::PrivacyBlocked("Password masks unavailable".into()))?;
+                for r in pw_rects.iter() {
+                    local_redactions.push([
+                        r[0].saturating_sub(state.origin[0]),
+                        r[1].saturating_sub(state.origin[1]),
+                        r[2].saturating_sub(state.origin[0]),
+                        r[3].saturating_sub(state.origin[1]),
+                    ]);
+                }
+            }
+            for pm_rect in visible_password_manager_rects_win().map_err(WinError::PrivacyBlocked)? {
+                local_redactions.push([
+                    pm_rect[0].saturating_sub(state.origin[0]),
+                    pm_rect[1].saturating_sub(state.origin[1]),
+                    pm_rect[2].saturating_sub(state.origin[0]),
+                    pm_rect[3].saturating_sub(state.origin[1]),
+                ]);
+            }
+            redact_password_rects(&mut state.bgra_buf, width, height, &local_redactions);
+            state.frame_redactions = local_redactions;
+            self.force_next_frame = false;
+            Ok(Some(state.bgra_buf.clone()))
+        })();
+
+        unsafe {
+            let _ = state.duplication.ReleaseFrame();
+        }
+        if copy_result.is_err() {
+            state.bgra_buf.clear();
+            state.frame_redactions.clear();
+        }
+        copy_result
+    }
 }
 
 // A class name alone is no proof of shell ownership. In particular, two
@@ -1134,6 +1948,28 @@ pub(crate) fn encode_bgra_jpeg_wic(
     scaled_buf: &mut Vec<u8>,
     bgr_buf: &mut Vec<u8>,
 ) -> Result<Vec<u8>, String> {
+    let (_, _, jpeg) = encode_bgra_jpeg_wic_with_options(
+        bgra,
+        width,
+        height,
+        Some(MAX_CAPTURE_WIDTH_PX),
+        DEFAULT_VISION_JPEG_QUALITY,
+        scaled_buf,
+        bgr_buf,
+    )?;
+    Ok(jpeg)
+}
+
+#[cfg(windows)]
+pub(crate) fn encode_bgra_jpeg_wic_with_options(
+    bgra: &[u8],
+    width: u32,
+    height: u32,
+    max_width: Option<u32>,
+    jpeg_quality: u8,
+    scaled_buf: &mut Vec<u8>,
+    bgr_buf: &mut Vec<u8>,
+) -> Result<(u32, u32, Vec<u8>), String> {
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::Graphics::Imaging::{
         CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
@@ -1146,6 +1982,8 @@ pub(crate) fn encode_bgra_jpeg_wic(
     };
     use windows::Win32::System::Variant::VARIANT;
     use windows::core::{GUID, PWSTR, w};
+
+    let quality_f32 = f32::from(jpeg_quality.clamp(1, 100)) / 100.0;
 
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
@@ -1174,12 +2012,12 @@ pub(crate) fn encode_bgra_jpeg_wic(
                 pstrName: PWSTR(prop_name.as_ptr() as *mut u16),
                 ..Default::default()
             };
-            let val = VARIANT::from(0.78_f32);
+            let val = VARIANT::from(quality_f32);
             let _ = bag.Write(1, &prop, &val);
         }
 
-        let (scaled, out_w, out_h): (&[u8], u32, u32) = if let Some((w, h)) =
-            downscale_bgra_bilinear_into(bgra, width, height, MAX_CAPTURE_WIDTH_PX, scaled_buf)
+        let (scaled, out_w, out_h): (&[u8], u32, u32) = if let Some(mw) = max_width
+            && let Some((w, h)) = downscale_bgra_bilinear_into(bgra, width, height, mw, scaled_buf)
         {
             (scaled_buf.as_slice(), w, h)
         } else {
@@ -1231,7 +2069,7 @@ pub(crate) fn encode_bgra_jpeg_wic(
             .ok()
             .map_err(|e| format!("IStream Read failed: {e}"))?;
         out.truncate(read as usize);
-        Ok(out)
+        Ok((out_w, out_h, out))
     }
 }
 
@@ -1415,5 +2253,229 @@ mod tests {
             )
             .is_none()
         );
+    }
+
+    #[test]
+    fn desktop_vision_capture_scaling_and_multi_monitor_mapping() {
+        // Aspect-preserving downscale dimensions.
+        assert_eq!(compute_scaled_dimensions(2560, 1440, 1280), (1280, 720));
+        assert_eq!(compute_scaled_dimensions(1920, 1080, 1280), (1280, 720));
+        assert_eq!(compute_scaled_dimensions(1024, 768, 1280), (1024, 768));
+        assert_eq!(compute_scaled_dimensions(3840, 2160, 0), (1280, 720));
+
+        // Verify bilinear downscaler matches compute_scaled_dimensions.
+        let src = vec![0x80u8; 640 * 360 * 4];
+        let mut scaled = Vec::new();
+        let dims = downscale_bgra_bilinear_into(&src, 640, 360, 320, &mut scaled).unwrap();
+        assert_eq!(dims, compute_scaled_dimensions(640, 360, 320));
+        assert_eq!(scaled.len(), 320 * 180 * 4);
+
+        // Multi-monitor negative-origin mapping (secondary monitor left of primary).
+        let cap = DesktopVisionCapture {
+            frame: CapturedFrame {
+                width: 1280,
+                height: 720,
+                jpeg_bytes: Vec::new(),
+                secure_desktop_active: false,
+                is_private_mode: false,
+            },
+            monitor_rect: [-2560, 0, 0, 1440],
+        };
+        assert_eq!(cap.monitor_size(), (2560, 1440));
+        assert_eq!(cap.map_norm1000_to_screen(0, 0), (-2560, 0));
+        assert_eq!(cap.map_norm1000_to_screen(500, 500), (-1280, 720));
+        // Grid 1000 stays on the last pixel of this monitor (-1, 1439), never spilling onto x=0.
+        assert_eq!(cap.map_norm1000_to_screen(1000, 1000), (-1, 1439));
+        // Frame pixel mapping back to full physical coordinates.
+        assert_eq!(cap.map_frame_px_to_screen(0, 0), (-2560, 0));
+        assert_eq!(cap.map_frame_px_to_screen(640, 360), (-1280, 720));
+
+        // Close-up zoom crop clamping strictly inside monitor_rect.
+        let clamped = clamp_zoom_crop_rect([0, 0, 1920, 1080], 1800, 950, 320, 240).unwrap();
+        assert_eq!(
+            clamped,
+            CaptureRect {
+                x: 1600,
+                y: 840,
+                width: 320,
+                height: 240
+            }
+        );
+        let neg_crop = cap.map_norm1000_zoom_box(500, 250, 250, 250);
+        assert_eq!(
+            neg_crop,
+            CaptureRect {
+                x: -1280,
+                y: 360,
+                width: 640,
+                height: 360
+            }
+        );
+        assert!(clamp_zoom_crop_rect([0, 0, 1920, 1080], 10, 10, 0, 100).is_err());
+        assert!(clamp_zoom_crop_rect([100, 0, 100, 1080], 10, 10, 100, 100).is_err());
+
+        // Hybrid-GPU black-frame detection.
+        assert!(is_all_black_bgra(&[]));
+        assert!(is_all_black_bgra(&[0, 0, 0, 255, 0, 0, 0, 255]));
+        assert!(!is_all_black_bgra(&[0, 0, 0, 255, 0, 1, 0, 255]));
+    }
+
+    #[test]
+    fn visual_settle_state_machine_reacts_resets_on_animation_and_settles() {
+        use std::cell::Cell;
+
+        let abort = AtomicBool::new(false);
+        let clock = Cell::new(0u64);
+        // Timeline: unchanged at t=0, animates H1 -> H2 -> H3, then stays quiet at H3.
+        let samples = [100u64, 200, 300, 400, 400, 400, 400];
+        let mut idx = 0usize;
+        let report = wait_for_visual_settle_with(
+            SettleParams {
+                baseline_hash: 100,
+                max_wait_ms: 1000,
+                quiet_ms: 90,
+                cadence_ms: 35,
+            },
+            &abort,
+            || clock.get(),
+            || {
+                let h = samples[idx.min(samples.len() - 1)];
+                idx += 1;
+                Ok(h)
+            },
+            |ms| clock.set(clock.get() + ms),
+        );
+        assert!(report.reacted);
+        assert!(report.settled);
+        // t=0:100, t=35:200(react), t=70:300(anim), t=105:400(anim), t=140:400(q1), t=175:400(q2, dt=70<90), t=195:400(q3, dt=90>=90)
+        assert_eq!(report.elapsed_ms, 195);
+        assert_eq!(report.frames_checked, 7);
+    }
+
+    #[test]
+    fn visual_settle_requires_two_consecutive_quiet_frames_even_with_zero_quiet_ms() {
+        use std::cell::Cell;
+
+        let abort = AtomicBool::new(false);
+        let clock = Cell::new(0u64);
+        let samples = [200u64, 200, 200];
+        let mut idx = 0usize;
+        let report = wait_for_visual_settle_with(
+            SettleParams {
+                baseline_hash: 100,
+                max_wait_ms: 500,
+                quiet_ms: 0,
+                cadence_ms: 35,
+            },
+            &abort,
+            || clock.get(),
+            || {
+                let h = samples[idx.min(samples.len() - 1)];
+                idx += 1;
+                Ok(h)
+            },
+            |ms| clock.set(clock.get() + ms),
+        );
+        assert!(report.reacted);
+        assert!(report.settled);
+        // t=0:200(react,q0), t=35:200(q1), t=70:200(q2 -> settled)
+        assert_eq!(report.frames_checked, 3);
+        assert_eq!(report.elapsed_ms, 70);
+    }
+
+    #[test]
+    fn visual_settle_reports_no_reaction_cap_and_immediate_abort() {
+        use std::cell::Cell;
+
+        // Never reacts before max_wait_ms.
+        let abort = AtomicBool::new(false);
+        let clock = Cell::new(0u64);
+        let no_react = wait_for_visual_settle_with(
+            SettleParams {
+                baseline_hash: 777,
+                max_wait_ms: 105,
+                quiet_ms: 90,
+                cadence_ms: 35,
+            },
+            &abort,
+            || clock.get(),
+            || Ok(777),
+            |ms| clock.set(clock.get() + ms),
+        );
+        assert!(!no_react.reacted);
+        assert!(!no_react.settled);
+        assert_eq!(no_react.elapsed_ms, 105);
+        assert!(no_react.frames_checked >= 3);
+
+        // Reacts continuously until max_wait_ms -> reacted=true, settled=false.
+        let clock2 = Cell::new(0u64);
+        let mut seq = 1u64;
+        let spinning = wait_for_visual_settle_with(
+            SettleParams {
+                baseline_hash: 0,
+                max_wait_ms: 105,
+                quiet_ms: 90,
+                cadence_ms: 35,
+            },
+            &abort,
+            || clock2.get(),
+            || {
+                let v = seq;
+                seq += 1;
+                Ok(v)
+            },
+            |ms| clock2.set(clock2.get() + ms),
+        );
+        assert!(spinning.reacted);
+        assert!(!spinning.settled);
+        assert_eq!(spinning.elapsed_ms, 105);
+
+        // Aborted immediately on Esc/Stop.
+        let abort_now = AtomicBool::new(true);
+        let aborted = wait_for_visual_settle_with(
+            SettleParams {
+                baseline_hash: 100,
+                max_wait_ms: 1000,
+                quiet_ms: 90,
+                cadence_ms: 35,
+            },
+            &abort_now,
+            || 0,
+            || panic!("must not sample when already aborted"),
+            |_| panic!("must not sleep when already aborted"),
+        );
+        assert!(!aborted.reacted);
+        assert!(!aborted.settled);
+        assert_eq!(aborted.frames_checked, 0);
+
+        // Aborted mid-sleep wakes within <= 10ms slice.
+        let abort_mid = AtomicBool::new(false);
+        let clock3 = Cell::new(0u64);
+        let mut polls = 0u32;
+        let mid = wait_for_visual_settle_with(
+            SettleParams {
+                baseline_hash: 100,
+                max_wait_ms: 1000,
+                quiet_ms: 90,
+                cadence_ms: 35,
+            },
+            &abort_mid,
+            || clock3.get(),
+            || {
+                polls += 1;
+                Ok(200)
+            },
+            |ms| {
+                let next = clock3.get() + ms;
+                clock3.set(next);
+                if next >= 10 {
+                    abort_mid.store(true, Ordering::Release);
+                }
+            },
+        );
+        assert!(mid.reacted);
+        assert!(!mid.settled);
+        assert_eq!(polls, 1);
+        assert_eq!(mid.elapsed_ms, 10);
     }
 }

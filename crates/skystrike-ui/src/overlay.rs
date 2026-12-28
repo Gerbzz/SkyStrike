@@ -8,10 +8,14 @@ use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
 };
+use std::time::Instant;
 
 use parking_lot::Mutex;
 use skystrike_core::numbers::{BadgeTarget, NumberBadge};
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+
+use crate::buddy::{BuddyMode, BuddyState, render_buddy};
+use crate::draw_layer::{TimedAnnotation, render_timed_annotations};
 
 /// Visual shape rendered onto the layered ink overlay.
 #[derive(Debug, Clone, PartialEq)]
@@ -26,6 +30,12 @@ pub enum OverlayShape {
         cx: f32,
         cy: f32,
         radius: f32,
+    },
+    Ellipse {
+        cx: f32,
+        cy: f32,
+        rx: f32,
+        ry: f32,
     },
     Arrow {
         from_x: f32,
@@ -96,6 +106,21 @@ impl OverlayAnnotation {
             stroke_width: 2.5,
             label: None,
         }
+    }
+
+    pub fn strike_ellipse(id: impl Into<String>, cx: f32, cy: f32, rx: f32, ry: f32) -> Self {
+        Self {
+            id: id.into(),
+            shape: OverlayShape::Ellipse { cx, cy, rx, ry },
+            color: [0xf9, 0x73, 0x16, 0xf2],
+            stroke_width: 3.0,
+            label: None,
+        }
+    }
+
+    pub fn with_label(mut self, label: impl Into<String>) -> Self {
+        self.label = Some(label.into());
+        self
     }
 }
 
@@ -544,6 +569,52 @@ pub fn render_scene_pixmap(
     Some(pixmap)
 }
 
+/// Renders the complete live overlay frame including static annotations, animated timed
+/// screen-drawing annotations, UIA number badges, the living Drop companion cursor, and the
+/// floating Stop / physical-F8 control pill.
+#[allow(clippy::too_many_arguments)]
+pub fn render_full_scene_pixmap(
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    annotations: &[OverlayAnnotation],
+    timed_annotations: &[TimedAnnotation],
+    badges: &[NumberBadge],
+    buddy: &BuddyState,
+    show_pill: bool,
+    show_confirm: bool,
+    confirmation_context: Option<&str>,
+    active_status: &str,
+    now_s: f64,
+) -> Option<Pixmap> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let mut pixmap = Pixmap::new(width, height)?;
+
+    for ann in annotations {
+        draw_annotation(&mut pixmap, ann, origin_x, origin_y);
+    }
+
+    render_timed_annotations(&mut pixmap, timed_annotations, (origin_x, origin_y), now_s);
+
+    for badge in badges {
+        draw_number_badge(&mut pixmap, badge, origin_x, origin_y, width, height);
+    }
+
+    render_buddy(&mut pixmap, buddy, (origin_x, origin_y), now_s);
+
+    if show_pill
+        && let Some(pill) =
+            PillLayout::compute_with_context(width, show_confirm, confirmation_context)
+    {
+        draw_control_pill(&mut pixmap, pill, confirmation_context, active_status);
+    }
+
+    Some(pixmap)
+}
+
 fn paint_rgba(color: [u8; 4]) -> Paint<'static> {
     let mut paint = Paint::default();
     paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
@@ -714,6 +785,39 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation, origin_x: i32, 
                     Transform::identity(),
                     None,
                 );
+            }
+        }
+        OverlayShape::Ellipse { cx, cy, rx, ry } => {
+            if *rx <= 1.0 || *ry <= 1.0 {
+                return;
+            }
+            let lcx = *cx - ox;
+            let lcy = *cy - oy;
+            let kx = *rx * 0.552_284_8;
+            let ky = *ry * 0.552_284_8;
+            let mut pb = PathBuilder::new();
+            pb.move_to(lcx, lcy - *ry);
+            pb.cubic_to(lcx + kx, lcy - *ry, lcx + *rx, lcy - ky, lcx + *rx, lcy);
+            pb.cubic_to(lcx + *rx, lcy + ky, lcx + kx, lcy + *ry, lcx, lcy + *ry);
+            pb.cubic_to(lcx - kx, lcy + *ry, lcx - *rx, lcy + ky, lcx - *rx, lcy);
+            pb.cubic_to(lcx - *rx, lcy - ky, lcx - kx, lcy - *ry, lcx, lcy - *ry);
+            pb.close();
+            if let Some(path) = pb.finish() {
+                pixmap.fill_path(
+                    &path,
+                    &fill_paint,
+                    FillRule::Winding,
+                    Transform::identity(),
+                    None,
+                );
+                pixmap.stroke_path(
+                    &path,
+                    &halo_paint,
+                    &halo_stroke,
+                    Transform::identity(),
+                    None,
+                );
+                pixmap.stroke_path(&path, &edge_paint, &stroke, Transform::identity(), None);
             }
         }
         OverlayShape::Arrow {
@@ -1044,8 +1148,10 @@ pub struct OverlaySceneState {
     pub width: u32,
     pub height: u32,
     pub annotations: Vec<OverlayAnnotation>,
+    pub timed_annotations: Vec<TimedAnnotation>,
     pub badges: Vec<NumberBadge>,
     pub badge_targets: Vec<BadgeTarget>,
+    pub buddy: BuddyState,
     pub show_pill: bool,
     pub show_confirm: bool,
     pub prompt_id: Option<u64>,
@@ -1062,8 +1168,10 @@ impl Default for OverlaySceneState {
             width: 1920,
             height: 1080,
             annotations: Vec::new(),
+            timed_annotations: Vec::new(),
             badges: Vec::new(),
             badge_targets: Vec::new(),
+            buddy: BuddyState::default(),
             show_pill: false,
             show_confirm: false,
             prompt_id: None,
@@ -1106,6 +1214,30 @@ impl OverlaySceneState {
             }))
         .then_some(generation)
     }
+
+    /// Computes the next animation timer interval (ms), or `None` when completely idle/hidden
+    /// so the overlay thread blocks at 0% CPU in `GetMessageW`.
+    pub(crate) fn desired_animation_timer_ms(&self, now_s: f64) -> Option<u32> {
+        if self.buddy.is_animating(now_s)
+            || self
+                .timed_annotations
+                .iter()
+                .any(|item| item.needs_fast_tick(now_s))
+        {
+            return Some(16);
+        }
+        let mut earliest_wake_s: Option<f64> = None;
+        for item in &self.timed_annotations {
+            if !item.is_expired(now_s) {
+                let wait = item.seconds_until_fade_start(now_s);
+                earliest_wake_s = Some(match earliest_wake_s {
+                    Some(cur) => cur.min(wait),
+                    None => wait,
+                });
+            }
+        }
+        earliest_wake_s.map(|secs| ((secs * 1000.0).ceil() as u32).clamp(16, 60_000))
+    }
 }
 
 /// Handle to a running or headless SkyStrike per-monitor click-through layered overlay session.
@@ -1114,6 +1246,7 @@ pub struct OverlaySession {
     displayed: Arc<Mutex<OverlaySceneState>>,
     actions: Arc<Mutex<Vec<OverlayAction>>>,
     shutdown: Arc<AtomicBool>,
+    started_at: Instant,
     #[cfg(windows)]
     worker_done: Arc<AtomicBool>,
     #[cfg(windows)]
@@ -1127,6 +1260,7 @@ impl OverlaySession {
     /// click-through `WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE`
     /// window backed by `UpdateLayeredWindowIndirect` and verified `WDA_EXCLUDEFROMCAPTURE`.
     pub fn start(width: u32, height: u32, spawn_native_window: bool) -> Self {
+        let started_at = Instant::now();
         let state = Arc::new(Mutex::new(OverlaySceneState {
             width: width.max(1),
             height: height.max(1),
@@ -1148,7 +1282,7 @@ impl OverlaySession {
                 let h = Arc::clone(&redraw_hwnd);
                 let done = Arc::clone(&worker_done);
                 Some(std::thread::spawn(move || {
-                    win_layered::run_layered_overlay_thread(s, shown, a, stop, h);
+                    win_layered::run_layered_overlay_thread(s, shown, a, stop, h, started_at);
                     done.store(true, Ordering::Release);
                 }))
             } else {
@@ -1159,6 +1293,7 @@ impl OverlaySession {
                 displayed,
                 actions,
                 shutdown,
+                started_at,
                 worker_done,
                 redraw_hwnd,
                 thread,
@@ -1173,8 +1308,13 @@ impl OverlaySession {
                 displayed,
                 actions,
                 shutdown,
+                started_at,
             }
         }
+    }
+
+    fn now_s(&self) -> f64 {
+        self.started_at.elapsed().as_secs_f64()
     }
 
     /// Starts an overlay session initialized to the Windows virtual desktop bounds
@@ -1352,6 +1492,90 @@ impl OverlaySession {
         self.notify_redraw();
     }
 
+    /// Sets the living companion cursor's mode and optional floating caption pill text.
+    /// Pass `BuddyMode::Hidden` to hide the companion and drop back to 0% idle CPU.
+    pub fn set_buddy_mode(&self, mode: BuddyMode, caption: Option<String>) {
+        let now_s = self.now_s();
+        let mut state = self.state.lock();
+        if state.buddy.born_s == 0.0 && mode.is_visible() {
+            state.buddy.born_s = now_s;
+        }
+        state.buddy.set_mode(mode, caption, now_s);
+        drop(state);
+        self.notify_redraw();
+    }
+
+    /// Launches a smooth upward-arcing quadratic Bezier flight for the companion cursor to `(x, y)`.
+    pub fn fly_buddy_to(&self, x: f32, y: f32, caption: Option<String>) {
+        let now_s = self.now_s();
+        let mut state = self.state.lock();
+        if state.buddy.born_s == 0.0 {
+            state.buddy.born_s = now_s;
+        }
+        state.buddy.fly_to(x, y, caption, now_s);
+        drop(state);
+        self.notify_redraw();
+    }
+
+    /// Triggers an expanding Strike Orange click shockwave ripple at global screen coordinates `(x, y)`.
+    pub fn trigger_buddy_click(&self, x: f32, y: f32) {
+        let now_s = self.now_s();
+        self.state.lock().buddy.trigger_click(x, y, now_s);
+        self.notify_redraw();
+    }
+
+    /// Displays animated progressive screen-drawing annotations (curved glowing arrows, hand-drawn
+    /// circles/ellipses, highlight boxes, and callout pills) for `duration_s` seconds (defaults to
+    /// `14.0 s` if `duration_s <= 0.0`).
+    pub fn show_timed_annotations(&self, annotations: Vec<OverlayAnnotation>, duration_s: f64) {
+        let now_s = self.now_s();
+        let lifetime = if duration_s > 0.0 {
+            duration_s
+        } else {
+            crate::draw_layer::DEFAULT_ANNOTATION_DURATION_S
+        };
+        let mut state = self.state.lock();
+        state.timed_annotations.retain(|a| !a.is_expired(now_s));
+        for ann in annotations {
+            state
+                .timed_annotations
+                .retain(|existing| existing.annotation.id != ann.id);
+            state
+                .timed_annotations
+                .push(TimedAnnotation::new(ann, now_s, lifetime));
+        }
+        drop(state);
+        self.notify_redraw();
+    }
+
+    /// Clears all static and timed screen-drawing annotations immediately.
+    pub fn clear_annotations(&self) {
+        let mut state = self.state.lock();
+        if state.annotations.is_empty() && state.timed_annotations.is_empty() {
+            return;
+        }
+        state.annotations.clear();
+        state.timed_annotations.clear();
+        drop(state);
+        self.notify_redraw();
+    }
+
+    /// Returns a snapshot of the current companion cursor state.
+    pub fn buddy_state(&self) -> BuddyState {
+        self.state.lock().buddy.clone()
+    }
+
+    /// Returns the number of currently active (non-expired) timed annotations.
+    pub fn active_timed_annotation_count(&self) -> usize {
+        let now_s = self.now_s();
+        self.state
+            .lock()
+            .timed_annotations
+            .iter()
+            .filter(|a| !a.is_expired(now_s))
+            .count()
+    }
+
     pub fn drain_actions(&self) -> Vec<OverlayAction> {
         let mut guard = self.actions.lock();
         std::mem::take(&mut *guard)
@@ -1363,18 +1587,22 @@ impl OverlaySession {
 
     /// Renders a local snapshot pixmap for previewing or offline verification.
     pub fn render_snapshot(&self) -> Option<Pixmap> {
+        let now_s = self.now_s();
         let st = self.state.lock();
-        render_scene_pixmap(
+        render_full_scene_pixmap(
             st.width,
             st.height,
             st.origin_x,
             st.origin_y,
             &st.annotations,
+            &st.timed_annotations,
             &st.badges,
+            &st.buddy,
             st.show_pill,
             st.show_confirm,
             st.confirmation_context.as_deref(),
             &st.status_label,
+            now_s,
         )
     }
 
@@ -1454,17 +1682,18 @@ mod win_layered {
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWLP_USERDATA,
-        GetMessageW, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, MSG, PostMessageW,
-        PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW,
-        SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, ULW_ALPHA,
-        UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow, UpdateLayeredWindowIndirect, WM_APP,
-        WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-        WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        GetMessageW, GetWindowLongPtrW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, KillTimer, MSG,
+        PostMessageW, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+        SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
+        ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow, UpdateLayeredWindowIndirect,
+        WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
+        WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_TIMER, WNDCLASSEXW,
+        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
     use windows::core::PCWSTR;
 
     pub const WM_SKY_REDRAW: u32 = WM_APP + 11;
+    const ANIM_TIMER_ID: usize = 0x534B_0001;
 
     pub(super) fn window_bounds(hwnd: HWND) -> Option<HitRect> {
         use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
@@ -1747,6 +1976,7 @@ mod win_layered {
         actions: Arc<Mutex<Vec<OverlayAction>>>,
         shutdown: Arc<AtomicBool>,
         redraw_hwnd: Arc<Mutex<Option<isize>>>,
+        started_at: Instant,
     ) {
         let (mut vx, mut vy, raw_vw, raw_vh) = virtual_desktop_bounds();
         let mut vw = raw_vw.max(640);
@@ -1832,7 +2062,35 @@ mod win_layered {
             }
         };
         let mut prev_rgba: Option<Vec<u8>> = None;
-        present_scene(hwnd, &state, &host, &mut dib, &mut prev_rgba, vx, vy);
+        let mut active_timer_ms: Option<u32> = None;
+        let sync_timer = |hwnd: HWND, desired: Option<u32>, active: &mut Option<u32>| {
+            if *active == desired {
+                return;
+            }
+            unsafe {
+                match desired {
+                    Some(ms) => {
+                        let _ = SetTimer(Some(hwnd), ANIM_TIMER_ID, ms, None);
+                    }
+                    None => {
+                        let _ = KillTimer(Some(hwnd), ANIM_TIMER_ID);
+                    }
+                }
+            }
+            *active = desired;
+        };
+
+        let initial_next_ms = present_scene(
+            hwnd,
+            &state,
+            &host,
+            &mut dib,
+            &mut prev_rgba,
+            vx,
+            vy,
+            started_at.elapsed().as_secs_f64(),
+        );
+        sync_timer(hwnd, initial_next_ms, &mut active_timer_ms);
 
         let mut msg: MSG = unsafe { zeroed() };
         while !shutdown.load(Ordering::Relaxed) {
@@ -1840,39 +2098,52 @@ mod win_layered {
             if r.0 <= 0 {
                 break;
             }
-            if msg.message == WM_SKY_REDRAW {
-                let (nx, ny, nw_raw, nh_raw) = virtual_desktop_bounds();
-                let nw = nw_raw.max(640);
-                let nh = nh_raw.max(480);
-                if (nx, ny, nw, nh) != (vx, vy, vw, vh)
-                    && let Ok(new_dib) = DibSurface::new(nw, nh)
-                {
-                    vx = nx;
-                    vy = ny;
-                    vw = nw;
-                    vh = nh;
-                    dib = new_dib;
-                    prev_rgba = None;
+            let is_anim_tick = msg.message == WM_TIMER && msg.wParam.0 == ANIM_TIMER_ID;
+            if msg.message == WM_SKY_REDRAW || is_anim_tick {
+                if msg.message == WM_SKY_REDRAW {
+                    let (nx, ny, nw_raw, nh_raw) = virtual_desktop_bounds();
+                    let nw = nw_raw.max(640);
+                    let nh = nh_raw.max(480);
+                    if (nx, ny, nw, nh) != (vx, vy, vw, vh)
+                        && let Ok(new_dib) = DibSurface::new(nw, nh)
                     {
-                        let mut st = state.lock();
-                        st.origin_x = vx;
-                        st.origin_y = vy;
-                        st.width = vw;
-                        st.height = vh;
-                    }
-                    unsafe {
-                        let _ = SetWindowPos(
-                            hwnd,
-                            Some(HWND_TOPMOST),
-                            vx,
-                            vy,
-                            vw as i32,
-                            vh as i32,
-                            SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                        );
+                        vx = nx;
+                        vy = ny;
+                        vw = nw;
+                        vh = nh;
+                        dib = new_dib;
+                        prev_rgba = None;
+                        {
+                            let mut st = state.lock();
+                            st.origin_x = vx;
+                            st.origin_y = vy;
+                            st.width = vw;
+                            st.height = vh;
+                        }
+                        unsafe {
+                            let _ = SetWindowPos(
+                                hwnd,
+                                Some(HWND_TOPMOST),
+                                vx,
+                                vy,
+                                vw as i32,
+                                vh as i32,
+                                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                            );
+                        }
                     }
                 }
-                present_scene(hwnd, &state, &host, &mut dib, &mut prev_rgba, vx, vy);
+                let next_ms = present_scene(
+                    hwnd,
+                    &state,
+                    &host,
+                    &mut dib,
+                    &mut prev_rgba,
+                    vx,
+                    vy,
+                    started_at.elapsed().as_secs_f64(),
+                );
+                sync_timer(hwnd, next_ms, &mut active_timer_ms);
                 continue;
             }
             unsafe {
@@ -1881,12 +2152,14 @@ mod win_layered {
             }
         }
 
+        sync_timer(hwnd, None, &mut active_timer_ms);
         *redraw_hwnd.lock() = None;
         unsafe {
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn present_scene(
         hwnd: HWND,
         state: &Arc<Mutex<OverlaySceneState>>,
@@ -1895,21 +2168,33 @@ mod win_layered {
         prev_rgba: &mut Option<Vec<u8>>,
         offset_x: i32,
         offset_y: i32,
-    ) {
-        let st = state.lock().clone();
-        let Some(pixmap) = render_scene_pixmap(
+        now_s: f64,
+    ) -> Option<u32> {
+        let (st, next_timer_ms) = {
+            let mut guard = state.lock();
+            guard.buddy.advance(now_s);
+            guard
+                .timed_annotations
+                .retain(|item| !item.is_expired(now_s));
+            let next_ms = guard.desired_animation_timer_ms(now_s);
+            (guard.clone(), next_ms)
+        };
+        let Some(pixmap) = render_full_scene_pixmap(
             dib.width,
             dib.height,
             offset_x,
             offset_y,
             &st.annotations,
+            &st.timed_annotations,
             &st.badges,
+            &st.buddy,
             st.show_pill,
             st.show_confirm,
             st.confirmation_context.as_deref(),
             &st.status_label,
+            now_s,
         ) else {
-            return;
+            return next_timer_ms;
         };
 
         let rgba = pixmap.data();
@@ -1937,7 +2222,7 @@ mod win_layered {
         let (top_row, bottom_row, dirty_rect) = match band {
             DirtyBand::Identical => {
                 presented(st);
-                return;
+                return next_timer_ms;
             }
             DirtyBand::Full => (0, dib.height, None),
             DirtyBand::Rows { top, bottom } => (
@@ -1988,7 +2273,7 @@ mod win_layered {
                 if UpdateLayeredWindowIndirect(hwnd, &info).as_bool() {
                     *prev_rgba = Some(rgba.to_vec());
                     presented(st);
-                    return;
+                    return next_timer_ms;
                 }
             }
             if UpdateLayeredWindow(
@@ -2010,6 +2295,7 @@ mod win_layered {
                 *prev_rgba = None;
             }
         }
+        next_timer_ms
     }
 }
 
@@ -2519,6 +2805,56 @@ mod tests {
         assert!(
             non_zero_pixels > 500,
             "rendered pixel count was {non_zero_pixels}"
+        );
+    }
+
+    #[test]
+    fn overlay_session_buddy_and_timed_annotations_lifecycle_and_idle_timer() {
+        let session = OverlaySession::start(640, 360, false);
+        assert_eq!(
+            session.state.lock().desired_animation_timer_ms(0.0),
+            None,
+            "hidden buddy with no timed annotations must idle at 0% CPU"
+        );
+
+        session.set_buddy_mode(
+            BuddyMode::Listening { mic_level: 0.6 },
+            Some("Listening...".into()),
+        );
+        assert_eq!(
+            session.state.lock().desired_animation_timer_ms(0.1),
+            Some(16)
+        );
+
+        session.fly_buddy_to(320.0, 200.0, Some("Clicking...".into()));
+        assert!(session.buddy_state().flight.is_some());
+        session.trigger_buddy_click(320.0, 200.0);
+
+        let arrow = OverlayAnnotation::strike_arrow("ask-1", 100.0, 120.0, 320.0, 200.0)
+            .with_label("You mean this?");
+        session.show_timed_annotations(vec![arrow], 14.0);
+        assert_eq!(session.active_timed_annotation_count(), 1);
+
+        let snap = session
+            .render_snapshot()
+            .expect("snapshot with buddy + arrow");
+        let lit = snap
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .count();
+        assert!(lit > 300, "expected buddy + timed arrow pixels, got {lit}");
+
+        session.clear_annotations();
+        assert_eq!(session.active_timed_annotation_count(), 0);
+
+        session.set_buddy_mode(BuddyMode::Hidden, None);
+        assert_eq!(
+            session.state.lock().desired_animation_timer_ms(10.0),
+            None,
+            "returning to Hidden + cleared annotations must stop animation timer"
         );
     }
 }

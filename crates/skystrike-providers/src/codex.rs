@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::cli_agents::{probe_ok, read_capped};
@@ -613,16 +614,92 @@ pub async fn run_hardened_codex_turn_identified(
     run_hardened_codex_turn_with_effort(binary_path, model, prompt, None).await
 }
 
+/// Private per-turn temporary JPEG file for `codex exec --image <path>`, cleaned up on drop.
+struct TempImageGuard {
+    dir: PathBuf,
+    file_path: PathBuf,
+}
+
+impl TempImageGuard {
+    fn write_jpeg(jpeg_bytes: &[u8]) -> Result<Self, ProviderError> {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "skystrike-codex-img-{}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir(&dir)
+            .map_err(|e| ProviderError::Transport(format!("Cannot create temp image dir: {e}")))?;
+        let file_path = dir.join("frame.jpg");
+        if let Err(e) = std::fs::write(&file_path, jpeg_bytes) {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(ProviderError::Transport(format!(
+                "Cannot write temp screenshot: {e}"
+            )));
+        }
+        Ok(Self { dir, file_path })
+    }
+}
+
+impl Drop for TempImageGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn exec_args_with_image(
+    model: &str,
+    image_path: Option<&Path>,
+) -> Result<Vec<String>, ProviderError> {
+    let mut args = exec_args(model)?;
+    if let Some(path) = image_path {
+        let insert_at = args.len().saturating_sub(1);
+        args.splice(
+            insert_at..insert_at,
+            ["--image".into(), path.to_string_lossy().into_owned()],
+        );
+    }
+    Ok(args)
+}
+
 pub async fn run_hardened_codex_turn_with_effort(
     binary_path: &Path,
     model: &str,
     prompt: &str,
     effort: Option<crate::ReasoningEffort>,
 ) -> Result<identified::StreamCompletionResult, ProviderError> {
+    run_hardened_codex_turn_with_vision(binary_path, model, prompt, effort, None).await
+}
+
+/// Runs one hardened `codex exec` turn with an optional real JPEG screenshot passed via `--image`.
+/// The temporary screenshot file is stored in a private per-turn directory and deleted on drop.
+pub async fn run_hardened_codex_turn_with_vision(
+    binary_path: &Path,
+    model: &str,
+    prompt: &str,
+    effort: Option<crate::ReasoningEffort>,
+    image: Option<&crate::VisionAttachment>,
+) -> Result<identified::StreamCompletionResult, ProviderError> {
     let start = Instant::now();
     let binary = native_executable(binary_path)?;
+    let image_guard = match image {
+        Some(frame) => {
+            if !frame.is_valid() {
+                return Err(ProviderError::Config(
+                    "Empty or invalid screenshot attachment".into(),
+                ));
+            }
+            Some(TempImageGuard::write_jpeg(&frame.jpeg_bytes)?)
+        }
+        None => None,
+    };
     let mut cmd = tokio::process::Command::new(binary);
-    let mut args = exec_args(model)?;
+    let mut args =
+        exec_args_with_image(model, image_guard.as_ref().map(|g| g.file_path.as_path()))?;
     if let Some(effort) = effort {
         args.splice(
             1..1,
@@ -702,9 +779,11 @@ pub async fn run_hardened_codex_turn_with_effort(
             served_model,
         })
     };
-    tokio::time::timeout(Duration::from_secs(60), run)
+    let result = tokio::time::timeout(Duration::from_secs(60), run)
         .await
-        .map_err(|_| ProviderError::Transport("Codex turn timed out".into()))?
+        .map_err(|_| ProviderError::Transport("Codex turn timed out".into()))?;
+    drop(image_guard);
+    result
 }
 
 /// Presence of a binary or auth file alone can never mark a model verified.
@@ -1003,5 +1082,23 @@ transport disconnected"#;
         for reply in ["", "okay", "Not OK", "!OK"] {
             assert!(!probe_ok(reply));
         }
+    }
+
+    #[test]
+    fn codex_vision_args_pass_image_flag_and_temp_file_cleans_up_on_drop() {
+        let dir;
+        let file;
+        {
+            let guard = TempImageGuard::write_jpeg(b"\xff\xd8\xff\xd9").unwrap();
+            dir = guard.dir.clone();
+            file = guard.file_path.clone();
+            assert!(file.is_file());
+            let args = exec_args_with_image("gpt-6.3-astra", Some(&file)).unwrap();
+            assert_eq!(args.last().map(String::as_str), Some("-"));
+            let idx = args.iter().position(|a| a == "--image").unwrap();
+            assert_eq!(args[idx + 1], file.to_string_lossy());
+        }
+        assert!(!file.exists());
+        assert!(!dir.exists());
     }
 }

@@ -405,4 +405,12 @@ mod tests {
         let voices = enumerate_tts_voices();
         assert!(voices.iter().all(|v| !v.id.is_empty() && v.id != "default"));
     }
+
+    #[test]
+    fn repeated_voice_enumeration_across_transient_threads_keeps_mta_alive() {
+        for _ in 0..3 {
+            let voices = std::thread::spawn(enumerate_tts_voices).join().unwrap();
+            assert!(voices.iter().all(|v| !v.id.is_empty() && v.id != "default"));
+        }
+    }
 }

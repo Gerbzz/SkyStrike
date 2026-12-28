@@ -128,9 +128,25 @@ fn start_audio_worker<T: Send + 'static>(
 
 /// Balance every successful CoInitializeEx (including S_FALSE) on its
 /// originating thread. An existing STA remains owned by the host.
+///
+/// Pins the process-wide MTA once via `CoIncrementMTAUsage` so `CoUninitialize`
+/// on transient worker/test threads never drops the MTA refcount to 0 and
+/// unloads WinRT DLLs out from under `windows-rs`'s static `FactoryCache`.
 #[cfg(windows)]
 pub(crate) fn audio_com_scope() -> impl Drop {
-    use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+    use std::sync::OnceLock;
+    use windows::Win32::System::Com::{
+        COINIT_MULTITHREADED, CoIncrementMTAUsage, CoInitializeEx, CoUninitialize,
+    };
+    static MTA_PIN: OnceLock<usize> = OnceLock::new();
+    let _ = MTA_PIN.get_or_init(|| {
+        // SAFETY: Keeps the process-wide Multi-Threaded Apartment alive for the
+        // process lifetime so cached WinRT activation factories stay valid across
+        // short-lived threads calling CoInitializeEx/CoUninitialize.
+        unsafe { CoIncrementMTAUsage() }
+            .map(|cookie| cookie.0 as usize)
+            .unwrap_or(0)
+    });
     struct ComScope(bool, std::marker::PhantomData<*mut ()>);
     impl Drop for ComScope {
         fn drop(&mut self) {

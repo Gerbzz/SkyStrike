@@ -1,17 +1,19 @@
-//! PWDS 2026 Dark-Studio `eframe`/`egui` Voice Companion HUD for SkyStrike (`v0.3.1`):
-//! - Calm single-screen Voice Companion with a custom-painted animated Voice Orb, consent-first
-//!   one-click ONNX Runtime + Parakeet V3 provisioning, an optional local voice download,
-//!   plain-English conversation & action feed, and a clean bottom command composer.
-//! - Settings for Voice & Models, AI & Providers, Safety, Workflows and Diagnostics.
-//! - Embedded `SkyStrike-128.rgba` window icon + `PWDS-logo.png` About dialog + `--capture OUT.png`
-//!   deterministic proof screenshot exporter.
+//! PWDS 2026 Dark-Studio `eframe`/`egui` Freefall Command Pill & Voice Companion HUD (`v0.4.0`):
+//! - Sleek compact floating obsidian-glass Command Pill (`#0d1017` / `#131722` + Strike Orange
+//!   `#f97316`) with glowing animated Drop/Mic button, `"Ask SkyStrike..."` command input,
+//!   1-click T3-style Model Picker with live signed-in dots and inline Reasoning Effort pills,
+//!   Mode pill (`Guide` / `Drive` / `Dry-Run`), and tucked-away History & Settings buttons.
+//! - Live diagonal Strike Orange shimmer strip while thinking/working, idle 1-click first-try
+//!   chips, translucent obsidian Answer Card with Copy & dismiss, and live Drop overlay sync.
+//! - Settings for Voice & Models, AI & Providers, Safety, Workflows and Diagnostics stay tucked
+//!   away until clicked.
 
 use std::{path::PathBuf, sync::Arc};
 
 use egui::{
-    Align, Color32, ColorImage, CornerRadius, Id, Key, KeyboardShortcut, Layout, Margin, Modifiers,
-    Pos2, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
-    ViewportCommand,
+    Align, Align2, Color32, ColorImage, CornerRadius, Id, Key, KeyboardShortcut, Layout, Margin,
+    Mesh, Modifiers, Pos2, Rect, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, TextureHandle,
+    TextureOptions, Vec2, ViewportCommand,
 };
 use skyproto::frame::{FrameFlags, Lane, SKYPROTO_HEADER_LEN, SkyProtoFrameHeader};
 use skystrike_core::{
@@ -46,7 +48,8 @@ use skystrike_win::{
 };
 
 use crate::{
-    overlay::OverlaySession,
+    buddy::BuddyMode,
+    overlay::{OverlayAnnotation, OverlaySession, OverlayShape},
     session::{
         LiveSessionCommand, LiveSessionHandle, LiveSessionSnapshot, SessionTurnRecord,
         TurnLatencyMetrics, VoiceSetupState, attribution, engine_name, provider_name,
@@ -59,7 +62,80 @@ use crate::{
 
 const ICON_RGBA_BYTES: &[u8] = include_bytes!("../../../assets/branding/SkyStrike-128.rgba");
 const PWDS_LOGO_PNG: &[u8] = include_bytes!("../../../assets/branding/PWDS-logo.png");
-const STAGE_MAX_WIDTH: f32 = 864.0;
+const STAGE_MAX_WIDTH: f32 = 820.0;
+const SHIMMER_PERIOD_SECS: f64 = 1.1;
+const SHIMMER_TILT_DEG: f32 = 25.0;
+const COMPACT_VIEWPORT_HEIGHT: f32 = 300.0;
+const PICKER_EXPANDED_HEIGHT: f32 = 488.0;
+const LISTENING_EXPANDED_HEIGHT: f32 = 400.0;
+const DRAWER_EXPANDED_HEIGHT: f32 = 560.0;
+const MIN_VIEWPORT_HEIGHT: f32 = 220.0;
+
+const FIRST_TRY_CHIPS: &[(&str, &str)] = &[
+    (
+        "Do you see the plus button?",
+        "Points to a control on your screen and speaks back",
+    ),
+    ("Scroll down", "Instant local action with zero latency"),
+    (
+        "What's on my screen?",
+        "Explains your active window in plain English",
+    ),
+];
+
+/// PWDS 2026 obsidian-glass tokens for the floating Command Pill, Answer Card, and popovers.
+#[derive(Debug, Clone, Copy)]
+struct GlassTokens {
+    canvas: Color32,
+    pill_bg: Color32,
+    card_bg: Color32,
+    popover_bg: Color32,
+    row_hover: Color32,
+    row_selected: Color32,
+    border: Color32,
+    border_strong: Color32,
+    shadow: Shadow,
+}
+
+impl GlassTokens {
+    fn resolve(p: &Palette, dark: bool) -> Self {
+        if dark {
+            Self {
+                canvas: Color32::from_rgb(0x0D, 0x10, 0x17),
+                pill_bg: Color32::from_rgb(0x13, 0x17, 0x22),
+                card_bg: Color32::from_rgba_unmultiplied(0x13, 0x17, 0x22, 244),
+                popover_bg: Color32::from_rgba_unmultiplied(0x0D, 0x10, 0x17, 250),
+                row_hover: Color32::from_rgb(0x1B, 0x21, 0x30),
+                row_selected: Color32::from_rgba_unmultiplied(0xF9, 0x73, 0x16, 36),
+                border: Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 28),
+                border_strong: Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 48),
+                shadow: Shadow {
+                    offset: [0, 8],
+                    blur: 22,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                },
+            }
+        } else {
+            Self {
+                canvas: p.canvas,
+                pill_bg: Color32::from_rgb(0xF8, 0xFA, 0xFC),
+                card_bg: Color32::from_rgb(0xF4, 0xF6, 0xFA),
+                popover_bg: Color32::WHITE,
+                row_hover: p.control,
+                row_selected: p.accent_soft,
+                border: p.border,
+                border_strong: Color32::from_rgb(0x9C, 0xA3, 0xAF),
+                shadow: Shadow {
+                    offset: [0, 6],
+                    blur: 18,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0x0F, 0x17, 0x2A, 42),
+                },
+            }
+        }
+    }
+}
 
 /// Decodes the embedded 128x128 RGBA `SkyStrike-128.rgba` asset into an `egui::IconData`.
 pub fn window_icon() -> Option<egui::IconData> {
@@ -155,18 +231,126 @@ pub enum DemoState {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Switcher {
     Brain,
+    Mode,
     Listening,
-    Speaking,
 }
 
+const PROVIDER_ORDER: &[ProviderRoute] = &[
+    ProviderRoute::AntigravityCli,
+    ProviderRoute::ChatGptCodex,
+    ProviderRoute::ClaudeCode,
+    ProviderRoute::GeminiCli,
+    ProviderRoute::Google,
+    ProviderRoute::OpenAi,
+    ProviderRoute::Anthropic,
+    ProviderRoute::Ollama,
+    ProviderRoute::LmStudio,
+    ProviderRoute::Vllm,
+    ProviderRoute::OpenRouter,
+    ProviderRoute::DeepSeek,
+    ProviderRoute::AzureOpenAi,
+    ProviderRoute::TrustedRouter,
+    ProviderRoute::VercelGateway,
+];
+
+const PICKER_PRIMARY_ROUTES: &[ProviderRoute] = &[
+    ProviderRoute::AntigravityCli,
+    ProviderRoute::ChatGptCodex,
+    ProviderRoute::ClaudeCode,
+    ProviderRoute::Google,
+    ProviderRoute::OpenAi,
+    ProviderRoute::Anthropic,
+    ProviderRoute::Ollama,
+    ProviderRoute::LmStudio,
+];
+
+fn provider_group_title(route: ProviderRoute) -> &'static str {
+    match route {
+        ProviderRoute::AntigravityCli => "Antigravity (Google Sign-In)",
+        ProviderRoute::ChatGptCodex => "ChatGPT Codex",
+        ProviderRoute::ClaudeCode => "Claude Code",
+        ProviderRoute::GeminiCli => "Gemini CLI",
+        ProviderRoute::Google => "Google Gemini API",
+        ProviderRoute::OpenAi => "OpenAI",
+        ProviderRoute::Anthropic => "Anthropic",
+        ProviderRoute::Ollama => "Local AI (Ollama)",
+        ProviderRoute::LmStudio => "Local AI (LM Studio)",
+        ProviderRoute::Vllm => "Local AI (vLLM)",
+        ProviderRoute::OpenRouter => "OpenRouter",
+        ProviderRoute::DeepSeek => "DeepSeek",
+        ProviderRoute::AzureOpenAi => "Azure OpenAI",
+        ProviderRoute::TrustedRouter => "TrustedRouter",
+        ProviderRoute::VercelGateway => "Vercel AI Gateway",
+    }
+}
+
+fn provider_pill_name(route: ProviderRoute) -> &'static str {
+    match route {
+        ProviderRoute::AntigravityCli => "Antigravity",
+        ProviderRoute::ChatGptCodex => "ChatGPT Codex",
+        ProviderRoute::ClaudeCode => "Claude Code",
+        ProviderRoute::GeminiCli => "Gemini",
+        ProviderRoute::Google => "Google Gemini",
+        ProviderRoute::OpenAi => "OpenAI",
+        ProviderRoute::Anthropic => "Anthropic",
+        ProviderRoute::Ollama => "Ollama",
+        ProviderRoute::LmStudio => "LM Studio",
+        ProviderRoute::Vllm => "Local AI",
+        ProviderRoute::OpenRouter => "OpenRouter",
+        ProviderRoute::DeepSeek => "DeepSeek",
+        ProviderRoute::AzureOpenAi => "Azure OpenAI",
+        ProviderRoute::TrustedRouter => "TrustedRouter",
+        ProviderRoute::VercelGateway => "Vercel Gateway",
+    }
+}
+
+fn route_badge(route: ProviderRoute) -> &'static str {
+    match route {
+        ProviderRoute::AntigravityCli => "Google Sign-In",
+        ProviderRoute::ChatGptCodex => "ChatGPT Plan",
+        ProviderRoute::ClaudeCode => "Claude Plan",
+        ProviderRoute::GeminiCli => "Gemini Sign-In",
+        ProviderRoute::Google
+        | ProviderRoute::OpenAi
+        | ProviderRoute::Anthropic
+        | ProviderRoute::OpenRouter
+        | ProviderRoute::DeepSeek
+        | ProviderRoute::AzureOpenAi
+        | ProviderRoute::TrustedRouter
+        | ProviderRoute::VercelGateway => "API Key",
+        ProviderRoute::Ollama | ProviderRoute::LmStudio | ProviderRoute::Vllm => "Local",
+    }
+}
+
+fn mode_short_label(mode: AgentMode) -> &'static str {
+    match mode {
+        AgentMode::Guide => "Guide",
+        AgentMode::Drive => "Drive",
+        AgentMode::DryRun => "Dry-Run",
+        AgentMode::Background => "Background",
+    }
+}
+
+fn mode_plain_description(mode: AgentMode) -> &'static str {
+    match mode {
+        AgentMode::Guide => "Points and explains without clicking",
+        AgentMode::Drive => "Acts directly on your desktop",
+        AgentMode::DryRun => "Previews steps without clicking",
+        AgentMode::Background => "Acts only inside your selected app",
+    }
+}
+
+#[cfg(test)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 enum BrainTab {
     Favorites,
+    #[allow(dead_code)]
     Add,
     Instant,
     Provider(ProviderRoute),
 }
 
+#[cfg(test)]
 impl BrainTab {
     fn name(self) -> &'static str {
         match self {
@@ -178,25 +362,10 @@ impl BrainTab {
     }
 }
 
+#[cfg(test)]
 fn rail_items(s: &LiveSessionSnapshot) -> Vec<BrainTab> {
-    use ProviderRoute::*;
     let mut tabs = vec![BrainTab::Favorites];
-    for route in [
-        ChatGptCodex,
-        ClaudeCode,
-        GeminiCli,
-        Ollama,
-        LmStudio,
-        Vllm,
-        OpenAi,
-        Anthropic,
-        Google,
-        OpenRouter,
-        DeepSeek,
-        AzureOpenAi,
-        TrustedRouter,
-        VercelGateway,
-    ] {
+    for &route in PROVIDER_ORDER {
         if s.configured_routes.contains(&route) {
             tabs.push(BrainTab::Provider(route));
         }
@@ -205,29 +374,29 @@ fn rail_items(s: &LiveSessionSnapshot) -> Vec<BrainTab> {
     tabs
 }
 
-fn initial_tab(s: &LiveSessionSnapshot) -> BrainTab {
-    if !model_rows(s, BrainTab::Favorites, "").is_empty() {
-        return BrainTab::Favorites;
-    }
-    if let Some(route) = s
-        .selection()
-        .route
-        .filter(|r| s.configured_routes.contains(r))
-    {
-        return BrainTab::Provider(route);
-    }
-    rail_items(s)
-        .into_iter()
-        .find(|t| matches!(t, BrainTab::Provider(_)))
-        .unwrap_or(BrainTab::Instant)
-}
-
 fn friendly_name(id: &str) -> String {
     let name = id.rsplit('/').next().unwrap_or(id);
+    if let Some(base) = name.strip_suffix("-medium")
+        && base.starts_with("gemini-")
+    {
+        return friendly_name(base);
+    }
+    if let Some(base) = name.strip_suffix("-high")
+        && base.starts_with("gemini-")
+    {
+        return format!("{} (High)", friendly_name(base));
+    }
+    if let Some(base) = name.strip_suffix("-low")
+        && base.starts_with("gemini-")
+    {
+        return format!("{} (Low)", friendly_name(base));
+    }
     let mut parts: Vec<_> = name
         .split(['-', '_'])
         .map(|part| match part {
-            "gpt" | "vl" | "ai" => part.to_uppercase(),
+            "gpt" | "ai" => part.to_uppercase(),
+            "vl" => "Vision".to_string(),
+            _ if part.starts_with("vl:") => format!("Vision {}", part[3..].to_uppercase()),
             _ => {
                 let mut letters = part.chars();
                 letters.next().map_or_else(String::new, |first| {
@@ -254,6 +423,7 @@ fn friendly_name(id: &str) -> String {
     parts.join(" ")
 }
 
+#[cfg(test)]
 fn suggested(s: &LiveSessionSnapshot, pin: &PinnedModel) -> bool {
     pin.route == ProviderRoute::GeminiCli
         && pin.route.curated_models().contains(&pin.model_id.as_str())
@@ -263,12 +433,130 @@ fn suggested(s: &LiveSessionSnapshot, pin: &PinnedModel) -> bool {
             .any(|m| m.route == pin.route && m.model_id == pin.model_id)
 }
 
-fn model_rows(s: &LiveSessionSnapshot, tab: BrainTab, query: &str) -> Vec<PinnedModel> {
-    let query = query
+fn normalized_search(query: &str) -> String {
+    query
         .trim()
         .to_lowercase()
         .replace("fable-5.2", "fable-5-2")
-        .replace("fable 5.2", "fable-5-2");
+        .replace("fable 5.2", "fable-5-2")
+}
+
+fn pin_matches_query(pin: &PinnedModel, query: &str) -> bool {
+    if query.is_empty() {
+        return true;
+    }
+    let terms = format!(
+        "{} {} {} {} {} {}",
+        pin.route.id(),
+        provider_name(pin.route),
+        provider_group_title(pin.route),
+        route_badge(pin.route),
+        pin.model_id,
+        friendly_name(&pin.model_id)
+    )
+    .to_lowercase();
+    query.split_whitespace().all(|term| terms.contains(term))
+}
+
+fn picker_groups(
+    s: &LiveSessionSnapshot,
+    query: &str,
+) -> Vec<(ProviderRoute, bool, Vec<PinnedModel>)> {
+    let query = normalized_search(query);
+    let mut routes: Vec<ProviderRoute> = Vec::new();
+    // Signed-in / configured providers come first in canonical order.
+    for &route in PROVIDER_ORDER {
+        if s.configured_routes.contains(&route) && !routes.contains(&route) {
+            routes.push(route);
+        }
+    }
+    // Always keep primary providers visible for 1-click access without an OAuth dead-end.
+    for &route in PICKER_PRIMARY_ROUTES {
+        if !routes.contains(&route) {
+            routes.push(route);
+        }
+    }
+    // If active model belongs to another route, keep it visible too.
+    if let Some(active_route) = s.active_model.route
+        && !routes.contains(&active_route)
+    {
+        routes.push(active_route);
+    }
+
+    let mut groups = Vec::new();
+    for route in routes {
+        let signed_in = s.configured_routes.contains(&route);
+        let mut pins: Vec<PinnedModel> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        let mut push_pin = |pin: PinnedModel| {
+            if !s.in_catalog(&pin) {
+                return;
+            }
+            if query.is_empty()
+                && pin.route == ProviderRoute::ChatGptCodex
+                && skystrike_providers::cli_agents::codex_utility(&pin.model_id)
+            {
+                return;
+            }
+            if !seen.insert(pin.model_id.clone()) {
+                return;
+            }
+            if pin_matches_query(&pin, &query) {
+                pins.push(pin);
+            }
+        };
+
+        // Prefer live discovered models first so freshly fetched Antigravity/Codex/Ollama IDs lead.
+        for m in s.discovered_models.iter().filter(|m| m.route == route) {
+            push_pin(model_pin(route, &m.model_id, s));
+        }
+
+        // Include flagship curated models so the picker is always rich and 1-click ready.
+        let curated_limit = match route {
+            ProviderRoute::AntigravityCli => 5,
+            ProviderRoute::ChatGptCodex | ProviderRoute::ClaudeCode => 4,
+            ProviderRoute::Google | ProviderRoute::GeminiCli => 4,
+            _ => 3,
+        };
+        let curated = route.curated_models();
+        let cap = if query.is_empty() {
+            curated.len().min(curated_limit)
+        } else {
+            curated.len()
+        };
+        for &id in &curated[..cap] {
+            push_pin(model_pin(route, id, s));
+        }
+
+        if s.active_model.route == Some(route)
+            && let Some(id) = &s.active_model.model_id
+        {
+            push_pin(PinnedModel {
+                route,
+                model_id: id.clone(),
+                base_url: s.active_model.base_url.clone(),
+            });
+        }
+
+        for pin in s
+            .custom_models
+            .iter()
+            .chain(&s.pinned_models)
+            .filter(|p| p.route == route)
+        {
+            push_pin(pin.clone());
+        }
+
+        if !pins.is_empty() {
+            groups.push((route, signed_in, pins));
+        }
+    }
+    groups
+}
+
+#[cfg(test)]
+fn model_rows(s: &LiveSessionSnapshot, tab: BrainTab, query: &str) -> Vec<PinnedModel> {
+    let query = normalized_search(query);
     let visible = |p: &PinnedModel| {
         s.configured_routes.contains(&p.route)
             && s.in_catalog(p)
@@ -297,18 +585,8 @@ fn model_rows(s: &LiveSessionSnapshot, tab: BrainTab, query: &str) -> Vec<Pinned
             if !visible(&pin) || !seen.insert((pin.route, pin.model_id.clone())) {
                 return;
             }
-            if !query.is_empty() {
-                let terms = format!(
-                    "{} {} {} {}",
-                    r.id(),
-                    provider_name(r),
-                    pin.model_id,
-                    friendly_name(&pin.model_id)
-                )
-                .to_lowercase();
-                if !query.split_whitespace().all(|term| terms.contains(term)) {
-                    return;
-                }
+            if !pin_matches_query(&pin, &query) {
+                return;
             }
             rows.push(pin);
         };
@@ -361,9 +639,9 @@ fn capture_state(s: &mut LiveSessionSnapshot, demo: DemoState) {
         })
         .collect();
     s.selected_voice_id = Some("Microsoft David".into());
-    use ProviderRoute::{ChatGptCodex, ClaudeCode, GeminiCli};
-    s.configured_routes = vec![ChatGptCodex, ClaudeCode, GeminiCli];
-    for route in [ChatGptCodex, ClaudeCode, GeminiCli] {
+    use ProviderRoute::{AntigravityCli, ChatGptCodex, ClaudeCode, GeminiCli};
+    s.configured_routes = vec![AntigravityCli, ChatGptCodex, ClaudeCode, GeminiCli];
+    for route in [AntigravityCli, ChatGptCodex, ClaudeCode, GeminiCli] {
         s.discovered_models.extend(
             route
                 .curated_models()
@@ -392,19 +670,19 @@ fn capture_state(s: &mut LiveSessionSnapshot, demo: DemoState) {
         engine_name: s.actual_engine_label.clone(),
         ort_present: true,
     };
-    let id = ChatGptCodex.default_model();
-    s.settings.active_model.route = Some(ChatGptCodex);
+    let id = AntigravityCli.default_model();
+    s.settings.active_model.route = Some(AntigravityCli);
     s.settings.active_model.model_id = Some(id.into());
     s.settings.active_model.locality = ModelLocality::Cloud;
     s.settings
         .cloud_consent_destinations
         .push(crate::session::destination(&s.settings.active_model));
     for (route, id) in [
-        (ChatGptCodex, id),
+        (AntigravityCli, id),
+        (ChatGptCodex, ChatGptCodex.default_model()),
         (ClaudeCode, "claude-opus-5-6"),
         (ClaudeCode, "claude-sonnet-5-6"),
         (GeminiCli, "gemini-4-neon"),
-        (GeminiCli, "gemini-helium"),
     ] {
         s.settings.pinned_models.push(model_pin(route, id, s));
     }
@@ -417,12 +695,11 @@ fn capture_state(s: &mut LiveSessionSnapshot, demo: DemoState) {
     s.last_transcribe_ms = Some(64);
     s.turn_log.push_back(SessionTurnRecord {
         id: 1,
-        transcript: "How do I find a word in Notepad?".into(),
-        action_summary: "Press Ctrl+F, type the word, then press Enter to jump to the first match."
-            .into(),
+        transcript: "Do you see the plus button?".into(),
+        action_summary: "You mean this?".into(),
         attribution_line: attribution(
             "Parakeet V3",
-            &format!("ChatGPT Codex / {id}"),
+            &format!("Antigravity / {id}"),
             640.,
             "Microsoft David",
         ),
@@ -432,12 +709,10 @@ fn capture_state(s: &mut LiveSessionSnapshot, demo: DemoState) {
             wire_ms: 640.,
             ..Default::default()
         },
-        spoken_reply: Some(
-            "Press Ctrl+F, type the word, then press Enter to jump to the first match.".into(),
-        ),
+        spoken_reply: Some("You mean this?".into()),
         speech: crate::session::SpeechState::Spoken,
         served_model: Some(id.into()),
-        path_summary: format!("ChatGPT Codex / {id}"),
+        path_summary: format!("Antigravity / {id}"),
     });
 }
 
@@ -466,6 +741,13 @@ enum ConfirmationBanner {
     Painted(u64, u64),
 }
 
+#[derive(Debug, Clone, Default)]
+struct ViewportAutoResize {
+    restore_height: Option<f32>,
+    animated_height: Option<f32>,
+    active_target: Option<f32>,
+}
+
 /// Root `eframe::App` state implementing PWDS 2026 Dark-Studio UX and SkyStrike Voice Companion.
 pub struct SkyStrikeApp {
     view: StudioView,
@@ -480,10 +762,8 @@ pub struct SkyStrikeApp {
     switcher: Option<Switcher>,
     search: String,
     azure_input: String,
-    server_input: String,
     custom_id: String,
     key_route: Option<ProviderRoute>,
-    add_route: Option<ProviderRoute>,
     anchors: [Rect; 3],
     last_turn: u64,
     overlay_enabled: bool,
@@ -498,9 +778,16 @@ pub struct SkyStrikeApp {
     #[cfg(windows)]
     _hook_monitor: Option<skystrike_win::hooks::HookMonitor>,
     shutdown_started: bool,
-    rail: BrainTab,
     focus_search: bool,
     focus_composer: bool,
+
+    // Freefall workspace UI state
+    history_open: bool,
+    history_query: String,
+    dismissed_answer_turn_id: Option<u64>,
+    copied_until: Option<f64>,
+    last_buddy_sync: Option<(BuddyMode, Option<String>)>,
+    last_timed_annotations: Vec<OverlayAnnotation>,
 
     // Overlay session
     overlay: OverlaySession,
@@ -536,6 +823,8 @@ pub struct SkyStrikeApp {
     about_open: bool,
     palette_open: bool,
     palette_query: String,
+    is_capture_session: bool,
+    auto_resize: ViewportAutoResize,
     capture_out: Option<PathBuf>,
     capture_frames: u32,
     screenshot_requested: bool,
@@ -560,10 +849,6 @@ impl SkyStrikeApp {
         let mode = state.mode;
         let permission = state.permission;
         let theme = config.initial_theme.unwrap_or(state.theme);
-        let rail = state
-            .active_model
-            .route
-            .map_or(BrainTab::Instant, BrainTab::Provider);
         let show_numbers = state.show_numbers;
         let private_target = state.private_target.clone();
         let view = config.initial_view.unwrap_or(StudioView::Workspace);
@@ -579,6 +864,9 @@ impl SkyStrikeApp {
         };
         let overlay_enabled = config.enable_native_overlay && live;
         let overlay = OverlaySession::start_virtual(overlay_enabled);
+        if overlay_enabled {
+            overlay.set_buddy_mode(BuddyMode::Idle, Some("SkyStrike".into()));
+        }
         let sample_mcp_tools = vec![
             McpToolInfo {
                 name: "filesystem.read_file".into(),
@@ -621,10 +909,8 @@ impl SkyStrikeApp {
             switcher: (capture && demo == DemoState::Switcher).then_some(Switcher::Brain),
             search: String::new(),
             azure_input: String::new(),
-            server_input: String::new(),
             custom_id: String::new(),
             key_route: None,
-            add_route: None,
             anchors: [Rect::NOTHING; 3],
             composer_rect: Rect::NOTHING,
             switcher_rect: Rect::NOTHING,
@@ -640,13 +926,14 @@ impl SkyStrikeApp {
             #[cfg(windows)]
             _hook_monitor: hook_monitor,
             shutdown_started: false,
-            rail: if capture && demo == DemoState::Switcher {
-                BrainTab::Favorites
-            } else {
-                rail
-            },
             focus_search: false,
             focus_composer: !capture,
+            history_open: false,
+            history_query: String::new(),
+            dismissed_answer_turn_id: None,
+            copied_until: None,
+            last_buddy_sync: overlay_enabled.then(|| (BuddyMode::Idle, Some("SkyStrike".into()))),
+            last_timed_annotations: Vec::new(),
             overlay,
             overlay_visible: false,
             banner: ConfirmationBanner::Hidden,
@@ -670,6 +957,8 @@ impl SkyStrikeApp {
             about_open: false,
             palette_open: false,
             palette_query: String::new(),
+            is_capture_session: capture,
+            auto_resize: ViewportAutoResize::default(),
             capture_out: config.capture_out,
             capture_frames: 0,
             screenshot_requested: false,
@@ -799,14 +1088,19 @@ impl SkyStrikeApp {
         }
     }
 
-    fn submit_composer(&mut self) {
-        let clean = self.composer_input.trim().to_string();
+    fn submit_prompt(&mut self, text: &str) {
+        let clean = text.trim().to_string();
         if clean.is_empty() {
             return;
         }
+        self.dismissed_answer_turn_id = None;
         self.evaluate_prompt(&clean);
         self.session.send(LiveSessionCommand::SubmitTextTurn(clean));
-        self.composer_input.clear();
+    }
+
+    fn submit_composer(&mut self) {
+        let clean = std::mem::take(&mut self.composer_input);
+        self.submit_prompt(&clean);
     }
 
     fn toggle_listening(&mut self, currently_listening: bool) {
@@ -849,6 +1143,96 @@ impl SkyStrikeApp {
             if !self.palette_open {
                 self.palette_query.clear();
             }
+        }
+    }
+
+    fn desired_expanded_viewport_height(&self) -> Option<f32> {
+        if self.view.is_settings() || self.history_open {
+            Some(DRAWER_EXPANDED_HEIGHT)
+        } else if self.switcher == Some(Switcher::Brain) || self.palette_open || self.about_open {
+            Some(PICKER_EXPANDED_HEIGHT)
+        } else if self.switcher == Some(Switcher::Listening) {
+            Some(LISTENING_EXPANDED_HEIGHT)
+        } else {
+            None
+        }
+    }
+
+    fn update_viewport_auto_resize(&mut self, ctx: &egui::Context) {
+        if self.is_capture_session {
+            return;
+        }
+        let current = ctx
+            .input(|i| i.viewport().inner_rect.map(|r| r.size()))
+            .unwrap_or_else(|| ctx.content_rect().size());
+        if !current.x.is_finite() || !current.y.is_finite() || current.x <= 0.0 || current.y <= 0.0
+        {
+            return;
+        }
+
+        let desired = self.desired_expanded_viewport_height();
+        let target_h = match (desired, self.auto_resize.restore_height) {
+            (Some(min_h), None) => {
+                if current.y + 1.0 >= min_h {
+                    return;
+                }
+                let baseline = if (current.y - COMPACT_VIEWPORT_HEIGHT).abs() <= 4.0 {
+                    COMPACT_VIEWPORT_HEIGHT
+                } else {
+                    current.y.max(MIN_VIEWPORT_HEIGHT)
+                };
+                self.auto_resize.restore_height = Some(baseline);
+                self.auto_resize.animated_height = Some(current.y);
+                min_h.max(baseline)
+            }
+            (Some(min_h), Some(baseline)) => min_h.max(baseline),
+            (None, Some(baseline)) => baseline,
+            (None, None) => return,
+        };
+
+        if self.auto_resize.active_target == Some(target_h)
+            && self
+                .auto_resize
+                .animated_height
+                .is_some_and(|h| (h - target_h).abs() <= 0.5)
+        {
+            return;
+        }
+        self.auto_resize.active_target = Some(target_h);
+
+        let prev_h = self.auto_resize.animated_height.unwrap_or(current.y);
+        let diff = target_h - prev_h;
+        let dt = ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.05);
+        let next_h = if diff.abs() <= 1.5 {
+            target_h
+        } else {
+            let alpha = 1.0 - (-dt * 18.0).exp();
+            let step = diff * alpha;
+            let min_step = if diff > 0.0 { 1.0 } else { -1.0 };
+            let stepped = if step.abs() < 1.0 {
+                prev_h + min_step
+            } else {
+                prev_h + step
+            };
+            if (target_h - stepped).abs() <= 1.5 {
+                target_h
+            } else {
+                stepped.round()
+            }
+        };
+
+        self.auto_resize.animated_height = Some(next_h);
+        ctx.send_viewport_cmd(ViewportCommand::InnerSize(Vec2::new(
+            current.x.round(),
+            next_h,
+        )));
+
+        if (next_h - target_h).abs() > 0.5 {
+            ctx.request_repaint();
+        } else if desired.is_none() {
+            self.auto_resize.restore_height = None;
+            self.auto_resize.animated_height = None;
+            self.auto_resize.active_target = None;
         }
     }
 
@@ -963,11 +1347,54 @@ impl eframe::App for SkyStrikeApp {
             || !snap.pending_annotations.is_empty()
             || snap.pending_confirmation.is_some();
         if self.overlay_enabled {
+            self.session.apply_overlay_effects(&self.overlay);
             let confirmation_context = overlay_confirmation_context(&snap);
             let visible_annotations = visible_overlay_annotations(&snap);
             let visible_badges = visible_overlay_badges(&snap);
+            let static_annotations: &[OverlayAnnotation] = if snap.pending_confirmation.is_some() {
+                visible_annotations
+            } else {
+                &[]
+            };
+            if snap.pending_confirmation.is_none() {
+                if !visible_annotations.is_empty()
+                    && visible_annotations != self.last_timed_annotations.as_slice()
+                {
+                    self.overlay.show_timed_annotations(
+                        visible_annotations.to_vec(),
+                        crate::draw_layer::DEFAULT_ANNOTATION_DURATION_S,
+                    );
+                    if let Some((tx, ty)) = annotation_focus_point(&visible_annotations[0]) {
+                        let cap = visible_annotations[0]
+                            .label
+                            .clone()
+                            .or_else(|| Some("You mean this?".into()));
+                        self.overlay.fly_buddy_to(tx, ty, cap);
+                    }
+                    self.last_timed_annotations = visible_annotations.to_vec();
+                } else if visible_annotations.is_empty() && !self.last_timed_annotations.is_empty()
+                {
+                    self.last_timed_annotations.clear();
+                    if self.safety_hooks.is_aborted() {
+                        self.overlay.clear_annotations();
+                    }
+                }
+            }
+            let (buddy_mode, buddy_caption) =
+                desired_buddy_state(&snap, self.safety_hooks.is_aborted());
+            let should_sync_buddy = match &self.last_buddy_sync {
+                Some((prev_mode, prev_cap)) => {
+                    prev_cap != &buddy_caption || !buddy_modes_close(*prev_mode, buddy_mode)
+                }
+                None => true,
+            };
+            if should_sync_buddy {
+                self.overlay
+                    .set_buddy_mode(buddy_mode, buddy_caption.clone());
+                self.last_buddy_sync = Some((buddy_mode, buddy_caption));
+            }
             self.overlay.sync_prompt_scene(
-                visible_annotations,
+                static_annotations,
                 visible_badges,
                 &visible_badges
                     .iter()
@@ -995,10 +1422,17 @@ impl eframe::App for SkyStrikeApp {
             if snap.pending_confirmation.is_some() {
                 self.session
                     .send(LiveSessionCommand::CancelPendingConfirmation);
+            } else if self.switcher.is_some() || self.palette_open || self.about_open {
+                self.palette_open = false;
+                self.about_open = false;
+                self.close_switcher();
+            } else if snap.busy || snap.listening || snap.speaking {
+                self.session.send(LiveSessionCommand::StopAll);
+            } else if !self.composer_input.is_empty() {
+                self.composer_input.clear();
+            } else if self.history_open {
+                self.history_open = false;
             }
-            self.palette_open = false;
-            self.about_open = false;
-            self.close_switcher();
         }
         if prompt_id.is_some() {
             self.view = StudioView::Workspace;
@@ -1017,32 +1451,36 @@ impl eframe::App for SkyStrikeApp {
             }
         }
 
-        let p = palette::for_dark(ctx.global_style().visuals.dark_mode);
+        let dark = ctx.global_style().visuals.dark_mode;
+        let p = palette::for_dark(dark);
+        let glass = GlassTokens::resolve(p, dark);
 
-        self.render_top_header(ui, p, &snap);
-
-        if self.view == StudioView::Workspace {
-            self.render_bottom_composer(ui, p, &snap);
-            if prompt_id.is_some() {
-                self.close_switcher();
-                self.focus_composer = false;
-            }
-        } else {
+        if self.view.is_settings() {
+            self.render_top_header(ui, p, &snap);
             self.composer_rect = Rect::NOTHING;
             self.close_switcher();
+        } else if prompt_id.is_some() {
+            self.close_switcher();
+            self.focus_composer = false;
         }
 
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(p.canvas)
-                    .inner_margin(Margin::symmetric(16, 8)),
+                    .fill(if self.view == StudioView::Workspace {
+                        glass.canvas
+                    } else {
+                        p.canvas
+                    })
+                    .inner_margin(if self.view == StudioView::Workspace {
+                        Margin::symmetric(14, 12)
+                    } else {
+                        Margin::symmetric(16, 8)
+                    }),
             )
             .show(ui, |ui| {
                 if self.view == StudioView::Workspace {
-                    if self.switcher != Some(Switcher::Brain) {
-                        self.render_companion_stage(ui, p, &snap);
-                    }
+                    self.render_companion_stage(ui, p, &snap);
                 } else {
                     self.render_settings_shell(ui, p, &snap);
                 }
@@ -1074,8 +1512,6 @@ impl eframe::App for SkyStrikeApp {
                 }
             }
         } else if self.view == StudioView::Workspace {
-            // "Choose model" can switch from Settings after the composer
-            // layout pass. Wait for its real anchor before placing the popup.
             if self.composer_rect.is_positive() {
                 self.render_switcher(&ctx, p, &snap);
             } else {
@@ -1091,6 +1527,7 @@ impl eframe::App for SkyStrikeApp {
             self.render_about_modal(&ctx, p);
         }
 
+        self.update_viewport_auto_resize(&ctx);
         self.maybe_capture_proof(&ctx);
     }
 }
@@ -1194,123 +1631,95 @@ impl SkyStrikeApp {
     }
 
     fn render_companion_stage(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
+        let dark = ui.visuals().dark_mode;
+        let glass = GlassTokens::resolve(p, dark);
         let available = ui.available_rect_before_wrap();
-        let rect = Rect::from_center_size(
-            available.center(),
-            Vec2::new(available.width().min(720.), available.height()),
+        let stage_w = available.width().min(STAGE_MAX_WIDTH);
+        let rect = Rect::from_min_size(
+            Pos2::new(
+                available.left() + ((available.width() - stage_w) * 0.5).max(0.0),
+                available.top(),
+            ),
+            Vec2::new(stage_w, available.height()),
         );
-        let compact = rect.height() < 400.;
-        let has_turns = !s.turn_log.is_empty();
-        let recede = ui.ctx().animate_bool_with_time_and_easing(
-            Id::new("orb-compact"),
-            has_turns,
-            0.22,
-            |t| {
-                if t >= 1. {
-                    1.
-                } else {
-                    1. - 2f32.powf(-10. * t)
-                }
-            },
-        );
-        let size = if compact {
-            88. - 28. * recede
-        } else {
-            128. - 40. * recede
-        };
-        let setup = s.setup_visible() || s.voice_setup.is_downloading();
+
+        let latest = s.turn_log.front().map_or(0, |t| t.id);
+        let changed = latest != self.last_turn;
+        if changed {
+            self.last_turn = latest;
+            self.dismissed_answer_turn_id = None;
+        }
+
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             ui.set_width(rect.width());
-            ui.spacing_mut().item_spacing = Vec2::new(8., if compact { 4. } else { 8. });
-            let alert = s.provider_notice.is_some()
-                || s.hook_error.is_some()
-                || s.mic_error.is_some()
-                || s.download_error.is_some()
-                || s.safe_check
-                || s.check_result.is_some();
-            let empty_gap = (rect.height()
-                - size
-                - 44.
-                - if setup { 44. } else { 0. }
-                - if s.allows(s.selection()) { 0. } else { 64. })
-                * 0.5;
-            let feed_gap = if alert || s.turn_log.len() > 1 || setup {
-                0.
-            } else {
-                (rect.height() - if compact { 240. } else { 328. }).max(0.) * 0.46
-            };
-            if s.pending_confirmation.is_none() {
-                ui.add_space(if alert {
-                    0.
-                } else {
-                    egui::lerp(empty_gap.max(0.)..=feed_gap, recede)
-                });
-                ui.vertical_centered(|ui| {
-                    let hint = if !s.voice_setup.is_ready() {
-                        "Enable local voice to speak, or type below"
-                    } else if s.listening {
-                        "Click to pause listening"
-                    } else if s.hook_error.is_some() {
-                        "Click to talk"
-                    } else {
-                        "Click or hold Right Ctrl to talk"
-                    };
-                    let orb = paint_voice_orb(ui, p, s, self.safety_hooks.is_aborted(), size);
-                    if orb.clicked() {
-                        if s.voice_setup.is_ready() {
-                            self.toggle_listening(s.listening);
-                        } else {
-                            self.switcher = Some(Switcher::Listening);
-                        }
-                    }
-                    ui.label(
-                        RichText::new(hint)
-                            .font(if has_turns {
-                                font_body(13.)
-                            } else {
-                                font_semibold(16.)
-                            })
-                            .color(if has_turns { p.text_secondary } else { p.text }),
-                    );
-                    if let Some(progress) = s.voice_setup.progress_fraction() {
-                        ui.add(
-                            egui::ProgressBar::new(progress)
-                                .desired_width(340.)
-                                .fill(p.sky_soft)
-                                .text(s.voice_setup.summary()),
-                        );
-                    } else if setup && s.download_error.is_none() {
-                        let kind = s
-                            .speech_engine
-                            .filter(|k| *k != SpeechEngineKind::Whisper)
-                            .unwrap_or_default();
-                        let bytes =
-                            s.remaining_bytes[usize::from(kind == SpeechEngineKind::Moonshine)];
-                        let label = if bytes == 0 {
-                            "Enable local voice".into()
-                        } else {
-                            format!("Enable local voice · {:.0} MB", bytes as f64 / 1e6)
-                        };
-                        if quiet_pill_button(ui, p, &label, true)
-                            .on_hover_text(format!(
-                                "{} with ONNX Runtime and Silero VAD. Only missing files download.",
-                                engine_name(kind)
-                            ))
-                            .clicked()
-                        {
-                            self.session.send(if bytes == 0 {
-                                LiveSessionCommand::SetSpeechEngine(kind)
-                            } else {
-                                LiveSessionCommand::ApproveAndStartVoiceSetup(kind)
-                            });
-                        }
-                    }
-                });
-                if has_turns {
-                    ui.add_space(if compact { 12. } else { 32. });
+            ui.spacing_mut().item_spacing = Vec2::new(8., 8.);
+
+            if let Some(confirmation) = &s.pending_confirmation {
+                self.render_confirmation_banner(ui, p, &glass, s, confirmation);
+                if available.height() < 260.0 {
+                    return;
                 }
             }
-            if let Some(confirmation) = &s.pending_confirmation {
+
+            self.render_command_pill(ui, p, &glass, s);
+
+            if s.busy || s.listening || s.speaking {
+                self.render_live_feedback_strip(ui, p, &glass, s, dark);
+            }
+
+            let setup = s.setup_visible() || s.voice_setup.is_downloading();
+            if setup {
+                self.render_voice_setup_strip(ui, p, &glass, s);
+            }
+
+            let has_answer_card = s.turn_log.front().is_some_and(|turn| {
+                !turn.action_summary.is_empty() && self.dismissed_answer_turn_id != Some(turn.id)
+            });
+
+            egui::ScrollArea::vertical()
+                .id_salt("conversation")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.set_width(ui.available_width());
+                    if changed {
+                        ui.scroll_to_cursor(Some(Align::TOP));
+                    }
+
+                    self.render_workspace_notices(ui, p, s);
+
+                    if self.history_open {
+                        self.render_history_drawer(ui, p, &glass, s);
+                        return;
+                    }
+
+                    if has_answer_card && let Some(turn) = s.turn_log.front() {
+                        self.render_answer_card(ui, p, &glass, turn);
+                    } else if !s.busy && !s.listening && s.pending_confirmation.is_none() {
+                        self.render_first_try_chips(ui, p, &glass);
+                    }
+
+                    let recent_start = usize::from(has_answer_card);
+                    if s.turn_log.len() > recent_start {
+                        self.render_recent_turns_list(ui, p, &glass, s, recent_start);
+                    }
+                });
+        });
+    }
+
+    fn render_confirmation_banner(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        glass: &GlassTokens,
+        s: &LiveSessionSnapshot,
+        confirmation: &crate::session::Confirmation,
+    ) {
+        egui::Frame::new()
+            .fill(glass.card_bg)
+            .stroke(Stroke::new(1.2, p.warn_text))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let prompt = hud_confirmation_prompt(s);
                     let font = if confirmation.is_typing {
@@ -1350,124 +1759,800 @@ impl SkyStrikeApp {
                             .send(LiveSessionCommand::CancelPendingConfirmation);
                     }
                 });
-            }
+            });
+    }
 
-            let latest = s.turn_log.front().map_or(0, |t| t.id);
-            let changed = latest != self.last_turn;
-            self.last_turn = latest;
-            egui::ScrollArea::vertical()
-                .id_salt("conversation")
-                .auto_shrink([false, false])
+    fn render_command_pill(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        glass: &GlassTokens,
+        s: &LiveSessionSnapshot,
+    ) {
+        let total_w = ui.available_width();
+        let single_row = total_w >= 660.0;
+        let pill_border = if s.listening || s.busy {
+            p.accent
+        } else {
+            glass.border_strong
+        };
+        let frame = egui::Frame::new()
+            .fill(glass.pill_bg)
+            .stroke(Stroke::new(1.0, pill_border))
+            .corner_radius(CornerRadius::same(if single_row { 27 } else { 18 }))
+            .shadow(glass.shadow)
+            .inner_margin(Margin::symmetric(10, 8));
+
+        let resp = frame.show(ui, |ui| {
+            ui.set_width((total_w - 22.0).max(200.0));
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+
+            if single_row {
+                ui.horizontal(|ui| {
+                    let drop_resp = paint_drop_mic_button(ui, p, s, self.safety_hooks.is_aborted());
+                    self.anchors[2] = drop_resp.rect;
+                    if drop_resp.clicked() {
+                        if s.voice_setup.is_ready() {
+                            self.toggle_listening(s.listening);
+                        } else {
+                            self.toggle_switcher(Switcher::Listening);
+                        }
+                    }
+
+                    let model_label = composer_model(s);
+                    let model_max_w = (total_w * 0.32).clamp(176.0, 244.0);
+                    let model_w = (measure_text_width(ui, &model_label, font_semibold(12.5))
+                        + 42.0)
+                        .ceil()
+                        .min(model_max_w);
+                    let mode_label = mode_short_label(self.mode);
+                    let mode_w = (measure_text_width(ui, mode_label, font_semibold(12.5)) + 30.0)
+                        .ceil()
+                        .max(62.0);
+                    let right_cluster_w = model_w + mode_w + 28.0 + 28.0 + 28.0;
+                    let input_w = (ui.available_width() - right_cluster_w).max(120.0);
+
+                    self.render_ask_input(ui, p, input_w);
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        self.render_pill_right_controls(ui, p, glass, s, model_max_w);
+                    });
+                });
+            } else {
+                ui.horizontal(|ui| {
+                    let drop_resp = paint_drop_mic_button(ui, p, s, self.safety_hooks.is_aborted());
+                    self.anchors[2] = drop_resp.rect;
+                    if drop_resp.clicked() {
+                        if s.voice_setup.is_ready() {
+                            self.toggle_listening(s.listening);
+                        } else {
+                            self.toggle_switcher(Switcher::Listening);
+                        }
+                    }
+                    let input_w = (ui.available_width() - 68.0).max(120.0);
+                    self.render_ask_input(ui, p, input_w);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if s.busy || s.listening || s.speaking {
+                            if stop_pill_button(ui, p, "Stop").clicked() {
+                                self.session.send(LiveSessionCommand::StopAll);
+                            }
+                        } else if primary_button(ui, p, "Ask").clicked() {
+                            self.close_switcher();
+                            self.submit_composer();
+                            self.focus_composer = true;
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let model_max_w = (ui.available_width() - 156.0).max(140.0);
+                    let model_resp = model_picker_pill(
+                        ui,
+                        p,
+                        glass,
+                        s,
+                        model_max_w,
+                        self.switcher == Some(Switcher::Brain),
+                    );
+                    self.anchor(model_resp, Switcher::Brain, 0);
+
+                    let mode_resp = mode_pill_button(
+                        ui,
+                        p,
+                        glass,
+                        self.mode,
+                        self.switcher == Some(Switcher::Mode),
+                    );
+                    self.anchor(mode_resp, Switcher::Mode, 1);
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if ui
+                            .add_enabled_ui(s.pending_confirmation.is_none(), |ui| {
+                                icon_square_button(ui, p, glass, Icon::Settings, false, "Settings")
+                            })
+                            .inner
+                            .clicked()
+                        {
+                            self.close_switcher();
+                            self.view = StudioView::ModelsSpeech;
+                        }
+                        if icon_square_button(
+                            ui,
+                            p,
+                            glass,
+                            Icon::History,
+                            self.history_open,
+                            "History",
+                        )
+                        .clicked()
+                        {
+                            self.history_open = !self.history_open;
+                        }
+                    });
+                });
+            }
+        });
+        self.composer_rect = resp.response.rect;
+    }
+
+    fn render_ask_input(&mut self, ui: &mut egui::Ui, p: &Palette, desired_width: f32) {
+        let hint = RichText::new("Ask SkyStrike...").color(p.weak_text);
+        let edit = ui.add(
+            egui::TextEdit::singleline(&mut self.composer_input)
+                .frame(egui::Frame::NONE)
+                .font(font_body(15.0))
+                .text_color(p.text)
+                .hint_text(hint)
+                .desired_width(desired_width),
+        );
+        if std::mem::take(&mut self.focus_composer) && self.switcher.is_none() {
+            edit.request_focus();
+        }
+        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        if enter {
+            self.close_switcher();
+            self.submit_composer();
+            edit.request_focus();
+        }
+    }
+
+    fn render_pill_right_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        glass: &GlassTokens,
+        s: &LiveSessionSnapshot,
+        model_max_w: f32,
+    ) {
+        if ui
+            .add_enabled_ui(s.pending_confirmation.is_none(), |ui| {
+                icon_square_button(ui, p, glass, Icon::Settings, false, "Settings")
+            })
+            .inner
+            .clicked()
+        {
+            self.close_switcher();
+            self.view = StudioView::ModelsSpeech;
+        }
+        if icon_square_button(ui, p, glass, Icon::History, self.history_open, "History").clicked() {
+            self.history_open = !self.history_open;
+        }
+        let mode_resp = mode_pill_button(
+            ui,
+            p,
+            glass,
+            self.mode,
+            self.switcher == Some(Switcher::Mode),
+        );
+        self.anchor(mode_resp, Switcher::Mode, 1);
+
+        let model_resp = model_picker_pill(
+            ui,
+            p,
+            glass,
+            s,
+            model_max_w,
+            self.switcher == Some(Switcher::Brain),
+        );
+        self.anchor(model_resp, Switcher::Brain, 0);
+    }
+
+    fn render_live_feedback_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        glass: &GlassTokens,
+        s: &LiveSessionSnapshot,
+        dark: bool,
+    ) {
+        let now = ui.ctx().input(|i| i.time);
+        egui::Frame::new()
+            .fill(glass.card_bg)
+            .stroke(Stroke::new(
+                1.0,
+                Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 110),
+            ))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(12, 8))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                let bar_w = ui.available_width();
+                let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 5.0), Sense::hover());
+                paint_thinking_shimmer_bar(ui.painter(), bar_rect, now, p, dark);
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(16));
+
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let (dot_col, status_text) = if s.listening {
+                        (
+                            p.accent,
+                            if s.last_transcript.trim().is_empty() {
+                                "Listening...".to_string()
+                            } else {
+                                format!("Listening · {}", s.last_transcript.trim())
+                            },
+                        )
+                    } else if let Some(thinking) = &s.thinking_summary {
+                        (p.accent, thinking.clone())
+                    } else if s.speaking {
+                        (p.sky_accent, "Speaking...".to_string())
+                    } else {
+                        (p.accent, "Working...".to_string())
+                    };
+
+                    if s.listening {
+                        paint_mini_mic_waveform(ui, p, s.vu_level_rms, now);
+                    } else {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                        ui.painter().circle_filled(
+                            dot_rect.center(),
+                            4.5,
+                            Color32::from_rgba_unmultiplied(
+                                dot_col.r(),
+                                dot_col.g(),
+                                dot_col.b(),
+                                64,
+                            ),
+                        );
+                        ui.painter().circle_filled(dot_rect.center(), 3.0, dot_col);
+                    }
+
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(status_text)
+                                .font(font_semibold(13.0))
+                                .color(p.text),
+                        )
+                        .truncate(),
+                    );
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if stop_pill_button(ui, p, "Stop (Esc)").clicked() {
+                            self.session.send(LiveSessionCommand::StopAll);
+                        }
+                    });
+                });
+
+                if !s.stream_preview.is_empty() {
+                    let preview = s.stream_preview.trim_start();
+                    if !preview.starts_with('<') {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(preview)
+                                .font(font_body(12.5))
+                                .color(p.text_secondary),
+                        );
+                    }
+                }
+            });
+    }
+
+    fn render_voice_setup_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        glass: &GlassTokens,
+        s: &LiveSessionSnapshot,
+    ) {
+        if let Some(progress) = s.voice_setup.progress_fraction() {
+            ui.add(
+                egui::ProgressBar::new(progress)
+                    .desired_width(ui.available_width())
+                    .fill(p.accent_soft)
+                    .text(s.voice_setup.summary()),
+            );
+        } else if s.download_error.is_none() {
+            let kind = s
+                .speech_engine
+                .filter(|k| *k != SpeechEngineKind::Whisper)
+                .unwrap_or_default();
+            let bytes = s.remaining_bytes[usize::from(kind == SpeechEngineKind::Moonshine)];
+            let label = if bytes == 0 {
+                "Enable voice".to_string()
+            } else {
+                format!("Enable voice · {:.0} MB", bytes as f64 / 1e6)
+            };
+            egui::Frame::new()
+                .fill(glass.card_bg)
+                .stroke(Stroke::new(1.0, glass.border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(12, 6))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Speak hands-free with on-device voice")
+                                .font(font_body(12.5))
+                                .color(p.text_secondary),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Later")
+                                            .font(font_body(12.0))
+                                            .color(p.weak_text),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                self.session
+                                    .send(LiveSessionCommand::SetOnboardingDismissed(true));
+                            }
+                            if quiet_pill_button(ui, p, &label, true)
+                                .on_hover_text(format!(
+                                    "Sets up {} locally on this computer.",
+                                    engine_name(kind)
+                                ))
+                                .clicked()
+                            {
+                                self.session.send(if bytes == 0 {
+                                    LiveSessionCommand::SetSpeechEngine(kind)
+                                } else {
+                                    LiveSessionCommand::ApproveAndStartVoiceSetup(kind)
+                                });
+                            }
+                        });
+                    });
+                });
+        }
+    }
+
+    fn render_first_try_chips(&mut self, ui: &mut egui::Ui, p: &Palette, glass: &GlassTokens) {
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            ui.label(
+                RichText::new("Try")
+                    .font(font_body(12.0))
+                    .color(p.weak_text),
+            );
+            for &(prompt, tip) in FIRST_TRY_CHIPS {
+                let chip = egui::Button::new(
+                    RichText::new(prompt)
+                        .font(font_body(12.5))
+                        .color(p.text_secondary),
+                )
+                .fill(glass.card_bg)
+                .stroke(Stroke::new(1.0, glass.border))
+                .corner_radius(CornerRadius::same(14))
+                .min_size(Vec2::new(0.0, 28.0));
+                if ui.add(chip).on_hover_text(tip).clicked() {
+                    self.close_switcher();
+                    self.submit_prompt(prompt);
+                }
+            }
+        });
+    }
+
+    fn render_answer_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        glass: &GlassTokens,
+        turn: &SessionTurnRecord,
+    ) {
+        let now = ui.ctx().input(|i| i.time);
+        let copied_active = self.copied_until.is_some_and(|until| now < until);
+        let card_resp = egui::Frame::new()
+            .fill(glass.card_bg)
+            .stroke(Stroke::new(1.0, glass.border_strong))
+            .corner_radius(CornerRadius::same(14))
+            .shadow(glass.shadow)
+            .inner_margin(Margin::symmetric(14, 11))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+
+                ui.horizontal(|ui| {
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                    ui.painter().circle_filled(dot_rect.center(), 3.5, p.accent);
+                    ui.label(
+                        RichText::new("SkyStrike")
+                            .font(font_semibold(12.5))
+                            .color(p.text),
+                    );
+                    if !turn.transcript.trim().is_empty() {
+                        ui.label(RichText::new("·").color(p.weak_text));
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&turn.transcript)
+                                    .font(font_body(12.0))
+                                    .color(p.weak_text),
+                            )
+                            .truncate(),
+                        );
+                    }
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if icon_square_button(ui, p, glass, Icon::Close, false, "Dismiss answer")
+                            .clicked()
+                        {
+                            self.dismissed_answer_turn_id = Some(turn.id);
+                        }
+                        let copy_label = if copied_active { "Copied" } else { "Copy" };
+                        let copy_btn = egui::Button::new(
+                            RichText::new(copy_label).font(font_semibold(11.5)).color(
+                                if copied_active {
+                                    p.ok_dot
+                                } else {
+                                    p.text_secondary
+                                },
+                            ),
+                        )
+                        .fill(if copied_active {
+                            Color32::from_rgba_unmultiplied(0x22, 0xC5, 0x5E, 28)
+                        } else {
+                            glass.pill_bg
+                        })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if copied_active {
+                                p.ok_dot
+                            } else {
+                                glass.border
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(12))
+                        .min_size(Vec2::new(50.0, 24.0));
+                        if ui
+                            .add(copy_btn)
+                            .on_hover_text("Copy reply to clipboard")
+                            .clicked()
+                        {
+                            let copy_text = turn
+                                .spoken_reply
+                                .as_deref()
+                                .filter(|r| !r.trim().is_empty())
+                                .unwrap_or(&turn.action_summary)
+                                .to_string();
+                            ui.ctx().copy_text(copy_text);
+                            self.copied_until = Some(now + 2.0);
+                        }
+                    });
+                });
+
+                ui.label(
+                    RichText::new(&turn.action_summary)
+                        .font(font_body(14.5))
+                        .color(p.text),
+                );
+
+                if let Some(reply) = &turn.spoken_reply
+                    && reply.trim() != turn.action_summary.trim()
+                {
+                    ui.label(
+                        RichText::new(format!("Voice: “{reply}”"))
+                            .font(font_body(12.5))
+                            .color(p.sky_accent),
+                    );
+                }
+
+                let caption = format_turn_caption(turn);
+                if !caption.is_empty() {
+                    ui.label(
+                        RichText::new(caption)
+                            .font(font_body(11.5))
+                            .color(p.weak_text),
+                    )
+                    .on_hover_text(&turn.attribution_line);
+                }
+            });
+
+        // Subtle Strike Orange top accent hairline on the Answer Card.
+        let r = card_resp.response.rect;
+        ui.painter().rect_filled(
+            Rect::from_min_max(
+                Pos2::new(r.left() + 16.0, r.top() + 0.5),
+                Pos2::new(r.right() - 16.0, r.top() + 2.0),
+            ),
+            CornerRadius::same(1),
+            Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 140),
+        );
+    }
+
+    fn render_recent_turns_list(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        glass: &GlassTokens,
+        s: &LiveSessionSnapshot,
+        start_idx: usize,
+    ) {
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(
+                RichText::new("Recent")
+                    .font(font_semibold(11.5))
+                    .color(p.weak_text),
+            );
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            RichText::new("View all")
+                                .font(font_body(11.5))
+                                .color(p.text_secondary),
+                        )
+                        .frame(false),
+                    )
+                    .clicked()
+                {
+                    self.history_open = true;
+                }
+            });
+        });
+
+        let mut replay_prompt: Option<String> = None;
+        for turn in s.turn_log.iter().skip(start_idx).take(4) {
+            let row_resp = egui::Frame::new()
+                .fill(glass.pill_bg)
+                .stroke(Stroke::new(1.0, glass.border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::symmetric(10, 6))
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
-                    if changed {
-                        ui.scroll_to_cursor(Some(Align::TOP));
-                    }
-                    if let Some(error) = &s.hook_error {
-                        ui.colored_label(
-                            p.error_text,
-                            "Safety shortcuts unavailable. Use Dry-Run or restart SkyStrike.",
-                        )
-                        .on_hover_text(error);
-                    }
-                    if let Some(error) = &s.mic_error {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(
-                                p.error_text,
-                                "Microphone unavailable. Check your input and access.",
-                            )
-                            .on_hover_text(error);
-                            if ui.button("Microphone settings").clicked() {
-                                #[cfg(windows)]
-                                let _ = std::process::Command::new("explorer.exe")
-                                    .arg("ms-settings:privacy-microphone")
-                                    .spawn();
-                            }
-                            if ui.button("Retry").clicked() {
-                                self.session.send(LiveSessionCommand::RunSafeVoiceCheck);
-                            }
-                        });
-                    }
-                    let turn_error = s.turn_log.front().is_some_and(|turn| {
-                        s.provider_notice.as_ref() == Some(&turn.action_summary)
-                    });
-                    if !turn_error {
-                        self.connection_notice(ui, p, s);
-                    }
-                    if let Some(e) = &s.download_error {
-                        ui.horizontal_wrapped(|ui| {
-                            ui.colored_label(p.warn_text, e);
-                            if ui.button("Retry setup").clicked() {
-                                self.session.send(LiveSessionCommand::RetryVoiceSetup);
-                            }
-                        });
-                    }
-
-                    if s.safe_check {
+                    ui.horizontal(|ui| {
                         ui.add(
-                            egui::ProgressBar::new(s.vu_level_rms.clamp(0., 1.))
-                                .text("Say “Scroll down” · Microphone test only"),
+                            egui::Label::new(
+                                RichText::new(&turn.transcript)
+                                    .font(font_semibold(12.5))
+                                    .color(p.text),
+                            )
+                            .truncate(),
                         );
-                    } else if let Some(result) = &s.check_result {
-                        ui.label(RichText::new(result).color(p.text_secondary));
-                    }
-                    if [
-                        "Could not",
-                        "I didn't hear",
-                        "Didn't catch",
-                        "Recording limit",
-                        "Session failed",
-                        "Choose a listening engine",
-                        "Private window unavailable",
-                        "Clear the private target",
-                        "Private target cleared",
-                    ]
-                    .iter()
-                    .any(|prefix| s.status_message.starts_with(prefix))
-                        || s.show_numbers
-                            && s.numbers.badges.is_empty()
-                            && s.status_message.starts_with("I can't see")
-                    {
-                        ui.colored_label(p.warn_text, &s.status_message);
-                    }
-                    for (i, turn) in s.turn_log.iter().enumerate() {
-                        render_conversation_turn(ui, p, turn, compact);
-                        if i == 0 && turn_error {
-                            self.connection_notice(ui, p, s);
+                        if !turn.action_summary.is_empty() {
+                            ui.label(RichText::new("—").color(p.weak_text));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&turn.action_summary)
+                                        .font(font_body(12.0))
+                                        .color(p.text_secondary),
+                                )
+                                .truncate(),
+                            );
                         }
-                        if i == 0
-                            && let Some(thinking) = &s.thinking_summary
-                        {
-                            ui.label(RichText::new(thinking).color(p.sky_accent));
-                            if !s.stream_preview.is_empty() {
-                                let preview = s.stream_preview.trim_start();
-                                if !preview.starts_with('<') {
-                                    let label = if s.mode == AgentMode::DryRun {
-                                        "Dry-Run preview (model note)"
-                                    } else {
-                                        "Model draft"
-                                    };
-                                    ui.label(format!("{label}: {preview}"));
-                                }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Run again")
+                                            .font(font_body(11.5))
+                                            .color(p.accent_text),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                replay_prompt = Some(turn.transcript.clone());
                             }
-                        }
-                    }
+                        });
+                    });
                 });
-        });
+            let _ = row_resp;
+        }
+        if let Some(prompt) = replay_prompt {
+            self.submit_prompt(&prompt);
+        }
+    }
+
+    fn render_history_drawer(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        glass: &GlassTokens,
+        s: &LiveSessionSnapshot,
+    ) {
+        let mut replay_prompt: Option<String> = None;
+        egui::Frame::new()
+            .fill(glass.card_bg)
+            .stroke(Stroke::new(1.0, glass.border_strong))
+            .corner_radius(CornerRadius::same(14))
+            .inner_margin(Margin::same(12))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("History")
+                            .font(font_semibold(14.0))
+                            .color(p.text),
+                    );
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.history_query)
+                            .hint_text("Filter recent turns...")
+                            .desired_width((ui.available_width() - 74.0).max(120.0)),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_square_button(ui, p, glass, Icon::Close, false, "Close history")
+                            .clicked()
+                        {
+                            self.history_open = false;
+                        }
+                    });
+                });
+                ui.add_space(6.0);
+                let needle = self.history_query.trim().to_ascii_lowercase();
+                let mut shown = 0usize;
+                for turn in &s.turn_log {
+                    if !needle.is_empty()
+                        && !turn.transcript.to_ascii_lowercase().contains(&needle)
+                        && !turn.action_summary.to_ascii_lowercase().contains(&needle)
+                    {
+                        continue;
+                    }
+                    shown += 1;
+                    egui::Frame::new()
+                        .fill(glass.pill_bg)
+                        .stroke(Stroke::new(1.0, glass.border))
+                        .corner_radius(CornerRadius::same(10))
+                        .inner_margin(Margin::symmetric(10, 8))
+                        .show(ui, |ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&turn.transcript)
+                                            .font(font_semibold(13.0))
+                                            .color(p.text),
+                                    )
+                                    .truncate(),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if quiet_pill_button(ui, p, "Run again", false).clicked() {
+                                        replay_prompt = Some(turn.transcript.clone());
+                                    }
+                                });
+                            });
+                            if !turn.action_summary.is_empty() {
+                                ui.label(
+                                    RichText::new(&turn.action_summary)
+                                        .font(font_body(12.5))
+                                        .color(p.text_secondary),
+                                );
+                            }
+                            let caption = format_turn_caption(turn);
+                            if !caption.is_empty() {
+                                ui.label(
+                                    RichText::new(caption)
+                                        .font(font_body(11.0))
+                                        .color(p.weak_text),
+                                );
+                            }
+                        });
+                }
+                if shown == 0 {
+                    ui.label(
+                        RichText::new(if s.turn_log.is_empty() {
+                            "No turns yet. Ask SkyStrike anything above."
+                        } else {
+                            "No matching turns."
+                        })
+                        .font(font_body(12.5))
+                        .color(p.weak_text),
+                    );
+                }
+            });
+        if let Some(prompt) = replay_prompt {
+            self.history_open = false;
+            self.submit_prompt(&prompt);
+        }
+    }
+
+    fn render_workspace_notices(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        s: &LiveSessionSnapshot,
+    ) {
+        if let Some(error) = &s.hook_error {
+            ui.colored_label(
+                p.error_text,
+                "Safety shortcuts unavailable. Use Dry-Run or restart SkyStrike.",
+            )
+            .on_hover_text(error);
+        }
+        if let Some(error) = &s.mic_error {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(
+                    p.error_text,
+                    "Microphone unavailable. Check your input and access.",
+                )
+                .on_hover_text(error);
+                if ui.button("Microphone settings").clicked() {
+                    #[cfg(windows)]
+                    let _ = std::process::Command::new("explorer.exe")
+                        .arg("ms-settings:privacy-microphone")
+                        .spawn();
+                }
+                if ui.button("Retry").clicked() {
+                    self.session.send(LiveSessionCommand::RunSafeVoiceCheck);
+                }
+            });
+        }
+        let turn_error = s
+            .turn_log
+            .front()
+            .is_some_and(|turn| s.provider_notice.as_ref() == Some(&turn.action_summary));
+        if !turn_error {
+            self.connection_notice(ui, p, s);
+        }
+        if let Some(e) = &s.download_error {
+            ui.horizontal_wrapped(|ui| {
+                ui.colored_label(p.warn_text, e);
+                if ui.button("Retry setup").clicked() {
+                    self.session.send(LiveSessionCommand::RetryVoiceSetup);
+                }
+            });
+        }
+        if s.safe_check {
+            ui.add(
+                egui::ProgressBar::new(s.vu_level_rms.clamp(0., 1.))
+                    .text("Say “Scroll down” · Microphone test only"),
+            );
+        } else if let Some(result) = &s.check_result {
+            ui.label(RichText::new(result).color(p.text_secondary));
+        }
+        if [
+            "Could not",
+            "I didn't hear",
+            "Didn't catch",
+            "Recording limit",
+            "Session failed",
+            "Choose a listening engine",
+            "Private window unavailable",
+            "Clear the private target",
+            "Private target cleared",
+        ]
+        .iter()
+        .any(|prefix| s.status_message.starts_with(prefix))
+            || s.show_numbers
+                && s.numbers.badges.is_empty()
+                && s.status_message.starts_with("I can't see")
+        {
+            ui.colored_label(p.warn_text, &s.status_message);
+        }
+    }
+
+    fn toggle_switcher(&mut self, switcher: Switcher) {
+        let was_open = self.switcher == Some(switcher);
+        self.close_switcher();
+        if !was_open {
+            if switcher == Switcher::Brain {
+                self.search.clear();
+                self.focus_search = true;
+            }
+            self.switcher = Some(switcher);
+        }
     }
 
     fn anchor(&mut self, r: egui::Response, switcher: Switcher, index: usize) {
         self.anchors[index] = r.rect;
         if r.clicked() {
-            let was_open = self.switcher == Some(switcher);
-            self.close_switcher();
-            if was_open {
-                return;
-            }
-            if switcher == Switcher::Brain {
-                self.select_tab(initial_tab(&self.session.snapshot()));
-            }
-            self.switcher = Some(switcher);
+            self.toggle_switcher(switcher);
         }
     }
 
@@ -1482,15 +2567,7 @@ impl SkyStrikeApp {
             self.focus_composer = true;
         }
     }
-    fn select_tab(&mut self, tab: BrainTab) {
-        self.rail = tab;
-        self.add_route = None;
-        self.server_input.clear();
-        self.search.clear();
-        self.custom_id.clear();
-        self.provider_key_input.clear();
-        self.focus_search = true;
-    }
+
     fn pick(&mut self, pin: PinnedModel, disclosed_destination: Option<String>) {
         self.session.send(LiveSessionCommand::PickModel {
             pin,
@@ -1498,6 +2575,7 @@ impl SkyStrikeApp {
         });
         self.close_switcher();
     }
+
     fn instant_only(&mut self) {
         self.session.send(LiveSessionCommand::SelectActiveModel {
             route: None,
@@ -1518,14 +2596,6 @@ impl SkyStrikeApp {
             } else {
                 DISCLOSURE
             };
-            ui.add(
-                egui::Label::new(
-                    RichText::new(crate::session::destination(model))
-                        .font(font_semibold(13.))
-                        .color(p.text),
-                )
-                .wrap(),
-            );
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new(note)
@@ -1569,7 +2639,8 @@ impl SkyStrikeApp {
                     self.session.send(LiveSessionCommand::SwitchBack);
                 }
                 if self.view == StudioView::Workspace && ui.button("Choose model").clicked() {
-                    self.select_tab(initial_tab(s));
+                    self.search.clear();
+                    self.focus_search = true;
                     self.switcher = Some(Switcher::Brain);
                 }
             });
@@ -1634,287 +2705,27 @@ impl SkyStrikeApp {
         });
     }
 
-    fn render_bottom_composer(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
-        let compact = ui.ctx().content_rect().height() < 600.;
-        let margin = Margin {
-            left: 16,
-            right: 16,
-            top: 4,
-            bottom: if compact { 12 } else { 24 },
-        };
-        egui::Panel::bottom("composer")
-            .show_separator_line(false)
-            .frame(egui::Frame::new().fill(p.canvas).inner_margin(margin))
-            .show(ui, |ui| {
-                let width = ui.available_width().min(STAGE_MAX_WIDTH);
-                ui.vertical_centered(|ui| {
-                    ui.allocate_ui_with_layout(
-                        Vec2::new(width, 0.),
-                        Layout::top_down(Align::Min),
-                        |ui| {
-                            ui.set_width(width);
-                            let frame = egui::Frame::new()
-                                .fill(p.panel)
-                                .stroke(Stroke::new(1., p.border))
-                                .corner_radius(16)
-                                .inner_margin(Margin::symmetric(12, if compact { 8 } else { 12 }));
-                            self.composer_rect = frame
-                                .show(ui, |ui| {
-                                    ui.spacing_mut().item_spacing =
-                                        Vec2::new(8., if compact { 4. } else { 12. });
-                                    ui.horizontal(|ui| self.composer_input_row(ui, p, s));
-                                    self.composer_tools(ui, p, s);
-                                })
-                                .response
-                                .rect;
-                        },
-                    );
-                });
-            });
-    }
-
-    fn composer_input_row(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
-        let hint =
-            RichText::new("Say or type what you want SkyStrike to do…").color(p.text_secondary);
-        let edit = ui.add(
-            egui::TextEdit::singleline(&mut self.composer_input)
-                .frame(egui::Frame::NONE)
-                .font(font_body(15.))
-                .hint_text(hint)
-                .desired_width(ui.available_width() - 92.),
-        );
-        if std::mem::take(&mut self.focus_composer) && self.switcher.is_none() {
-            edit.request_focus();
-        }
-        let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let stop =
-                (s.busy || s.listening || s.speaking) && self.composer_input.trim().is_empty();
-            if stop {
-                if primary_button(ui, p, "Stop").clicked() {
-                    self.session.send(LiveSessionCommand::StopAll);
-                }
-            } else if primary_button(ui, &crate::theme::DARK, "Run").clicked() || enter {
-                self.close_switcher();
-                self.submit_composer();
-                edit.request_focus();
-            }
-        });
-    }
-
-    fn composer_tools(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
-        let model = composer_model(s);
-        let mut listening = s.actual_engine_label.trim_end_matches(" INT8").to_string();
-        if !s.actual_accelerator_label.is_empty() && listening != "Text only" {
-            listening.push_str(" · ");
-            listening.push_str(s.actual_accelerator_label.trim_end_matches(" GPU"));
-        }
-        let voice = s
-            .voice_label()
-            .trim_start_matches("Microsoft ")
-            .split(" Desktop")
-            .next()
-            .unwrap_or_default();
-        let (status, dot) = verification_label(s, p);
-        let model_hint = format!(
-            "{} · {}\n{status}",
-            s.active_model.display_summary(),
-            if s.active_model.route.is_some() {
-                locality_label(s.active_model.effective_locality())
-            } else {
-                "Local"
-            }
-        );
-        let tools = [
-            (Switcher::Brain, Icon::Dot, dot, model.as_str(), model_hint),
-            (
-                Switcher::Listening,
-                Icon::Mic,
-                p.text_secondary,
-                listening.as_str(),
-                format!(
-                    "Listening · {} {}",
-                    s.actual_engine_label, s.actual_accelerator_label
-                ),
-            ),
-            (
-                Switcher::Speaking,
-                Icon::Speaker,
-                p.text_secondary,
-                voice,
-                format!("Speaking · {}", s.voice_label()),
-            ),
-        ];
-        let widths = tools
-            .each_ref()
-            .map(|t| (measure_text_width(ui, t.3, font_semibold(13.)) + 54.).ceil());
-        let total = ui.available_width();
-        let separate = total
-            < widths.iter().sum::<f32>()
-                + if s.target_window_summary.is_some() {
-                    304.
-                } else {
-                    180.
-                };
-        let voice_limit = widths[2].min(154.);
-        let ears_limit = widths[1].min(210.);
-        let limits = [
-            total - voice_limit - ears_limit - 20.,
-            ears_limit,
-            voice_limit,
-        ];
-        ui.horizontal(|ui| {
-            for (index, (switcher, glyph, color, text, hint)) in tools.into_iter().enumerate() {
-                let response = composer_pill(
-                    ui,
-                    p,
-                    glyph,
-                    color,
-                    text,
-                    limits[index],
-                    self.switcher == Some(switcher),
-                )
-                .on_hover_text(hint);
-                self.anchor(response, switcher, index);
-            }
-            if !separate {
-                self.desktop_tools(ui, p, s);
-            }
-        });
-        if separate {
-            ui.horizontal(|ui| self.desktop_tools(ui, p, s));
-        }
-    }
-
-    fn desktop_tools(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.spacing_mut().item_spacing.x = 16.;
-            let stop = if s.hook_error.is_some() {
-                "Stop"
-            } else {
-                "Esc×2 Stop"
-            };
-            if ui
-                .add(
-                    egui::Button::new(
-                        RichText::new(stop)
-                            .font(font_body(12.))
-                            .color(p.text_secondary),
-                    )
-                    .frame(false),
-                )
-                .on_hover_text("Cancel input, approval and playback")
-                .clicked()
-            {
-                self.session.send(LiveSessionCommand::StopAll);
-            }
-            if ui
-                .add(
-                    egui::Button::new(RichText::new("Numbers").font(font_semibold(13.)).color(
-                        if s.show_numbers {
-                            p.sky_accent
-                        } else {
-                            p.text_secondary
-                        },
-                    ))
-                    .selected(s.show_numbers)
-                    .frame(s.show_numbers),
-                )
-                .on_hover_text("Toggle numbered controls on the target window")
-                .clicked()
-            {
-                self.toggle_overlay();
-            }
-            if let Some(target) = &s.target_window_summary {
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(format!("Target: {target}"))
-                            .font(font_body(12.))
-                            .color(p.text_secondary),
-                    )
-                    .truncate(),
-                )
-                .on_hover_text(target);
-            }
-        });
-    }
-
     fn render_switcher(&mut self, ctx: &egui::Context, p: &Palette, s: &LiveSessionSnapshot) {
         let Some(kind) = self.switcher else {
             self.switcher_rect = Rect::NOTHING;
             return;
         };
-        let (index, title, desired_height) = match kind {
-            Switcher::Brain => (0, "Models", 504.0f32),
-            Switcher::Listening => (1, "Listening", 324.),
-            Switcher::Speaking => (2, "Speaking", 280.),
-        };
-        let screen = ctx.content_rect().shrink(12.);
-        let anchor = self.anchors[index];
-        let width = if kind == Switcher::Brain {
-            self.composer_rect.width()
-        } else {
-            self.composer_rect.width().min(540.)
-        };
-        let bottom = self.composer_rect.top() - 12.;
-        let height = desired_height.min(bottom - (screen.top() + 52.));
-        let x = if kind == Switcher::Brain {
-            self.composer_rect.left()
-        } else {
-            anchor.left()
-        };
-        let pos = Pos2::new(
-            x.clamp(screen.left(), (screen.right() - width).max(screen.left())),
-            bottom - height,
-        );
-        let popup = egui::Area::new(Id::new(("composer-switcher", kind as u8)))
-            .fixed_pos(pos)
-            .fade_in(false)
-            .movable(false)
-            .order(egui::Order::Foreground)
-            .show(ctx, |ui| {
-                if kind == Switcher::Brain {
-                    let (rect, _) =
-                        ui.allocate_exact_size(Vec2::new(width, height), Sense::hover());
-                    self.brain_menu(ui, p, s, rect);
-                    return;
-                }
-                egui::Frame::new()
-                    .fill(p.panel)
-                    .stroke(Stroke::new(1., p.border))
-                    .inner_margin(14)
-                    .corner_radius(12)
-                    .show(ui, |ui| {
-                        ui.set_width((width - 30.).max(220.));
-                        ui.set_max_height((height - 28.).max(120.));
-                        ui.spacing_mut().item_spacing = Vec2::new(8., 6.);
-                        ui.horizontal(|ui| {
-                            ui.label(RichText::new(title).font(font_display(18.)).color(p.text));
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.button("Close").clicked() {
-                                    self.close_switcher();
-                                }
-                            });
-                        });
-                        {
-                            egui::ScrollArea::vertical()
-                                .max_height((height - 88.).max(56.))
-                                .auto_shrink([false, false])
-                                .show(ui, |ui| match kind {
-                                    Switcher::Listening => self.listening_menu(ui, p, s),
-                                    Switcher::Speaking => self.speaking_menu(ui, p, s),
+        let dark = ctx.global_style().visuals.dark_mode;
+        let glass = GlassTokens::resolve(p, dark);
+        let screen = ctx.content_rect().shrink(8.0);
 
-                                    _ => {}
-                                });
-                        }
-                    });
-            });
-        self.switcher_rect = popup.response.rect;
+        let popup_rect = match kind {
+            Switcher::Brain => self.render_t3_model_picker_popover(ctx, p, &glass, s, screen),
+            Switcher::Mode => self.render_mode_popover(ctx, p, &glass, screen),
+            Switcher::Listening => self.render_voice_popover(ctx, p, &glass, s, screen),
+        };
+
+        self.switcher_rect = popup_rect;
         if !egui::Popup::is_any_open(ctx)
             && ctx.input(|i| {
                 i.pointer.any_pressed()
                     && i.pointer.interact_pos().is_some_and(|pos| {
-                        !popup.response.rect.contains(pos)
+                        !popup_rect.contains(pos)
                             && !self.anchors.iter().any(|rect| rect.contains(pos))
                     })
             })
@@ -1923,410 +2734,636 @@ impl SkyStrikeApp {
         }
     }
 
-    fn brain_menu(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot, rect: Rect) {
-        let panel = ui.painter_at(rect);
-        panel.rect(
-            rect,
-            16.,
-            p.panel,
-            Stroke::new(1., p.border),
-            StrokeKind::Inside,
-        );
-        let split = rect.left() + 168.;
-        panel.vline(split, rect.y_range(), Stroke::new(1., p.border));
-        let side = Rect::from_min_max(
-            rect.min + Vec2::splat(8.),
-            Pos2::new(split - 8., rect.bottom() - 8.),
-        );
-        let mut left = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt("providers")
-                .max_rect(side)
-                .layout(Layout::top_down(Align::Min)),
-        );
-        left.spacing_mut().item_spacing.y = 4.;
-        egui::ScrollArea::vertical()
-            .id_salt("provider-list")
-            .max_height(side.height() - 44.)
-            .auto_shrink([false, false])
-            .show(&mut left, |ui| {
-                for tab in rail_items(s) {
-                    if self.provider_button(ui, p, tab) {
-                        if tab == BrainTab::Instant {
-                            self.instant_only();
-                        } else {
-                            self.select_tab(tab);
-                        }
-                    }
-                }
-            });
-        if self.provider_button(&mut left, p, BrainTab::Add) {
-            self.select_tab(BrainTab::Add);
-        }
-        let pane = Rect::from_min_max(
-            Pos2::new(split + 16., rect.top() + 12.),
-            rect.max - Vec2::new(16., 12.),
-        );
-        let mut right = ui.new_child(
-            egui::UiBuilder::new()
-                .id_salt("model-pane")
-                .max_rect(pane)
-                .layout(Layout::top_down(Align::Min)),
-        );
-        right.set_clip_rect(pane.expand(4.).intersect(rect));
-        right.spacing_mut().item_spacing = Vec2::new(8., 8.);
-        if self.rail == BrainTab::Add {
-            self.add_provider(&mut right, p, s);
-            return;
-        }
-        self.model_panel(&mut right, p, s);
-    }
-
-    fn provider_button(&self, ui: &mut egui::Ui, p: &Palette, tab: BrainTab) -> bool {
-        let r = click_area(ui, Vec2::new(ui.available_width(), 36.), tab.name());
-        let selected = self.rail == tab && self.search.trim().is_empty();
-        paint_choice(ui, p, &r, selected);
-        let color = if selected { p.sky_accent } else { p.text };
-        let symbol = match tab {
-            BrainTab::Favorites => Some(Icon::Star(false)),
-            BrainTab::Add => Some(Icon::Plus),
-            _ => None,
-        };
-        if let Some(glyph) = symbol {
-            icon(
-                ui.painter(),
-                glyph,
-                r.rect.left_center() + Vec2::new(18., 0.),
-                1.,
-                color,
-            );
-        }
-        ui.painter().text(
-            r.rect.left_center() + Vec2::new(if symbol.is_some() { 34. } else { 12. }, 0.),
-            egui::Align2::LEFT_CENTER,
-            tab.name(),
-            font_semibold(13.),
-            color,
-        );
-        r.clicked()
-    }
-
-    fn model_panel(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
-        if self.rail == BrainTab::Instant
-            || matches!(self.rail, BrainTab::Provider(r) if !s.configured_routes.contains(&r))
-        {
-            self.rail = initial_tab(s);
-        }
-        let compact = ui.available_height() < 440.;
-        let wide = ui.available_width() > 500.;
-        ui.spacing_mut().button_padding = Vec2::new(if wide { 10. } else { 7. }, 5.);
-        ui.spacing_mut().item_spacing =
-            Vec2::new(if wide { 8. } else { 4. }, if compact { 4. } else { 8. });
-        ui.horizontal(|ui| {
-            let search = ui.add_sized(
-                [ui.available_width() - 64., 32.],
-                egui::TextEdit::singleline(&mut self.search)
-                    .hint_text("Search models…")
-                    .margin(Margin::symmetric(10, 6)),
-            );
-            if std::mem::take(&mut self.focus_search) {
-                search.request_focus();
-            }
-            if ui.add(egui::Button::new("Close").frame(false)).clicked() {
-                self.close_switcher();
-            }
-        });
-        let rows = model_rows(s, self.rail, &self.search);
-        let route = match self.rail {
-            BrainTab::Provider(route) if s.configured_routes.contains(&route) => Some(route),
-            _ => s
-                .active_model
-                .route
-                .filter(|r| s.configured_routes.contains(r))
-                .or_else(|| s.configured_routes.first().copied()),
-        };
-        let footer = if compact { 96. } else { 116. };
-        let available = ui.available_height() - footer;
-        let scroll = egui::ScrollArea::vertical()
-            .id_salt(("models", self.rail, &self.search))
-            .max_height(available.max(48.))
-            .auto_shrink([false, false]);
-        if rows.is_empty() {
-            scroll.show(ui, |ui| {
-                ui.add_space(12.);
-                let hint = if s.auto_detecting_provider {
-                    "Looking for models…"
-                } else if s.configured_routes.is_empty() {
-                    "Instant commands run on this PC. Select Add provider for other requests."
-                } else if !self.search.trim().is_empty() {
-                    "No matches. Try another name or enter a custom ID."
-                } else if self.rail == BrainTab::Favorites {
-                    "Star a model to keep it here."
-                } else {
-                    "No models found. Refresh or enter a custom ID."
-                };
-                ui.label(RichText::new(hint).color(p.text_secondary));
-            });
+    fn render_t3_model_picker_popover(
+        &mut self,
+        ctx: &egui::Context,
+        p: &Palette,
+        glass: &GlassTokens,
+        s: &LiveSessionSnapshot,
+        screen: Rect,
+    ) -> Rect {
+        let anchor = if self.anchors[0].is_positive() {
+            self.anchors[0]
         } else {
-            // Only resolve locality and draw controls for visible rows. A
-            // gateway catalog can contain thousands of IDs.
-            let spacing = ui.spacing().item_spacing.y;
-            ui.spacing_mut().item_spacing.y = 2.;
-            let height = if compact { 44. } else { 56. };
-            scroll.show_rows(ui, height, rows.len(), |ui, range| {
-                for pin in &rows[range] {
-                    self.model_row(ui, p, s, pin, height);
-                }
-            });
-            ui.spacing_mut().item_spacing.y = spacing;
-        }
-        ui.separator();
-        if let Some(route) = route {
-            ui.horizontal(|ui| {
-                let mut chosen = route;
-                if !matches!(self.rail, BrainTab::Provider(_)) || !self.search.trim().is_empty() {
-                    egui::ComboBox::from_id_salt("custom-provider")
-                        .width(if wide { 140. } else { 116. })
-                        .selected_text(provider_name(route))
-                        .show_ui(ui, |ui| {
-                            for &r in &s.configured_routes {
-                                ui.selectable_value(&mut chosen, r, provider_name(r));
+            self.composer_rect
+        };
+        let width = 396.0f32.min((screen.width() - 4.0).max(260.0));
+        let space_below = (screen.bottom() - anchor.bottom() - 8.0).max(0.0);
+        let space_above = (anchor.top() - screen.top() - 8.0).max(0.0);
+        let open_below = space_below >= 180.0 || space_below >= space_above;
+        let avail_h = if open_below { space_below } else { space_above };
+        let max_height = avail_h.clamp(160.0, 430.0).min(screen.height());
+
+        let x = anchor
+            .left()
+            .clamp(screen.left(), (screen.right() - width).max(screen.left()));
+        let y = if open_below {
+            (anchor.bottom() + 8.0).min((screen.bottom() - max_height).max(screen.top()))
+        } else {
+            (anchor.top() - 8.0 - max_height).max(screen.top())
+        };
+
+        let mut picked: Option<(PinnedModel, Option<String>)> = None;
+        let mut pick_instant = false;
+        let mut toggle_pin: Option<PinnedModel> = None;
+        let mut sign_in_route: Option<ProviderRoute> = None;
+        let mut open_settings = false;
+        let mut close_now = false;
+
+        let area = egui::Area::new(Id::new("freefall-model-picker-popover"))
+            .fixed_pos(Pos2::new(x, y))
+            .fade_in(false)
+            .movable(false)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(glass.popover_bg)
+                    .stroke(Stroke::new(1.0, glass.border_strong))
+                    .corner_radius(CornerRadius::same(14))
+                    .shadow(glass.shadow)
+                    .inner_margin(Margin::same(10))
+                    .show(ui, |ui| {
+                        ui.set_width((width - 22.0).max(220.0));
+                        ui.set_max_height((max_height - 22.0).max(120.0));
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+
+                        // Top row: live search + Refresh + Close
+                        ui.horizontal(|ui| {
+                            let search_w = (ui.available_width() - 68.0).max(120.0);
+                            let edit = ui.add_sized(
+                                [search_w, 28.0],
+                                egui::TextEdit::singleline(&mut self.search)
+                                    .hint_text("Search models...")
+                                    .margin(Margin::symmetric(10, 4)),
+                            );
+                            if std::mem::take(&mut self.focus_search) {
+                                edit.request_focus();
                             }
-                        });
-                    if chosen != route {
-                        self.rail = BrainTab::Provider(chosen);
-                        self.search.clear();
-                    }
-                }
-                let width = (ui.available_width() - if wide { 112. } else { 100. }).max(80.);
-                let edit = ui.add(
-                    egui::TextEdit::singleline(&mut self.custom_id)
-                        .hint_text("Custom model ID…")
-                        .desired_width(width)
-                        .margin(Margin::symmetric(8, 5)),
-                );
-                let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                let pin = model_pin(chosen, self.custom_id.trim(), s);
-                let locality = s.model_config(&pin).effective_locality();
-                ui.label(
-                    RichText::new(locality_label(locality))
-                        .font(font_body(12.))
-                        .color(p.text_secondary),
-                );
-                if (ui
-                    .add_enabled(!pin.model_id.is_empty(), egui::Button::new("Use"))
-                    .clicked()
-                    || enter)
-                    && !pin.model_id.is_empty()
-                {
-                    self.session
-                        .send(LiveSessionCommand::AddCustomModel(pin.clone()));
-                    self.custom_id.clear();
-                    self.pick(pin, None);
-                }
-            });
-        }
-        ui.horizontal(|ui| {
-            let supports = s.active_model.route.is_some_and(|r| {
-                r.supports_effort(s.active_model.model_id.as_deref().unwrap_or_default())
-            });
-            if supports {
-                ui.label(
-                    RichText::new("Effort")
-                        .font(font_body(12.))
-                        .color(p.text_secondary),
-                );
-                for effort in [
-                    ReasoningEffort::Low,
-                    ReasoningEffort::Medium,
-                    ReasoningEffort::High,
-                ] {
-                    if quiet_pill_button(ui, p, effort_label(effort), s.reasoning_effort == effort)
-                        .clicked()
-                    {
-                        self.session.send(LiveSessionCommand::SetEffort(effort));
-                    }
-                }
-            }
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui
-                    .add_enabled(
-                        !s.auto_detecting_provider,
-                        egui::Button::new(if s.auto_detecting_provider {
-                            "Refreshing…"
-                        } else {
-                            "Refresh"
-                        }),
-                    )
-                    .clicked()
-                {
-                    self.session
-                        .send(LiveSessionCommand::RefreshDiscoveredModels);
-                }
-                if s.active_model.route.is_some() {
-                    if s.allows(s.selection()) {
-                        if ui
-                            .add_enabled(
-                                s.selection().verification != Verification::Testing && !s.busy,
-                                egui::Button::new("Test"),
-                            )
-                            .on_hover_text(
-                                "Check the active model with a short prompt and no desktop context",
+                            if icon_square_button(
+                                ui,
+                                p,
+                                glass,
+                                Icon::Refresh,
+                                s.auto_detecting_provider,
+                                "Refresh available models",
                             )
                             .clicked()
-                        {
-                            self.session
-                                .send(LiveSessionCommand::TestActiveModelConnection);
-                        }
-                    } else if wide || !supports {
-                        ui.label(
-                            RichText::new("Review sharing below")
-                                .font(font_body(12.))
-                                .color(p.warn_text),
-                        );
-                    }
-                    let (tiers, color) = verification_tiers(s, p);
-                    if let Some(text) =
-                        select_fitting_status(ui, ui.available_width(), &tiers, font_body(12.))
-                    {
-                        ui.label(RichText::new(text).font(font_body(12.)).color(color));
-                    }
-                }
+                                && !s.auto_detecting_provider
+                            {
+                                self.session
+                                    .send(LiveSessionCommand::RefreshDiscoveredModels);
+                            }
+                            if icon_square_button(ui, p, glass, Icon::Close, false, "Close")
+                                .clicked()
+                            {
+                                close_now = true;
+                            }
+                        });
+
+                        // Inline Reasoning Effort pills (Low / Medium / High)
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Reasoning effort")
+                                    .font(font_body(12.0))
+                                    .color(p.text_secondary),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                for effort in [
+                                    ReasoningEffort::High,
+                                    ReasoningEffort::Medium,
+                                    ReasoningEffort::Low,
+                                ] {
+                                    let active = s.reasoning_effort == effort;
+                                    let btn = egui::Button::new(
+                                        RichText::new(effort_label(effort))
+                                            .font(font_semibold(11.5))
+                                            .color(if active {
+                                                p.accent_ink
+                                            } else {
+                                                p.text_secondary
+                                            }),
+                                    )
+                                    .fill(if active { p.accent } else { glass.pill_bg })
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if active { p.accent } else { glass.border },
+                                    ))
+                                    .corner_radius(CornerRadius::same(11))
+                                    .min_size(Vec2::new(0.0, 22.0));
+                                    if ui.add(btn).clicked() {
+                                        self.session.send(LiveSessionCommand::SetEffort(effort));
+                                    }
+                                }
+                            });
+                        });
+
+                        ui.separator();
+
+                        // Grouped providers with glowing green signed-in dots
+                        let groups = picker_groups(s, &self.search);
+                        let chrome_h = if max_height > 260.0 { 132.0 } else { 110.0 };
+                        let list_h = (max_height - chrome_h).max(88.0);
+                        egui::ScrollArea::vertical()
+                            .id_salt(("t3-model-groups", &self.search))
+                            .max_height(list_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.spacing_mut().item_spacing.y = 2.0;
+
+                                if groups.is_empty() {
+                                    ui.label(
+                                        RichText::new("No matching models.")
+                                            .font(font_body(12.5))
+                                            .color(p.text_secondary),
+                                    );
+                                }
+
+                                for (route, signed_in, pins) in &groups {
+                                    // Group header
+                                    ui.add_space(2.0);
+                                    ui.horizontal(|ui| {
+                                        let (dot_rect, _) = ui
+                                            .allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                                        if *signed_in {
+                                            ui.painter().circle_filled(
+                                                dot_rect.center(),
+                                                5.0,
+                                                Color32::from_rgba_unmultiplied(
+                                                    p.ok_dot.r(),
+                                                    p.ok_dot.g(),
+                                                    p.ok_dot.b(),
+                                                    68,
+                                                ),
+                                            );
+                                            ui.painter().circle_filled(
+                                                dot_rect.center(),
+                                                3.2,
+                                                p.ok_dot,
+                                            );
+                                        } else {
+                                            ui.painter().circle_filled(
+                                                dot_rect.center(),
+                                                3.0,
+                                                p.weak_text,
+                                            );
+                                        }
+
+                                        ui.label(
+                                            RichText::new(provider_group_title(*route))
+                                                .font(font_semibold(12.0))
+                                                .color(if *signed_in {
+                                                    p.text
+                                                } else {
+                                                    p.text_secondary
+                                                }),
+                                        );
+
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if *signed_in {
+                                                    let status = if route.is_local() {
+                                                        "Local ready"
+                                                    } else {
+                                                        "Signed in"
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(status)
+                                                            .font(font_body(11.0))
+                                                            .color(p.ok_dot),
+                                                    );
+                                                } else if route.is_subscription() {
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new("Sign in")
+                                                                    .font(font_semibold(11.0))
+                                                                    .color(p.accent_text),
+                                                            )
+                                                            .frame(false),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        sign_in_route = Some(*route);
+                                                    }
+                                                } else {
+                                                    ui.label(
+                                                        RichText::new(route_badge(*route))
+                                                            .font(font_body(11.0))
+                                                            .color(p.weak_text),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    for pin in pins {
+                                        let model = s.model_config(pin);
+                                        let locality = model.effective_locality();
+                                        let chosen = s.active_model.route == Some(pin.route)
+                                            && s.active_model.model_id.as_ref()
+                                                == Some(&pin.model_id)
+                                            && s.active_model.base_url == pin.base_url;
+                                        let pinned = s.pinned_models.contains(pin);
+                                        let row_w = ui.available_width();
+                                        let (row, _) = ui.allocate_exact_size(
+                                            Vec2::new(row_w, 30.0),
+                                            Sense::hover(),
+                                        );
+                                        if !ui.is_rect_visible(row) {
+                                            continue;
+                                        }
+                                        let id = ui.make_persistent_id((
+                                            "t3-model-row",
+                                            pin.route,
+                                            &pin.model_id,
+                                            &pin.base_url,
+                                        ));
+                                        let mut select = row;
+                                        select.max.x -= 30.0;
+                                        let name = friendly_name(&pin.model_id);
+                                        let item = ui
+                                            .interact(select, id, Sense::click())
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                        let star = ui
+                                            .interact(
+                                                Rect::from_min_max(select.right_top(), row.max),
+                                                id.with("star"),
+                                                Sense::click(),
+                                            )
+                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+
+                                        let painter = ui.painter();
+                                        if chosen || item.hovered() || item.has_focus() {
+                                            painter.rect(
+                                                row,
+                                                CornerRadius::same(8),
+                                                if chosen {
+                                                    glass.row_selected
+                                                } else {
+                                                    glass.row_hover
+                                                },
+                                                Stroke::new(
+                                                    1.0,
+                                                    if chosen || item.has_focus() {
+                                                        p.accent
+                                                    } else {
+                                                        glass.border
+                                                    },
+                                                ),
+                                                StrokeKind::Inside,
+                                            );
+                                        }
+                                        if chosen {
+                                            icon(
+                                                painter,
+                                                Icon::Check,
+                                                row.left_center() + Vec2::new(14.0, 0.0),
+                                                0.95,
+                                                p.accent,
+                                            );
+                                        }
+                                        let loc_text = locality_label(locality);
+                                        let loc_w = 46.0;
+                                        let loc_rect = Rect::from_center_size(
+                                            select.right_center()
+                                                - Vec2::new(loc_w * 0.5 + 4.0, 0.0),
+                                            Vec2::new(loc_w, 20.0),
+                                        );
+                                        painter.rect_filled(
+                                            loc_rect,
+                                            CornerRadius::same(10),
+                                            glass.pill_bg,
+                                        );
+                                        painter.text(
+                                            loc_rect.center(),
+                                            Align2::CENTER_CENTER,
+                                            loc_text,
+                                            font_body(10.5),
+                                            p.weak_text,
+                                        );
+                                        let name_x = row.left() + 28.0;
+                                        let name_w = (loc_rect.left() - name_x - 8.0).max(40.0);
+                                        fit_label(
+                                            ui,
+                                            Pos2::new(name_x, row.center().y),
+                                            name_w,
+                                            &name,
+                                            if chosen {
+                                                font_semibold(13.0)
+                                            } else {
+                                                font_body(13.0)
+                                            },
+                                            p.text,
+                                        );
+
+                                        icon(
+                                            painter,
+                                            Icon::Star(pinned),
+                                            star.rect.center(),
+                                            0.85,
+                                            if pinned { p.accent_text } else { p.weak_text },
+                                        );
+
+                                        let hover = format!(
+                                            "{}\n{}",
+                                            pin_chip_label(pin, locality),
+                                            crate::session::destination(&model)
+                                        );
+                                        if star
+                                            .on_hover_text(if pinned {
+                                                "Remove favorite"
+                                            } else {
+                                                "Pin as favorite"
+                                            })
+                                            .clicked()
+                                        {
+                                            toggle_pin = Some(pin.clone());
+                                        } else if item.on_hover_text(hover).clicked() {
+                                            let disclosed = (locality == ModelLocality::Cloud
+                                                && !s.allows(&model))
+                                            .then(|| crate::session::destination(&model));
+                                            picked = Some((pin.clone(), disclosed));
+                                        }
+                                    }
+                                }
+
+                                // Instant Commands Only option (always reachable in 1 click)
+                                let q = normalized_search(&self.search);
+                                if q.is_empty()
+                                    || "instant commands only local".contains(q.as_str())
+                                {
+                                    ui.add_space(6.0);
+                                    let active = s.active_model.route.is_none();
+                                    let row_w = ui.available_width();
+                                    let resp = click_area(
+                                        ui,
+                                        Vec2::new(row_w, 32.0),
+                                        "Instant Commands Only",
+                                    );
+                                    if active || resp.hovered() || resp.has_focus() {
+                                        ui.painter().rect(
+                                            resp.rect,
+                                            CornerRadius::same(8),
+                                            if active {
+                                                glass.row_selected
+                                            } else {
+                                                glass.row_hover
+                                            },
+                                            Stroke::new(
+                                                1.0,
+                                                if active { p.accent } else { glass.border },
+                                            ),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
+                                    if active {
+                                        icon(
+                                            ui.painter(),
+                                            Icon::Check,
+                                            resp.rect.left_center() + Vec2::new(14.0, 0.0),
+                                            0.95,
+                                            p.accent,
+                                        );
+                                    }
+                                    ui.painter().text(
+                                        resp.rect.left_center() + Vec2::new(28.0, 0.0),
+                                        Align2::LEFT_CENTER,
+                                        "Instant Commands Only · On this PC",
+                                        font_body(12.5),
+                                        p.text_secondary,
+                                    );
+                                    if resp.clicked() {
+                                        pick_instant = true;
+                                    }
+                                }
+                            });
+
+                        ui.separator();
+                        ui.horizontal(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(DISCLOSURE)
+                                        .font(font_body(10.5))
+                                        .color(p.weak_text),
+                                )
+                                .truncate(),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Providers")
+                                                .font(font_semibold(11.0))
+                                                .color(p.accent_text),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text(
+                                        "Manage API keys and custom endpoints in Settings",
+                                    )
+                                    .clicked()
+                                {
+                                    open_settings = true;
+                                }
+                            });
+                        });
+                    });
             });
-        });
-        if s.allows(s.selection()) {
-            ui.label(
-                RichText::new(DISCLOSURE)
-                    .font(font_body(12.))
-                    .color(p.text_secondary),
-            );
-        } else {
-            ui.horizontal_wrapped(|ui| {
-                let dest = crate::session::destination(s.selection());
-                let text = format!("{DISCLOSURE} {dest}");
-                if measure_text_width(ui, &text, font_body(12.)) + 180. < ui.available_width() {
-                    ui.label(
-                        RichText::new(text)
-                            .font(font_body(12.))
-                            .color(p.text_secondary),
-                    );
-                    self.consent_button(ui, s);
-                } else {
-                    ui.label(
-                        RichText::new(
-                            "Close the picker to review the destination and allow sharing.",
-                        )
-                        .font(font_body(12.))
-                        .color(p.text_secondary),
-                    );
-                }
+
+        if let Some((pin, disclosed)) = picked {
+            self.pick(pin, disclosed);
+        } else if pick_instant {
+            self.instant_only();
+        } else if let Some(pin) = toggle_pin {
+            self.session.send(LiveSessionCommand::TogglePinModel(pin));
+        } else if let Some(route) = sign_in_route {
+            self.session.send(if route == ProviderRoute::ChatGptCodex {
+                LiveSessionCommand::LaunchCodexSignIn
+            } else {
+                LiveSessionCommand::LaunchSubscriptionSignIn(route)
             });
+        } else if open_settings {
+            self.close_switcher();
+            self.view = StudioView::Providers;
+        } else if close_now {
+            self.close_switcher();
         }
+
+        area.response.rect
     }
 
-    fn add_provider(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(self.add_route.map_or("Add provider", provider_name))
-                    .font(font_semibold(16.)),
-            );
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Close").clicked() {
-                    self.close_switcher();
-                }
-                if self.add_route.is_some() && ui.button("Back").clicked() {
-                    self.select_tab(BrainTab::Add);
-                }
-            });
-        });
-        ui.separator();
-        egui::ScrollArea::vertical()
-            .id_salt(("provider-setup", self.add_route))
-            .show(ui, |ui| {
-                if let Some(r) = self.add_route {
-                    if r.is_local() {
-                        ui.label("Enter the server URL on this PC.");
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.server_input)
-                                .desired_width(300.)
-                                .hint_text(r.default_base_url()),
-                        );
-                        if ui.button("Save server").clicked() {
-                            self.session.send(LiveSessionCommand::SetLocalEndpoint(
-                                r,
-                                self.server_input.clone(),
-                            ));
-                        }
-                    } else {
-                        if r.requires_custom_base_url() {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.azure_input)
-                                    .desired_width(320.)
-                                    .hint_text("Azure HTTPS endpoint"),
+    fn render_mode_popover(
+        &mut self,
+        ctx: &egui::Context,
+        p: &Palette,
+        glass: &GlassTokens,
+        screen: Rect,
+    ) -> Rect {
+        let anchor = if self.anchors[1].is_positive() {
+            self.anchors[1]
+        } else {
+            self.composer_rect
+        };
+        let width = 252.0f32.min((screen.width() - 4.0).max(200.0));
+        let x = (anchor.right() - width)
+            .clamp(screen.left(), (screen.right() - width).max(screen.left()));
+        let est_h = 166.0;
+        let space_below = (screen.bottom() - anchor.bottom() - 8.0).max(0.0);
+        let y = if space_below >= est_h {
+            anchor.bottom() + 8.0
+        } else {
+            (anchor.top() - 8.0 - est_h).max(screen.top())
+        };
+
+        let has_private = self
+            .private_target
+            .as_deref()
+            .is_some_and(|t| !t.trim().is_empty());
+        let mut chosen_mode: Option<AgentMode> = None;
+
+        let area = egui::Area::new(Id::new("freefall-mode-popover"))
+            .fixed_pos(Pos2::new(x, y))
+            .fade_in(false)
+            .movable(false)
+            .order(egui::Order::Foreground)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(glass.popover_bg)
+                    .stroke(Stroke::new(1.0, glass.border_strong))
+                    .corner_radius(CornerRadius::same(12))
+                    .shadow(glass.shadow)
+                    .inner_margin(Margin::same(8))
+                    .show(ui, |ui| {
+                        ui.set_width((width - 18.0).max(180.0));
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let modes: &[AgentMode] = if has_private {
+                            &[AgentMode::Guide, AgentMode::Background, AgentMode::DryRun]
+                        } else {
+                            &[AgentMode::Guide, AgentMode::Drive, AgentMode::DryRun]
+                        };
+                        for &mode in modes {
+                            let active = self.mode == mode;
+                            let row = click_area(
+                                ui,
+                                Vec2::new(ui.available_width(), 42.0),
+                                mode_short_label(mode),
                             );
-                            if ui.button("Save endpoint").clicked() {
-                                self.provider_key_input.clear();
-                                self.session.send(LiveSessionCommand::SetAzureEndpoint(
-                                    self.azure_input.clone(),
-                                ));
+                            if active || row.hovered() || row.has_focus() {
+                                ui.painter().rect(
+                                    row.rect,
+                                    CornerRadius::same(8),
+                                    if active {
+                                        glass.row_selected
+                                    } else {
+                                        glass.row_hover
+                                    },
+                                    Stroke::new(1.0, if active { p.accent } else { glass.border }),
+                                    StrokeKind::Inside,
+                                );
+                            }
+                            if active {
+                                icon(
+                                    ui.painter(),
+                                    Icon::Check,
+                                    row.rect.left_center() + Vec2::new(14.0, 0.0),
+                                    0.95,
+                                    p.accent,
+                                );
+                            }
+                            let text_x = row.rect.left() + 28.0;
+                            ui.painter().text(
+                                Pos2::new(text_x, row.rect.top() + 13.0),
+                                Align2::LEFT_CENTER,
+                                mode_short_label(mode),
+                                font_semibold(13.0),
+                                p.text,
+                            );
+                            ui.painter().text(
+                                Pos2::new(text_x, row.rect.top() + 29.0),
+                                Align2::LEFT_CENTER,
+                                mode_plain_description(mode),
+                                font_body(11.0),
+                                p.text_secondary,
+                            );
+                            if row.clicked() {
+                                chosen_mode = Some(mode);
                             }
                         }
-                        ui.label(
-                            RichText::new(DISCLOSURE)
-                                .font(font_body(12.))
-                                .color(p.text_secondary),
-                        );
-                        self.inline_setup(ui, p, r, s);
-                    }
-                    if let Some(message) = &s.provider_notice {
-                        ui.label(message);
-                    }
-                    if s.configured_routes.contains(&r) && ui.button("Choose model").clicked() {
-                        self.select_tab(BrainTab::Provider(r));
-                    }
-                    return;
-                }
-                for (category, description) in
-                    [(0, "CLI sign-in"), (1, "Server URL"), (2, "API key")]
-                {
-                    for &r in ProviderRoute::ALL {
-                        let kind = if r.is_subscription() {
-                            0
-                        } else if r.is_local() {
-                            1
-                        } else {
-                            2
-                        };
-                        if kind != category {
-                            continue;
-                        }
-                        let button =
-                            click_area(ui, Vec2::new(ui.available_width(), 32.), provider_name(r));
-                        paint_choice(ui, p, &button, false);
-                        ui.painter().text(
-                            button.rect.left_center() + Vec2::new(10., 0.),
-                            egui::Align2::LEFT_CENTER,
-                            provider_name(r),
-                            font_semibold(14.),
-                            p.text,
-                        );
-                        ui.painter().text(
-                            button.rect.right_center() - Vec2::new(12., 0.),
-                            egui::Align2::RIGHT_CENTER,
-                            description,
-                            font_body(13.),
-                            p.text_secondary,
-                        );
-                        if button.clicked() {
-                            self.add_route = Some(r);
-                            self.server_input = s
-                                .catalog_base(r)
-                                .unwrap_or_else(|| r.default_base_url().into());
-                            self.azure_input = s.azure_base_url.clone().unwrap_or_default();
-                        }
-                    }
-                }
+                    });
             });
+
+        if let Some(mode) = chosen_mode {
+            self.mode = mode;
+            self.evaluate_dsl();
+            self.push_policy_to_session();
+            self.close_switcher();
+        }
+        area.response.rect
+    }
+
+    fn render_voice_popover(
+        &mut self,
+        ctx: &egui::Context,
+        p: &Palette,
+        glass: &GlassTokens,
+        s: &LiveSessionSnapshot,
+        screen: Rect,
+    ) -> Rect {
+        let anchor = if self.anchors[2].is_positive() {
+            self.anchors[2]
+        } else {
+            self.composer_rect
+        };
+        let width = 380.0f32.min((screen.width() - 4.0).max(240.0));
+        let max_height = 280.0f32.min((screen.height() - 24.0).max(140.0));
+        let x = anchor
+            .left()
+            .clamp(screen.left(), (screen.right() - width).max(screen.left()));
+        let y = (anchor.bottom() + 8.0).min((screen.bottom() - max_height).max(screen.top()));
+
+        let area = egui::Area::new(Id::new((
+            "freefall-voice-popover",
+            Switcher::Listening as u8,
+        )))
+        .fixed_pos(Pos2::new(x, y))
+        .fade_in(false)
+        .movable(false)
+        .order(egui::Order::Foreground)
+        .show(ctx, |ui| {
+            egui::Frame::new()
+                .fill(glass.popover_bg)
+                .stroke(Stroke::new(1.0, glass.border_strong))
+                .corner_radius(CornerRadius::same(12))
+                .shadow(glass.shadow)
+                .inner_margin(Margin::same(12))
+                .show(ui, |ui| {
+                    ui.set_width((width - 26.0).max(200.0));
+                    ui.set_max_height((max_height - 26.0).max(110.0));
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Listening")
+                                .font(font_semibold(15.0))
+                                .color(p.text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if icon_square_button(ui, p, glass, Icon::Close, false, "Close")
+                                .clicked()
+                            {
+                                self.close_switcher();
+                            }
+                        });
+                    });
+                    egui::ScrollArea::vertical()
+                        .max_height((max_height - 76.0).max(56.0))
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.listening_menu(ui, p, s));
+                });
+        });
+        area.response.rect
     }
 
     fn azure_target(&self, s: &LiveSessionSnapshot) -> Option<PinnedModel> {
@@ -2403,172 +3440,6 @@ impl SkyStrikeApp {
         }
     }
 
-    fn model_row(
-        &mut self,
-        ui: &mut egui::Ui,
-        p: &Palette,
-        s: &LiveSessionSnapshot,
-        pin: &PinnedModel,
-        height: f32,
-    ) {
-        let model = s.model_config(pin);
-        let locality = model.effective_locality();
-        let chosen = s.active_model.route == Some(pin.route)
-            && s.active_model.model_id.as_ref() == Some(&pin.model_id)
-            && s.active_model.base_url == pin.base_url;
-        let pinned = s.pinned_models.contains(pin);
-        let (row, _) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
-        if !ui.is_rect_visible(row) {
-            return;
-        }
-        let id = ui.make_persistent_id(("model", &pin.model_id, pin.route, &pin.base_url));
-        let mut select = row;
-        select.max.x -= 42.;
-        let name = friendly_name(&pin.model_id);
-        let item = ui
-            .interact(select, id, Sense::click())
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let mut hint = pin_chip_label(pin, locality);
-        if pin.route == ProviderRoute::GeminiCli {
-            hint.push_str(" · Chat & preview only");
-        }
-        item.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &hint));
-        let star = ui
-            .interact(
-                Rect::from_min_max(select.right_top(), row.max),
-                id.with("favorite"),
-                Sense::click(),
-            )
-            .on_hover_cursor(egui::CursorIcon::PointingHand);
-        let toggle = if pinned {
-            "Remove from favorites"
-        } else {
-            "Add to favorites"
-        };
-        star.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, true, format!("{toggle} · {name}"))
-        });
-        let painter = ui.painter();
-        if chosen || item.hovered() || item.has_focus() {
-            painter.rect(
-                row.shrink(1.),
-                10.,
-                if chosen { p.sky_soft } else { p.surface },
-                Stroke::new(
-                    1.,
-                    if chosen || item.has_focus() {
-                        p.sky_accent
-                    } else {
-                        p.border
-                    },
-                ),
-                StrokeKind::Inside,
-            );
-        }
-        if chosen {
-            icon(
-                painter,
-                Icon::Check,
-                row.left_center() + Vec2::new(18., 0.),
-                1.,
-                p.sky_accent,
-            );
-        }
-        let origin = row.left_center() + Vec2::new(36., 0.);
-        let label = locality_label(locality);
-        let badge = Rect::from_center_size(
-            select.right_center() - Vec2::new(36., 0.),
-            Vec2::new(
-                if locality == ModelLocality::Unknown {
-                    68.
-                } else {
-                    54.
-                },
-                22.,
-            ),
-        );
-        painter.rect_filled(badge, 11., if chosen { p.panel } else { p.surface });
-        painter.text(
-            badge.center(),
-            egui::Align2::CENTER_CENTER,
-            label,
-            font_body(12.),
-            p.text_secondary,
-        );
-        let width = badge.left() - origin.x - 12.;
-        let show_provider = !self.search.is_empty() || self.rail == BrainTab::Favorites;
-        let mut second = if show_provider {
-            format!("{} · {}", pin.model_id, provider_name(pin.route))
-        } else {
-            pin.model_id.clone()
-        };
-        if suggested(s, pin) {
-            second = format!("Suggested · {second}");
-        }
-        if pin.route == ProviderRoute::GeminiCli {
-            second = format!("Chat & preview only · {second}");
-        }
-        // Only an entirely visible Cloud row can grant sharing on selection.
-        // Narrow, mixed and custom rows defer to the wrapped consent prompt.
-        let dest = crate::session::destination(&model);
-        let endpoint = if pin.route.is_local() || pin.route.requires_custom_base_url() {
-            dest.as_str()
-        } else {
-            dest.split_once(" · ").map_or(dest.as_str(), |(_, url)| url)
-        };
-        let detail = format!("{second} · {endpoint}");
-        let disclosed = if locality == ModelLocality::Cloud
-            && !s.allows(&model)
-            && ui.clip_rect().contains_rect(select)
-            && measure_text_width(ui, &detail, font_body(12.)) + 4. <= width
-        {
-            second = detail;
-            Some(dest)
-        } else {
-            None
-        };
-        fit_label(
-            ui,
-            origin - Vec2::new(0., 9.),
-            width,
-            &name,
-            font_semibold(14.),
-            p.text,
-        );
-        fit_label(
-            ui,
-            origin + Vec2::new(0., 10.),
-            width,
-            &second,
-            font_body(12.),
-            p.text_secondary,
-        );
-        if star.hovered() || star.has_focus() {
-            painter.circle_filled(star.rect.center(), 15., p.control_hover);
-        }
-        icon(
-            painter,
-            Icon::Star(pinned),
-            star.rect.center(),
-            1.1,
-            if pinned {
-                p.accent_text
-            } else {
-                p.text_secondary
-            },
-        );
-        if star.on_hover_text(toggle).clicked() {
-            self.session
-                .send(LiveSessionCommand::TogglePinModel(pin.clone()));
-        } else if item
-            .on_hover_text(format!("{hint}\n{}", crate::session::destination(&model)))
-            .clicked()
-        {
-            self.pick(pin.clone(), disclosed);
-        }
-    }
-
     fn key_form(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
         ui.label(
             RichText::new(DISCLOSURE)
@@ -2634,6 +3505,7 @@ impl SkyStrikeApp {
         }
         ui.horizontal_wrapped(|ui| {
             for route in [
+                ProviderRoute::AntigravityCli,
                 ProviderRoute::ChatGptCodex,
                 ProviderRoute::ClaudeCode,
                 ProviderRoute::GeminiCli,
@@ -2906,7 +3778,8 @@ impl SkyStrikeApp {
                 });
             }
             if ui.button("Choose model").clicked() {
-                self.select_tab(initial_tab(s));
+                self.search.clear();
+                self.focus_search = true;
                 self.view = StudioView::Workspace;
                 self.switcher = Some(Switcher::Brain);
             }
@@ -3587,38 +4460,55 @@ impl SkyStrikeApp {
     }
 }
 
-/// Custom-painted animated interactive Voice Orb with geometric microphone mark,
-/// live VU audio ripples, download progress ring, and speaking pulse.
+/// Custom vector UI glyphs painted with `egui::Painter` so every icon stays sharp at any DPI.
 #[derive(Clone, Copy)]
 enum Icon {
     Star(bool),
     Mic,
-    Speaker,
     Chevron,
     Check,
-    Plus,
-    Dot,
+    History,
+    Settings,
+    Close,
+    Refresh,
 }
 
 fn icon(painter: &egui::Painter, glyph: Icon, center: Pos2, scale: f32, color: Color32) {
     let stroke = Stroke::new(1.5, color);
     let pos = |x, y| center + Vec2::new(x, y) * scale;
     let line = |points: &[(f32, f32)]| {
-        painter.add(egui::Shape::line(
+        painter.add(Shape::line(
             points.iter().map(|&(x, y)| pos(x, y)).collect(),
             stroke,
         ));
     };
     match glyph {
-        Icon::Dot => {
-            painter.circle_filled(center, 3.5, color);
+        Icon::Chevron => line(&[(-3.8, -1.8), (0.0, 2.0), (3.8, -1.8)]),
+        Icon::Check => line(&[(-4.8, 0.0), (-1.4, 3.4), (4.8, -3.8)]),
+        Icon::Close => {
+            line(&[(-4.2, -4.2), (4.2, 4.2)]);
+            line(&[(4.2, -4.2), (-4.2, 4.2)]);
         }
-        Icon::Plus => {
-            line(&[(-5., 0.), (5., 0.)]);
-            line(&[(0., -5.), (0., 5.)]);
+        Icon::History => {
+            painter.circle_stroke(center, 5.8 * scale, stroke);
+            line(&[(0.0, -3.2), (0.0, 0.4), (2.8, 2.0)]);
         }
-        Icon::Chevron => line(&[(-4., -2.), (0., 2.), (4., -2.)]),
-        Icon::Check => line(&[(-5., 0.), (-1.5, 3.5), (5., -4.)]),
+        Icon::Settings => {
+            for (y, knob_x) in [(-3.8f32, -2.0f32), (0.0, 2.2), (3.8, -1.2)] {
+                line(&[(-5.5, y), (5.5, y)]);
+                painter.circle_filled(pos(knob_x, y), 1.8 * scale, color);
+            }
+        }
+        Icon::Refresh => {
+            let arc: Vec<Pos2> = (0..=18)
+                .map(|i| {
+                    let a = -0.35 + (i as f32 / 18.0) * std::f32::consts::TAU * 0.78;
+                    pos(5.2 * a.cos(), 5.2 * a.sin())
+                })
+                .collect();
+            painter.add(Shape::line(arc, stroke));
+            line(&[(2.8, -5.2), (5.8, -4.6), (4.8, -1.6)]);
+        }
         Icon::Star(filled) => {
             let points: Vec<_> = (0..10)
                 .map(|i| {
@@ -3628,7 +4518,7 @@ fn icon(painter: &egui::Painter, glyph: Icon, center: Pos2, scale: f32, color: C
                 })
                 .collect();
             if filled {
-                let mut mesh = egui::Mesh::default();
+                let mut mesh = Mesh::default();
                 mesh.colored_vertex(center, color);
                 for point in &points {
                     mesh.colored_vertex(*point, color);
@@ -3638,46 +4528,24 @@ fn icon(painter: &egui::Painter, glyph: Icon, center: Pos2, scale: f32, color: C
                 }
                 painter.add(mesh);
             }
-            painter.add(egui::Shape::closed_line(points, stroke));
+            painter.add(Shape::closed_line(points, stroke));
         }
         Icon::Mic => {
             painter.rect_stroke(
-                Rect::from_center_size(pos(0., -2.), Vec2::new(5., 9.) * scale),
+                Rect::from_center_size(pos(0., -2.), Vec2::new(5., 8.5) * scale),
                 8.,
                 stroke,
                 StrokeKind::Middle,
             );
-            let arc = (0..=20)
+            let arc = (0..=18)
                 .map(|i| {
-                    let a = i as f32 * std::f32::consts::PI / 20.;
-                    pos(5. * a.cos(), 5. * a.sin() - 0.5)
+                    let a = i as f32 * std::f32::consts::PI / 18.;
+                    pos(4.8 * a.cos(), 4.8 * a.sin() - 0.5)
                 })
                 .collect();
-            painter.add(egui::Shape::line(arc, stroke));
-            line(&[(0., 4.5), (0., 7.)]);
-            line(&[(-2.5, 7.), (2.5, 7.)]);
-        }
-        Icon::Speaker => {
-            line(&[
-                (-6., -2.),
-                (-3., -2.),
-                (0., -5.),
-                (0., 5.),
-                (-3., 2.),
-                (-6., 2.),
-                (-6., -2.),
-            ]);
-            for radius in [3.5, 6.5] {
-                painter.add(egui::Shape::line(
-                    (0..=10)
-                        .map(|i| {
-                            let a = (i as f32 - 5.) * 0.15;
-                            pos(radius * a.cos(), radius * a.sin())
-                        })
-                        .collect(),
-                    stroke,
-                ));
-            }
+            painter.add(Shape::line(arc, stroke));
+            line(&[(0., 4.3), (0., 6.6)]);
+            line(&[(-2.4, 6.6), (2.4, 6.6)]);
         }
     }
 }
@@ -3690,75 +4558,447 @@ fn click_area(ui: &mut egui::Ui, size: Vec2, label: &str) -> egui::Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-fn paint_voice_orb(
+/// Glowing Strike Orange animated Drop / Mic button on the left of the floating Command Pill.
+fn paint_drop_mic_button(
     ui: &mut egui::Ui,
     p: &Palette,
     s: &LiveSessionSnapshot,
     aborted: bool,
-    size: f32,
 ) -> egui::Response {
     let label = if s.listening {
-        "Pause listening"
+        "Stop listening"
     } else if s.voice_setup.is_ready() {
         "Start listening"
     } else {
-        "Choose a microphone and speech engine"
+        "Set up voice input"
     };
+    let size = 36.0;
     let response = click_area(ui, Vec2::splat(size), label);
     let center = response.rect.center();
     let painter = ui.painter();
-    let color = if aborted {
-        p.error_text
+    let now = ui.ctx().input(|i| i.time);
+    let vu = s.vu_level_rms.clamp(0.0, 1.0);
+
+    let (core_hi, core_mid, halo_col) = if aborted {
+        (
+            Color32::from_rgb(0xFB, 0x71, 0x85),
+            Color32::from_rgb(0xE1, 0x1D, 0x48),
+            p.error_text,
+        )
     } else if s.listening {
-        p.accent
+        (Color32::from_rgb(0xFF, 0x8A, 0x3D), p.accent, p.accent)
     } else {
-        p.sky_accent
+        (Color32::from_rgb(0xFF, 0x7E, 0x29), p.accent, p.accent)
     };
-    let radius = size * 0.35;
-    let soft = if s.listening {
-        p.accent_soft
-    } else {
-        p.sky_soft
-    };
-    painter.circle_filled(center, size * 0.47, soft);
-    painter.circle_filled(
-        center,
-        radius,
-        if response.hovered() || response.has_focus() {
-            p.control_hover
-        } else {
-            p.panel
-        },
-    );
-    painter.circle_stroke(center, radius, Stroke::new(1.5, color));
+
+    // Animated VU / breathing halo rings
     if s.listening {
-        for (i, level) in s.recent_vu_history.iter().enumerate() {
-            let dir =
-                Vec2::angled(i as f32 * std::f32::consts::TAU / s.recent_vu_history.len() as f32);
-            let start = center + dir * (radius + 3.);
-            painter.line_segment(
-                [
-                    start,
-                    start + dir * (2. + level.clamp(0., 1.) * size * 0.08),
-                ],
-                Stroke::new(1.5, color),
-            );
-        }
+        let pulse = (0.5 + 0.5 * (now * 5.0).sin()) as f32;
+        let outer_r = 16.5 + vu * 5.5 + pulse * 1.5;
+        painter.circle_filled(
+            center,
+            outer_r,
+            Color32::from_rgba_unmultiplied(halo_col.r(), halo_col.g(), halo_col.b(), 46),
+        );
+        painter.circle_stroke(
+            center,
+            outer_r,
+            Stroke::new(
+                1.2,
+                Color32::from_rgba_unmultiplied(halo_col.r(), halo_col.g(), halo_col.b(), 150),
+            ),
+        );
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(24));
+    } else if s.busy {
+        let pulse = (0.5 + 0.5 * (now * 3.8).cos()) as f32;
+        painter.circle_filled(
+            center,
+            16.5 + pulse * 2.5,
+            Color32::from_rgba_unmultiplied(halo_col.r(), halo_col.g(), halo_col.b(), 44),
+        );
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(32));
+    } else if response.hovered() || response.has_focus() {
+        painter.circle_filled(
+            center,
+            17.5,
+            Color32::from_rgba_unmultiplied(halo_col.r(), halo_col.g(), halo_col.b(), 48),
+        );
+    }
+
+    // Glossy Strike Orange Drop orb body + top-left specular crescent
+    let body_r = 14.5;
+    painter.circle_filled(center, body_r, core_mid);
+    painter.circle_filled(
+        center - Vec2::new(2.2, 2.5),
+        body_r * 0.72,
+        Color32::from_rgba_unmultiplied(core_hi.r(), core_hi.g(), core_hi.b(), 110),
+    );
+    painter.circle_stroke(
+        center,
+        body_r,
+        Stroke::new(
+            1.1,
+            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, if s.listening { 185 } else { 96 }),
+        ),
+    );
+    icon(painter, Icon::Mic, center, 0.95, Color32::WHITE);
+    response.on_hover_text(label)
+}
+
+/// 1-click T3-style Model Picker pill with glowing green signed-in dot and full readable name.
+fn model_picker_pill(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    glass: &GlassTokens,
+    s: &LiveSessionSnapshot,
+    max_width: f32,
+    open: bool,
+) -> egui::Response {
+    let text = composer_model(s);
+    let (status_text, status_dot) = verification_label(s, p);
+    let signed_in = s
+        .active_model
+        .route
+        .is_some_and(|r| s.configured_routes.contains(&r) || s.active_model.is_verified());
+    let dot_color = if signed_in && status_dot != p.error_text {
+        p.ok_dot
+    } else {
+        status_dot
+    };
+    let font = font_semibold(12.5);
+    let width = (measure_text_width(ui, &text, font.clone()) + 42.0)
+        .ceil()
+        .clamp(112.0, max_width.max(112.0));
+    let r = click_area(ui, Vec2::new(width, 30.0), &text);
+    let rect = r.rect;
+    let fill = if open {
+        glass.row_selected
+    } else if r.hovered() {
+        glass.row_hover
+    } else {
+        glass.card_bg
+    };
+    let border = if open || r.has_focus() {
+        p.accent
+    } else if r.hovered() {
+        glass.border_strong
+    } else {
+        glass.border
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(15),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+
+    let dot_center = rect.left_center() + Vec2::new(13.0, 0.0);
+    if signed_in {
+        ui.painter().circle_filled(
+            dot_center,
+            5.5,
+            Color32::from_rgba_unmultiplied(dot_color.r(), dot_color.g(), dot_color.b(), 64),
+        );
+    }
+    ui.painter().circle_filled(dot_center, 3.4, dot_color);
+
+    fit_label(
+        ui,
+        rect.left_center() + Vec2::new(23.0, 0.0),
+        (width - 42.0).max(40.0),
+        &text,
+        font,
+        p.text,
+    );
+    icon(
+        ui.painter(),
+        Icon::Chevron,
+        rect.right_center() - Vec2::new(11.0, 0.0),
+        0.9,
+        p.text_secondary,
+    );
+
+    let hint = format!("{text}\n{status_text} · Click to switch model");
+    r.on_hover_text(hint)
+}
+
+/// Clickable Mode Pill (`Guide` / `Drive` / `Dry-Run` / `Background`) on the Command Pill.
+fn mode_pill_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    glass: &GlassTokens,
+    mode: AgentMode,
+    open: bool,
+) -> egui::Response {
+    let label = mode_short_label(mode);
+    let font = font_semibold(12.5);
+    let width = (measure_text_width(ui, label, font.clone()) + 30.0)
+        .ceil()
+        .max(62.0);
+    let r = click_area(ui, Vec2::new(width, 30.0), label);
+    let rect = r.rect;
+    let accent_color = match mode {
+        AgentMode::Drive => p.accent_text,
+        AgentMode::Guide => p.sky_accent,
+        AgentMode::Background => p.ok_dot,
+        AgentMode::DryRun => p.text_secondary,
+    };
+    let fill = if open {
+        glass.row_selected
+    } else if r.hovered() {
+        glass.row_hover
+    } else {
+        glass.card_bg
+    };
+    let border = if open || r.has_focus() {
+        p.accent
+    } else if mode == AgentMode::Drive {
+        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 120)
+    } else {
+        glass.border
+    };
+    ui.painter().rect(
+        rect,
+        CornerRadius::same(15),
+        fill,
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.left_center() + Vec2::new(11.0, 0.0),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        accent_color,
+    );
+    icon(
+        ui.painter(),
+        Icon::Chevron,
+        rect.right_center() - Vec2::new(10.0, 0.0),
+        0.85,
+        p.text_secondary,
+    );
+    r.on_hover_text(format!("{label}: {}", mode_plain_description(mode)))
+}
+
+/// Compact 28×28 icon-only button for tucked-away History, Settings, Refresh, and Close actions.
+fn icon_square_button(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    glass: &GlassTokens,
+    glyph: Icon,
+    active: bool,
+    label: &str,
+) -> egui::Response {
+    let r = click_area(ui, Vec2::splat(28.0), label);
+    let fill = if active {
+        glass.row_selected
+    } else if r.hovered() {
+        glass.row_hover
+    } else {
+        Color32::TRANSPARENT
+    };
+    let border = if active || r.has_focus() {
+        p.accent
+    } else if r.hovered() {
+        glass.border
+    } else {
+        Color32::TRANSPARENT
+    };
+    if fill != Color32::TRANSPARENT || border != Color32::TRANSPARENT {
+        ui.painter().rect(
+            r.rect,
+            CornerRadius::same(8),
+            fill,
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
     }
     icon(
-        painter,
-        Icon::Mic,
-        center,
-        (size / 44.).clamp(1.5, 2.6),
-        if s.listening { color } else { p.text },
+        ui.painter(),
+        glyph,
+        r.rect.center(),
+        0.95,
+        if active {
+            p.accent_text
+        } else if r.hovered() {
+            p.text
+        } else {
+            p.text_secondary
+        },
     );
-    response.on_hover_text(label)
+    r.on_hover_text(label)
+}
+
+fn stop_pill_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .font(font_semibold(12.0))
+                .color(Color32::WHITE),
+        )
+        .fill(p.danger_fill)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(13))
+        .min_size(Vec2::new(62.0, 26.0)),
+    )
+}
+
+/// Paints Freefall's 115-degree diagonal Strike Orange shimmer bar via a smooth GPU mesh.
+fn paint_thinking_shimmer_bar(
+    painter: &egui::Painter,
+    rect: Rect,
+    time_sec: f64,
+    p: &Palette,
+    dark: bool,
+) {
+    if rect.width() <= 1.0 || rect.height() <= 1.0 {
+        return;
+    }
+    let radius = (rect.height() * 0.5).min(6.0);
+    let track = if dark {
+        Color32::from_rgb(0x0B, 0x0E, 0x15)
+    } else {
+        Color32::from_rgb(0xE5, 0xE7, 0xEB)
+    };
+    painter.rect_filled(rect, radius, track);
+
+    let inner = rect.shrink(0.5);
+    if inner.width() <= 1.0 || inner.height() <= 1.0 {
+        return;
+    }
+    let phase = if time_sec.is_finite() {
+        (time_sec.rem_euclid(SHIMMER_PERIOD_SECS) / SHIMMER_PERIOD_SECS) as f32
+    } else {
+        0.0
+    };
+    let bw = (inner.width() * 0.40).clamp(36.0, 148.0);
+    let shear = inner.height() * SHIMMER_TILT_DEG.to_radians().tan();
+    let travel = inner.width() + bw + shear * 2.0;
+    let cx = inner.min.x - bw * 0.5 - shear + travel * phase;
+    let half_w = bw * 0.5;
+    let half_s = shear * 0.5;
+    let tl = Pos2::new(cx - half_w + half_s, inner.min.y);
+    let tr = Pos2::new(cx + half_w + half_s, inner.min.y);
+    let br = Pos2::new(cx + half_w - half_s, inner.max.y);
+    let bl = Pos2::new(cx - half_w - half_s, inner.max.y);
+
+    let stops: &[(f32, Color32)] = &[
+        (0.00, Color32::TRANSPARENT),
+        (
+            0.25,
+            Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 190),
+        ),
+        (0.50, Color32::from_rgba_unmultiplied(0xFF, 0xF7, 0xED, 240)),
+        (
+            0.75,
+            Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 180),
+        ),
+        (1.00, Color32::TRANSPARENT),
+    ];
+
+    let clipped = painter.with_clip_rect(inner.intersect(painter.clip_rect()));
+    let mut mesh = Mesh::default();
+    for &(t, col) in stops {
+        let top = Pos2::new(tl.x + (tr.x - tl.x) * t, tl.y);
+        let bot = Pos2::new(bl.x + (br.x - bl.x) * t, bl.y);
+        mesh.colored_vertex(top, col);
+        mesh.colored_vertex(bot, col);
+    }
+    for col in 0..(stops.len() - 1) {
+        let base = (col * 2) as u32;
+        mesh.add_triangle(base, base + 1, base + 2);
+        mesh.add_triangle(base + 1, base + 3, base + 2);
+    }
+    clipped.add(mesh);
+}
+
+fn paint_mini_mic_waveform(ui: &mut egui::Ui, p: &Palette, vu_rms: f32, time_sec: f64) {
+    let bars = 7usize;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(30.0, 14.0), Sense::hover());
+    let level = vu_rms.clamp(0.0, 1.0);
+    let step = rect.width() / bars as f32;
+    for i in 0..bars {
+        let dist = ((i as f32) - 3.0).abs() / 3.0;
+        let env = 0.4 + 0.6 * (1.0 - dist * dist);
+        let wave = (0.5 + 0.5 * (time_sec * 8.0 + i as f64 * 0.9).sin()) as f32;
+        let h = (3.0 + (rect.height() - 3.0) * env * (level * 0.85 + 0.15 * wave))
+            .clamp(3.0, rect.height());
+        let cx = rect.left() + step * (i as f32 + 0.5);
+        let bar = Rect::from_center_size(Pos2::new(cx, rect.center().y), Vec2::new(2.2, h));
+        ui.painter()
+            .rect_filled(bar, CornerRadius::same(1), p.accent);
+    }
+}
+
+fn format_turn_caption(turn: &SessionTurnRecord) -> String {
+    if let Some((provider, id)) = turn.path_summary.split_once(" / ") {
+        format!("{provider} · {}", friendly_name(id))
+    } else if !turn.path_summary.trim().is_empty() {
+        turn.path_summary.clone()
+    } else {
+        turn.attribution_line.clone()
+    }
+}
+
+fn desired_buddy_state(snap: &LiveSessionSnapshot, aborted: bool) -> (BuddyMode, Option<String>) {
+    if aborted {
+        (BuddyMode::Paused, Some("Stopped".into()))
+    } else if snap.pending_confirmation.is_some() {
+        (BuddyMode::Paused, Some("Press F8 to confirm".into()))
+    } else if snap.listening {
+        (
+            BuddyMode::Listening {
+                mic_level: snap.vu_level_rms.clamp(0.0, 1.0),
+            },
+            Some("Listening...".into()),
+        )
+    } else if snap.busy {
+        (
+            BuddyMode::Thinking,
+            snap.thinking_summary
+                .clone()
+                .or_else(|| Some("Thinking...".into())),
+        )
+    } else if snap.speaking {
+        (BuddyMode::Done, Some("Speaking...".into()))
+    } else {
+        (BuddyMode::Idle, Some("SkyStrike".into()))
+    }
+}
+
+fn buddy_modes_close(a: BuddyMode, b: BuddyMode) -> bool {
+    match (a, b) {
+        (BuddyMode::Listening { mic_level: l1 }, BuddyMode::Listening { mic_level: l2 }) => {
+            (l1 - l2).abs() < 0.04
+        }
+        _ => a == b,
+    }
+}
+
+fn annotation_focus_point(ann: &OverlayAnnotation) -> Option<(f32, f32)> {
+    match &ann.shape {
+        OverlayShape::Arrow { to_x, to_y, .. } => Some((*to_x, *to_y)),
+        OverlayShape::Circle { cx, cy, .. } | OverlayShape::Ellipse { cx, cy, .. } => {
+            Some((*cx, *cy))
+        }
+        OverlayShape::Box {
+            x,
+            y,
+            width,
+            height,
+        } => Some((x + width * 0.5, y + height * 0.5)),
+        OverlayShape::Step { x, y, .. } => Some((*x, *y)),
+    }
 }
 
 fn effort_label(level: ReasoningEffort) -> &'static str {
     match level {
         ReasoningEffort::Low => "Low",
-        ReasoningEffort::Medium => "Med",
+        ReasoningEffort::Medium => "Medium",
         ReasoningEffort::High => "High",
     }
 }
@@ -3766,91 +5006,9 @@ fn effort_label(level: ReasoningEffort) -> &'static str {
 fn composer_model(s: &LiveSessionSnapshot) -> String {
     let model = &s.active_model;
     let (Some(route), Some(id)) = (model.route, model.model_id.as_deref()) else {
-        return "Instant only".into();
+        return "Instant Commands".into();
     };
-    let mut text =
-        if id.starts_with("gpt-") || id.starts_with("claude-") || id.starts_with("gemini-") {
-            friendly_name(id)
-        } else {
-            id.to_string()
-        };
-    if route.supports_effort(id) {
-        text.push_str(" · ");
-        text.push_str(effort_label(s.reasoning_effort));
-    }
-    text
-}
-
-fn paint_choice(ui: &egui::Ui, p: &Palette, r: &egui::Response, active: bool) {
-    if active || r.hovered() || r.has_focus() {
-        ui.painter().rect(
-            r.rect.shrink(1.),
-            8.,
-            if active { p.sky_soft } else { p.control_hover },
-            Stroke::new(
-                1.,
-                if active || r.has_focus() {
-                    p.sky_accent
-                } else {
-                    p.border
-                },
-            ),
-            StrokeKind::Inside,
-        );
-    }
-}
-
-fn composer_pill(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    glyph: Icon,
-    color: Color32,
-    text: &str,
-    max: f32,
-    open: bool,
-) -> egui::Response {
-    let width = (measure_text_width(ui, text, font_semibold(13.)) + 54.)
-        .ceil()
-        .min(max);
-    let r = click_area(ui, Vec2::new(width, 30.), text);
-    let rect = r.rect;
-    let fill = if open {
-        p.sky_soft
-    } else if r.hovered() {
-        p.control_hover
-    } else {
-        p.surface
-    };
-    let border = if r.has_focus() || open {
-        p.sky_accent
-    } else {
-        p.border
-    };
-    ui.painter()
-        .rect(rect, 15., fill, Stroke::new(1., border), StrokeKind::Inside);
-    icon(
-        ui.painter(),
-        glyph,
-        rect.left_center() + Vec2::new(16., 0.),
-        1.,
-        color,
-    );
-    fit_label(
-        ui,
-        rect.left_center() + Vec2::new(29., 0.),
-        width - 50.,
-        text,
-        font_semibold(13.),
-        p.text,
-    );
-    icon(
-        ui.painter(),
-        Icon::Chevron,
-        rect.right_center() - Vec2::new(14., 0.),
-        1.,
-        p.text_secondary,
-    );
-    r
+    format!("{} · {}", provider_pill_name(route), friendly_name(id))
 }
 
 fn model_pin(route: ProviderRoute, id: &str, s: &LiveSessionSnapshot) -> PinnedModel {
@@ -3903,6 +5061,7 @@ impl VerificationTiers {
         }
     }
 
+    #[cfg(test)]
     fn candidates(&self) -> impl Iterator<Item = &str> {
         std::iter::once(self.full.as_str())
             .chain(self.without_age.as_deref())
@@ -4148,6 +5307,7 @@ fn measure_text_width(ui: &egui::Ui, text: &str, font: egui::FontId) -> f32 {
         .x
 }
 
+#[cfg(test)]
 fn select_fitting_status<'a>(
     ui: &egui::Ui,
     available_width: f32,
@@ -4170,73 +5330,6 @@ fn fit_label(ui: &egui::Ui, pos: Pos2, width: f32, text: &str, font: egui::FontI
     let galley = ui.painter().layout_job(job);
     ui.painter()
         .galley(pos - Vec2::new(0., galley.size().y * 0.5), galley, col);
-}
-
-fn render_conversation_turn(
-    ui: &mut egui::Ui,
-    p: &Palette,
-    turn: &SessionTurnRecord,
-    compact: bool,
-) {
-    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-        egui::Frame::new()
-            .fill(p.surface)
-            .stroke(Stroke::new(1., p.border))
-            .corner_radius(14)
-            .inner_margin(Margin::symmetric(16, if compact { 8 } else { 12 }))
-            .show(ui, |ui| {
-                ui.set_max_width(ui.available_width().min(480.));
-                ui.label(
-                    RichText::new(&turn.transcript)
-                        .font(font_body(15.))
-                        .color(p.text),
-                );
-            });
-    });
-    if turn.action_summary.is_empty() {
-        return;
-    }
-    ui.add_space(if compact { 4. } else { 12. });
-    ui.label(
-        RichText::new("SkyStrike")
-            .font(font_semibold(13.))
-            .color(p.text_secondary),
-    );
-    ui.label(
-        RichText::new(&turn.action_summary)
-            .font(font_body(15.))
-            .color(p.text),
-    );
-    if let Some(reply) = &turn.spoken_reply
-        && reply.trim() != turn.action_summary.trim()
-    {
-        ui.label(
-            RichText::new(format!("Spoke “{reply}”"))
-                .font(font_body(13.))
-                .color(p.sky_accent),
-        );
-    }
-    let caption = if let Some((_, id)) = turn.path_summary.split_once(" / ") {
-        let voice = turn
-            .attribution_line
-            .rsplit(" · ")
-            .next()
-            .unwrap_or_default();
-        format!(
-            "{} · {} · {voice}",
-            friendly_name(id),
-            turn.latency.engine_used
-        )
-    } else {
-        turn.attribution_line.clone()
-    };
-    ui.label(
-        RichText::new(caption)
-            .font(font_body(12.))
-            .color(p.weak_text),
-    )
-    .on_hover_text(&turn.attribution_line);
-    ui.add_space(if compact { 12. } else { 24. });
 }
 
 fn studio_card<R>(
@@ -4430,7 +5523,7 @@ mod tests {
     }
 
     #[test]
-    fn compact_picker_opens_add_provider_and_returns_focus_after_selection() {
+    fn compact_picker_switches_model_in_one_click_and_returns_focus() {
         let ctx = egui::Context::default();
         apply_studio_visuals(&ctx);
         let mut frame = eframe::Frame::_new_kittest();
@@ -4439,10 +5532,11 @@ mod tests {
             ..Default::default()
         });
         app.capture_out = None;
+        let mut commands = app.session.capture_headless_commands();
         let mut render = |app: &mut SkyStrikeApp, events| {
             let mut output = ctx.run_ui(
                 egui::RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(640., 480.))),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(760., 300.))),
                     events,
                     ..Default::default()
                 },
@@ -4450,13 +5544,14 @@ mod tests {
             );
             output.textures_delta.clear();
             assert!(!output.shapes.is_empty());
+            output
         };
         for _ in 0..3 {
-            render(&mut app, vec![]);
+            let _ = render(&mut app, vec![]);
         }
         let mut click = |app: &mut SkyStrikeApp, pos| {
             for pressed in [true, false] {
-                render(
+                let _ = render(
                     app,
                     vec![
                         egui::Event::PointerMoved(pos),
@@ -4469,21 +5564,34 @@ mod tests {
                     ],
                 );
             }
-            for _ in 0..2 {
-                render(app, vec![]);
-            }
+            let _ = render(app, vec![]);
+            render(app, vec![])
         };
-        let model = app.anchors[0].center();
-        click(&mut app, model);
+        let model_pill = app.anchors[0].center();
+        let out = click(&mut app, model_pill);
         assert_eq!(app.switcher, Some(Switcher::Brain));
-        let picker = app.switcher_rect;
-        click(&mut app, picker.left_bottom() + Vec2::new(70., -26.));
-        assert_eq!(app.rail, BrainTab::Add);
-        click(&mut app, picker.min + Vec2::new(80., 146.));
-        assert_eq!(app.rail, BrainTab::Provider(ProviderRoute::GeminiCli));
-        click(&mut app, picker.min + Vec2::new(280., 66.));
+        assert!(app.switcher_rect.is_positive());
+
+        let target_pos = out
+            .shapes
+            .iter()
+            .find_map(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    return None;
+                };
+                (text.galley.text() == "Gemini 4 Carbon")
+                    .then(|| text.pos + text.galley.size() * 0.5)
+            })
+            .expect("Antigravity Gemini 4 Carbon row visible in 1-click picker");
+        let _ = click(&mut app, target_pos);
         assert_eq!(app.switcher, None);
-        render(&mut app, vec![egui::Event::Text("Type immediately".into())]);
+        assert!(matches!(
+            commands.try_recv(),
+            Ok(LiveSessionCommand::PickModel { pin, .. })
+                if pin.route == ProviderRoute::AntigravityCli
+                    && pin.model_id == "gemini-4-carbon-medium"
+        ));
+        let _ = render(&mut app, vec![egui::Event::Text("Type immediately".into())]);
         assert_eq!(app.composer_input, "Type immediately");
     }
 
@@ -4491,6 +5599,7 @@ mod tests {
     fn composer_and_picker_fit_both_themes_at_all_supported_sizes() {
         for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
             for size in [
+                Vec2::new(760., 300.),
                 Vec2::new(1280., 800.),
                 Vec2::new(960., 640.),
                 Vec2::new(640., 480.),
@@ -4521,8 +5630,6 @@ mod tests {
                         output.textures_delta.clear();
                         assert!(!output.shapes.is_empty());
                         if pass == 2 {
-                            // The popup frame can fit while its disclosure or
-                            // bottom controls are clipped by the inner pane.
                             let visible = |label: &str| {
                                 output.shapes.iter().any(|shape| {
                                     let egui::Shape::Text(text) = &shape.shape else {
@@ -4537,51 +5644,38 @@ mod tests {
                                             .contains_rect(text.visual_bounding_rect())
                                 })
                             };
-                            let mut expected = vec![
-                                "Dry-Run",
-                                "Settings",
-                                "Run",
-                                "David",
-                                "Numbers",
-                                "Esc×2 Stop",
-                            ];
+                            // Main workspace must never expose cryptic 3-letter codes.
+                            for forbidden in ["STT", "TTS", "UIA", "DSL", "WGC"] {
+                                assert!(
+                                    !output.shapes.iter().any(|shape| {
+                                        let egui::Shape::Text(text) = &shape.shape else {
+                                            return false;
+                                        };
+                                        text.galley
+                                            .text()
+                                            .split_whitespace()
+                                            .any(|w| w == forbidden)
+                                    }),
+                                    "{demo:?} {theme:?} {size:?}: cryptic code {forbidden} leaked onto main screen"
+                                );
+                            }
+                            let mut expected = vec![mode_short_label(app.mode)];
                             if demo == DemoState::Onboarding {
-                                expected.extend([
-                                    "Enable local voice · 493 MB",
-                                    "Instant only",
-                                    "Text only",
-                                ]);
+                                expected.push("Instant Commands");
+                                expected.push("Do you see the plus button?");
                             } else {
-                                expected.extend([
-                                    "GPT-6.3-Astra · Med",
-                                    "Parakeet V3 · DirectML",
-                                    "Target: Notepad",
-                                ]);
+                                expected.push("Antigravity · Gemini 4 Neon");
+                                expected.push("You mean this?");
                             }
                             if demo == DemoState::Switcher {
-                                if size.x == 1280. {
-                                    assert!(visible(
-                                        "Chat & preview only · Suggested · gemini-4-neon · Gemini CLI · stdio://gemini-cli"
-                                    ));
-                                }
                                 expected.extend([
-                                    "Favorites",
-                                    "ChatGPT Codex",
-                                    "Claude Code",
-                                    "Gemini CLI",
-                                    "Instant only",
-                                    "Add provider",
-                                    "Custom model ID…",
-                                    "Use",
-                                    "Effort",
-                                    "Test",
-                                    "Refresh",
-                                    DISCLOSURE,
+                                    "Reasoning effort",
+                                    "Low",
+                                    "Medium",
+                                    "High",
+                                    "Antigravity (Google Sign-In)",
+                                    "Gemini 4 Neon",
                                 ]);
-                            } else if demo == DemoState::Onboarding {
-                                expected.push("Enable local voice to speak, or type below");
-                            } else {
-                                expected.push("Click or hold Right Ctrl to talk");
                             }
                             for label in expected {
                                 assert!(
@@ -4591,15 +5685,14 @@ mod tests {
                             }
                         }
                     }
-                    let [brain, ears, voice] = app.anchors;
-                    for rect in [brain, ears, voice, app.composer_rect] {
+                    let [model_pill, mode_pill, drop_btn] = app.anchors;
+                    for rect in [model_pill, mode_pill, drop_btn, app.composer_rect] {
                         assert!(
                             rect.is_positive() && rect.is_finite() && screen.contains_rect(rect),
                             "{demo:?} {theme:?} {screen:?} {rect:?}"
                         );
                     }
-                    assert!(brain.right() < ears.left() && ears.right() < voice.left());
-                    for trigger in [brain, ears, voice] {
+                    for trigger in [model_pill, mode_pill, drop_btn] {
                         assert!(app.composer_rect.contains_rect(trigger));
                     }
                     assert_eq!(
@@ -4612,17 +5705,10 @@ mod tests {
                             "switcher rect missing for {size:?}"
                         );
                         assert!(
-                            screen.contains_rect(app.switcher_rect)
-                                && app.switcher_rect.bottom() <= app.composer_rect.top() - 8.,
-                            "switcher {:?} overlapped composer {:?} at {size:?}",
+                            screen.contains_rect(app.switcher_rect),
+                            "switcher {:?} out of screen {:?} at {size:?}",
                             app.switcher_rect,
-                            app.composer_rect
-                        );
-                        assert!(
-                            (app.switcher_rect.left() - app.composer_rect.left()).abs() <= 2.0,
-                            "switcher {:?} not stage-aligned with brain {:?} at {size:?}",
-                            app.switcher_rect,
-                            brain
+                            screen
                         );
                     }
                     assert!(app.session.snapshot().latest_ui_elements.is_empty());
@@ -4717,13 +5803,18 @@ mod tests {
         );
         assert_eq!(claude[0].model_id, "claude-opus-5-6");
         let all = model_rows(&s, BrainTab::Instant, "gemini");
-        assert!(all.iter().all(|p| p.route == ProviderRoute::GeminiCli));
+        assert!(all.iter().all(|p| matches!(
+            p.route,
+            ProviderRoute::AntigravityCli | ProviderRoute::GeminiCli
+        )));
+        assert!(all.iter().any(|p| p.model_id == "gemini-4-neon-medium"));
         assert!(all.iter().any(|p| p.model_id == "gemini-4-neon"));
         assert!(all.iter().any(|p| p.model_id == "gemini-helium"));
         assert_eq!(
             rail_items(&s).iter().map(|t| t.name()).collect::<Vec<_>>(),
             [
                 "Favorites",
+                "Antigravity",
                 "ChatGPT Codex",
                 "Claude Code",
                 "Gemini CLI",
@@ -5062,5 +6153,164 @@ mod tests {
             &s,
             &model_pin(ProviderRoute::GeminiCli, "gemini-3.8-flash", &s)
         ));
+    }
+
+    #[test]
+    fn compact_command_bar_auto_resizes_for_picker_and_drawers_and_restores() {
+        let ctx = egui::Context::default();
+        apply_studio_visuals(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut app = SkyStrikeApp::new(HudLaunchConfig::default());
+        let mut current_size = Vec2::new(760.0, COMPACT_VIEWPORT_HEIGHT);
+
+        let mut step_frame = |app: &mut SkyStrikeApp, size: &mut Vec2, time: f64| {
+            let screen = Rect::from_min_size(Pos2::ZERO, *size);
+            let mut input = egui::RawInput {
+                screen_rect: Some(screen),
+                time: Some(time),
+                predicted_dt: 1.0 / 60.0,
+                ..Default::default()
+            };
+            input
+                .viewports
+                .entry(egui::ViewportId::ROOT)
+                .or_default()
+                .inner_rect = Some(screen);
+            let mut out = ctx.run_ui(input, |ui| {
+                eframe::App::ui(app, ui, &mut frame);
+            });
+            out.textures_delta.clear();
+            let cmds = out
+                .viewport_output
+                .get(&egui::ViewportId::ROOT)
+                .map(|vo| vo.commands.clone())
+                .unwrap_or_default();
+            for cmd in &cmds {
+                if let ViewportCommand::InnerSize(next) = cmd {
+                    *size = *next;
+                }
+            }
+            (out, cmds)
+        };
+
+        // Idle compact command bar stays at 760x300 and emits no InnerSize commands.
+        let mut t = 0.0;
+        for _ in 0..3 {
+            t += 0.016;
+            let (_, cmds) = step_frame(&mut app, &mut current_size, t);
+            assert!(
+                !cmds
+                    .iter()
+                    .any(|c| matches!(c, ViewportCommand::InnerSize(_))),
+                "idle compact bar must not emit InnerSize"
+            );
+        }
+        assert_eq!(current_size, Vec2::new(760.0, COMPACT_VIEWPORT_HEIGHT));
+
+        // Opening the T3 Model Picker smoothly expands height to PICKER_EXPANDED_HEIGHT
+        // and keeps the bottom "Providers" footer completely visible with zero clipping.
+        app.toggle_switcher(Switcher::Brain);
+        let mut saw_intermediate = false;
+        let mut last_out = None;
+        for _ in 0..40 {
+            t += 0.016;
+            let (out, _) = step_frame(&mut app, &mut current_size, t);
+            if current_size.y > COMPACT_VIEWPORT_HEIGHT + 1.0
+                && current_size.y < PICKER_EXPANDED_HEIGHT - 1.0
+            {
+                saw_intermediate = true;
+            }
+            last_out = Some(out);
+            if (current_size.y - PICKER_EXPANDED_HEIGHT).abs() <= 0.5 {
+                break;
+            }
+        }
+        assert!(saw_intermediate, "picker expansion should animate smoothly");
+        assert_eq!(current_size.y, PICKER_EXPANDED_HEIGHT);
+        let expanded_screen = Rect::from_min_size(Pos2::ZERO, current_size);
+        let out = last_out.expect("rendered frame");
+        assert!(
+            out.shapes.iter().any(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    return false;
+                };
+                text.galley.text() == "Providers"
+                    && !text.galley.elided
+                    && shape
+                        .clip_rect
+                        .intersect(expanded_screen)
+                        .expand(1.0)
+                        .contains_rect(text.visual_bounding_rect())
+            }),
+            "Providers footer must be 100% visible with zero clipping at expanded height"
+        );
+
+        // Opening Settings expands further to DRAWER_EXPANDED_HEIGHT (~560px).
+        app.close_switcher();
+        app.view = StudioView::Providers;
+        for _ in 0..40 {
+            t += 0.016;
+            let _ = step_frame(&mut app, &mut current_size, t);
+            if (current_size.y - DRAWER_EXPANDED_HEIGHT).abs() <= 0.5 {
+                break;
+            }
+        }
+        assert_eq!(current_size.y, DRAWER_EXPANDED_HEIGHT);
+
+        // Returning to compact workspace smoothly restores back to 300px and stops resizing.
+        app.view = StudioView::Workspace;
+        for _ in 0..40 {
+            t += 0.016;
+            let _ = step_frame(&mut app, &mut current_size, t);
+            if (current_size.y - COMPACT_VIEWPORT_HEIGHT).abs() <= 0.5 {
+                break;
+            }
+        }
+        assert_eq!(current_size.y, COMPACT_VIEWPORT_HEIGHT);
+        t += 0.016;
+        let (_, settled_cmds) = step_frame(&mut app, &mut current_size, t);
+        assert!(
+            !settled_cmds
+                .iter()
+                .any(|c| matches!(c, ViewportCommand::InnerSize(_))),
+            "settled compact bar must stop emitting InnerSize"
+        );
+
+        // Opening History drawer expands to DRAWER_EXPANDED_HEIGHT, and closing restores 300px.
+        app.history_open = true;
+        for _ in 0..40 {
+            t += 0.016;
+            let _ = step_frame(&mut app, &mut current_size, t);
+            if (current_size.y - DRAWER_EXPANDED_HEIGHT).abs() <= 0.5 {
+                break;
+            }
+        }
+        assert_eq!(current_size.y, DRAWER_EXPANDED_HEIGHT);
+        app.history_open = false;
+        for _ in 0..40 {
+            t += 0.016;
+            let _ = step_frame(&mut app, &mut current_size, t);
+            if (current_size.y - COMPACT_VIEWPORT_HEIGHT).abs() <= 0.5 {
+                break;
+            }
+        }
+        assert_eq!(current_size.y, COMPACT_VIEWPORT_HEIGHT);
+
+        // Capture sessions must never auto-resize.
+        let mut capture_app = SkyStrikeApp::new(HudLaunchConfig {
+            capture_out: Some(PathBuf::from("capture-no-resize.png")),
+            demo_state: Some(DemoState::Switcher),
+            ..Default::default()
+        });
+        capture_app.capture_out = None;
+        let mut capture_size = Vec2::new(760.0, COMPACT_VIEWPORT_HEIGHT);
+        t += 0.016;
+        let (_, capture_cmds) = step_frame(&mut capture_app, &mut capture_size, t);
+        assert!(
+            !capture_cmds
+                .iter()
+                .any(|c| matches!(c, ViewportCommand::InnerSize(_))),
+            "--capture mode must never emit InnerSize"
+        );
     }
 }

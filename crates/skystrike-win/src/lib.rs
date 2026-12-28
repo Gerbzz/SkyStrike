@@ -12,9 +12,46 @@
 //! - [`hooks`]: `THREAD_PRIORITY_HIGHEST` LL hooks (`<=600 ms` `Esc×2`, `let_go_records`, physical `F8`).
 
 pub mod capture;
+pub mod ff_app_names;
+pub mod ff_capture_ring;
+pub mod ff_capturer;
+pub mod ff_event_poster;
+pub mod ff_kbd_layout;
+pub mod ff_own_windows;
+pub mod ff_secure_mask;
+pub mod ff_win_ax;
+pub mod ff_win_background;
+pub mod ff_win_brain;
+pub mod ff_win_capture;
+pub mod ff_win_displays;
+pub mod ff_win_frame;
+pub mod ff_win_hooks;
+pub mod ff_win_input;
+pub mod ff_win_interrupt;
+pub mod ff_win_keys;
+pub mod ff_win_monitor;
+pub mod ff_win_uia;
+pub mod ff_win_winlist;
+pub mod ff_winacl;
 pub mod hdr;
 pub mod hooks;
 pub mod input;
+pub mod os_browser_cdp;
+pub mod os_ctrl_detail;
+pub mod os_ctrl_front;
+pub mod os_ctrl_windows;
+pub mod os_hotkey;
+pub mod os_idle;
+pub mod os_input_guard;
+pub mod os_native_win;
+pub mod os_paste;
+pub mod os_pointer;
+pub mod os_screen_sample;
+pub mod os_target_check;
+pub mod os_visibility;
+pub mod os_win_apps;
+pub mod os_win_capture;
+pub mod os_zoom;
 pub mod uia_worker;
 pub mod wgc;
 

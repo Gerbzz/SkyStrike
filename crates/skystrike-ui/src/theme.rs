@@ -119,6 +119,59 @@ pub mod palette {
     }
 }
 
+/// PWDS 2026 Strike Companion ("The Drop") & Screen-Drawing Overlay design tokens
+/// for 100% pure-Rust `tiny-skia` rendering.
+pub mod companion {
+    /// Glossy PWDS Strike Orange gradient stops (`#ff7e29` -> `#f97316` -> `#c2410c`).
+    pub const STRIKE_ORANGE_HI: [u8; 4] = [0xFF, 0x7E, 0x29, 0xFF];
+    pub const STRIKE_ORANGE: [u8; 4] = [0xF9, 0x73, 0x16, 0xFF];
+    pub const STRIKE_ORANGE_DEEP: [u8; 4] = [0xC2, 0x41, 0x0C, 0xFF];
+
+    /// Telemetry sky highlight (`#38bdf8`).
+    pub const SKY_ACCENT: [u8; 4] = [0x38, 0xBD, 0xF8, 0xFF];
+
+    /// Paused / hold amber gradient stops.
+    pub const HOLD_HI: [u8; 4] = [0xFD, 0xD8, 0x5D, 0xFF];
+    pub const HOLD: [u8; 4] = [0xF2, 0xA6, 0x00, 0xFF];
+    pub const HOLD_DEEP: [u8; 4] = [0xC9, 0x7E, 0x00, 0xFF];
+
+    /// Error rose-red gradient stops.
+    pub const ERROR_HI: [u8; 4] = [0xFB, 0x71, 0x85, 0xFF];
+    pub const ERROR: [u8; 4] = [0xE3, 0x36, 0x5A, 0xFF];
+    pub const ERROR_DEEP: [u8; 4] = [0xB9, 0x1C, 0x3C, 0xFF];
+
+    /// Done / landed emerald ring & status dot (`#22c55e`).
+    pub const LANDED_EMERALD: [u8; 4] = [0x22, 0xC5, 0x5E, 0xFF];
+
+    /// Floating obsidian-glass pill surface & ink tokens (`#0d1017`).
+    pub const OBSIDIAN_GLASS: [u8; 4] = [0x0D, 0x10, 0x17, 0xEB];
+    pub const OBSIDIAN_BORDER: [u8; 4] = [0xF9, 0x73, 0x16, 0x99];
+    pub const OBSIDIAN_TEXT: [u8; 4] = [0xF3, 0xF5, 0xF8, 0xFF];
+    pub const DARK_HALO: [u8; 4] = [0x0B, 0x0D, 0x11, 0x80];
+    pub const SHIMMER_GOLD: [u8; 4] = [0xFF, 0xE6, 0xB3, 0xCC];
+
+    /// Drop geometry: circle `r = 11` centered at `(18, 18)` tangent to pointer tip `(3, 3)`.
+    pub const DROP_RADIUS: f32 = 11.0;
+    pub const DROP_CENTER: (f32, f32) = (18.0, 18.0);
+    pub const DROP_TIP: (f32, f32) = (3.0, 3.0);
+
+    /// Companion motion & timing constants.
+    pub const BREATH_PERIOD_S: f64 = 3.6;
+    pub const SHIMMER_PERIOD_S: f64 = 1.1;
+    pub const TRAIL_SAMPLES: usize = 6;
+    pub const TRAIL_STEP_S: f64 = 0.028;
+    pub const MAX_TILT_DEG: f32 = 28.0;
+    pub const MIN_FLIGHT_S: f64 = 0.22;
+    pub const MAX_FLIGHT_S: f64 = 0.55;
+    pub const CLICK_RIPPLE_DURATION_S: f64 = 0.55;
+    pub const DONE_BURST_DURATION_S: f64 = 0.65;
+
+    /// Timed screen-drawing animation defaults.
+    pub const DEFAULT_ANNOTATION_DURATION_S: f64 = 14.0;
+    pub const ANNOTATION_DRAW_IN_S: f64 = 0.35;
+    pub const ANNOTATION_FADE_OUT_S: f64 = 0.40;
+}
+
 pub fn font_display(size: f32) -> FontId {
     FontId::new(size, FontFamily::Name(Arc::from("display")))
 }

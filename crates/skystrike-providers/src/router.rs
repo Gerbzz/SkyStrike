@@ -20,6 +20,7 @@ pub enum ProviderRoute {
     ChatGptCodex,
     ClaudeCode,
     GeminiCli,
+    AntigravityCli,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,6 +58,7 @@ impl ProviderRoute {
         Self::ChatGptCodex,
         Self::ClaudeCode,
         Self::GeminiCli,
+        Self::AntigravityCli,
     ];
 
     pub const fn id(self) -> &'static str {
@@ -75,6 +77,7 @@ impl ProviderRoute {
             Self::ChatGptCodex => "chatgpt",
             Self::ClaudeCode => "claude_code",
             Self::GeminiCli => "gemini_cli",
+            Self::AntigravityCli => "antigravity_cli",
         }
     }
 
@@ -94,6 +97,7 @@ impl ProviderRoute {
             Self::ChatGptCodex => "ChatGPT Subscription (Codex)",
             Self::ClaudeCode => "Claude Subscription (Claude Code)",
             Self::GeminiCli => "Gemini Subscription (Gemini CLI)",
+            Self::AntigravityCli => "Antigravity",
         }
     }
 
@@ -113,6 +117,7 @@ impl ProviderRoute {
             Self::ChatGptCodex => "stdio://codex-exec",
             Self::ClaudeCode => "stdio://claude-code",
             Self::GeminiCli => "stdio://gemini-cli",
+            Self::AntigravityCli => "stdio://antigravity-acp",
         }
     }
 
@@ -186,6 +191,13 @@ impl ProviderRoute {
                 "sonnet",
                 "fable",
             ],
+            Self::AntigravityCli => &[
+                "gemini-4-neon-medium",
+                "gemini-4-neon-high",
+                "gemini-4-carbon-medium",
+                "gemini-4-hydrogen-medium",
+                "gemini-pro-orchestrator-neon",
+            ],
         }
     }
 
@@ -208,14 +220,15 @@ impl ProviderRoute {
             | Self::Vllm
             | Self::ChatGptCodex
             | Self::ClaudeCode
-            | Self::GeminiCli => None,
+            | Self::GeminiCli
+            | Self::AntigravityCli => None,
         }
     }
 
     pub const fn is_subscription(self) -> bool {
         matches!(
             self,
-            Self::ChatGptCodex | Self::ClaudeCode | Self::GeminiCli
+            Self::ChatGptCodex | Self::ClaudeCode | Self::GeminiCli | Self::AntigravityCli
         )
     }
 
@@ -751,6 +764,10 @@ mod tests {
         assert_eq!(ChatGptCodex.default_model(), "gpt-6.3-astra");
         assert_eq!(Google.curated_models(), GeminiCli.curated_models());
         assert_eq!(GeminiCli.default_model(), "gemini-3.8-flash");
+        assert_eq!(AntigravityCli.id(), "antigravity_cli");
+        assert_eq!(AntigravityCli.display_name(), "Antigravity");
+        assert!(AntigravityCli.is_subscription());
+        assert_eq!(AntigravityCli.default_model(), "gemini-4-neon-medium");
         assert_eq!(TrustedRouter.default_model(), "google/gemini-4-neon");
         assert_eq!(OpenRouter.default_model(), "google/gemini-4-neon");
         assert_eq!(DeepSeek.default_base_url(), "https://api.deepseek.com");
