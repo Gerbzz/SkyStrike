@@ -554,9 +554,7 @@ impl WinInputInjector {
 
     #[cfg(windows)]
     fn check_point(&self, hwnd: isize, x: i32, y: i32) -> Result<(), String> {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
-        let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+        let root = root_window_at_point(x, y);
         if root.is_invalid() || root.0 as isize != hwnd {
             return Err("Pointer destination is outside the target or occluded".into());
         }
@@ -665,6 +663,22 @@ impl WinInputInjector {
                 }
                 ActionCommand::ToggleMute => {
                     return self.send_vk_combo(&[0xAD], None).map_err(WinError::Os);
+                }
+                ActionCommand::Press { combo }
+                    if matches!(
+                        combo.to_ascii_lowercase().as_str(),
+                        "volume_up"
+                            | "volume_down"
+                            | "volume_mute"
+                            | "mute"
+                            | "media_play_pause"
+                            | "media_stop"
+                            | "media_next"
+                            | "media_prev"
+                    ) =>
+                {
+                    let keys = parse_key_combo(combo).map_err(WinError::Os)?;
+                    return self.send_vk_combo(&keys, None).map_err(WinError::Os);
                 }
                 ActionCommand::Move { x, y } if self.interactive_canvas_input => {
                     return self.move_pointer_desktop(*x, *y, ui_elements);
@@ -2074,34 +2088,152 @@ fn point_in_padded_rects(x: i32, y: i32, rects: &[[i32; 4]], pad: i64) -> bool {
     })
 }
 
-/// Returns `true` when `(x, y)` hits any window belonging to the current SkyStrike process.
+/// Returns the root top-level window handle directly beneath `(x, y)`, transparently passing
+/// through click-through (`WM_NCHITTEST == HTTRANSPARENT`) pixels of SkyStrike's own layered
+/// overlay (`SkyStrikeInkOverlayClass`: companion buddy cursor, stroke arrows, reply drawer).
+/// Clickable overlay buttons (`HTCLIENT`: TALK/PAUSE, STOP, number badges) and SkyStrike's own
+/// main application window ALWAYS return SkyStrike's own HWND so input never hits SkyStrike UI.
 #[cfg(windows)]
-fn point_hits_own_process(x: i32, y: i32) -> bool {
-    use windows::Win32::Foundation::POINT;
+fn root_window_at_point(x: i32, y: i32) -> windows::Win32::Foundation::HWND {
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GA_ROOT, GetAncestor, GetWindowThreadProcessId, WindowFromPoint,
+        GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetWindow, GetWindowLongW,
+        GetWindowRect, GetWindowThreadProcessId, HTTRANSPARENT, IsIconic, IsWindowVisible,
+        SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NCHITTEST, WS_EX_TRANSPARENT, WindowFromPoint,
     };
-    let self_pid = std::process::id();
-    unsafe {
-        let hit = WindowFromPoint(POINT { x, y });
-        if hit.is_invalid() {
+
+    let own_pid = std::process::id();
+    let is_clickthrough_own_overlay = |h: HWND| -> bool {
+        if h.is_invalid() {
             return false;
         }
         let mut pid = 0u32;
-        GetWindowThreadProcessId(hit, Some(&mut pid));
-        if pid == self_pid {
-            return true;
+        unsafe {
+            GetWindowThreadProcessId(h, Some(&mut pid));
         }
-        let root = GetAncestor(hit, GA_ROOT);
-        if !root.is_invalid() {
-            let mut root_pid = 0u32;
-            GetWindowThreadProcessId(root, Some(&mut root_pid));
-            if root_pid == self_pid {
-                return true;
-            }
+        if pid != own_pid {
+            return false;
         }
+        let mut cls = [0u16; 64];
+        let n = unsafe { GetClassNameW(h, &mut cls) };
+        if n <= 0 || String::from_utf16_lossy(&cls[..n as usize]) != "SkyStrikeInkOverlayClass" {
+            return false;
+        }
+        let packed = (((y as i16 as u16) as u32) << 16) | ((x as i16 as u16) as u32);
+        let lparam = LPARAM(packed as isize);
+        let mut hit_res: usize = 0;
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                h,
+                WM_NCHITTEST,
+                WPARAM(0),
+                lparam,
+                SMTO_ABORTIFHUNG,
+                30,
+                Some(&mut hit_res),
+            )
+        };
+        ok.0 != 0 && (hit_res as isize) == (HTTRANSPARENT as isize)
+    };
+
+    let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+    if hit.is_invalid() {
+        return HWND::default();
     }
-    false
+    let root = unsafe {
+        let r = GetAncestor(hit, GA_ROOT);
+        if r.is_invalid() { hit } else { r }
+    };
+    if !is_clickthrough_own_overlay(root) {
+        return root;
+    }
+
+    let mut cur = root;
+    for _ in 0..256 {
+        let Ok(next) = (unsafe { GetWindow(cur, GW_HWNDNEXT) }) else {
+            break;
+        };
+        if next.is_invalid() {
+            break;
+        }
+        cur = next;
+        if !unsafe { IsWindowVisible(cur) }.as_bool() || unsafe { IsIconic(cur) }.as_bool() {
+            continue;
+        }
+        let ex = unsafe { GetWindowLongW(cur, GWL_EXSTYLE) } as u32;
+        if (ex & WS_EX_TRANSPARENT.0) != 0 {
+            continue;
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(cur, &mut rect) }.is_err() {
+            continue;
+        }
+        if x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom {
+            continue;
+        }
+        let mut cloaked: u32 = 0;
+        let cloak_ok = unsafe {
+            DwmGetWindowAttribute(
+                cur,
+                DWMWA_CLOAKED,
+                std::ptr::from_mut(&mut cloaked).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if cloak_ok.is_ok() && cloaked != 0 {
+            continue;
+        }
+        if is_clickthrough_own_overlay(cur) {
+            continue;
+        }
+        return cur;
+    }
+    HWND::default()
+}
+
+/// Returns the root top-level HWND at `(x, y)` ignoring SkyStrike's own `HTTRANSPARENT`
+/// click-through overlay pixels while still catching clickable overlay buttons and main windows.
+pub fn root_window_at_point_raw(x: i32, y: i32) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        let h = root_window_at_point(x, y);
+        (!h.is_invalid()).then_some(h.0 as isize)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y);
+        None
+    }
+}
+
+/// Returns `true` when `(x, y)` hits SkyStrike's own interactive window or clickable overlay
+/// button (`HTCLIENT`), ignoring non-interactive click-through overlay visuals (`HTTRANSPARENT`).
+pub fn point_hits_own_window(x: i32, y: i32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        let root = root_window_at_point(x, y);
+        if root.is_invalid() {
+            return false;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(root, Some(&mut pid));
+        }
+        pid == std::process::id()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y);
+        false
+    }
+}
+
+/// Returns `true` when `(x, y)` hits any non-click-through window belonging to SkyStrike.
+#[cfg(windows)]
+fn point_hits_own_process(x: i32, y: i32) -> bool {
+    point_hits_own_window(x, y)
 }
 
 /// Returns `true` when `(x, y)` lies on any connected monitor in the virtual desktop.
@@ -4256,22 +4388,16 @@ fn click_with_mouse_borrow_with(
 /// activating the window. Skips SkyStrike's own windows and desktop/taskbar shell chrome.
 #[cfg(windows)]
 fn activate_unfocused_window_at_point(x: i32, y: i32, abort: &AtomicBool) {
-    use windows::Win32::Foundation::POINT;
     use windows::Win32::UI::WindowsAndMessaging::{
-        GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
-        WindowFromPoint,
+        GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
     };
     if abort.load(Ordering::Acquire) {
         return;
     }
-    let root = unsafe {
-        let hit = WindowFromPoint(POINT { x, y });
-        if hit.is_invalid() {
-            return;
-        }
-        let r = GetAncestor(hit, GA_ROOT);
-        if r.is_invalid() { hit } else { r }
-    };
+    let root = root_window_at_point(x, y);
+    if root.is_invalid() {
+        return;
+    }
     if root == unsafe { GetForegroundWindow() } {
         return;
     }

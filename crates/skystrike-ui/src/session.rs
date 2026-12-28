@@ -1874,26 +1874,37 @@ fn target_id(t: &ForegroundTarget) -> WindowIdentity {
 }
 fn independent(cmd: &ActionCommand) -> bool {
     use ActionCommand::*;
-    matches!(
-        cmd,
+    match cmd {
         LaunchApp { .. }
-            | OpenUrl { .. }
-            | FocusWindow { .. }
-            | CloseWindow { .. }
-            | ToggleMute
-            | MediaKey { .. }
-            | SetVolume { .. }
-            | Wait { .. }
-            | DrawArrow { .. }
-            | DrawCircle { .. }
-            | DrawBox { .. }
-            | PointAt { .. }
-            | Look { .. }
-            | SetPlan { .. }
-            | CompletePlanStep { .. }
-            | SwitchMonitor { .. }
-            | Zoom { .. }
-    )
+        | OpenUrl { .. }
+        | FocusWindow { .. }
+        | CloseWindow { .. }
+        | ToggleMute
+        | MediaKey { .. }
+        | SetVolume { .. }
+        | Wait { .. }
+        | DrawArrow { .. }
+        | DrawCircle { .. }
+        | DrawBox { .. }
+        | PointAt { .. }
+        | Look { .. }
+        | SetPlan { .. }
+        | CompletePlanStep { .. }
+        | SwitchMonitor { .. }
+        | Zoom { .. } => true,
+        Press { combo } => matches!(
+            combo.to_ascii_lowercase().as_str(),
+            "volume_up"
+                | "volume_down"
+                | "volume_mute"
+                | "mute"
+                | "media_play_pause"
+                | "media_stop"
+                | "media_next"
+                | "media_prev"
+        ),
+        _ => false,
+    }
 }
 
 fn matches_transition(cmd: &ActionCommand, target: &ForegroundTarget) -> bool {
@@ -7348,7 +7359,9 @@ impl Session {
                 }
             }
             self.s.pending_annotations.clear();
-            self.s.pending_annotations.extend(annotation);
+            if !matches!(cmd, Drag { .. } | Stroke { .. }) {
+                self.s.pending_annotations.extend(annotation);
+            }
             if let SafetyDecision::RequireConfirm { reason, .. } = decision {
                 let f8 = self.hooks.f8_approval_seq();
                 let application = if needs_target {
@@ -7717,11 +7730,15 @@ impl Session {
         } else if let ActionCommand::Move { x, y } = &cmd {
             self.fly_buddy_to(*x as f32, *y as f32, Some(plain_action(&cmd)));
         } else if let ActionCommand::Drag { x2, y2, .. } = &cmd {
-            self.fly_buddy_to(*x2 as f32, *y2 as f32, Some(plain_action(&cmd)));
+            self.fly_buddy_to(
+                (*x2 + 48) as f32,
+                (*y2 - 36) as f32,
+                Some(plain_action(&cmd)),
+            );
         } else if let ActionCommand::Stroke { points } = &cmd
             && let Some(&(lx, ly)) = points.last()
         {
-            self.fly_buddy_to(lx as f32, ly as f32, Some(plain_action(&cmd)));
+            self.fly_buddy_to((lx + 48) as f32, (ly - 36) as f32, Some(plain_action(&cmd)));
         } else {
             self.set_buddy_mode(BuddyMode::Working, Some(plain_action(&cmd)));
         }
@@ -8809,57 +8826,13 @@ fn check_click_point(
 }
 
 fn point_on_own_process(x: i32, y: i32) -> bool {
-    #[cfg(windows)]
-    {
-        use windows::Win32::{
-            Foundation::POINT,
-            UI::WindowsAndMessaging::{
-                GA_ROOT, GetAncestor, GetWindowThreadProcessId, WindowFromPoint,
-            },
-        };
-        let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
-        if hwnd.is_invalid() {
-            return false;
-        }
-        let own_pid = std::process::id();
-        let mut pid = 0u32;
-        unsafe {
-            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        }
-        if pid == own_pid {
-            return true;
-        }
-        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
-        if root.is_invalid() || root == hwnd {
-            return false;
-        }
-        let mut root_pid = 0u32;
-        unsafe {
-            let _ = GetWindowThreadProcessId(root, Some(&mut root_pid));
-        }
-        root_pid == own_pid
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (x, y);
-        false
-    }
+    skystrike_win::input::point_hits_own_window(x, y)
 }
 fn point_on_target(x: i32, y: i32, origin: Option<WindowIdentity>) -> bool {
-    #[cfg(windows)]
-    {
-        use windows::Win32::{
-            Foundation::POINT,
-            UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint},
-        };
-        let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
-        origin.is_some_and(|w| w.hwnd != 0 && root.0 as isize == w.hwnd)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (x, y, origin);
-        false
-    }
+    let Some(root) = skystrike_win::input::root_window_at_point_raw(x, y) else {
+        return false;
+    };
+    origin.is_some_and(|w| w.hwnd != 0 && root == w.hwnd)
 }
 fn drop_point(cmd: &ActionCommand) -> Option<(i32, i32)> {
     match cmd {
@@ -14266,5 +14239,16 @@ mod tests {
         session.submit("open chrome", "Voice", 12.0);
         assert_eq!(session.task_queue.len(), 1);
         assert_eq!(session.task_queue[0].text, "open chrome");
+
+        // Global hardware volume/media keys never require a focused target window.
+        assert!(independent(&ActionCommand::Press {
+            combo: "volume_down".into()
+        }));
+        assert!(independent(&ActionCommand::Press {
+            combo: "volume_up".into()
+        }));
+        assert!(!independent(&ActionCommand::Press {
+            combo: "ctrl+c".into()
+        }));
     }
 }
