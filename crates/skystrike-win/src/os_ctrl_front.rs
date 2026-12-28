@@ -1312,7 +1312,10 @@ mod tests {
             Duration::from_millis(5),
         );
         *active_pid.lock().unwrap() = Some(555);
-        thread::sleep(Duration::from_millis(30));
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        while keep.last_pid() != Some(555) && std::time::Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
         assert_eq!(keep.last_pid(), Some(555));
 
         *active_pid.lock().unwrap() = Some(100);
