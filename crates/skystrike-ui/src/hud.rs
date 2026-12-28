@@ -1514,8 +1514,14 @@ impl eframe::App for SkyStrikeApp {
                     }
                 }
                 StopClicked => self.session.send(LiveSessionCommand::StopAll),
+                TopBarMoved(x, y) => self
+                    .session
+                    .send(LiveSessionCommand::SetTopBarPos(Some([x, y]))),
+                TopBarReset => self
+                    .session
+                    .send(LiveSessionCommand::SetTopBarPos(Option::None)),
                 // Physical F8 keyboard edge is required for confirmation; clicks never approve.
-                ConfirmClicked | None | BadgeHit(_) => {}
+                ConfirmClicked | None | BadgeHit(_) | DragBar | DialogueNextPage => {}
                 BadgeClicked(target) => self.session.send(LiveSessionCommand::ClickBadge(target)),
             }
         }

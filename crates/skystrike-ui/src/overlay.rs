@@ -167,6 +167,10 @@ impl OverlayAnnotation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OverlayAction {
     None,
+    DragBar,
+    DialogueNextPage,
+    TopBarMoved(i32, i32),
+    TopBarReset,
     ToggleTalkClicked,
     StopClicked,
     ConfirmClicked,
@@ -462,21 +466,30 @@ impl PillLayout {
     }
 }
 
-/// Attached sleek translucent reply drawer rendered directly below the unified top bar when
-/// SkyStrike's live reply is too long for a single row. Strictly click-through (`HTTRANSPARENT`).
+/// Attached sleek translucent Pokémon-style paged dialogue box rendered directly below (or
+/// automatically flipped above when docked near the bottom of a screen) the floating bar.
+/// The body stays strictly click-through (`HTTRANSPARENT`); when multi-page, only the compact
+/// bottom-right `1/N ▼` button captures clicks (`HTCLIENT -> DialogueNextPage`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplyDrawerLayout {
     pub rect: HitRect,
     pub lines: Vec<String>,
     pub alpha: f32,
+    pub page_index: usize,
+    pub total_pages: usize,
+    pub page_complete: bool,
+    pub next_page_button: Option<HitRect>,
+    pub above_bar: bool,
 }
 
-/// Layout geometry for the unified always-on-top interactive top-of-monitor bar on the primary
-/// monitor (`y = mon_y + 14`), combining Talk/Pause + optional Stop/F8 controls with the live
-/// status dot, phase label, queue badge, inline reply snippet, and optional multi-line reply drawer.
+/// Layout geometry for the unified always-on-top draggable floating bar (defaulting to
+/// `y = mon_y + 14` centered on the primary monitor, or freely dragged anywhere on any monitor),
+/// combining a drag grip handle, Talk/Pause + optional Stop/F8 controls, live status dot,
+/// phase label, queue badge, inline reply snippet, and Pokémon-style paged dialogue drawer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UnifiedTopBarLayout {
     pub container: HitRect,
+    pub drag_handle: HitRect,
     pub talk_button: HitRect,
     pub stop_button: Option<HitRect>,
     pub confirm_button: Option<HitRect>,
@@ -493,11 +506,14 @@ pub struct UnifiedTopBarLayout {
 }
 
 impl UnifiedTopBarLayout {
-    /// Only the Talk/Pause button (`ToggleTalkClicked`) and optional Stop button (`StopClicked`)
-    /// capture pointer input (`HTCLIENT`). The physical-F8 confirmation indicator, status/queue
-    /// badges, inline reply text, and attached multi-line reply drawer strictly return
-    /// `OverlayAction::None` (`HTTRANSPARENT`).
+    /// Only the drag grip (`DragBar`), Talk/Pause (`ToggleTalkClicked`), optional Stop
+    /// (`StopClicked`), and optional multi-page Pokémon `▼` button (`DialogueNextPage`) capture
+    /// pointer input (`HTCLIENT`). The physical-F8 confirmation indicator, status/queue badges,
+    /// inline reply text, and dialogue box body strictly return `OverlayAction::None` (`HTTRANSPARENT`).
     pub fn hit_test(&self, x: i32, y: i32) -> OverlayAction {
+        if self.drag_handle.contains(x, y) {
+            return OverlayAction::DragBar;
+        }
         if self.talk_button.contains(x, y) {
             return OverlayAction::ToggleTalkClicked;
         }
@@ -506,12 +522,214 @@ impl UnifiedTopBarLayout {
         {
             return OverlayAction::StopClicked;
         }
+        if let Some(drawer) = &self.reply_drawer
+            && let Some(next_btn) = drawer.next_page_button
+            && next_btn.contains(x, y)
+        {
+            return OverlayAction::DialogueNextPage;
+        }
         OverlayAction::None
     }
 }
 
 const UNIFIED_INLINE_REPLY_MAX_CHARS: usize = 56;
 const UNIFIED_DRAWER_MAX_LINES: usize = 3;
+const POKEMON_CHARS_PER_SEC: f64 = 72.0;
+const POKEMON_PAGE_HOLD_S: f64 = 3.2;
+
+/// Word-wraps the ENTIRE `text` into Pokémon-style dialogue pages of at most `lines_per_page`
+/// lines fitting within `max_width` pixels, with ZERO `"..."` ellipsis truncation.
+pub fn paginate_vector_text(
+    text: &str,
+    font_size: f32,
+    max_width: f32,
+    lines_per_page: usize,
+) -> Vec<Vec<String>> {
+    let clean = normalize_single_line(text);
+    if clean.is_empty() || max_width <= 16.0 || lines_per_page == 0 {
+        return Vec::new();
+    }
+    let mut all_lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for word in clean.split_whitespace() {
+        if current.is_empty() {
+            if measure_vector_text(word, font_size) <= max_width {
+                current.push_str(word);
+            } else {
+                // Split extra-long tokens cleanly at character boundaries without ellipsis.
+                let mut chunk = String::new();
+                for ch in word.chars() {
+                    let mut cand = chunk.clone();
+                    cand.push(ch);
+                    if !chunk.is_empty() && measure_vector_text(&cand, font_size) > max_width {
+                        all_lines.push(std::mem::take(&mut chunk));
+                    }
+                    chunk.push(ch);
+                }
+                current = chunk;
+            }
+        } else {
+            let candidate = format!("{current} {word}");
+            if measure_vector_text(&candidate, font_size) <= max_width {
+                current = candidate;
+            } else {
+                all_lines.push(std::mem::take(&mut current));
+                if measure_vector_text(word, font_size) <= max_width {
+                    current.push_str(word);
+                } else {
+                    let mut chunk = String::new();
+                    for ch in word.chars() {
+                        let mut cand = chunk.clone();
+                        cand.push(ch);
+                        if !chunk.is_empty() && measure_vector_text(&cand, font_size) > max_width {
+                            all_lines.push(std::mem::take(&mut chunk));
+                        }
+                        chunk.push(ch);
+                    }
+                    current = chunk;
+                }
+            }
+        }
+    }
+    if !current.is_empty() {
+        all_lines.push(current);
+    }
+    all_lines
+        .chunks(lines_per_page)
+        .map(|chunk| chunk.to_vec())
+        .collect()
+}
+
+fn page_char_count(page: &[String]) -> usize {
+    page.iter().map(|l| l.chars().count()).sum()
+}
+
+fn page_reveal_seconds(page: &[String]) -> f64 {
+    let chars = page_char_count(page).max(1) as f64;
+    (chars / POKEMON_CHARS_PER_SEC).clamp(0.45, 2.6)
+}
+
+fn slice_page_chars(page: &[String], max_chars: usize) -> Vec<String> {
+    let mut remaining = max_chars;
+    let mut out = Vec::with_capacity(page.len());
+    for line in page {
+        if remaining == 0 {
+            break;
+        }
+        let count = line.chars().count();
+        if count <= remaining {
+            out.push(line.clone());
+            remaining -= count;
+        } else {
+            let partial: String = line.chars().take(remaining).collect();
+            out.push(partial);
+            remaining = 0;
+        }
+    }
+    if out.is_empty()
+        && let Some(first) = page.first()
+    {
+        out.push(first.chars().take(1).collect());
+    }
+    out
+}
+
+/// Computes the active Pokémon dialogue page, revealed typewriter lines, completion flag, and
+/// extra fade-hold duration needed for multi-page messages.
+/// At deterministic `age_s <= 0.001` (static snapshot / unit tests), reveals the full first page.
+fn resolve_pokemon_dialogue(
+    pages: &[Vec<String>],
+    age_s: f64,
+    manual_page: Option<(usize, f64)>,
+) -> (Vec<String>, usize, usize, bool, f64) {
+    let total = pages.len();
+    if total == 0 {
+        return (Vec::new(), 0, 0, true, 0.0);
+    }
+    let extra_hold_s: f64 = if total > 1 {
+        pages[..total - 1]
+            .iter()
+            .map(|p| page_reveal_seconds(p) + POKEMON_PAGE_HOLD_S)
+            .sum::<f64>()
+            + page_reveal_seconds(&pages[total - 1])
+    } else {
+        0.0
+    };
+
+    if let Some((idx, page_age_s)) = manual_page {
+        let p_idx = idx % total;
+        let page = &pages[p_idx];
+        let total_chars = page_char_count(page);
+        if page_age_s <= 0.001 {
+            return (page.clone(), p_idx, total, true, extra_hold_s);
+        }
+        let revealed = ((page_age_s * (POKEMON_CHARS_PER_SEC * 1.35)).floor() as usize).max(1);
+        if revealed >= total_chars {
+            return (page.clone(), p_idx, total, true, extra_hold_s);
+        }
+        return (
+            slice_page_chars(page, revealed),
+            p_idx,
+            total,
+            false,
+            extra_hold_s,
+        );
+    }
+
+    if age_s <= 0.001 {
+        return (pages[0].clone(), 0, total, true, extra_hold_s);
+    }
+
+    let mut elapsed = age_s;
+    for (p_idx, page) in pages.iter().enumerate() {
+        let reveal_s = page_reveal_seconds(page);
+        let is_last = p_idx + 1 == total;
+        let slot_s = reveal_s + POKEMON_PAGE_HOLD_S;
+        if is_last || elapsed < slot_s {
+            let total_chars = page_char_count(page);
+            let revealed = ((elapsed * POKEMON_CHARS_PER_SEC).floor() as usize).max(1);
+            if revealed >= total_chars {
+                return (page.clone(), p_idx, total, true, extra_hold_s);
+            }
+            return (
+                slice_page_chars(page, revealed),
+                p_idx,
+                total,
+                false,
+                extra_hold_s,
+            );
+        }
+        elapsed -= slot_s;
+    }
+
+    (
+        pages[total - 1].clone(),
+        total - 1,
+        total,
+        true,
+        extra_hold_s,
+    )
+}
+
+fn caption_banner_opacity_with_extra(
+    banner: &OverlayCaptionBanner,
+    age_s: f64,
+    extra_hold_s: f64,
+) -> f32 {
+    if banner.header.trim().is_empty() && banner.text.trim().is_empty() && banner.queue_count == 0 {
+        return 0.0;
+    }
+    let hold_s = CAPTION_BANNER_HOLD_S + extra_hold_s;
+    let lifetime_s = hold_s + CAPTION_BANNER_FADE_S;
+    if banner.active || age_s <= hold_s {
+        return 1.0;
+    }
+    if age_s >= lifetime_s {
+        return 0.0;
+    }
+    let remaining = lifetime_s - age_s;
+    (remaining / CAPTION_BANNER_FADE_S).clamp(0.0, 1.0) as f32
+}
 
 fn resolve_top_bar_phase_label(
     banner: Option<(&OverlayCaptionBanner, f32)>,
@@ -616,37 +834,106 @@ pub fn compute_unified_top_bar_layout(
     status_label: &str,
     caption_banner: Option<(&OverlayCaptionBanner, f64)>,
 ) -> Option<UnifiedTopBarLayout> {
+    compute_unified_top_bar_layout_ex(
+        monitor_rect,
+        monitor_rect,
+        None,
+        None,
+        listening,
+        active,
+        show_pill,
+        show_confirm,
+        confirmation_context,
+        status_label,
+        caption_banner,
+    )
+}
+
+/// Extended floating-bar layout supporting free-form dragging anywhere inside `frame_bounds`
+/// (`custom_anchor` in overlay-local coordinates), smart above/below Pokémon dialogue flip,
+/// and multi-page Pokémon typewriter pagination with zero `"..."` ellipsis clipping.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_unified_top_bar_layout_ex(
+    monitor_rect: (f32, f32, f32, f32),
+    frame_bounds: (f32, f32, f32, f32),
+    custom_anchor: Option<(i32, i32)>,
+    manual_page: Option<(usize, f64)>,
+    listening: bool,
+    active: bool,
+    show_pill: bool,
+    show_confirm: bool,
+    confirmation_context: Option<&str>,
+    status_label: &str,
+    caption_banner: Option<(&OverlayCaptionBanner, f64)>,
+) -> Option<UnifiedTopBarLayout> {
     let (mon_x, mon_y, mon_w, mon_h) = monitor_rect;
-    if mon_w < 220.0 || mon_h < 60.0 {
+    let (fb_x, fb_y, fb_w, fb_h) = frame_bounds;
+    if mon_w < 220.0 || mon_h < 60.0 || fb_w < 220.0 || fb_h < 60.0 {
         return None;
     }
 
-    let top = mon_y.round() as i32 + 14;
     let height = 38;
-    let btn_top = top + 5;
-    let btn_bottom = top + height - 5;
-
     let max_bar_w = if show_confirm {
         (mon_w - 24.0).clamp(220.0, 1180.0)
     } else {
         (mon_w - 32.0).clamp(220.0, 1040.0)
     };
 
-    let banner_with_alpha = caption_banner.map(|(b, age_s)| (b, caption_banner_opacity(b, age_s)));
-    let banner_alpha = banner_with_alpha.map_or(0.0, |(_, a)| a);
-    let body_raw = banner_with_alpha
-        .filter(|(_, a)| *a > 0.002)
+    // Pre-paginate the reply text so multi-page Pokémon replies extend hold lifetime cleanly
+    // before fading out (leaving single-page replies at exact `CAPTION_BANNER_LIFETIME_S`).
+    let drawer_fs = 12.4_f32;
+    let max_drawer_w = (mon_w - 48.0).clamp(240.0, 740.0);
+    let drawer_pad_x = 18.0_f32;
+    let drawer_accent_pad = 8.0_f32;
+    let drawer_text_max_w = (max_drawer_w - drawer_pad_x * 2.0 - drawer_accent_pad).max(120.0);
+
+    let raw_banner_text = caption_banner
         .map(|(b, _)| normalize_single_line(&b.text))
         .unwrap_or_default();
+    let banner_age_s = caption_banner.map_or(0.0, |(_, age)| age);
+    let paginated_pages = if raw_banner_text.is_empty() {
+        Vec::new()
+    } else {
+        paginate_vector_text(
+            &raw_banner_text,
+            drawer_fs,
+            drawer_text_max_w,
+            UNIFIED_DRAWER_MAX_LINES,
+        )
+    };
+    let (pokemon_lines, pokemon_page_idx, pokemon_total_pages, pokemon_page_complete, extra_hold_s) =
+        resolve_pokemon_dialogue(&paginated_pages, banner_age_s, manual_page);
+    let effective_extra_hold = if manual_page.is_some() {
+        extra_hold_s.max(8.0)
+    } else {
+        extra_hold_s
+    };
+
+    let banner_with_alpha = caption_banner.map(|(b, age_s)| {
+        (
+            b,
+            caption_banner_opacity_with_extra(b, age_s, effective_extra_hold),
+        )
+    });
+    let banner_alpha = banner_with_alpha.map_or(0.0, |(_, a)| a);
+    let body_raw = if banner_alpha > 0.002 {
+        raw_banner_text
+    } else {
+        String::new()
+    };
 
     let pad_l = 6.0_f32;
     let pad_r = 14.0_f32;
     let btn_gap = 6.0_f32;
+    let grip_w = 16.0_f32;
     let talk_w = 88.0_f32;
     let show_stop = active || show_pill;
     let stop_w = 114.0_f32;
 
     let mut cursor = pad_l;
+    let grip_rel = (cursor, cursor + grip_w);
+    cursor += grip_w + 4.0;
+
     let talk_rel = (cursor, cursor + talk_w);
     cursor += talk_w;
 
@@ -735,18 +1022,35 @@ pub fn compute_unified_top_bar_layout(
     }
 
     let bar_w = (cursor + pad_r).clamp(180.0, max_bar_w);
-    let left_f = (mon_x + (mon_w - bar_w) * 0.5).clamp(
-        mon_x + 12.0,
-        (mon_x + mon_w - bar_w - 12.0).max(mon_x + 12.0),
-    );
-    let left = left_f.round() as i32;
     let bar_w_i = bar_w.round() as i32;
+    let (left, top) = if let Some((ax, ay)) = custom_anchor {
+        let min_x = fb_x.round() as i32 + 8;
+        let max_x = ((fb_x + fb_w).round() as i32 - bar_w_i - 8).max(min_x);
+        let min_y = fb_y.round() as i32 + 8;
+        let max_y = ((fb_y + fb_h).round() as i32 - height - 8).max(min_y);
+        (ax.clamp(min_x, max_x), ay.clamp(min_y, max_y))
+    } else {
+        let top = mon_y.round() as i32 + 14;
+        let left_f = (mon_x + (mon_w - bar_w) * 0.5).clamp(
+            mon_x + 12.0,
+            (mon_x + mon_w - bar_w - 12.0).max(mon_x + 12.0),
+        );
+        (left_f.round() as i32, top)
+    };
+    let btn_top = top + 5;
+    let btn_bottom = top + height - 5;
 
     let container = HitRect {
         left,
         top,
         right: left + bar_w_i,
         bottom: top + height,
+    };
+    let drag_handle = HitRect {
+        left: left + grip_rel.0.round() as i32,
+        top: btn_top,
+        right: left + grip_rel.1.round() as i32,
+        bottom: btn_bottom,
     };
     let talk_button = HitRect {
         left: left + talk_rel.0.round() as i32,
@@ -767,50 +1071,75 @@ pub fn compute_unified_top_bar_layout(
         bottom: btn_bottom,
     });
 
-    let reply_drawer = if needs_drawer && banner_alpha > 0.002 {
-        let drawer_fs = 12.4_f32;
-        let max_drawer_w = (mon_w - 48.0).clamp(240.0, 740.0);
-        let pad_x = 18.0_f32;
-        let accent_pad = 8.0_f32;
-        let text_max_w = (max_drawer_w - pad_x * 2.0 - accent_pad).max(120.0);
-        let lines = wrap_vector_text(&body_raw, drawer_fs, text_max_w, UNIFIED_DRAWER_MAX_LINES);
-        if lines.is_empty() {
-            None
+    let reply_drawer = if needs_drawer && banner_alpha > 0.002 && !pokemon_lines.is_empty() {
+        // Compute stable width from the full active page so the box never jitters while typing.
+        let full_page = &paginated_pages[pokemon_page_idx.min(paginated_pages.len() - 1)];
+        let widest_line = full_page
+            .iter()
+            .map(|l| measure_vector_text(l, drawer_fs))
+            .fold(0.0_f32, f32::max);
+        let min_drawer_w = bar_w.min(max_drawer_w).min(380.0);
+        let extra_footer_h = if pokemon_total_pages > 1 {
+            20.0_f32
         } else {
-            let widest_line = lines
-                .iter()
-                .map(|l| measure_vector_text(l, drawer_fs))
-                .fold(0.0_f32, f32::max);
-            let min_drawer_w = bar_w.min(max_drawer_w).min(380.0);
-            let drawer_w =
-                (widest_line + pad_x * 2.0 + accent_pad).clamp(min_drawer_w, max_drawer_w);
-            let line_h = 18.0_f32;
-            let drawer_h = (lines.len() as f32 * line_h + 18.0).round() as i32;
-            let drawer_top = container.bottom + 6;
-            let center_x = (container.left + container.right) as f32 * 0.5;
-            let drawer_left_f = (center_x - drawer_w * 0.5).clamp(
-                mon_x + 16.0,
-                (mon_x + mon_w - drawer_w - 16.0).max(mon_x + 16.0),
-            );
-            let drawer_left = drawer_left_f.round() as i32;
-            let drawer_w_i = drawer_w.round() as i32;
-            Some(ReplyDrawerLayout {
-                rect: HitRect {
-                    left: drawer_left,
-                    top: drawer_top,
-                    right: drawer_left + drawer_w_i,
-                    bottom: drawer_top + drawer_h,
-                },
-                lines,
-                alpha: banner_alpha,
-            })
-        }
+            0.0
+        };
+        let drawer_w = (widest_line + drawer_pad_x * 2.0 + drawer_accent_pad)
+            .clamp(min_drawer_w, max_drawer_w);
+        let line_h = 18.0_f32;
+        let drawer_h =
+            (full_page.len().max(1) as f32 * line_h + 18.0 + extra_footer_h).round() as i32;
+        let bounds_left = if custom_anchor.is_some() { fb_x } else { mon_x };
+        let bounds_top = if custom_anchor.is_some() { fb_y } else { mon_y };
+        let bounds_w = if custom_anchor.is_some() { fb_w } else { mon_w };
+        let bounds_h = if custom_anchor.is_some() { fb_h } else { mon_h };
+        let bounds_bottom = (bounds_top + bounds_h).round() as i32;
+
+        let below_top = container.bottom + 6;
+        let above_bar = below_top + drawer_h > bounds_bottom - 10
+            && container.top - 6 - drawer_h >= bounds_top.round() as i32 + 6;
+        let drawer_top = if above_bar {
+            container.top - 6 - drawer_h
+        } else {
+            below_top
+        };
+
+        let center_x = (container.left + container.right) as f32 * 0.5;
+        let drawer_left_f = (center_x - drawer_w * 0.5).clamp(
+            bounds_left + 12.0,
+            (bounds_left + bounds_w - drawer_w - 12.0).max(bounds_left + 12.0),
+        );
+        let drawer_left = drawer_left_f.round() as i32;
+        let drawer_w_i = drawer_w.round() as i32;
+        let drawer_rect = HitRect {
+            left: drawer_left,
+            top: drawer_top,
+            right: drawer_left + drawer_w_i,
+            bottom: drawer_top + drawer_h,
+        };
+        let next_page_button = (pokemon_total_pages > 1).then_some(HitRect {
+            left: (drawer_rect.right - 66).max(drawer_rect.left + 8),
+            top: (drawer_rect.bottom - 24).max(drawer_rect.top + 4),
+            right: drawer_rect.right - 8,
+            bottom: drawer_rect.bottom - 4,
+        });
+        Some(ReplyDrawerLayout {
+            rect: drawer_rect,
+            lines: pokemon_lines,
+            alpha: banner_alpha,
+            page_index: pokemon_page_idx,
+            total_pages: pokemon_total_pages,
+            page_complete: pokemon_page_complete,
+            next_page_button,
+            above_bar,
+        })
     } else {
         None
     };
 
     Some(UnifiedTopBarLayout {
         container,
+        drag_handle,
         talk_button,
         stop_button,
         confirm_button,
@@ -932,8 +1261,23 @@ pub fn hit_test_scene_state_at(
                     .as_secs_f64(),
             )
         });
-        if let Some(top_bar) = compute_unified_top_bar_layout(
+        let custom_anchor = state.top_bar_pos.map(|(sx, sy)| {
+            (
+                sx.saturating_sub(state.origin_x),
+                sy.saturating_sub(state.origin_y),
+            )
+        });
+        let manual_page = state.dialogue_manual_page.map(|(idx, started)| {
+            (
+                idx,
+                now_instant.saturating_duration_since(started).as_secs_f64(),
+            )
+        });
+        if let Some(top_bar) = compute_unified_top_bar_layout_ex(
             monitor_rect,
+            (0.0, 0.0, state.width as f32, state.height as f32),
+            custom_anchor,
+            manual_page,
             state.top_bar_listening,
             state.top_bar_active,
             state.show_pill,
@@ -1192,8 +1536,11 @@ pub fn render_full_scene_with_top_bar_into(
 
     let monitor_rect = primary_monitor_rect_in_frame(origin_x, origin_y, width, height);
     if top_bar_always_visible {
-        if let Some(layout) = compute_unified_top_bar_layout(
+        if let Some(layout) = compute_unified_top_bar_layout_ex(
             monitor_rect,
+            (0.0, 0.0, width as f32, height as f32),
+            None,
+            None,
             top_bar_listening,
             top_bar_active,
             show_pill,
@@ -1210,6 +1557,7 @@ pub fn render_full_scene_with_top_bar_into(
                 top_bar_active || show_pill || banner_active,
                 confirmation_context,
                 banner_active,
+                now_s,
             );
             return Some(layout);
         }
@@ -1225,6 +1573,96 @@ pub fn render_full_scene_with_top_bar_into(
         draw_control_pill(pixmap, pill, confirmation_context, active_status);
     }
 
+    if let Some((banner, age_s)) = caption_banner {
+        let opacity = caption_banner_opacity(banner, age_s);
+        if opacity > 0.002 {
+            draw_caption_banner_in_monitor(
+                pixmap,
+                monitor_rect,
+                banner,
+                opacity,
+                active_pill.map(|p| p.container),
+            );
+        }
+    }
+    None
+}
+
+/// Extended scene renderer passing custom dragged bar position and manual Pokémon page state.
+#[allow(clippy::too_many_arguments)]
+pub fn render_full_scene_with_top_bar_ex_into(
+    pixmap: &mut Pixmap,
+    origin_x: i32,
+    origin_y: i32,
+    annotations: &[OverlayAnnotation],
+    timed_annotations: &[TimedAnnotation],
+    badges: &[NumberBadge],
+    buddy: &BuddyState,
+    caption_banner: Option<(&OverlayCaptionBanner, f64)>,
+    top_bar_always_visible: bool,
+    top_bar_pos: Option<(i32, i32)>,
+    manual_page: Option<(usize, f64)>,
+    top_bar_listening: bool,
+    top_bar_active: bool,
+    show_pill: bool,
+    show_confirm: bool,
+    confirmation_context: Option<&str>,
+    active_status: &str,
+    now_s: f64,
+) -> Option<UnifiedTopBarLayout> {
+    let width = pixmap.width();
+    let height = pixmap.height();
+    pixmap.data_mut().fill(0);
+
+    for ann in annotations {
+        draw_annotation(pixmap, ann, origin_x, origin_y);
+    }
+    render_timed_annotations(pixmap, timed_annotations, (origin_x, origin_y), now_s);
+    for badge in badges {
+        draw_number_badge(pixmap, badge, origin_x, origin_y, width, height);
+    }
+    render_buddy(pixmap, buddy, (origin_x, origin_y), now_s);
+
+    let monitor_rect = primary_monitor_rect_in_frame(origin_x, origin_y, width, height);
+    if top_bar_always_visible {
+        let custom_anchor =
+            top_bar_pos.map(|(sx, sy)| (sx.saturating_sub(origin_x), sy.saturating_sub(origin_y)));
+        if let Some(layout) = compute_unified_top_bar_layout_ex(
+            monitor_rect,
+            (0.0, 0.0, width as f32, height as f32),
+            custom_anchor,
+            manual_page,
+            top_bar_listening,
+            top_bar_active,
+            show_pill,
+            show_confirm,
+            confirmation_context,
+            active_status,
+            caption_banner,
+        ) {
+            let banner_active = caption_banner.is_some_and(|(b, _)| b.active);
+            draw_unified_top_bar(
+                pixmap,
+                &layout,
+                top_bar_listening,
+                top_bar_active || show_pill || banner_active,
+                confirmation_context,
+                banner_active,
+                now_s,
+            );
+            return Some(layout);
+        }
+        return None;
+    }
+
+    let active_pill = if show_pill {
+        PillLayout::compute_in_monitor(monitor_rect, show_confirm, confirmation_context)
+    } else {
+        None
+    };
+    if let Some(pill) = active_pill {
+        draw_control_pill(pixmap, pill, confirmation_context, active_status);
+    }
     if let Some((banner, age_s)) = caption_banner {
         let opacity = caption_banner_opacity(banner, age_s);
         if opacity > 0.002 {
@@ -2131,6 +2569,7 @@ fn draw_unified_top_bar(
     active: bool,
     confirmation_context: Option<&str>,
     banner_active: bool,
+    now_s: f64,
 ) {
     let x = layout.container.left as f32;
     let y = layout.container.top as f32;
@@ -2173,6 +2612,26 @@ fn draw_unified_top_bar(
             ..Default::default()
         };
         pixmap.stroke_path(&shell, &border, &stroke, Transform::identity(), None);
+    }
+
+    // 2b. Left 6-dot drag grip handle (HTCLIENT -> DragBar; double-click resets to top-center)
+    {
+        let gx = (layout.drag_handle.left + layout.drag_handle.right) as f32 * 0.5;
+        let gy = (layout.drag_handle.top + layout.drag_handle.bottom) as f32 * 0.5;
+        let dot_paint = paint_rgba([0x94, 0xA3, 0xB8, 0xB8]);
+        for dx in [-2.6_f32, 2.6_f32] {
+            for dy in [-5.2_f32, 0.0_f32, 5.2_f32] {
+                if let Some(dot) = PathBuilder::from_circle(gx + dx, gy + dy, 1.25) {
+                    pixmap.fill_path(
+                        &dot,
+                        &dot_paint,
+                        FillRule::Winding,
+                        Transform::identity(),
+                        None,
+                    );
+                }
+            }
+        }
     }
 
     // 3. Left interactive TALK / PAUSE pill button (HTCLIENT -> ToggleTalkClicked)
@@ -2412,15 +2871,15 @@ fn draw_unified_top_bar(
         );
     }
 
-    // 10. Optional attached sleek multi-line reply drawer directly below (strictly HTTRANSPARENT)
+    // 10. Optional attached sleek Pokémon-style paged dialogue box (auto-flips above when near bottom)
     if let Some(drawer) = &layout.reply_drawer
         && drawer.alpha > 0.002
     {
-        draw_reply_drawer(pixmap, drawer, banner_active);
+        draw_reply_drawer(pixmap, drawer, banner_active, now_s);
     }
 }
 
-fn draw_reply_drawer(pixmap: &mut Pixmap, drawer: &ReplyDrawerLayout, active: bool) {
+fn draw_reply_drawer(pixmap: &mut Pixmap, drawer: &ReplyDrawerLayout, active: bool, now_s: f64) {
     let alpha = drawer.alpha;
     let x = drawer.rect.left as f32;
     let y = drawer.rect.top as f32;
@@ -2434,14 +2893,14 @@ fn draw_reply_drawer(pixmap: &mut Pixmap, drawer: &ReplyDrawerLayout, active: bo
     }
 
     if let Some(panel) = rounded_rect_path(x, y, w, h, radius) {
-        let bg = paint_scaled([0x0D, 0x10, 0x17, 0xE8], alpha);
+        let bg = paint_scaled([0x0D, 0x10, 0x17, 0xEC], alpha);
         pixmap.fill_path(&panel, &bg, FillRule::Winding, Transform::identity(), None);
 
         if let Some(sheen) = rounded_rect_path(
             x + 2.0,
             y + 1.5,
             w - 4.0,
-            (h * 0.32).min(18.0),
+            (h * 0.30).min(18.0),
             radius * 0.6,
         ) {
             let sheen_paint = paint_scaled([0xFF, 0xFF, 0xFF, 0x0D], alpha);
@@ -2454,20 +2913,20 @@ fn draw_reply_drawer(pixmap: &mut Pixmap, drawer: &ReplyDrawerLayout, active: bo
             );
         }
 
-        let border_col = if active {
-            [0xF9, 0x73, 0x16, 0x99]
+        let border_col = if active || drawer.total_pages > 1 {
+            [0xF9, 0x73, 0x16, 0xAA]
         } else {
             [0x64, 0x74, 0x8B, 0x8C]
         };
         let border = paint_scaled(border_col, alpha);
         let stroke = Stroke {
-            width: 1.2,
+            width: 1.25,
             ..Default::default()
         };
         pixmap.stroke_path(&panel, &border, &stroke, Transform::identity(), None);
     }
 
-    // Subtle left Strike Orange accent rail inside the reply drawer
+    // Subtle left Strike Orange accent rail inside the Pokémon dialogue frame
     if let Some(rail) = rounded_rect_path(x + 10.0, y + 9.0, 2.4, (h - 18.0).max(8.0), 1.2) {
         let rp = paint_scaled([0xF9, 0x73, 0x16, 0xD8], alpha);
         pixmap.fill_path(&rail, &rp, FillRule::Winding, Transform::identity(), None);
@@ -2476,10 +2935,54 @@ fn draw_reply_drawer(pixmap: &mut Pixmap, drawer: &ReplyDrawerLayout, active: bo
     let drawer_fs = 12.4_f32;
     let line_h = 18.0_f32;
     let text_x = x + 20.0;
-    let text_col = scale_alpha([0xE5, 0xE9, 0xF0, 0xFF], alpha);
+    let text_col = scale_alpha([0xF1, 0xF5, 0xF9, 0xFF], alpha);
     for (idx, line) in drawer.lines.iter().enumerate() {
         let line_y = y + 9.0 + idx as f32 * line_h + (line_h - drawer_fs) * 0.5;
         draw_vector_text(pixmap, line, text_x, line_y, drawer_fs, text_col);
+    }
+
+    // Pokémon-style page badge + bouncing Strike Orange ▼ triangle when multi-page!
+    if drawer.total_pages > 1
+        && let Some(btn) = drawer.next_page_button
+    {
+        let bx = btn.left as f32;
+        let by = btn.top as f32;
+        let bw = (btn.right - btn.left) as f32;
+        let bh = (btn.bottom - btn.top) as f32;
+        if let Some(pill) = rounded_rect_path(bx, by, bw, bh, bh * 0.5) {
+            let pbg = paint_scaled([0xF9, 0x73, 0x16, 0x2E], alpha);
+            pixmap.fill_path(&pill, &pbg, FillRule::Winding, Transform::identity(), None);
+            let pborder = paint_scaled([0xF9, 0x73, 0x16, 0xB8], alpha);
+            let ps = Stroke {
+                width: 1.0,
+                ..Default::default()
+            };
+            pixmap.stroke_path(&pill, &pborder, &ps, Transform::identity(), None);
+        }
+        let page_lbl = format!("{}/{}", drawer.page_index + 1, drawer.total_pages);
+        let pfs = 10.6_f32;
+        draw_vector_text(
+            pixmap,
+            &page_lbl,
+            bx + 9.0,
+            by + (bh - pfs) * 0.5 + 0.4,
+            pfs,
+            scale_alpha([0xFF, 0xED, 0xD5, 0xFF], alpha),
+        );
+
+        // Classic bouncing Pokémon ▼ prompt triangle
+        let bob = (now_s * 6.8).sin() as f32 * 2.0;
+        let tx = bx + bw - 13.5;
+        let ty = by + bh * 0.5 - 2.4 + bob;
+        let mut tri = PathBuilder::new();
+        tri.move_to(tx - 4.4, ty);
+        tri.line_to(tx + 4.4, ty);
+        tri.line_to(tx, ty + 5.6);
+        tri.close();
+        if let Some(path) = tri.finish() {
+            let tp = paint_scaled([0xF9, 0x73, 0x16, 0xFF], alpha);
+            pixmap.fill_path(&path, &tp, FillRule::Winding, Transform::identity(), None);
+        }
     }
 }
 
@@ -2620,6 +3123,8 @@ pub struct OverlaySceneState {
     pub buddy: BuddyState,
     pub caption_banner: Option<(OverlayCaptionBanner, Instant)>,
     pub top_bar_always_visible: bool,
+    pub top_bar_pos: Option<(i32, i32)>,
+    pub dialogue_manual_page: Option<(usize, Instant)>,
     pub top_bar_listening: bool,
     pub top_bar_active: bool,
     pub show_pill: bool,
@@ -2644,6 +3149,8 @@ impl Default for OverlaySceneState {
             buddy: BuddyState::default(),
             caption_banner: None,
             top_bar_always_visible: false,
+            top_bar_pos: None,
+            dialogue_manual_page: None,
             top_bar_listening: false,
             top_bar_active: false,
             show_pill: false,
@@ -2741,7 +3248,6 @@ impl OverlaySceneState {
         }
 
         if let Some((banner, updated_at)) = &self.caption_banner
-            && !banner.active
             && !(banner.header.trim().is_empty()
                 && banner.text.trim().is_empty()
                 && banner.queue_count == 0)
@@ -2749,11 +3255,36 @@ impl OverlaySceneState {
             let age_s = now_instant
                 .saturating_duration_since(*updated_at)
                 .as_secs_f64();
-            if age_s < CAPTION_BANNER_LIFETIME_S {
-                if age_s >= CAPTION_BANNER_HOLD_S - 0.04 {
+            let text_len = banner.text.chars().count();
+            let is_drawer =
+                self.top_bar_always_visible && text_len > UNIFIED_INLINE_REPLY_MAX_CHARS;
+            let approx_pages = if is_drawer {
+                (text_len / 160).saturating_add(1).min(8)
+            } else {
+                1
+            };
+            let extra_hold = if approx_pages > 1 {
+                (approx_pages - 1) as f64 * (1.8 + POKEMON_PAGE_HOLD_S) + 2.0
+            } else {
+                0.0
+            };
+            let hold_s = CAPTION_BANNER_HOLD_S + extra_hold;
+            let lifetime_s = hold_s + CAPTION_BANNER_FADE_S;
+
+            if is_drawer {
+                let manual_typing = self.dialogue_manual_page.is_some_and(|(_, started)| {
+                    now_instant.saturating_duration_since(started).as_secs_f64() < 2.2
+                });
+                let still_visible = banner.active || age_s < lifetime_s;
+                if still_visible && (manual_typing || approx_pages > 1 || age_s < 2.6) {
+                    fold_ms(33);
+                }
+            }
+            if !banner.active && age_s < lifetime_s {
+                if age_s >= hold_s - 0.04 {
                     fold_ms(16);
                 } else {
-                    let wait = (CAPTION_BANNER_HOLD_S - age_s).max(0.0);
+                    let wait = (hold_s - age_s).max(0.0);
                     fold_ms(((wait * 1000.0).ceil() as u32).clamp(16, 60_000));
                 }
             }
@@ -3148,6 +3679,17 @@ impl OverlaySession {
         }
     }
 
+    /// Sets or resets the persisted screen position `(x, y)` of the draggable floating bar.
+    pub fn set_top_bar_pos(&self, pos: Option<(i32, i32)>) {
+        let mut state = self.state.lock();
+        if state.top_bar_pos == pos {
+            return;
+        }
+        state.top_bar_pos = pos;
+        drop(state);
+        self.notify_redraw();
+    }
+
     /// Updates the always-on-top top-of-monitor live caption & reply banner.
     /// Skips redundant redraws when the banner contents are unchanged so faded banners never
     /// reset their auto-fade timer when callers resync identical state.
@@ -3156,6 +3698,11 @@ impl OverlaySession {
         let current = state.caption_banner.as_ref().map(|(b, _)| b);
         if current == banner.as_ref() {
             return;
+        }
+        let text_changed =
+            current.map(|b| b.text.as_str()) != banner.as_ref().map(|b| b.text.as_str());
+        if text_changed {
+            state.dialogue_manual_page = None;
         }
         state.caption_banner = banner.map(|b| (b, Instant::now()));
         drop(state);
@@ -3267,8 +3814,14 @@ impl OverlaySession {
                     .as_secs_f64(),
             )
         });
+        let manual_page = st.dialogue_manual_page.map(|(idx, started)| {
+            (
+                idx,
+                now_instant.saturating_duration_since(started).as_secs_f64(),
+            )
+        });
         let mut pixmap = Pixmap::new(st.width, st.height)?;
-        render_full_scene_with_top_bar_into(
+        render_full_scene_with_top_bar_ex_into(
             &mut pixmap,
             st.origin_x,
             st.origin_y,
@@ -3278,6 +3831,8 @@ impl OverlaySession {
             &st.buddy,
             banner,
             st.top_bar_always_visible,
+            st.top_bar_pos,
+            manual_page,
             st.top_bar_listening,
             st.top_bar_active,
             st.show_pill,
@@ -3376,8 +3931,8 @@ mod win_layered {
         SWP_SHOWWINDOW, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage,
         ULW_ALPHA, UPDATELAYEREDWINDOWINFO, UpdateLayeredWindow, UpdateLayeredWindowIndirect,
         WM_APP, WM_CANCELMODE, WM_CAPTURECHANGED, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE,
-        WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_NCHITTEST, WM_TIMER, WNDCLASSEXW,
-        WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_NCHITTEST, WM_TIMER,
+        WNDCLASSEXW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
     use windows::core::PCWSTR;
 
@@ -3463,10 +4018,19 @@ mod win_layered {
         false
     }
 
+    struct BarDragState {
+        grab_dx: i32,
+        grab_dy: i32,
+        moved: bool,
+    }
+
     struct HostContext {
         state: Arc<Mutex<OverlaySceneState>>,
+        live_state: Arc<Mutex<OverlaySceneState>>,
         rendered_top_bar: Mutex<Option<UnifiedTopBarLayout>>,
         pressed_badge: Mutex<Option<BadgeTarget>>,
+        bar_drag: Mutex<Option<BarDragState>>,
+        last_grip_click: Mutex<Option<Instant>>,
         actions: Arc<Mutex<Vec<OverlayAction>>>,
         action_waker: Arc<Mutex<Option<ActionWaker>>>,
     }
@@ -3622,8 +4186,36 @@ mod win_layered {
             WM_CAPTURECHANGED | WM_CANCELMODE => {
                 if let Some(ctx) = unsafe { ctx_ptr.as_ref() } {
                     ctx.pressed_badge.lock().take();
+                    ctx.bar_drag.lock().take();
                 }
                 unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+            WM_MOUSEMOVE => {
+                if !ctx_ptr.is_null() {
+                    let ctx = unsafe { &*ctx_ptr };
+                    let drag = ctx.bar_drag.lock().as_mut().map(|d| {
+                        d.moved = true;
+                        (d.grab_dx, d.grab_dy)
+                    });
+                    if let Some((grab_dx, grab_dy)) = drag {
+                        let local_x = signed_lo_word(lparam.0 as usize);
+                        let local_y = signed_hi_word(lparam.0 as usize);
+                        let mut live = ctx.live_state.lock();
+                        let screen_x = live
+                            .origin_x
+                            .saturating_add(local_x.saturating_sub(grab_dx));
+                        let screen_y = live
+                            .origin_y
+                            .saturating_add(local_y.saturating_sub(grab_dy));
+                        live.top_bar_pos = Some((screen_x, screen_y));
+                        drop(live);
+                        unsafe {
+                            let _ = PostMessageW(Some(hwnd), WM_SKY_REDRAW, WPARAM(0), LPARAM(0));
+                        }
+                        return LRESULT(0);
+                    }
+                }
+                LRESULT(0)
             }
             WM_LBUTTONDOWN | WM_LBUTTONUP => {
                 if !ctx_ptr.is_null() {
@@ -3631,21 +4223,101 @@ mod win_layered {
                     let local_x = signed_lo_word(lparam.0 as usize);
                     let local_y = signed_hi_word(lparam.0 as usize);
                     let down = msg == WM_LBUTTONDOWN;
-                    let (action, capture) = {
+                    if !down {
+                        let finished_drag = ctx.bar_drag.lock().take();
+                        if let Some(drag) = finished_drag {
+                            if unsafe { GetCapture() } == hwnd {
+                                let _ = unsafe { ReleaseCapture() };
+                            }
+                            if drag.moved {
+                                let pos = ctx.live_state.lock().top_bar_pos;
+                                if let Some((sx, sy)) = pos {
+                                    ctx.actions.lock().push(OverlayAction::TopBarMoved(sx, sy));
+                                    if let Some(wake) = ctx.action_waker.lock().clone() {
+                                        wake();
+                                    }
+                                }
+                            } else {
+                                // Double-clicking the grip resets the floating bar cleanly back to top-center.
+                                let now = Instant::now();
+                                let mut last = ctx.last_grip_click.lock();
+                                let is_double = last.is_some_and(|prev| {
+                                    now.saturating_duration_since(prev)
+                                        <= std::time::Duration::from_millis(380)
+                                });
+                                if is_double {
+                                    *last = None;
+                                    ctx.live_state.lock().top_bar_pos = None;
+                                    ctx.actions.lock().push(OverlayAction::TopBarReset);
+                                    unsafe {
+                                        let _ = PostMessageW(
+                                            Some(hwnd),
+                                            WM_SKY_REDRAW,
+                                            WPARAM(0),
+                                            LPARAM(0),
+                                        );
+                                    }
+                                    if let Some(wake) = ctx.action_waker.lock().clone() {
+                                        wake();
+                                    }
+                                } else {
+                                    *last = Some(now);
+                                }
+                            }
+                            return LRESULT(0);
+                        }
+                    }
+
+                    let (action, capture, start_drag) = {
                         let st = ctx.state.lock();
                         let top_bar = ctx.rendered_top_bar.lock();
                         let hit = hit_test_presented(&st, top_bar.as_ref(), local_x, local_y);
-                        let mut pressed = ctx.pressed_badge.lock();
-                        let action =
-                            handle_overlay_button(&mut pressed, down, hit, &st.badge_targets);
-                        (action, pressed.is_some())
+                        if down && hit == OverlayAction::DragBar {
+                            let drag_info = top_bar.as_ref().map(|bar| BarDragState {
+                                grab_dx: local_x.saturating_sub(bar.container.left),
+                                grab_dy: local_y.saturating_sub(bar.container.top),
+                                moved: false,
+                            });
+                            (OverlayAction::None, drag_info.is_some(), drag_info)
+                        } else if down && hit == OverlayAction::DialogueNextPage {
+                            if let Some(drawer) =
+                                top_bar.as_ref().and_then(|b| b.reply_drawer.as_ref())
+                                && drawer.total_pages > 1
+                            {
+                                let next_page = (drawer.page_index + 1) % drawer.total_pages;
+                                let mut live = ctx.live_state.lock();
+                                live.dialogue_manual_page = Some((next_page, Instant::now()));
+                                if let Some((_, ts)) = &mut live.caption_banner {
+                                    *ts = Instant::now();
+                                }
+                                drop(live);
+                                unsafe {
+                                    let _ = PostMessageW(
+                                        Some(hwnd),
+                                        WM_SKY_REDRAW,
+                                        WPARAM(0),
+                                        LPARAM(0),
+                                    );
+                                }
+                            }
+                            (OverlayAction::None, false, None)
+                        } else {
+                            let mut pressed = ctx.pressed_badge.lock();
+                            let action =
+                                handle_overlay_button(&mut pressed, down, hit, &st.badge_targets);
+                            (action, pressed.is_some(), None)
+                        }
                     };
+                    if let Some(drag_info) = start_drag {
+                        *ctx.bar_drag.lock() = Some(drag_info);
+                    }
                     // Capture loss may synchronously re-enter this window procedure.
                     // Never hold the scene or press lock across these calls.
                     if capture {
                         unsafe { SetCapture(hwnd) };
                         if unsafe { GetCapture() } != hwnd {
                             ctx.pressed_badge.lock().take();
+                            ctx.bar_drag.lock().take();
                         }
                     } else if unsafe { GetCapture() } == hwnd {
                         let _ = unsafe { ReleaseCapture() };
@@ -3744,8 +4416,11 @@ mod win_layered {
         // can publish another scene while a redraw is still in the queue.
         let host = Box::new(HostContext {
             state: Arc::clone(&displayed),
+            live_state: Arc::clone(&state),
             rendered_top_bar: Mutex::new(None),
             pressed_badge: Mutex::new(None),
+            bar_drag: Mutex::new(None),
+            last_grip_click: Mutex::new(None),
             actions,
             action_waker,
         });
@@ -3928,7 +4603,13 @@ mod win_layered {
                     .as_secs_f64(),
             )
         });
-        let rendered_top_bar = render_full_scene_with_top_bar_into(
+        let manual_page = st.dialogue_manual_page.map(|(idx, started)| {
+            (
+                idx,
+                now_instant.saturating_duration_since(started).as_secs_f64(),
+            )
+        });
+        let rendered_top_bar = render_full_scene_with_top_bar_ex_into(
             frame_pixmap,
             offset_x,
             offset_y,
@@ -3938,6 +4619,8 @@ mod win_layered {
             &st.buddy,
             banner_with_age,
             st.top_bar_always_visible,
+            st.top_bar_pos,
+            manual_page,
             st.top_bar_listening,
             st.top_bar_active,
             st.show_pill,
@@ -5337,5 +6020,83 @@ mod tests {
             .filter(|&idx| snap.data()[idx + 3] > 0)
             .count();
         assert!(snap_top_lit > 2500);
+    }
+
+    #[test]
+    fn pokemon_dialogue_paginates_without_ellipsis_and_draggable_bar_flips_drawer_above_bottom() {
+        let long_reply = "SkyStrike finished analyzing all four quarters in Excel, updated every formula cell, verified the chart labels, switched over to Paint, selected the Brush tool, sketched the dog's head, floppy ears, snout, body, four legs, and wagging tail, and confirmed the entire scene cleanly without dropping a single stroke or cutting off any text with an ellipsis.";
+        let pages = paginate_vector_text(long_reply, 12.4, 520.0, 3);
+        assert!(
+            pages.len() >= 2,
+            "long reply should span multiple Pokémon pages, got {} page(s)",
+            pages.len()
+        );
+        let joined: String = pages
+            .iter()
+            .flat_map(|p| p.iter())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            !joined.contains("..."),
+            "Pokémon pagination must never emit ellipsis"
+        );
+        assert!(
+            joined.contains("cutting off any text with an ellipsis."),
+            "last page must retain final words cleanly: {joined}"
+        );
+
+        let banner = OverlayCaptionBanner {
+            header: "SkyStrike".into(),
+            text: long_reply.into(),
+            queue_count: 0,
+            active: true,
+        };
+        // Dragged near the bottom-left corner of the screen -> bar moves there, grip is draggable,
+        // Pokémon dialogue box flips ABOVE the bar, and next-page ▼ button is clickable!
+        let bottom_layout = compute_unified_top_bar_layout_ex(
+            (0.0, 0.0, 1280.0, 720.0),
+            (0.0, 0.0, 1280.0, 720.0),
+            Some((24, 670)),
+            Some((1, 0.0)),
+            false,
+            true,
+            false,
+            false,
+            None,
+            "READY",
+            Some((&banner, 0.0)),
+        )
+        .unwrap();
+        assert_eq!(bottom_layout.container.left, 24);
+        assert!(bottom_layout.container.top >= 660);
+        assert_eq!(
+            bottom_layout.hit_test(
+                (bottom_layout.drag_handle.left + bottom_layout.drag_handle.right) / 2,
+                (bottom_layout.drag_handle.top + bottom_layout.drag_handle.bottom) / 2,
+            ),
+            OverlayAction::DragBar
+        );
+        let drawer = bottom_layout
+            .reply_drawer
+            .as_ref()
+            .expect("multi-page Pokémon dialogue drawer");
+        assert!(
+            drawer.above_bar,
+            "drawer must flip above bar when docked near bottom"
+        );
+        assert!(drawer.rect.bottom <= bottom_layout.container.top);
+        assert_eq!(drawer.page_index, 1);
+        assert!(drawer.total_pages >= 2);
+        let next_btn = drawer
+            .next_page_button
+            .expect("multi-page drawer must expose clickable ▼ page button");
+        assert_eq!(
+            bottom_layout.hit_test(
+                (next_btn.left + next_btn.right) / 2,
+                (next_btn.top + next_btn.bottom) / 2,
+            ),
+            OverlayAction::DialogueNextPage
+        );
     }
 }

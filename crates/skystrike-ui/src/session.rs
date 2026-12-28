@@ -127,6 +127,7 @@ pub struct UserSettings {
     pub private_target: Option<String>,
     pub theme: ThemeChoice,
     pub cursor_style: CursorStyle,
+    pub top_bar_pos: Option<[i32; 2]>,
     pub show_numbers: bool,
     pub reasoning_effort: ReasoningEffort,
     pub pinned_models: Vec<PinnedModel>,
@@ -158,6 +159,7 @@ impl Default for UserSettings {
             private_target: None,
             theme: ThemeChoice::default(),
             cursor_style: CursorStyle::default(),
+            top_bar_pos: None,
             show_numbers: false,
             reasoning_effort: ReasoningEffort::default(),
             pinned_models: Vec::new(),
@@ -604,6 +606,7 @@ pub enum LiveSessionCommand {
         show_numbers: bool,
     },
     RunWebRtcSelfTest,
+    SetTopBarPos(Option<[i32; 2]>),
     Shutdown,
 }
 
@@ -1000,6 +1003,7 @@ pub enum OverlayEffect {
         caption: Option<String>,
     },
     SetCursorStyle(CursorStyle),
+    SetTopBarPos(Option<(i32, i32)>),
     SetCaptionBanner(Option<OverlayCaptionBanner>),
     FlyBuddyTo {
         x: f32,
@@ -1022,6 +1026,7 @@ impl OverlayEffect {
         match self {
             Self::SetBuddyMode { mode, caption } => overlay.set_buddy_mode(mode, caption),
             Self::SetCursorStyle(style) => overlay.set_cursor_style(style),
+            Self::SetTopBarPos(pos) => overlay.set_top_bar_pos(pos),
             Self::SetCaptionBanner(banner) => overlay.set_caption_banner(banner),
             Self::FlyBuddyTo { x, y, caption } => overlay.fly_buddy_to(x, y, caption),
             Self::TriggerBuddyClick { x, y } => overlay.trigger_buddy_click(x, y),
@@ -1227,8 +1232,15 @@ impl LiveSessionHandle {
     /// Attaches a shared [`OverlaySession`] so the session actor directly animates the living
     /// Drop companion and timed screen-drawing arrows/circles/boxes in real time.
     pub fn attach_overlay(&self, overlay: Arc<OverlaySession>) {
-        let style = self.snapshot.lock().settings.cursor_style;
+        let (style, top_bar_pos) = {
+            let snap = self.snapshot.lock();
+            (
+                snap.settings.cursor_style,
+                snap.settings.top_bar_pos.map(|[x, y]| (x, y)),
+            )
+        };
         overlay.set_cursor_style(style);
+        overlay.set_top_bar_pos(top_bar_pos);
         let pending: Vec<_> = self.overlay_effects.lock().drain(..).collect();
         if pending.is_empty() {
             overlay.set_buddy_mode(BuddyMode::Idle, None);
@@ -3172,6 +3184,10 @@ impl Session {
             SetCursorStyle(style) => {
                 self.s.settings.cursor_style = style;
                 self.emit_overlay(OverlayEffect::SetCursorStyle(style));
+            }
+            SetTopBarPos(pos) => {
+                self.s.settings.top_bar_pos = pos;
+                self.emit_overlay(OverlayEffect::SetTopBarPos(pos.map(|[x, y]| (x, y))));
             }
             SetEffort(level) => {
                 self.s.settings.reasoning_effort = level;
@@ -8553,7 +8569,7 @@ pub(crate) fn desired_caption_banner(
             let detail = if let Some(p) = &plan_tag {
                 format!("{p} · {thinking}")
             } else if !transcript.is_empty() {
-                format!("“{}” · {thinking}", truncate_preview(transcript, 44))
+                format!("“{transcript}” · {thinking}")
             } else {
                 thinking.to_owned()
             };
@@ -8562,13 +8578,13 @@ pub(crate) fn desired_caption_banner(
             let detail = if let Some(p) = &plan_tag {
                 format!("{p} · {action}")
             } else if !transcript.is_empty() {
-                format!("“{}” · {action}", truncate_preview(transcript, 40))
+                format!("“{transcript}” · {action}")
             } else {
                 action.to_owned()
             };
             ("Working", detail)
         } else if !transcript.is_empty() {
-            ("Heard", format!("“{}”", truncate_preview(transcript, 80)))
+            ("Heard", format!("“{transcript}”"))
         } else {
             let status = snap.status_message.trim();
             (
@@ -8604,18 +8620,18 @@ pub(crate) fn desired_caption_banner(
     if snap.listening {
         let text = if snap.vad_speech_active {
             if !transcript.is_empty() {
-                format!("Listening · “{}”", truncate_preview(transcript, 64))
+                format!("Listening · “{transcript}”")
             } else {
                 "Listening...".to_owned()
             }
         } else if let Some(reply) = latest_spoken.or(latest_action) {
             if !transcript.is_empty() && !reply.eq_ignore_ascii_case(transcript) {
-                format!("“{}” · {reply}", truncate_preview(transcript, 40))
+                format!("“{transcript}” · {reply}")
             } else {
                 reply.to_owned()
             }
         } else if !transcript.is_empty() {
-            format!("“{}”", truncate_preview(transcript, 80))
+            format!("“{transcript}”")
         } else {
             "Listening...".to_owned()
         };
@@ -8630,7 +8646,7 @@ pub(crate) fn desired_caption_banner(
     if queue_count > 0 {
         return Some(OverlayCaptionBanner {
             header: "SkyStrike".into(),
-            text: format!("Next: {}", truncate_preview(&snap.queued_tasks[0], 64)),
+            text: format!("Next: {}", snap.queued_tasks[0]),
             queue_count,
             active: true,
         });
@@ -8647,10 +8663,10 @@ pub(crate) fn desired_caption_banner(
             .filter(|s| !s.is_empty());
         let text = match (heard.is_empty(), reply) {
             (false, Some(r)) if !r.eq_ignore_ascii_case(heard) => {
-                format!("“{}” · {r}", truncate_preview(heard, 40))
+                format!("“{heard}” · {r}")
             }
             (_, Some(r)) => r.to_owned(),
-            (false, None) => format!("“{}”", truncate_preview(heard, 80)),
+            (false, None) => format!("“{heard}”"),
             (true, None) => return None,
         };
         return Some(OverlayCaptionBanner {
@@ -8673,7 +8689,7 @@ pub(crate) fn desired_caption_banner(
     if !transcript.is_empty() {
         return Some(OverlayCaptionBanner {
             header: "Heard".into(),
-            text: format!("“{}”", truncate_preview(transcript, 80)),
+            text: format!("“{transcript}”"),
             queue_count: 0,
             active: false,
         });
