@@ -18,7 +18,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 use egui::{
     Align, Align2, Color32, CornerRadius, Id, Key, Layout, Margin, Order, Pos2, Rect, RichText,
@@ -838,16 +838,33 @@ pub fn format_age_compact(age_secs: f64) -> String {
 
 /// Middle-truncates `text` to at most `max_chars` characters with an ellipsis (`…`).
 pub fn truncate_middle(text: &str, max_chars: usize) -> String {
-    let count = text.chars().count();
-    if count <= max_chars || max_chars < 4 {
+    if max_chars < 4 || text.len() <= max_chars {
         return text.to_owned();
     }
     let keep = max_chars - 1;
     let head_len = keep.div_ceil(2);
     let tail_len = keep / 2;
-    let head: String = text.chars().take(head_len).collect();
-    let tail: String = text.chars().skip(count.saturating_sub(tail_len)).collect();
-    format!("{head}…{tail}")
+    let mut head_end = 0;
+    let mut count = 0;
+    for (idx, _) in text.char_indices() {
+        if count == head_len {
+            head_end = idx;
+        }
+        count += 1;
+    }
+    if count <= max_chars {
+        return text.to_owned();
+    }
+    let tail_start = text
+        .char_indices()
+        .rev()
+        .nth(tail_len - 1)
+        .map_or(text.len(), |(idx, _)| idx);
+    let mut out = String::with_capacity(head_end + '…'.len_utf8() + (text.len() - tail_start));
+    out.push_str(&text[..head_end]);
+    out.push('…');
+    out.push_str(&text[tail_start..]);
+    out
 }
 
 /// Renders the floating dark-glass command panel inside an `egui::Area` anchored at `origin`.
@@ -1104,25 +1121,25 @@ fn render_pill_bar_layout(
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
                         if state.connection != BrainConnectionStatus::Connected
-                            && let Some(note) = state.brain_note.clone()
+                            && let Some(note) = state.brain_note.as_deref()
                         {
-                            render_brain_problem(ui, state.connection, &note, p, actions);
+                            render_brain_problem(ui, state.connection, note, p, actions);
                         }
                         if !state.live
                             && let Some(err) = state.live_error.as_deref()
                         {
                             ui.label(RichText::new(err).font(font_body(11.5)).color(p.error_text));
                         }
-                        if let Some(offer) = state.model_offer.clone() {
-                            render_model_offer(ui, &offer, p, glass, actions);
+                        if let Some(offer) = state.model_offer.as_ref() {
+                            render_model_offer(ui, offer, p, glass, actions);
                         }
-                        if let Some(answer) = state.answer.clone() {
-                            render_answer_card(ui, &answer, p, glass, actions);
+                        if let Some(answer) = state.answer.as_ref() {
+                            render_answer_card(ui, answer, p, glass, actions);
                         }
-                        if let Some(task) = state.current_task.clone() {
+                        if let Some(task) = state.current_task.as_ref() {
                             render_now_card(
                                 ui,
-                                &task,
+                                task,
                                 p,
                                 glass,
                                 state.accessibility.reduce_motion,
@@ -1206,7 +1223,7 @@ fn render_popover_layout(
 
     // 2. Conditional banners: brainProblem, sending, modelOffer.
     if state.connection != BrainConnectionStatus::Connected
-        && let Some(note) = state.brain_note.clone()
+        && let Some(note) = state.brain_note.as_deref()
     {
         egui::Frame::new()
             .inner_margin(Margin {
@@ -1216,7 +1233,7 @@ fn render_popover_layout(
                 bottom: 10,
             })
             .show(ui, |ui| {
-                render_brain_problem(ui, state.connection, &note, p, actions);
+                render_brain_problem(ui, state.connection, note, p, actions);
             });
     }
 
@@ -1242,7 +1259,7 @@ fn render_popover_layout(
             });
     }
 
-    if let Some(offer) = state.model_offer.clone() {
+    if let Some(offer) = state.model_offer.as_ref() {
         egui::Frame::new()
             .inner_margin(Margin {
                 left: 14,
@@ -1251,7 +1268,7 @@ fn render_popover_layout(
                 bottom: 10,
             })
             .show(ui, |ui| {
-                render_model_offer(ui, &offer, p, glass, actions);
+                render_model_offer(ui, offer, p, glass, actions);
             });
     }
 
@@ -1332,16 +1349,16 @@ fn render_popover_layout(
             render_talk_hint(ui, state, p, glass);
             if let Some((note, dismissable)) = state
                 .talk_moved_note
-                .clone()
+                .as_deref()
                 .map(|n| (n, true))
-                .or_else(|| state.shortcut_note.clone().map(|n| (n, false)))
+                .or_else(|| state.shortcut_note.as_deref().map(|n| (n, false)))
             {
                 ui.add_space(6.0);
-                render_shortcut_notice(ui, &note, dismissable, p, actions);
+                render_shortcut_notice(ui, note, dismissable, p, actions);
             }
-            if let Some(update_note) = state.update_note.clone() {
+            if let Some(update_note) = state.update_note.as_deref() {
                 ui.add_space(6.0);
-                render_update_notice(ui, &update_note, p, actions);
+                render_update_notice(ui, update_note, p, actions);
             }
         });
 
@@ -1412,23 +1429,23 @@ fn render_activity_sections(
     now: f64,
     actions: &mut Vec<CommandPanelAction>,
 ) {
-    if let Some(answer) = state.answer.clone() {
+    if let Some(answer) = state.answer.as_ref() {
         paint_hairline_divider(ui, glass.hairline);
         egui::Frame::new()
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
-                render_answer_card(ui, &answer, p, glass, actions);
+                render_answer_card(ui, answer, p, glass, actions);
             });
     }
 
-    if let Some(task) = state.current_task.clone() {
+    if let Some(task) = state.current_task.as_ref() {
         paint_hairline_divider(ui, glass.hairline);
         egui::Frame::new()
             .inner_margin(Margin::same(14))
             .show(ui, |ui| {
                 render_now_card(
                     ui,
-                    &task,
+                    task,
                     p,
                     glass,
                     state.accessibility.reduce_motion,
@@ -1735,16 +1752,19 @@ fn render_talk_hint(
                 .color(p.text_secondary),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let examples_tip = format!(
-                "Instant commands need no model: {}",
-                INSTANT_EXAMPLES.join(", ")
-            );
+            static EXAMPLES_TIP: OnceLock<String> = OnceLock::new();
+            let examples_tip = EXAMPLES_TIP.get_or_init(|| {
+                format!(
+                    "Instant commands need no model: {}",
+                    INSTANT_EXAMPLES.join(", ")
+                )
+            });
             ui.label(
                 RichText::new("Instant: “scroll down”")
                     .font(font_body(11.0))
                     .color(p.weak_text),
             )
-            .on_hover_text(examples_tip);
+            .on_hover_text(examples_tip.as_str());
         });
     });
 }
@@ -2303,12 +2323,12 @@ fn render_glowing_mic_trigger(
         Stroke::new(1.3, fg),
     );
 
-    let tip = if state.listening {
-        "Stop listening (Esc)".to_owned()
+    if state.listening {
+        resp.on_hover_text("Stop listening (Esc)").clicked()
     } else {
-        format!("Talk: hold {}", state.talk_shortcut_display)
-    };
-    resp.on_hover_text(tip).clicked()
+        resp.on_hover_text(format!("Talk: hold {}", state.talk_shortcut_display))
+            .clicked()
+    }
 }
 
 /// Custom-painted glowing Strike Orange Drop brand mark (`DropMark` in `Components.swift`).

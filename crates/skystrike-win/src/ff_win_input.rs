@@ -312,7 +312,8 @@ pub fn compile_os_event(
         }
         OsEvent::MouseDown { x, y, button } => {
             let flag = button_down_flag(button)?;
-            let mut inputs = Vec::new();
+            let has_pos = x.is_some() && y.is_some();
+            let mut inputs = Vec::with_capacity(if has_pos { 2 } else { 1 });
             if let (Some(x), Some(y)) = (*x, *y) {
                 inputs.push(move_record(x, y, virtual_screen));
             }
@@ -326,7 +327,8 @@ pub fn compile_os_event(
         }
         OsEvent::MouseUp { x, y, button } => {
             let flag = button_up_flag(button)?;
-            let mut inputs = Vec::new();
+            let has_pos = x.is_some() && y.is_some();
+            let mut inputs = Vec::with_capacity(if has_pos { 2 } else { 1 });
             if let (Some(x), Some(y)) = (*x, *y) {
                 inputs.push(move_record(x, y, virtual_screen));
             }
@@ -339,7 +341,13 @@ pub fn compile_os_event(
             Ok(vec![SendInputStep::Batch(inputs)])
         }
         OsEvent::Scroll { x, y, dx, dy } => {
-            let mut inputs = Vec::new();
+            let cap = usize::from(x.is_some() && y.is_some())
+                + usize::from(*dy != 0)
+                + usize::from(*dx != 0);
+            if cap == 0 {
+                return Ok(Vec::new());
+            }
+            let mut inputs = Vec::with_capacity(cap);
             if let (Some(x), Some(y)) = (*x, *y) {
                 inputs.push(move_record(x, y, virtual_screen));
             }
@@ -359,11 +367,7 @@ pub fn compile_os_event(
                     flags: MOUSEEVENTF_HWHEEL,
                 });
             }
-            if inputs.is_empty() {
-                Ok(Vec::new())
-            } else {
-                Ok(vec![SendInputStep::Batch(inputs)])
-            }
+            Ok(vec![SendInputStep::Batch(inputs)])
         }
         OsEvent::KeyDown { key } => {
             let vk = act_virtual_key(key.as_deref())?;
@@ -382,24 +386,36 @@ pub fn compile_os_event(
             )])])
         }
         OsEvent::Unicode { text } => {
-            let normalized = text.replace("\r\n", "\n");
-            let mut steps = Vec::new();
+            if text.is_empty() {
+                return Ok(Vec::new());
+            }
+            let mut steps = Vec::with_capacity(text.len().saturating_mul(2));
             let mut utf16 = [0u16; 2];
-            for (n, ch) in normalized.chars().enumerate() {
-                if n > 0 {
+            let mut chars = text.chars().peekable();
+            let mut first = true;
+            while let Some(ch) = chars.next() {
+                // Normalize "\r\n" -> "\n" without allocating an intermediate String.
+                if ch == '\r' && chars.peek() == Some(&'\n') {
+                    continue;
+                }
+                if !first {
                     steps.push(SendInputStep::SleepMs(TYPE_GAP_MS));
                 }
-                let mut batch = Vec::new();
+                first = false;
                 let special_vk = match ch {
                     '\n' | '\r' => Some(VK_RETURN),
                     '\t' => Some(VK_TAB),
                     _ => None,
                 };
-                if let Some(vk) = special_vk {
-                    batch.push(vk_record(vk, false, map_vk_to_scan));
-                    batch.push(vk_record(vk, true, map_vk_to_scan));
+                let batch = if let Some(vk) = special_vk {
+                    vec![
+                        vk_record(vk, false, map_vk_to_scan),
+                        vk_record(vk, true, map_vk_to_scan),
+                    ]
                 } else {
-                    for &mut code_unit in ch.encode_utf16(&mut utf16) {
+                    let units = ch.encode_utf16(&mut utf16);
+                    let mut batch = Vec::with_capacity(units.len() * 2);
+                    for &mut code_unit in units {
                         batch.push(Record::Key {
                             vk: 0,
                             scan: code_unit,
@@ -411,10 +427,11 @@ pub fn compile_os_event(
                             flags: KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
                         });
                     }
-                }
+                    batch
+                };
                 steps.push(SendInputStep::Batch(batch));
             }
-            if !normalized.is_empty() {
+            if !first {
                 steps.push(SendInputStep::SleepMs(TYPE_TAIL_SETTLE_MS));
             }
             Ok(steps)
@@ -1395,8 +1412,8 @@ mod win32 {
             // Checked again before each typed character after the first: Esc, a
             // takeover, a held modifier, or another window in front stops the
             // line within one pause.
-            let counter = self.user_input_counter.clone();
-            let user_input = move || counter.as_ref().map_or(0, |f| f());
+            let counter = self.user_input_counter.as_ref();
+            let user_input = move || counter.map_or(0, |f| f());
             // SAFETY: GetAsyncKeyState only reads key state.
             let modifiers = |held: &Held| {
                 ff_win_keys::modifier_guard(

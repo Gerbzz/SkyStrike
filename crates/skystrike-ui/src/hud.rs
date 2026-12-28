@@ -19,6 +19,7 @@ use skyproto::frame::{FrameFlags, Lane, SKYPROTO_HEADER_LEN, SkyProtoFrameHeader
 use skystrike_core::{
     ActionCommand, AgentMode, CoordinateSpace,
     instant::{InstantContext, match_instant},
+    numbers::{BadgeTarget, NumberBadge},
     parser::LineParser,
     patch::MAX_CHANGED_FRACTION,
     safety::{PermissionMode, SafetyDecision, SafetyGate},
@@ -48,11 +49,12 @@ use skystrike_win::{
 };
 
 use crate::{
-    buddy::BuddyMode,
-    overlay::{OverlayAnnotation, OverlaySession, OverlayShape},
+    buddy::{BuddyMode, CursorStyle},
+    overlay::{OverlayAnnotation, OverlayCaptionBanner, OverlaySession, OverlayShape},
     session::{
         LiveSessionCommand, LiveSessionHandle, LiveSessionSnapshot, SessionTurnRecord,
-        TurnLatencyMetrics, VoiceSetupState, attribution, engine_name, provider_name,
+        TurnLatencyMetrics, VoiceSetupState, attribution, desired_caption_banner, engine_name,
+        provider_name,
     },
     theme::{
         Palette, ThemeChoice, apply_studio_visuals, font_body, font_display, font_mono,
@@ -789,7 +791,13 @@ pub struct SkyStrikeApp {
     dismissed_answer_turn_id: Option<u64>,
     copied_until: Option<f64>,
     last_buddy_sync: Option<(BuddyMode, Option<String>)>,
+    last_cursor_style_sync: Option<CursorStyle>,
+    last_caption_banner_sync: Option<OverlayCaptionBanner>,
     last_timed_annotations: Vec<OverlayAnnotation>,
+    last_prompt_annotations: Vec<OverlayAnnotation>,
+    last_prompt_badges: Vec<NumberBadge>,
+    last_prompt_badge_targets: Vec<BadgeTarget>,
+    last_prompt_scene_flags: Option<(bool, Option<u64>, Option<String>)>,
 
     // Overlay session
     overlay: OverlaySession,
@@ -866,7 +874,9 @@ impl SkyStrikeApp {
         };
         let overlay_enabled = config.enable_native_overlay && live;
         let overlay = OverlaySession::start_virtual(overlay_enabled);
+        let initial_cursor_style = state.cursor_style;
         if overlay_enabled {
+            overlay.set_cursor_style(initial_cursor_style);
             overlay.set_buddy_mode(BuddyMode::Idle, Some("SkyStrike".into()));
         }
         let sample_mcp_tools = vec![
@@ -935,7 +945,13 @@ impl SkyStrikeApp {
             dismissed_answer_turn_id: None,
             copied_until: None,
             last_buddy_sync: overlay_enabled.then(|| (BuddyMode::Idle, Some("SkyStrike".into()))),
+            last_cursor_style_sync: overlay_enabled.then_some(initial_cursor_style),
+            last_caption_banner_sync: None,
             last_timed_annotations: Vec::new(),
+            last_prompt_annotations: Vec::new(),
+            last_prompt_badges: Vec::new(),
+            last_prompt_badge_targets: Vec::new(),
+            last_prompt_scene_flags: None,
             overlay,
             overlay_visible: false,
             banner: ConfirmationBanner::Hidden,
@@ -1350,6 +1366,16 @@ impl eframe::App for SkyStrikeApp {
             || snap.pending_confirmation.is_some();
         if self.overlay_enabled {
             self.session.apply_overlay_effects(&self.overlay);
+            if self.last_cursor_style_sync != Some(snap.cursor_style) {
+                self.overlay.set_cursor_style(snap.cursor_style);
+                self.last_cursor_style_sync = Some(snap.cursor_style);
+            }
+            let aborted = self.safety_hooks.is_aborted();
+            let caption_banner = desired_caption_banner(&snap, aborted);
+            if caption_banner != self.last_caption_banner_sync {
+                self.overlay.set_caption_banner(caption_banner.clone());
+                self.last_caption_banner_sync = caption_banner;
+            }
             let confirmation_context = overlay_confirmation_context(&snap);
             let visible_annotations = visible_overlay_annotations(&snap);
             let visible_badges = visible_overlay_badges(&snap);
@@ -1377,13 +1403,12 @@ impl eframe::App for SkyStrikeApp {
                 } else if visible_annotations.is_empty() && !self.last_timed_annotations.is_empty()
                 {
                     self.last_timed_annotations.clear();
-                    if self.safety_hooks.is_aborted() {
+                    if aborted {
                         self.overlay.clear_annotations();
                     }
                 }
             }
-            let (buddy_mode, buddy_caption) =
-                desired_buddy_state(&snap, self.safety_hooks.is_aborted());
+            let (buddy_mode, buddy_caption) = desired_buddy_state(&snap, aborted);
             let should_sync_buddy = match &self.last_buddy_sync {
                 Some((prev_mode, prev_cap)) => {
                     prev_cap != &buddy_caption || !buddy_modes_close(*prev_mode, buddy_mode)
@@ -1395,17 +1420,44 @@ impl eframe::App for SkyStrikeApp {
                     .set_buddy_mode(buddy_mode, buddy_caption.clone());
                 self.last_buddy_sync = Some((buddy_mode, buddy_caption));
             }
-            self.overlay.sync_prompt_scene(
-                static_annotations,
-                visible_badges,
-                &visible_badges
-                    .iter()
-                    .filter_map(|b| snap.numbers.badge_target(b.index))
-                    .collect::<Vec<_>>(),
-                snap.busy || snap.listening || snap.speaking || self.overlay_visible,
-                prompt_id,
-                confirmation_context.as_deref(),
+            let prompt_active =
+                snap.busy || snap.listening || snap.speaking || self.overlay_visible;
+            let badges_changed = visible_badges != self.last_prompt_badges.as_slice();
+            let annotations_changed = static_annotations != self.last_prompt_annotations.as_slice();
+            let flags_changed = self.last_prompt_scene_flags.as_ref().is_none_or(
+                |(prev_active, prev_prompt, prev_ctx)| {
+                    *prev_active != prompt_active
+                        || *prev_prompt != prompt_id
+                        || prev_ctx.as_deref() != confirmation_context.as_deref()
+                },
             );
+            if badges_changed || annotations_changed || flags_changed {
+                if badges_changed {
+                    self.last_prompt_badges.clear();
+                    self.last_prompt_badges.extend_from_slice(visible_badges);
+                    self.last_prompt_badge_targets.clear();
+                    self.last_prompt_badge_targets.extend(
+                        visible_badges
+                            .iter()
+                            .filter_map(|b| snap.numbers.badge_target(b.index)),
+                    );
+                }
+                if annotations_changed {
+                    self.last_prompt_annotations.clear();
+                    self.last_prompt_annotations
+                        .extend_from_slice(static_annotations);
+                }
+                self.overlay.sync_prompt_scene(
+                    static_annotations,
+                    visible_badges,
+                    &self.last_prompt_badge_targets,
+                    prompt_active,
+                    prompt_id,
+                    confirmation_context.as_deref(),
+                );
+                self.last_prompt_scene_flags =
+                    Some((prompt_active, prompt_id, confirmation_context));
+            }
             let displayed = self
                 .overlay
                 .displayed_badge_generation()
@@ -1669,8 +1721,9 @@ impl SkyStrikeApp {
                 self.render_live_feedback_strip(ui, p, &glass, s, dark);
             }
 
-            if !s.queued_tasks.is_empty() {
-                render_task_queue_pill(ui, p, &glass, &s.queued_tasks);
+            if !s.queued_tasks.is_empty() && render_task_queue_pill(ui, p, &glass, &s.queued_tasks)
+            {
+                self.session.send(LiveSessionCommand::StopAll);
             }
 
             let setup = s.setup_visible() || s.voice_setup.is_downloading();
@@ -4413,6 +4466,21 @@ impl SkyStrikeApp {
             }
         });
         ui.add_space(12.);
+        studio_card(ui, p, "Appearance · Cursor Style", |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal_wrapped(|ui| {
+                for style in CursorStyle::ALL {
+                    if quiet_pill_button(ui, p, style.label(), s.cursor_style == style).clicked() {
+                        self.session.send(LiveSessionCommand::SetCursorStyle(style));
+                        if self.overlay_enabled {
+                            self.overlay.set_cursor_style(style);
+                            self.last_cursor_style_sync = Some(style);
+                        }
+                    }
+                }
+            });
+        });
+        ui.add_space(12.);
         studio_card(ui, p, "Speaking", |ui| {
             ui.set_width(ui.available_width());
             self.speaking_menu(ui, p, s);
@@ -5760,9 +5828,9 @@ fn render_task_queue_pill(
     p: &Palette,
     glass: &GlassTokens,
     queued_tasks: &[String],
-) {
+) -> bool {
     if queued_tasks.is_empty() {
-        return;
+        return false;
     }
     let dark = ui.visuals().dark_mode;
     let count_label = format!("Queue · {}", queued_tasks.len());
@@ -5774,6 +5842,7 @@ fn render_task_queue_pill(
     } else {
         p.accent
     };
+    let mut cleared = false;
 
     let pill_resp = ui
         .horizontal(|ui| {
@@ -5806,16 +5875,42 @@ fn render_task_queue_pill(
                                 .font(font_semibold(12.0))
                                 .color(p.accent_text),
                         );
-                        if !preview.is_empty() && ui.available_width() > 24.0 {
+                        let clear_reserve = 26.0;
+                        if !preview.is_empty() && ui.available_width() > clear_reserve + 28.0 {
                             ui.label(RichText::new("·").font(font_body(12.0)).color(p.weak_text));
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(&preview)
-                                        .font(font_body(12.0))
+                            let preview_max_w = (ui.available_width() - clear_reserve).max(16.0);
+                            ui.scope(|ui| {
+                                ui.set_max_width(preview_max_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&preview)
+                                            .font(font_body(12.0))
+                                            .color(p.text_secondary),
+                                    )
+                                    .truncate(),
+                                );
+                            });
+                        }
+                        let clear_fill = if dark {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                        } else {
+                            p.control
+                        };
+                        let clear_btn = ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("×")
+                                        .font(font_semibold(12.0))
                                         .color(p.text_secondary),
                                 )
-                                .truncate(),
-                            );
+                                .fill(clear_fill)
+                                .stroke(Stroke::new(1.0, p.border))
+                                .corner_radius(CornerRadius::same(9))
+                                .min_size(Vec2::new(18.0, 18.0)),
+                            )
+                            .on_hover_text("Clear queued tasks & stop");
+                        if clear_btn.clicked() {
+                            cleared = true;
                         }
                     });
                 })
@@ -5828,6 +5923,7 @@ fn render_task_queue_pill(
         Sense::hover(),
     )
     .on_hover_text(tooltip);
+    cleared
 }
 
 fn desired_buddy_state(snap: &LiveSessionSnapshot, aborted: bool) -> (BuddyMode, Option<String>) {
@@ -8443,5 +8539,160 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn task_queue_pill_clear_button_dispatches_stop_all() {
+        let ctx = egui::Context::default();
+        apply_studio_visuals(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut snap = LiveSessionSnapshot::new(default_models_root(), None, None, false);
+        snap.settings.onboarding_completed = true;
+        snap.busy = true;
+        snap.queued_tasks = vec!["open Blender".into(), "draw a cube".into()];
+
+        let mut app = SkyStrikeApp::new(HudLaunchConfig {
+            initial_theme: Some(ThemeChoice::Dark),
+            ..Default::default()
+        });
+        app.session = LiveSessionHandle::start(app.safety_hooks.clone(), snap, false, false);
+        let mut rx = app.session.capture_headless_commands();
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(820.0, 300.0));
+        let mut clear_pos = None;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(&mut app, ui, &mut frame),
+            );
+            out.textures_delta.clear();
+            clear_pos = out.shapes.iter().find_map(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    return None;
+                };
+                (text.galley.text() == "×").then(|| text.visual_bounding_rect().center())
+            });
+        }
+        let pos = clear_pos.expect("inline × clear button should render on non-empty queue pill");
+
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(&mut app, ui, &mut frame),
+            );
+            out.textures_delta.clear();
+        }
+        let mut saw_stop_all = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(cmd, LiveSessionCommand::StopAll) {
+                saw_stop_all = true;
+            }
+        }
+        assert!(
+            saw_stop_all,
+            "clicking inline × on task queue pill must dispatch LiveSessionCommand::StopAll"
+        );
+    }
+
+    #[test]
+    fn settings_appearance_renders_six_cursor_style_chips_and_dispatches_command() {
+        let ctx = egui::Context::default();
+        apply_studio_visuals(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut snap = LiveSessionSnapshot::new(default_models_root(), None, None, false);
+        snap.settings.onboarding_completed = true;
+
+        let mut app = SkyStrikeApp::new(HudLaunchConfig {
+            initial_theme: Some(ThemeChoice::Dark),
+            initial_view: Some(StudioView::ModelsSpeech),
+            ..Default::default()
+        });
+        app.session = LiveSessionHandle::start(app.safety_hooks.clone(), snap, false, false);
+        let mut rx = app.session.capture_headless_commands();
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(820.0, 960.0));
+        let mut comet_pos = None;
+        let mut last_out = None;
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(&mut app, ui, &mut frame),
+            );
+            out.textures_delta.clear();
+            comet_pos = out.shapes.iter().find_map(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    return None;
+                };
+                let rect = text.visual_bounding_rect();
+                (text.galley.text() == "Comet Core"
+                    && shape.clip_rect.intersect(screen).contains_rect(rect))
+                .then(|| rect.center())
+            });
+            last_out = Some(out);
+        }
+        let out = last_out.expect("rendered settings view");
+        for style in CursorStyle::ALL {
+            assert!(
+                out.shapes.iter().any(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else {
+                        return false;
+                    };
+                    text.galley.text() == style.label() && !text.galley.elided
+                }),
+                "missing cursor style chip {:?}",
+                style.label()
+            );
+        }
+        let pos = comet_pos.expect("Comet Core chip position");
+        for pressed in [true, false] {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events: vec![
+                        egui::Event::PointerMoved(pos),
+                        egui::Event::PointerButton {
+                            pos,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                    ..Default::default()
+                },
+                |ui| eframe::App::ui(&mut app, ui, &mut frame),
+            );
+            out.textures_delta.clear();
+        }
+        let mut saw_comet = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if matches!(
+                cmd,
+                LiveSessionCommand::SetCursorStyle(CursorStyle::CometCore)
+            ) {
+                saw_comet = true;
+            }
+        }
+        assert!(
+            saw_comet,
+            "clicking Comet Core chip must dispatch LiveSessionCommand::SetCursorStyle(CometCore)"
+        );
     }
 }

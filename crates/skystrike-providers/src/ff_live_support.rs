@@ -419,29 +419,29 @@ impl AppDirectory for StaticAppDirectory {
     }
 
     fn find_app(&self, name_or_bundle: &str) -> Option<RunningApp> {
-        let q = name_or_bundle.to_lowercase();
-        self.apps
-            .iter()
-            .find(|a| {
-                a.bundle_id
-                    .as_deref()
-                    .is_some_and(|b| b.to_lowercase() == q)
-            })
-            .or_else(|| {
-                self.apps.iter().find(|a| {
-                    a.localized_name
-                        .as_deref()
-                        .is_some_and(|n| n.to_lowercase() == q)
-                })
-            })
-            .or_else(|| {
-                self.apps.iter().find(|a| {
-                    a.executable_name
-                        .as_deref()
-                        .is_some_and(|e| e.to_lowercase() == q)
-                })
-            })
-            .cloned()
+        let mut q_lower: Option<String> = None;
+        let mut eq_ci = |candidate: &str| -> bool {
+            if candidate.is_ascii() && name_or_bundle.is_ascii() {
+                candidate.eq_ignore_ascii_case(name_or_bundle)
+            } else {
+                let q = q_lower.get_or_insert_with(|| name_or_bundle.to_lowercase());
+                candidate.to_lowercase() == *q
+            }
+        };
+        let mut name_match = None;
+        let mut exec_match = None;
+        for a in &self.apps {
+            if a.bundle_id.as_deref().is_some_and(&mut eq_ci) {
+                return Some(a.clone());
+            }
+            if name_match.is_none() && a.localized_name.as_deref().is_some_and(&mut eq_ci) {
+                name_match = Some(a);
+            }
+            if exec_match.is_none() && a.executable_name.as_deref().is_some_and(&mut eq_ci) {
+                exec_match = Some(a);
+            }
+        }
+        name_match.or(exec_match).cloned()
     }
 
     fn frontmost_app(&self) -> Option<RunningApp> {
@@ -515,7 +515,7 @@ pub fn mask_rects(windows: &[Rect], mapping: &Mapping) -> Vec<[i32; 4]> {
     }
     let sx = f64::from(mapping.shot_w) / d.width_pt;
     let sy = f64::from(mapping.shot_h) / d.height_pt;
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(windows.len());
     for r in windows {
         let x0 = r.x.max(d.x);
         let y0 = r.y.max(d.y);
@@ -907,7 +907,10 @@ impl AxTree for MemoryAxTree {
 
 /// Truncates `s` to at most `limit` Unicode scalar values.
 pub fn truncate_chars(s: &str, limit: usize) -> String {
-    s.chars().take(limit).collect()
+    match s.char_indices().nth(limit) {
+        Some((idx, _)) => s[..idx].to_owned(),
+        None => s.to_owned(),
+    }
 }
 
 /// Converts an empty string to `None`, preserving non-empty strings.
@@ -961,18 +964,40 @@ pub fn element_layer(role: &str, subrole: &str) -> Option<&'static str> {
     container_layer(role, subrole).map(ContainerLayer::as_str)
 }
 
+fn format_dialog_text_iter<'a>(
+    title: &'a str,
+    texts: impl Iterator<Item = &'a str>,
+    limit: usize,
+) -> String {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut buf = String::new();
+    let mut out = String::new();
+    for raw in std::iter::once(title).chain(texts) {
+        buf.clear();
+        for (i, word) in raw.split_whitespace().enumerate() {
+            if i > 0 {
+                buf.push(' ');
+            }
+            buf.push_str(word);
+        }
+        if !buf.is_empty() && !seen.contains(buf.as_str()) {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(&buf);
+            seen.insert(buf.clone());
+        }
+    }
+    if let Some((idx, _)) = out.char_indices().nth(limit) {
+        out.truncate(idx);
+    }
+    out
+}
+
 /// Joins a dialog's title and static text lines onto one deduplicated,
 /// whitespace-normalized line capped at `limit` characters.
 pub fn format_dialog_text(title: &str, texts: &[&str], limit: usize) -> String {
-    let mut seen = HashSet::new();
-    let mut unique = Vec::new();
-    for raw in std::iter::once(title).chain(texts.iter().copied()) {
-        let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-        if !normalized.is_empty() && seen.insert(normalized.clone()) {
-            unique.push(normalized);
-        }
-    }
-    truncate_chars(&unique.join(" "), limit)
+    format_dialog_text_iter(title, texts.iter().copied(), limit)
 }
 
 /// Primary visible name of an element: first non-whitespace-only value among
@@ -1189,6 +1214,20 @@ impl AxSearch {
             let title = details.title;
             let label = details.label;
 
+            let push_children = walk && !details.children.is_empty();
+            let (child_ancestor, child_dialog) = if push_children {
+                let own = if title.is_empty() { &label } else { &title };
+                let ca = ancestor_name(&head.role, own, &ancestor);
+                let cd = if is_dialog(&head.role, &head.subrole) {
+                    Self::dialog_text(tree, node_id, own, DEFAULT_DIALOG_MAX_NODES)
+                } else {
+                    dialog.clone()
+                };
+                (ca, cd)
+            } else {
+                (String::new(), String::new())
+            };
+
             if listed
                 && let Some(f) = head.frame
                 && f.width > 1.0
@@ -1216,8 +1255,8 @@ impl AxSearch {
                         node_id,
                         AxElementInfo {
                             role: Self::reported_role(&head.role, &head.subrole).to_owned(),
-                            title: nil_if_empty(title.clone()),
-                            label: nil_if_empty(label.clone()),
+                            title: nil_if_empty(title),
+                            label: nil_if_empty(label),
                             placeholder: nil_if_empty(placeholder),
                             id: nil_if_empty(id),
                             value: nil_if_empty(value),
@@ -1229,25 +1268,18 @@ impl AxSearch {
                             enabled: None,
                             help: nil_if_empty(help),
                             ancestor: if unnamed {
-                                nil_if_empty(ancestor.clone())
+                                nil_if_empty(ancestor)
                             } else {
                                 None
                             },
-                            dialog: nil_if_empty(dialog.clone()),
+                            dialog: nil_if_empty(dialog),
                             layer: layer.map(str::to_owned),
                         },
                     ));
                 }
             }
 
-            if walk {
-                let own = if title.is_empty() { &label } else { &title };
-                let child_ancestor = ancestor_name(&head.role, own, &ancestor);
-                let child_dialog = if is_dialog(&head.role, &head.subrole) {
-                    Self::dialog_text(tree, node_id, own, DEFAULT_DIALOG_MAX_NODES)
-                } else {
-                    dialog
-                };
+            if push_children {
                 for child in details.children.into_iter().rev() {
                     stack.push((
                         child,
@@ -1363,8 +1395,11 @@ impl AxSearch {
             }
         }
 
-        let refs: Vec<&str> = texts.iter().map(String::as_str).collect();
-        format_dialog_text(title, &refs, ELEMENT_DIALOG_LIMIT)
+        format_dialog_text_iter(
+            title,
+            texts.iter().map(String::as_str),
+            ELEMENT_DIALOG_LIMIT,
+        )
     }
 
     /// Returns the dialog text inherited by an open overlay container from its
@@ -1486,10 +1521,10 @@ impl AxSearch {
     /// whose open menu holds the focus (if any).
     pub fn keyboard_target<T: AxTree>(tree: &T, root: T::Id) -> Option<KeyboardTarget<T::Id>> {
         let focused = tree.focused(root);
-        let (menus, opener) = Self::open_menus(tree, root, focused);
-        let limited_menus: Vec<T::Id> = menus.into_iter().take(MENU_SCAN_LIMIT).collect();
+        let (mut menus, opener) = Self::open_menus(tree, root, focused);
+        menus.truncate(MENU_SCAN_LIMIT);
         let pick = Self::menu_selection(
-            &limited_menus,
+            &menus,
             |&m| {
                 tree.children(m)
                     .into_iter()
@@ -2027,13 +2062,26 @@ impl<B: AudioOutputBackend> VoicePlayer<B> {
     /// Returns the number of scheduled frames, or `0` if `pcm` has fewer than
     /// 2 bytes or the audio engine failed to start.
     pub fn play(&self, pcm: &[u8]) -> usize {
-        let samples = decode_pcm16_le(pcm);
-        let n = samples.len();
+        let chunks = pcm.as_chunks::<2>().0;
+        let n = chunks.len();
         if n == 0 {
             return 0;
         }
-        let float_samples = pcm16_to_f32(&samples);
-        let level = audio_level(&samples);
+        let mut float_samples = Vec::with_capacity(n);
+        let mut sum_sq = 0.0_f64;
+        for chunk in chunks {
+            let s = i16::from_le_bytes([chunk[0], chunk[1]]);
+            let f = f64::from(s) / 32_768.0;
+            float_samples.push(f as f32);
+            sum_sq += f * f;
+        }
+        let rms = (sum_sq / n as f64).sqrt();
+        let level = if rms <= 0.0 {
+            0.0
+        } else {
+            let db = 20.0 * rms.log10();
+            ((db + 50.0) / 50.0).clamp(0.0, 1.0)
+        };
 
         // Invoke level callback outside the backend lock.
         let cb = self

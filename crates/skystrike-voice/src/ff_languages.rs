@@ -2212,7 +2212,7 @@ fn phrase_map() -> &'static HashMap<&'static str, &'static PhraseRow> {
 fn stop_set() -> &'static HashSet<String> {
     static SET: OnceLock<HashSet<String>> = OnceLock::new();
     SET.get_or_init(|| {
-        let mut set = HashSet::new();
+        let mut set = HashSet::with_capacity(160);
         for row in PHRASES {
             for phrase in row.stop {
                 set.insert(normalize_stop_text(phrase));
@@ -2225,7 +2225,7 @@ fn stop_set() -> &'static HashSet<String> {
 fn shortcut_map() -> &'static HashMap<String, ShortcutEntry> {
     static MAP: OnceLock<HashMap<String, ShortcutEntry>> = OnceLock::new();
     MAP.get_or_init(|| {
-        let mut map: HashMap<String, ShortcutEntry> = HashMap::new();
+        let mut map: HashMap<String, ShortcutEntry> = HashMap::with_capacity(512);
         for row in PHRASES {
             let lang = shortcut_language(row.code);
             let groups = [
@@ -2260,23 +2260,22 @@ fn shortcut_map() -> &'static HashMap<String, ShortcutEntry> {
 /// Examples: `"es"`, `"ES"`, `"pt-BR"`, `"pt_BR"` -> `"es"`, `"es"`, `"pt"`, `"pt"`.
 /// `None`, `""`, `"auto"`, and `"detect"` -> `""`.
 pub fn normalize_language(code: Option<&str>) -> Result<String, LanguageError> {
-    let raw = code
-        .unwrap_or("")
-        .trim()
-        .to_ascii_lowercase()
-        .replace('_', "-");
-    if raw.is_empty() || raw == "auto" || raw == "detect" {
+    let trimmed = code.unwrap_or("").trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("auto")
+        || trimmed.eq_ignore_ascii_case("detect")
+    {
         return Ok(String::new());
     }
-    let base = raw.split('-').next().unwrap_or("");
+    let base = trimmed.split(['-', '_']).next().unwrap_or("");
     let valid_len = (2..=3).contains(&base.len());
-    let valid_chars = base.bytes().all(|b| b.is_ascii_lowercase());
+    let valid_chars = base.bytes().all(|b| b.is_ascii_alphabetic());
     if !valid_len || !valid_chars {
         return Err(LanguageError::UnknownLanguage(
             code.unwrap_or("").to_string(),
         ));
     }
-    Ok(base.to_string())
+    Ok(base.to_ascii_lowercase())
 }
 
 /// Returns the English name for a Freefall ISO 639-1 code, falling back to the
@@ -2324,31 +2323,41 @@ pub fn whisper_language(value: &str) -> Option<&'static str> {
     whisper_code_set().get(token).copied()
 }
 
+fn display_name_map() -> &'static HashMap<&'static str, &'static str> {
+    static MAP: OnceLock<HashMap<&'static str, &'static str>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut map = HashMap::with_capacity(CATALOG_META.len() + WRITING_SYSTEMS.len());
+        for entry in CATALOG_META {
+            map.insert(entry.id, entry.label);
+        }
+        for &(id, name) in WRITING_SYSTEMS {
+            map.insert(id, name);
+        }
+        map
+    })
+}
+
 /// Returns the English display name for a language code, checking script overrides
 /// and the embedded catalog metadata before falling back to `code`.
 pub fn language_display_name(code: &str) -> &str {
-    if let Some((_, name)) = WRITING_SYSTEMS.iter().find(|(id, _)| *id == code) {
-        return name;
-    }
-    if let Some(meta) = CATALOG_META.iter().find(|entry| entry.id == code) {
-        return meta.label;
-    }
-    code
+    display_name_map().get(code).copied().unwrap_or(code)
 }
 
 /// Builds the planner / assistant language instruction string matching
 /// `languageInstructions(value)` in `opensky/app/languages.js`.
 pub fn language_instructions(value: &str) -> String {
+    const SUFFIX: &str = " Honor explicit language requests. Preserve literal text, names and UI labels. Keep tool names, parameters, app IDs and shortcut keys unchanged.";
     let id = language_code(value);
-    let rule = if id == "auto" {
-        "Reply in the language of the latest spoken or typed request, regardless of the screen language.".to_string()
+    if id == "auto" {
+        concat!(
+            "Reply in the language of the latest spoken or typed request, regardless of the screen language.",
+            " Honor explicit language requests. Preserve literal text, names and UI labels. Keep tool names, parameters, app IDs and shortcut keys unchanged."
+        )
+        .to_string()
     } else {
         let name = language_display_name(id);
-        format!("Expect spoken and typed requests in {name} and reply in {name}.")
-    };
-    format!(
-        "{rule} Honor explicit language requests. Preserve literal text, names and UI labels. Keep tool names, parameters, app IDs and shortcut keys unchanged."
-    )
+        format!("Expect spoken and typed requests in {name} and reply in {name}.{SUFFIX}")
+    }
 }
 
 /// Resolves the UI phrasebook ID for a supported language code.
@@ -2394,6 +2403,7 @@ fn is_trailing_punctuation(ch: char) -> bool {
 /// Collapses runs of Unicode whitespace to a single ASCII space, strips trailing
 /// sentence punctuation, and trims leading/trailing whitespace.
 pub fn sentence(text: &str) -> String {
+    let text = text.trim();
     let mut collapsed = String::with_capacity(text.len());
     let mut in_ws = false;
     for ch in text.chars() {
@@ -2407,8 +2417,9 @@ pub fn sentence(text: &str) -> String {
             in_ws = false;
         }
     }
-    let trimmed_end = collapsed.trim_end();
-    without_trailing_punctuation(trimmed_end).trim().to_string()
+    let end = without_trailing_punctuation(&collapsed).trim_end().len();
+    collapsed.truncate(end);
+    collapsed
 }
 
 /// Lightweight NFC composition for common NFD Latin/combining pairs so pure-Rust
@@ -2526,20 +2537,89 @@ fn is_arabic_diacritic_or_tatweel(ch: char) -> bool {
     matches!(ch, '\u{064B}'..='\u{0652}' | '\u{0640}')
 }
 
+fn normalize_text_fused(text: &str, strip_arabic: bool) -> String {
+    let text = text.trim();
+    if text.is_empty() {
+        return String::new();
+    }
+    if text.contains('Σ') {
+        let composed = compose_common_nfc(text);
+        let lowered = composed.to_lowercase();
+        let mut out = String::with_capacity(lowered.len());
+        let mut in_ws = false;
+        for ch in lowered.chars() {
+            if strip_arabic && is_arabic_diacritic_or_tatweel(ch) {
+                continue;
+            }
+            let ch = if ch == '’' { '\'' } else { ch };
+            if ch.is_whitespace() {
+                if !out.is_empty() && !in_ws {
+                    out.push(' ');
+                    in_ws = true;
+                }
+            } else {
+                out.push(ch);
+                in_ws = false;
+            }
+        }
+        let end = without_trailing_punctuation(out.trim_end())
+            .trim_end()
+            .len();
+        out.truncate(end);
+        return out;
+    }
+
+    let mut out = String::with_capacity(text.len());
+    let mut in_ws = false;
+    let mut chars = text.chars().peekable();
+    while let Some(mut ch) = chars.next() {
+        if let Some(&comb) = chars.peek()
+            && let Some(composed) = compose_pair(ch, comb)
+        {
+            ch = composed;
+            chars.next();
+        }
+        if strip_arabic && is_arabic_diacritic_or_tatweel(ch) {
+            continue;
+        }
+        if ch.is_ascii() {
+            let lower = ch.to_ascii_lowercase();
+            if lower.is_whitespace() {
+                if !out.is_empty() && !in_ws {
+                    out.push(' ');
+                    in_ws = true;
+                }
+            } else {
+                out.push(lower);
+                in_ws = false;
+            }
+        } else {
+            let mapped = if ch == '’' { '\'' } else { ch };
+            for lc in mapped.to_lowercase() {
+                if lc.is_whitespace() {
+                    if !out.is_empty() && !in_ws {
+                        out.push(' ');
+                        in_ws = true;
+                    }
+                } else {
+                    out.push(lc);
+                    in_ws = false;
+                }
+            }
+        }
+    }
+    let end = without_trailing_punctuation(out.trim_end())
+        .trim_end()
+        .len();
+    out.truncate(end);
+    out
+}
+
 /// Normalizes a quick-command transcript: lightweight NFC composition,
 /// lowercasing, curly-apostrophe folding, Arabic harakat/tatweel removal,
 /// whitespace collapsing, and trailing punctuation stripping.
 pub fn normalize_command_text(text: &str) -> String {
-    let composed = compose_common_nfc(text);
-    let lowered = composed.to_lowercase();
-    let mut cleaned = String::with_capacity(lowered.len());
-    for ch in lowered.chars() {
-        if is_arabic_diacritic_or_tatweel(ch) {
-            continue;
-        }
-        cleaned.push(if ch == '’' { '\'' } else { ch });
-    }
-    sentence(&cleaned)
+    normalize_text_fused(text, true)
 }
 
 /// Normalizes a stop-command transcript: lightweight NFC composition,
@@ -2549,11 +2629,9 @@ pub fn normalize_command_text(text: &str) -> String {
 /// Preserves every character inside the words (including Arabic diacritics),
 /// matching `stopText` in `opensky/app/languages.js`.
 pub fn normalize_stop_text(text: &str) -> String {
-    let composed = compose_common_nfc(text);
-    let lowered = composed.to_lowercase().replace('’', "'");
-    let stripped = lowered.trim_start();
-    let without_bang = stripped.strip_prefix('¡').unwrap_or(stripped);
-    sentence(without_bang)
+    let trimmed = text.trim_start();
+    let without_bang = trimmed.strip_prefix('¡').unwrap_or(trimmed);
+    normalize_text_fused(without_bang, false)
 }
 
 /// Returns `true` if `text` matches an exact spoken stop command in any

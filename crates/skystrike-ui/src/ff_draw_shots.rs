@@ -426,23 +426,23 @@ impl ShotCliArgs {
 
     /// Builds [`ShotCliArgs`] given an already-extracted `name` and optional flags in `argv`.
     pub fn from_name_and_argv(name: &str, argv: &[String]) -> Self {
-        let theme = argv
-            .iter()
-            .position(|arg| arg == "--theme")
-            .and_then(|i| argv.get(i + 1))
-            .map(|v| ShotTheme::parse(v))
-            .unwrap_or(ShotTheme::Light);
-
-        let frame_file = argv
-            .iter()
-            .position(|arg| arg == "--frame-file")
-            .and_then(|i| argv.get(i + 1))
-            .map(PathBuf::from);
+        let mut theme = None;
+        let mut frame_file = None;
+        for (i, arg) in argv.iter().enumerate() {
+            if theme.is_none() && arg == "--theme" {
+                theme = argv.get(i + 1).map(|v| ShotTheme::parse(v));
+            } else if frame_file.is_none() && arg == "--frame-file" {
+                frame_file = argv.get(i + 1).map(PathBuf::from);
+            }
+            if theme.is_some() && frame_file.is_some() {
+                break;
+            }
+        }
 
         Self {
             name: name.to_owned(),
             target: ShotTarget::parse(name),
-            theme,
+            theme: theme.unwrap_or(ShotTheme::Light),
             frame_file,
         }
     }
@@ -1162,7 +1162,8 @@ pub fn render_scene(
         let fixture_spec = FixtureWindowSpec::new(scene.dark);
         render_fixture_window(pixmap, window_origin, &fixture_spec, fixture, s);
 
-        render_overlay_and_companion(pixmap, scene, size, s);
+        let scene_ref = OverlaySceneRef::from_scene(scene);
+        render_overlay_and_companion(pixmap, scene_ref, size, s);
     })
 }
 
@@ -1201,17 +1202,17 @@ pub fn composite(
             pixmap.fill(Color::from_rgba8(v, v, v, 255));
         }
 
-        let scene = DrawShotScene {
-            items: items.to_vec(),
+        let scene_ref = OverlaySceneRef {
+            items,
             time,
-            hover: hover.map(str::to_owned),
+            hover,
             flight: None,
             companion: None,
             dark,
             reduce_motion,
-            companion_caption: Some(String::new()),
+            companion_caption: Some(""),
         };
-        render_overlay_and_companion(pixmap, &scene, size, s);
+        render_overlay_and_companion(pixmap, scene_ref, size, s);
     })
 }
 
@@ -1390,9 +1391,35 @@ fn fill_desktop_gradient(pixmap: &mut Pixmap, dark: bool) {
     }
 }
 
+struct OverlaySceneRef<'a> {
+    items: &'a [TimedAnnotation],
+    time: f64,
+    hover: Option<&'a str>,
+    flight: Option<DrawShotFlight>,
+    companion: Option<ShotPoint>,
+    dark: bool,
+    reduce_motion: bool,
+    companion_caption: Option<&'a str>,
+}
+
+impl<'a> OverlaySceneRef<'a> {
+    fn from_scene(scene: &'a DrawShotScene) -> Self {
+        Self {
+            items: &scene.items,
+            time: scene.time,
+            hover: scene.hover.as_deref(),
+            flight: scene.flight,
+            companion: scene.companion,
+            dark: scene.dark,
+            reduce_motion: scene.reduce_motion,
+            companion_caption: scene.companion_caption.as_deref(),
+        }
+    }
+}
+
 fn render_overlay_and_companion(
     target: &mut Pixmap,
-    scene: &DrawShotScene,
+    scene: OverlaySceneRef<'_>,
     logical_size: ShotSize,
     scale: f32,
 ) {
@@ -1432,9 +1459,15 @@ fn render_overlay_and_companion(
     );
 }
 
-fn draw_logical_overlay(pixmap: &mut Pixmap, scene: &DrawShotScene) {
+fn draw_logical_overlay(pixmap: &mut Pixmap, scene: OverlaySceneRef<'_>) {
     // 1. Timed screen-drawing annotations (honoring reduce_motion by completing draw-in)
-    if scene.reduce_motion {
+    let needs_adjust = scene.reduce_motion
+        && scene.items.iter().any(|item| {
+            !item.is_expired(scene.time)
+                && scene.time >= item.created_s
+                && scene.time - item.created_s < ANNOTATION_DRAW_IN_S
+        });
+    if needs_adjust {
         let adjusted: Vec<TimedAnnotation> = scene
             .items
             .iter()
@@ -1453,11 +1486,11 @@ fn draw_logical_overlay(pixmap: &mut Pixmap, scene: &DrawShotScene) {
             .collect();
         render_timed_annotations(pixmap, &adjusted, (0, 0), scene.time);
     } else {
-        render_timed_annotations(pixmap, &scene.items, (0, 0), scene.time);
+        render_timed_annotations(pixmap, scene.items, (0, 0), scene.time);
     }
 
     // 2. Hover close affordance (`hover: String?` in DrawShots.Scene)
-    if let Some(hovered_id) = scene.hover.as_deref()
+    if let Some(hovered_id) = scene.hover
         && let Some(item) = scene
             .items
             .iter()
@@ -1484,12 +1517,12 @@ fn draw_logical_overlay(pixmap: &mut Pixmap, scene: &DrawShotScene) {
         }
         let mut buddy = BuddyState::new(tip.x, tip.y, 0.0);
         buddy.mode = BuddyMode::Working;
-        buddy.caption = scene.companion_caption.clone();
+        buddy.caption = scene.companion_caption.map(str::to_owned);
         render_buddy(pixmap, &buddy, (0, 0), scene.time);
     } else if let Some(pos) = scene.companion {
         let mut buddy = BuddyState::new(pos.x, pos.y, 0.0);
         buddy.mode = BuddyMode::Working;
-        buddy.caption = scene.companion_caption.clone();
+        buddy.caption = scene.companion_caption.map(str::to_owned);
         render_buddy(pixmap, &buddy, (0, 0), scene.time);
     }
 }

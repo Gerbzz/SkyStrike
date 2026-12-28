@@ -25,6 +25,7 @@
 //!    the run acted on, every content word is covered or shown in a new/changed
 //!    non-input row, and at least one content word appears in such a row.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::OnceLock;
 
@@ -437,17 +438,48 @@ fn patterns() -> &'static CompiledPatterns {
     })
 }
 
+fn is_skip(word: &str) -> bool {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| SKIP.iter().copied().collect())
+        .contains(word)
+}
+
+fn is_step_verb(word: &str) -> bool {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| STEP_VERBS.iter().copied().collect())
+        .contains(word)
+}
+
+fn is_risky_word(word: &str) -> bool {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| RISKY_WORD_SET.iter().copied().collect())
+        .contains(word)
+}
+
+fn is_local_dest(word: &str) -> bool {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| LOCAL_DEST_ALLOWLIST.iter().copied().collect())
+        .contains(word)
+}
+
+#[inline]
+fn push_casefolded(ch: char, out: &mut String) {
+    if ch.is_ascii() {
+        out.push(ch.to_ascii_lowercase());
+    } else if ch == 'ß' || ch == 'ẞ' {
+        out.push_str("ss");
+    } else {
+        for lc in ch.to_lowercase() {
+            out.push(lc);
+        }
+    }
+}
+
 /// Unicode casefolding (`str::to_lowercase` plus `ß`/`ẞ` -> `"ss"`).
 fn casefold(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
-        if ch == 'ß' || ch == 'ẞ' {
-            out.push_str("ss");
-        } else {
-            for lc in ch.to_lowercase() {
-                out.push(lc);
-            }
-        }
+        push_casefolded(ch, &mut out);
     }
     out
 }
@@ -473,6 +505,34 @@ pub fn words(text: &str) -> Vec<String> {
         out.push(folded[s..].to_string());
     }
     out
+}
+
+/// Inserts casefolded Unicode `\w+` tokens directly into `out`, skipping
+/// allocations for words already present and avoiding an intermediate `Vec`.
+fn extend_words(text: &str, out: &mut HashSet<String>) {
+    let folded = casefold(text);
+    let mut start: Option<usize> = None;
+
+    for (idx, ch) in folded.char_indices() {
+        let is_word = ch.is_alphanumeric() || ch == '_';
+        match (start, is_word) {
+            (None, true) => start = Some(idx),
+            (Some(s), false) => {
+                let w = &folded[s..idx];
+                if !out.contains(w) {
+                    out.insert(w.to_string());
+                }
+                start = None;
+            }
+            _ => {}
+        }
+    }
+    if let Some(s) = start {
+        let w = &folded[s..];
+        if !out.contains(w) {
+            out.insert(w.to_string());
+        }
+    }
 }
 
 fn is_invisible_format_char(ch: char) -> bool {
@@ -507,82 +567,117 @@ fn is_combining_mark(ch: char) -> bool {
     )
 }
 
-/// Folds fullwidth ASCII and strips invisible format characters, then casefolds.
-fn normalize_text(text: &str) -> String {
-    let mut cleaned = String::with_capacity(text.len());
+/// Folds fullwidth ASCII, strips invisible format characters, replaces `'_'`
+/// with `' '`, and casefolds in a single pass.
+fn normalize_text_spaces(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
     for ch in text.chars() {
         if is_invisible_format_char(ch) {
             continue;
         }
         let c = match ch {
             '\u{ff01}'..='\u{ff5e}' => char::from_u32(ch as u32 - 0xfee0).unwrap_or(ch),
-            '\u{3000}' => ' ',
+            '\u{3000}' | '_' => ' ',
             other => other,
         };
-        cleaned.push(c);
-    }
-    casefold(&cleaned)
-}
-
-/// Strips combining marks and folds common precomposed Latin accented letters
-/// to their base ASCII letters.
-fn strip_marks(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        if is_combining_mark(ch) {
-            continue;
-        }
-        let base = match ch {
-            'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
-            'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
-            'í' | 'ì' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
-            'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
-            'ú' | 'ù' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
-            'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
-            'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
-            'ý' | 'ÿ' | 'ŷ' => 'y',
-            'ś' | 'ŝ' | 'ş' | 'š' => 's',
-            'ź' | 'ż' | 'ž' => 'z',
-            'ł' => 'l',
-            'ğ' => 'g',
-            other => other,
-        };
-        out.push(base);
+        push_casefolded(c, &mut out);
     }
     out
 }
 
-/// Maps Cyrillic and Greek homoglyphs to their Latin lookalikes.
-fn translate_lookalikes(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
-        let mapped = match ch {
-            'а' | 'α' => 'a',
-            'в' | 'β' => 'b',
-            'е' | 'ё' | 'ε' => 'e',
-            'з' => '3',
-            'і' | 'ї' | 'ι' => 'i',
-            'ј' | 'ϳ' => 'j',
-            'к' | 'κ' => 'k',
-            'м' => 'm',
-            'н' | 'һ' => 'h',
-            'о' | 'ο' => 'o',
-            'р' | 'ρ' => 'p',
-            'с' | 'ϲ' => 'c',
-            'т' | 'τ' => 't',
-            'у' => 'y',
-            'х' | 'χ' => 'x',
-            'ѕ' => 's',
-            'ԁ' => 'd',
-            'ԛ' => 'q',
-            'ԝ' => 'w',
-            'ӏ' => 'l',
-            'η' => 'n',
-            'ν' => 'v',
-            'υ' => 'u',
-            other => other,
-        };
-        out.push(mapped);
+#[inline]
+fn map_base_letter(ch: char) -> char {
+    match ch {
+        'á' | 'à' | 'â' | 'ä' | 'ã' | 'å' | 'ā' | 'ă' | 'ą' => 'a',
+        'é' | 'è' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' => 'e',
+        'í' | 'ì' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' => 'i',
+        'ó' | 'ò' | 'ô' | 'ö' | 'õ' | 'ø' | 'ō' | 'ŏ' | 'ő' => 'o',
+        'ú' | 'ù' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' => 'u',
+        'ñ' | 'ń' | 'ņ' | 'ň' => 'n',
+        'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' => 'c',
+        'ý' | 'ÿ' | 'ŷ' => 'y',
+        'ś' | 'ŝ' | 'ş' | 'š' => 's',
+        'ź' | 'ż' | 'ž' => 'z',
+        'ł' => 'l',
+        'ğ' => 'g',
+        other => other,
+    }
+}
+
+/// Strips combining marks and folds common precomposed Latin accented letters
+/// to their base ASCII letters, returning `None` if nothing changed.
+fn strip_marks_if_changed(text: &str) -> Option<String> {
+    let mut out: Option<String> = None;
+    for (idx, ch) in text.char_indices() {
+        if is_combining_mark(ch) {
+            out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(text.len());
+                s.push_str(&text[..idx]);
+                s
+            });
+            continue;
+        }
+        let base = map_base_letter(ch);
+        if base != ch {
+            let buf = out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(text.len());
+                s.push_str(&text[..idx]);
+                s
+            });
+            buf.push(base);
+        } else if let Some(buf) = &mut out {
+            buf.push(ch);
+        }
+    }
+    out
+}
+
+#[inline]
+fn map_lookalike(ch: char) -> char {
+    match ch {
+        'а' | 'α' => 'a',
+        'в' | 'β' => 'b',
+        'е' | 'ё' | 'ε' => 'e',
+        'з' => '3',
+        'і' | 'ї' | 'ι' => 'i',
+        'ј' | 'ϳ' => 'j',
+        'к' | 'κ' => 'k',
+        'м' => 'm',
+        'н' | 'һ' => 'h',
+        'о' | 'ο' => 'o',
+        'р' | 'ρ' => 'p',
+        'с' | 'ϲ' => 'c',
+        'т' | 'τ' => 't',
+        'у' => 'y',
+        'х' | 'χ' => 'x',
+        'ѕ' => 's',
+        'ԁ' => 'd',
+        'ԛ' => 'q',
+        'ԝ' => 'w',
+        'ӏ' => 'l',
+        'η' => 'n',
+        'ν' => 'v',
+        'υ' => 'u',
+        other => other,
+    }
+}
+
+/// Maps Cyrillic and Greek homoglyphs to their Latin lookalikes, returning
+/// `None` if nothing changed.
+fn translate_lookalikes_if_changed(text: &str) -> Option<String> {
+    let mut out: Option<String> = None;
+    for (idx, ch) in text.char_indices() {
+        let mapped = map_lookalike(ch);
+        if mapped != ch {
+            let buf = out.get_or_insert_with(|| {
+                let mut s = String::with_capacity(text.len());
+                s.push_str(&text[..idx]);
+                s
+            });
+            buf.push(mapped);
+        } else if let Some(buf) = &mut out {
+            buf.push(ch);
+        }
     }
     out
 }
@@ -616,7 +711,7 @@ fn check_sync_export_non_local(text: &str, rx: &Regex) -> bool {
         } else {
             first
         };
-        if !LOCAL_DEST_ALLOWLIST.contains(&dest) {
+        if !is_local_dest(dest) {
             return true;
         }
     }
@@ -675,31 +770,45 @@ fn match_risky_local_single(text: &str) -> bool {
     false
 }
 
-fn replace_all_matches(text: &str, rx: &Regex, replacement: &str) -> String {
+fn replace_all_matches<'a>(text: &'a str, rx: &Regex, replacement: &str) -> Cow<'a, str> {
+    let mut it = rx.find_iter(text);
+    let Some(first) = it.next() else {
+        return Cow::Borrowed(text);
+    };
     let mut out = String::with_capacity(text.len());
-    let mut last = 0;
-    for m in rx.find_iter(text) {
+    out.push_str(&text[..first.start()]);
+    out.push_str(replacement);
+    let mut last = first.end();
+    for m in it {
         out.push_str(&text[last..m.start()]);
         out.push_str(replacement);
         last = m.end();
     }
     out.push_str(&text[last..]);
-    out
+    Cow::Owned(out)
 }
 
 fn risky_local(text: &str) -> bool {
     let p = patterns();
-    let n = normalize_text(text).replace('_', " ");
-    let without_marked_safe = replace_all_matches(&n, &p.marked_safe, " ");
-    let stripped = strip_marks(&without_marked_safe);
-    for candidate in [&n, &stripped] {
-        if match_risky_local_single(candidate)
-            || match_risky_local_single(&translate_lookalikes(candidate))
-        {
-            return true;
-        }
+    let n = normalize_text_spaces(text);
+    if match_risky_local_single(&n) {
+        return true;
     }
-    false
+    if let Some(trans) = translate_lookalikes_if_changed(&n)
+        && match_risky_local_single(&trans)
+    {
+        return true;
+    }
+    let without_marked_safe = replace_all_matches(&n, &p.marked_safe, " ");
+    let stripped_opt = strip_marks_if_changed(&without_marked_safe);
+    let stripped = stripped_opt.as_deref().unwrap_or(&without_marked_safe);
+    if stripped == n {
+        return false;
+    }
+    if match_risky_local_single(stripped) {
+        return true;
+    }
+    translate_lookalikes_if_changed(stripped).is_some_and(|trans| match_risky_local_single(&trans))
 }
 
 /// Returns `true` when `task` mentions sending, deleting, paying, signing in,
@@ -708,7 +817,7 @@ pub fn risky_task(task: &str) -> bool {
     let task_words = words(task);
     if task_words.iter().enumerate().any(|(i, w)| {
         let ws = w.as_str();
-        if !RISKY_WORD_SET.contains(&ws) {
+        if !is_risky_word(ws) {
             return false;
         }
         if ws == "order" && i > 0 && SORTED_ORDER_PREFIXES.contains(&task_words[i - 1].as_str()) {
@@ -812,8 +921,7 @@ impl TableElement {
         )
     }
 
-    fn row_words(&self) -> HashSet<String> {
-        let mut out = HashSet::new();
+    fn extend_row_words(&self, out: &mut HashSet<String>) {
         for s in [
             self.title.as_deref(),
             self.label.as_deref(),
@@ -823,9 +931,8 @@ impl TableElement {
         .into_iter()
         .flatten()
         {
-            out.extend(words(s));
+            extend_words(s, out);
         }
-        out
     }
 
     /// Returns `true` when this element sits inside an open menu, popover,
@@ -1052,10 +1159,10 @@ pub fn steps(task_words: &[String]) -> (Vec<String>, Vec<(String, Vec<String>)>)
         let ws = w.as_str();
         let named = (i > 0 && ARTICLES.contains(&task_words[i - 1].as_str()))
             || (i + 1 < task_words.len() && KINDS.contains(&task_words[i + 1].as_str()));
-        let is_step_verb = STEP_VERBS.contains(&ws);
+        let is_step_verb = is_step_verb(ws);
         if is_step_verb && !named {
             out.push((w.clone(), Vec::new()));
-        } else if !SKIP.contains(&ws) || (is_step_verb && named) {
+        } else if !is_skip(ws) || (is_step_verb && named) {
             if let Some((_, own)) = out.last_mut() {
                 own.push(w.clone());
             } else {
@@ -1110,11 +1217,11 @@ pub fn prove(
     opts: ProveOptions,
 ) -> Option<String> {
     let tw = words(task);
-    let mut seen_content = HashSet::new();
-    let content: Vec<String> = tw
+    let mut seen_content: HashSet<&str> = HashSet::with_capacity(tw.len());
+    let content: Vec<&str> = tw
         .iter()
-        .filter(|w| !SKIP.contains(&w.as_str()) && seen_content.insert((*w).clone()))
-        .cloned()
+        .map(String::as_str)
+        .filter(|w| !is_skip(w) && seen_content.insert(w))
         .collect();
     if content.is_empty() {
         return Some("the task has no word a table can show".to_string());
@@ -1194,10 +1301,7 @@ pub fn prove(
         return Some("the table was not read again after the last turn".to_string());
     }
 
-    let rows_after: Vec<&TableElement> = after.elements.values().collect();
-    let rows_before: Vec<&TableElement> = before.elements.values().collect();
-
-    for el in &rows_after {
+    for el in after.elements.values() {
         if el.is_overlay() {
             return Some("a menu, sheet or dialog is open".to_string());
         }
@@ -1207,15 +1311,16 @@ pub fn prove(
     }
 
     // Same window check: most of the acting turn's controls are still present.
-    let mut names_after: HashMap<NameSig<'_>, usize> = HashMap::new();
-    for el in &rows_after {
-        *names_after.entry(el.name_sig()).or_insert(0) += 1;
+    let mut names_after: HashSet<NameSig<'_>> = HashSet::with_capacity(after.elements.len());
+    for el in after.elements.values() {
+        names_after.insert(el.name_sig());
     }
-    let kept = rows_before
-        .iter()
-        .filter(|el| names_after.get(&el.name_sig()).copied().unwrap_or(0) > 0)
+    let kept = before
+        .elements
+        .values()
+        .filter(|el| names_after.contains(&el.name_sig()))
         .count();
-    if kept * 2 < rows_before.len() {
+    if kept * 2 < before.elements.len() {
         return Some("the window's controls changed".to_string());
     }
 
@@ -1230,28 +1335,34 @@ pub fn prove(
             let trimmed = r.text.trim();
             if let (Some(el), false) = (&r.element, trimmed.is_empty()) {
                 let target_sig = el.name_sig();
-                let same: Vec<&&TableElement> = rows_after
-                    .iter()
-                    .filter(|row| row.name_sig() == target_sig)
-                    .collect();
-                if !same.is_empty() {
-                    let needle = casefold(trimmed);
-                    let holds = same
-                        .iter()
-                        .any(|row| casefold(row.value.as_deref().unwrap_or("")).contains(&needle));
-                    if !holds {
-                        return Some("a typed field does not hold the typed text".to_string());
+                let mut found = false;
+                let mut holds = false;
+                let mut needle: Option<String> = None;
+                for row in after.elements.values() {
+                    if row.name_sig() == target_sig {
+                        found = true;
+                        let n = needle.get_or_insert_with(|| casefold(trimmed));
+                        if casefold(row.value.as_deref().unwrap_or("")).contains(n.as_str()) {
+                            holds = true;
+                            break;
+                        }
                     }
+                }
+                if found && !holds {
+                    return Some("a typed field does not hold the typed text".to_string());
                 }
             }
         }
     }
 
     // Every control the task names in either table was used.
-    for el in rows_before.iter().chain(rows_after.iter()) {
+    for el in before.elements.values().chain(after.elements.values()) {
+        if acted_sigs.contains(&el.name_sig()) {
+            continue;
+        }
         for name in el.element_names() {
             let nw = words(name);
-            if phrase_in(&nw, &tw) && !acted_sigs.contains(&el.name_sig()) {
+            if phrase_in(&nw, &tw) {
                 return Some(format!(
                     "the task names a control this task did not use ({} words)",
                     nw.len()
@@ -1262,11 +1373,16 @@ pub fn prove(
 
     let mut covered: HashSet<String> = HashSet::new();
     for r in lines {
-        covered.extend(words(&r.text));
-        covered.extend(r.keys.iter().map(|k| casefold(k)));
+        extend_words(&r.text, &mut covered);
+        for k in &r.keys {
+            let folded = casefold(k);
+            if !covered.contains(folded.as_str()) {
+                covered.insert(folded);
+            }
+        }
         if let Some(el) = &r.element {
             for name in el.element_names() {
-                covered.extend(words(name));
+                extend_words(name, &mut covered);
             }
         }
     }
@@ -1283,13 +1399,13 @@ pub fn prove(
         }
     }
 
-    let mut old: HashMap<RowSig<'_>, usize> = HashMap::new();
-    for el in &rows_before {
+    let mut old: HashMap<RowSig<'_>, usize> = HashMap::with_capacity(before.elements.len());
+    for el in before.elements.values() {
         *old.entry(el.sig()).or_insert(0) += 1;
     }
 
     let mut shown: HashSet<String> = HashSet::new();
-    for el in &rows_after {
+    for el in after.elements.values() {
         let s = el.sig();
         if let Some(count) = old.get_mut(&s)
             && *count > 0
@@ -1300,17 +1416,17 @@ pub fn prove(
         if TEXT_ROLES.contains(&el.role.as_str()) || acted_sigs.contains(&el.name_sig()) {
             continue;
         }
-        shown.extend(el.row_words());
+        el.extend_row_words(&mut shown);
     }
 
     let missing = content
         .iter()
-        .filter(|w| !covered.contains(*w) && !shown.contains(*w))
+        .filter(|w| !covered.contains(**w) && !shown.contains(**w))
         .count();
     if missing > 0 {
         return Some(format!("{missing} task word(s) not on screen"));
     }
-    if !content.iter().any(|w| shown.contains(w)) {
+    if !content.iter().any(|w| shown.contains(*w)) {
         return Some("no new or changed row shows the task's words".to_string());
     }
 

@@ -342,12 +342,12 @@ impl UpdateInstallStore {
 
     /// Writes `state` atomically to `<profile>/update-state.json`.
     pub fn save_state(&self, state: &InstalledUpdateState) -> std::io::Result<()> {
-        if let Some(parent) = self.state_path().parent() {
+        let target = self.state_path();
+        if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent)?;
         }
         let json = serde_json::to_vec_pretty(state)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-        let target = self.state_path();
         let tmp = self.profile.join(format!("{UPDATE_STATE_FILENAME}.tmp"));
         std::fs::write(&tmp, &json)?;
         // Replace target cleanly on both Windows and POSIX.
@@ -486,9 +486,13 @@ pub fn has_active_session_task(brain_session: Option<&str>, tasks: &[UpdateTaskR
     let Some(session) = brain_session.filter(|s| !s.is_empty()) else {
         return false;
     };
-    let prefix = format!("{session}/");
     tasks.iter().any(|task| {
-        task.state == "active" && task.run.as_deref().is_some_and(|r| r.starts_with(&prefix))
+        task.state == "active"
+            && task
+                .run
+                .as_deref()
+                .and_then(|r| r.strip_prefix(session))
+                .is_some_and(|rest| rest.starts_with('/'))
     })
 }
 
@@ -1537,51 +1541,54 @@ pub fn render_update_banner_with_palette(
     daily_opt_in: bool,
     p: &Palette,
 ) -> Vec<UpdateCommand> {
-    let mut cmds = Vec::new();
+    let mut clear_note = false;
+    let mut trigger_menu_action = false;
 
-    match controller.phase().clone() {
-        UpdatePhase::Available(_) if controller.update_note().is_some() => {
-            let note = controller.update_note().unwrap_or_default().to_owned();
-            egui::Frame::new()
-                .fill(p.surface)
-                .stroke(Stroke::new(1.0, p.accent))
-                .corner_radius(CornerRadius::same(10))
-                .inner_margin(Margin::symmetric(12, 8))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(RichText::new(note).font(font_body(13.0)).color(p.text));
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Dismiss")
-                                            .font(font_body(12.5))
-                                            .color(p.text_secondary),
+    match controller.phase() {
+        UpdatePhase::Available(_) => {
+            if let Some(note) = controller.update_note() {
+                egui::Frame::new()
+                    .fill(p.surface)
+                    .stroke(Stroke::new(1.0, p.accent))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(12, 8))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(note).font(font_body(13.0)).color(p.text));
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Dismiss")
+                                                .font(font_body(12.5))
+                                                .color(p.text_secondary),
+                                        )
+                                        .fill(p.control),
                                     )
-                                    .fill(p.control),
-                                )
-                                .clicked()
-                            {
-                                controller.clear_update_note();
-                            }
-                            if ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("Download…")
-                                            .font(font_semibold(12.5))
-                                            .color(p.accent_ink),
+                                    .clicked()
+                                {
+                                    clear_note = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("Download…")
+                                                .font(font_semibold(12.5))
+                                                .color(p.accent_ink),
+                                        )
+                                        .fill(p.accent),
                                     )
-                                    .fill(p.accent),
-                                )
-                                .clicked()
-                            {
-                                cmds.extend(controller.menu_action(now_epoch_secs, daily_opt_in));
-                            }
+                                    .clicked()
+                                {
+                                    trigger_menu_action = true;
+                                }
+                            });
                         });
                     });
-                });
+            }
         }
         UpdatePhase::Downloading { offer, percent } => {
+            let percent = *percent;
             egui::Frame::new()
                 .fill(p.surface)
                 .stroke(Stroke::new(1.0, p.sky_accent))
@@ -1645,7 +1652,7 @@ pub fn render_update_banner_with_palette(
                                 )
                                 .clicked()
                             {
-                                cmds.extend(controller.menu_action(now_epoch_secs, daily_opt_in));
+                                trigger_menu_action = true;
                             }
                         });
                     });
@@ -1654,7 +1661,14 @@ pub fn render_update_banner_with_palette(
         _ => {}
     }
 
-    cmds
+    if clear_note {
+        controller.clear_update_note();
+    }
+    if trigger_menu_action {
+        controller.menu_action(now_epoch_secs, daily_opt_in)
+    } else {
+        Vec::new()
+    }
 }
 
 /// Renders the active modal [`UpdateDialog`] (if any) using the active `egui` theme palette,
@@ -1675,7 +1689,7 @@ pub fn render_update_dialog_with_palette(
     gate: &UpdateGateSnapshot,
     p: &Palette,
 ) -> Vec<UpdateCommand> {
-    let Some(dialog) = controller.active_dialog().cloned() else {
+    let Some(dialog) = controller.active_dialog() else {
         return Vec::new();
     };
 

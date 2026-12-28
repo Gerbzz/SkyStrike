@@ -201,7 +201,7 @@ impl CompanionNotice {
         }
 
         let max_body = limit - 1;
-        let mut out = String::new();
+        let mut out = String::with_capacity(max_body + '…'.len_utf8());
         let mut out_chars = 0usize;
         for word in one.split(' ') {
             if word.is_empty() {
@@ -250,10 +250,11 @@ impl CompanionNotice {
             return Self::new(msg, Self::with_next_step(msg, code));
         }
 
-        let lower = msg.to_lowercase();
+        let mut lower_buf: Option<String> = None;
         let short = match code {
             "timeout" => "Took too long, so I stopped",
             "stuck" => {
+                let lower = lower_buf.insert(msg.to_lowercase());
                 if lower.contains("same text was typed") {
                     "Typed the same text again, so I stopped"
                 } else {
@@ -268,13 +269,23 @@ impl CompanionNotice {
             "acting_lock" => "Cannot create the acting lock",
             "audio" | "audio_busy" | "audio_empty" => "I could not hear that",
             "capture_start" => "Screen capture stopped",
-            _ => Self::model_problem(&lower)
-                .map(|(s, _)| s)
-                .unwrap_or("That did not work"),
+            _ => {
+                let lower = lower_buf.insert(msg.to_lowercase());
+                Self::model_problem(lower)
+                    .map(|(s, _)| s)
+                    .unwrap_or("That did not work")
+            }
         };
 
         let base = if msg.is_empty() { short } else { msg };
-        Self::new(short, Self::with_next_step(base, code))
+        let full = if !msg.is_empty()
+            && let Some(lower) = lower_buf.as_deref()
+        {
+            Self::with_next_step_with_lower(base, lower, code)
+        } else {
+            Self::with_next_step(base, code)
+        };
+        Self::new(short, full)
     }
 
     /// Classifies a lowercase provider error message into a plain summary and next-step hint.
@@ -308,14 +319,25 @@ impl CompanionNotice {
         if NAMED_ERROR_CODES.contains(&code) {
             return full.to_string();
         }
-        let Some((_, step)) = Self::model_problem(&full.to_lowercase()) else {
+        Self::with_next_step_with_lower(full, &full.to_lowercase(), code)
+    }
+
+    fn with_next_step_with_lower(full: &str, lower: &str, code: &str) -> String {
+        if NAMED_ERROR_CODES.contains(&code) {
+            return full.to_string();
+        }
+        let Some((_, step)) = Self::model_problem(lower) else {
             return full.to_string();
         };
         if KNOWN_NEXT_STEPS.iter().any(|known| full.contains(known)) {
             return full.to_string();
         }
         let sep = if full.ends_with('.') { " " } else { ". " };
-        format!("{full}{sep}{step}")
+        let mut out = String::with_capacity(full.len() + sep.len() + step.len());
+        out.push_str(full);
+        out.push_str(sep);
+        out.push_str(step);
+        out
     }
 
     /// Lost the connection to the brain; SkyStrike is reconnecting automatically.
@@ -371,17 +393,18 @@ impl CompanionNotice {
         const WHY: &str = " Live streams your voice to its model.";
         if let Some(name) = model_name.map(str::trim).filter(|s| !s.is_empty()) {
             let short = format!("{name} is picked: Live is off");
-            let action = if whisper_server {
-                "To use Live, in Settings > Voice choose Cloud for Speech recognition and \
-                 turn off Voice stays on this device."
-                    .to_string()
+            let full = if whisper_server {
+                format!(
+                    "To use Live, in Settings > Voice choose Cloud for Speech recognition and \
+                     turn off Voice stays on this device.{WHY}"
+                )
             } else {
                 format!(
                     "To use Live, choose Cloud instead of {name} in Settings > Voice > \
-                     Speech recognition."
+                     Speech recognition.{WHY}"
                 )
             };
-            return Self::new(short, format!("{action}{WHY}"));
+            return Self::new(short, full);
         }
         if whisper_server {
             return Self::new(
@@ -415,7 +438,7 @@ impl CompanionNotice {
         } else {
             Self::fit(&full)
         };
-        Self::new(short, full)
+        Self { short, full }
     }
 
     /// Non-intrusive opt-in release update notice.
@@ -426,7 +449,7 @@ impl CompanionNotice {
         } else {
             Self::fit(&full)
         };
-        Self::new(short, full)
+        Self { short, full }
     }
 
     /// Non-intrusive speech fallback notice when cloud STT falls back to local recognition.
@@ -440,8 +463,36 @@ impl CompanionNotice {
 
     /// Returns `true` when `full` carries extra detail beyond `short`.
     pub fn has_details(&self) -> bool {
-        let full_one = normalize_single_line(&self.full);
-        !full_one.is_empty() && full_one != self.short
+        let mut short_chars = self.short.chars();
+        let mut saw_any = false;
+        let mut pending_space = false;
+        let mut differs = false;
+
+        for ch in self.full.chars() {
+            if is_newline(ch) || ch == ' ' {
+                if saw_any {
+                    pending_space = true;
+                }
+            } else {
+                if pending_space {
+                    if short_chars.next() != Some(' ') {
+                        differs = true;
+                        break;
+                    }
+                    pending_space = false;
+                }
+                saw_any = true;
+                if short_chars.next() != Some(ch) {
+                    differs = true;
+                    break;
+                }
+            }
+        }
+
+        if !saw_any {
+            return false;
+        }
+        differs || short_chars.next().is_some()
     }
 }
 
@@ -1030,10 +1081,10 @@ impl NoticeQueue {
     /// API key, quota, or model problem.
     pub fn push_error(&mut self, code: &str, message: &str, now: f64) -> u64 {
         let notice = CompanionNotice::error(code, message);
-        let mut draft = NoticeDraft::new(notice.clone(), NoticeSeverity::Error);
-        if !NAMED_ERROR_CODES.contains(&code)
-            && CompanionNotice::model_problem(&notice.full.to_lowercase()).is_some()
-        {
+        let is_model_problem = !NAMED_ERROR_CODES.contains(&code)
+            && CompanionNotice::model_problem(&notice.full.to_lowercase()).is_some();
+        let mut draft = NoticeDraft::new(notice, NoticeSeverity::Error);
+        if is_model_problem {
             draft = draft.action(NoticeAction::open_settings("Settings > Models", "Models"));
         }
         self.push_draft(draft, now)
@@ -1165,6 +1216,9 @@ impl NoticeQueue {
     ///
     /// Returns the number of notices that expired during this tick.
     pub fn tick(&mut self, now: f64) -> usize {
+        if !self.active.iter().any(|entry| entry.is_expired(now)) {
+            return 0;
+        }
         let mut expired = 0usize;
         let mut kept = VecDeque::with_capacity(self.active.len());
         while let Some(entry) = self.active.pop_front() {
@@ -1296,9 +1350,11 @@ impl NoticeQueue {
         if self.active.is_empty() {
             return None;
         }
+        let cap = self.config.max_visible.max(1);
+        let skip = self.active.len().saturating_sub(cap);
         let mut any_fading = false;
         let mut any_running_timer = false;
-        for entry in self.visible() {
+        for entry in self.active.iter().skip(skip) {
             if entry.is_fading(now) {
                 any_fading = true;
                 break;
@@ -1377,80 +1433,82 @@ pub fn show_toasts_with_palette(
     let (align, offset) = anchor.to_align2_and_offset(margin);
     let overflow = queue.overflow_count();
 
-    let visible_ids: Vec<u64> = queue.visible().into_iter().map(|e| e.id).collect();
     let mut dismiss_ids: Vec<u64> = Vec::new();
     let mut toggle_expand_ids: Vec<u64> = Vec::new();
     let mut hover_updates: Vec<(u64, bool)> = Vec::new();
     let mut clear_all_clicked = false;
 
-    egui::Area::new(Id::new("skystrike-ff-notices-stack"))
-        .anchor(align, offset)
-        .order(Order::Foreground)
-        .movable(false)
-        .fade_in(false)
-        .show(ctx, |ui| {
-            ui.set_width(card_width);
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
+    {
+        let visible = queue.visible();
+        egui::Area::new(Id::new("skystrike-ff-notices-stack"))
+            .anchor(align, offset)
+            .order(Order::Foreground)
+            .movable(false)
+            .fade_in(false)
+            .show(ctx, |ui| {
+                ui.set_width(card_width);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
 
-            for id in &visible_ids {
-                let Some(entry) = queue.get(*id) else {
-                    continue;
-                };
-                let card = render_toast_card(ui, entry, now, p, card_width);
-                output.rendered_count += 1;
-                hover_updates.push((*id, card.hovered));
-                if card.dismiss_clicked {
-                    dismiss_ids.push(*id);
-                }
-                if card.toggle_expand_clicked {
-                    toggle_expand_ids.push(*id);
-                }
-                for kind in card.triggered_actions {
-                    if kind == NoticeActionKind::Dismiss {
-                        dismiss_ids.push(*id);
+                for &entry in &visible {
+                    let id = entry.id;
+                    let card = render_toast_card(ui, entry, now, p, card_width);
+                    output.rendered_count += 1;
+                    if card.hovered != entry.hovered {
+                        hover_updates.push((id, card.hovered));
                     }
-                    output.events.push(NoticeUiEvent {
-                        notice_id: *id,
-                        action: kind,
-                    });
+                    if card.dismiss_clicked {
+                        dismiss_ids.push(id);
+                    }
+                    if card.toggle_expand_clicked {
+                        toggle_expand_ids.push(id);
+                    }
+                    for kind in card.triggered_actions {
+                        if kind == NoticeActionKind::Dismiss {
+                            dismiss_ids.push(id);
+                        }
+                        output.events.push(NoticeUiEvent {
+                            notice_id: id,
+                            action: kind,
+                        });
+                    }
                 }
-            }
 
-            if overflow > 0 {
-                egui::Frame::new()
-                    .fill(p.panel)
-                    .stroke(Stroke::new(1.0, p.border))
-                    .inner_margin(Margin::symmetric(10, 6))
-                    .corner_radius(CornerRadius::same(8))
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new(format!(
-                                    "+{overflow} more notice{}",
-                                    if overflow == 1 { "" } else { "s" }
-                                ))
-                                .font(font_body(12.0))
-                                .color(p.weak_text),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui
-                                    .add(
-                                        egui::Button::new(
-                                            RichText::new("Clear all")
-                                                .font(font_semibold(11.5))
-                                                .color(p.text_secondary),
+                if overflow > 0 {
+                    egui::Frame::new()
+                        .fill(p.panel)
+                        .stroke(Stroke::new(1.0, p.border))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .corner_radius(CornerRadius::same(8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "+{overflow} more notice{}",
+                                        if overflow == 1 { "" } else { "s" }
+                                    ))
+                                    .font(font_body(12.0))
+                                    .color(p.weak_text),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Clear all")
+                                                    .font(font_semibold(11.5))
+                                                    .color(p.text_secondary),
+                                            )
+                                            .frame(false),
                                         )
-                                        .frame(false),
-                                    )
-                                    .clicked()
-                                {
-                                    clear_all_clicked = true;
-                                }
+                                        .clicked()
+                                    {
+                                        clear_all_clicked = true;
+                                    }
+                                });
                             });
                         });
-                    });
-            }
-        });
+                }
+            });
+    }
 
     for (id, hovered) in hover_updates {
         queue.set_hovered(id, hovered, now);
@@ -1510,6 +1568,7 @@ fn render_toast_card(
     let mut dismiss_clicked = false;
     let mut toggle_expand_clicked = false;
     let mut triggered_actions = Vec::new();
+    let has_details = entry.notice.has_details();
 
     let frame_resp = egui::Frame::new()
         .fill(bg)
@@ -1567,7 +1626,7 @@ fn render_toast_card(
                         dismiss_clicked = true;
                     }
 
-                    if entry.notice.has_details() {
+                    if has_details {
                         let toggle_label = if entry.expanded { "Less" } else { "Details" };
                         if ui
                             .add(
@@ -1587,9 +1646,7 @@ fn render_toast_card(
             });
 
             // Body: full diagnostic / actionable text when expanded (or for error notices).
-            if entry.notice.has_details()
-                && (entry.expanded || entry.severity == NoticeSeverity::Error)
-            {
+            if has_details && (entry.expanded || entry.severity == NoticeSeverity::Error) {
                 ui.label(
                     RichText::new(&entry.notice.full)
                         .font(font_body(12.0))

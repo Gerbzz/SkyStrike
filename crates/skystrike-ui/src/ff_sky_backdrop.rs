@@ -10,6 +10,7 @@
 //!   and the scripted [`PracticeStageSpec`] with the PWDS "Drop" companion cursor (adapted from
 //!   `FreefallApp/OnboardingArt.swift`).
 
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use egui::{
@@ -371,18 +372,23 @@ const RIDGE_INK_WEIGHTS: [f32; 5] = [0.20, 0.42, 0.63, 0.83, 0.97];
 
 /// Builds all 5 deterministic parallax mountain ridge layers.
 pub fn build_ridge_layers() -> [RidgeLayer; 5] {
-    RIDGE_SPECS.map(|(base_y, tall, rate, seed)| {
-        let heights = (0..RIDGE_SAMPLES)
-            .map(|i| ridge((i as f64) * 3.0 * rate, seed) as f32)
-            .collect();
-        RidgeLayer {
-            base_y,
-            tall,
-            rate,
-            seed,
-            heights,
-        }
-    })
+    static CACHED_RIDGE_LAYERS: OnceLock<[RidgeLayer; 5]> = OnceLock::new();
+    CACHED_RIDGE_LAYERS
+        .get_or_init(|| {
+            RIDGE_SPECS.map(|(base_y, tall, rate, seed)| {
+                let heights = (0..RIDGE_SAMPLES)
+                    .map(|i| ridge((i as f64) * 3.0 * rate, seed) as f32)
+                    .collect();
+                RidgeLayer {
+                    base_y,
+                    tall,
+                    rate,
+                    seed,
+                    heights,
+                }
+            })
+        })
+        .clone()
 }
 
 /// Procedural soft cloud puff rasterizer ported from `puff(seed, flat)` in `opensky/app/sky.js`.
@@ -404,6 +410,7 @@ pub fn generate_puff_image(
     // Premultiplied linear-ish float buffer [r, g, b, a] in 0..=1.
     let mut buf = vec![[0.0f32; 4]; w * h];
 
+    let vertical_spread = if flat { 20.0 } else { 74.0 };
     let passes = [(shadow_rgb, 14.0f32), (highlight_rgb, 0.0f32)];
     for (rgb, drop) in passes {
         let sr = (rgb[0] / 255.0).clamp(0.0, 1.0);
@@ -416,7 +423,6 @@ pub fn generate_puff_image(
             let cx = (210.0 + u * 165.0) * scale_x;
             let r =
                 ((16.0 + (hash(seed + fi * 3.0) as f32) * 36.0) * (1.0 - u.abs() * 0.5)) * scale_x;
-            let vertical_spread = if flat { 20.0 } else { 74.0 };
             let cy = (142.0 - (hash(seed + fi * 7.0) as f32) * vertical_spread * (1.0 - u.abs())
                 + drop)
                 * scale_y;
@@ -430,28 +436,32 @@ pub fn generate_puff_image(
             let min_y = (cy - r).floor().max(0.0) as usize;
             let max_y = ((cy + r).ceil() as usize).min(h.saturating_sub(1));
             let inv_r = 1.0 / r;
+            let r2 = r * r;
 
             for py in min_y..=max_y {
                 let fy = py as f32 + 0.5;
                 let dy_c = fy - cy;
                 let dy_f = fy - focal_y;
-                let row_off = py * w;
-                for px in min_x..=max_x {
+                let dy_c2 = dy_c * dy_c;
+                let dy_f2 = dy_f * dy_f;
+                let row = &mut buf[py * w..(py + 1) * w];
+                for (px, dst) in row.iter_mut().enumerate().take(max_x + 1).skip(min_x) {
                     let fx = px as f32 + 0.5;
                     let dx = fx - cx;
-                    // Smooth focal radial falloff approximating HTML5 createRadialGradient(x, y-0.25r, 0, x, y, r).
-                    let dist_outer = (dx * dx + dy_c * dy_c).sqrt() * inv_r;
-                    if dist_outer >= 1.0 {
+                    let dx2 = dx * dx;
+                    let d2_outer = dx2 + dy_c2;
+                    if d2_outer >= r2 {
                         continue;
                     }
-                    let dist_focal = (dx * dx + dy_f * dy_f).sqrt() * inv_r;
+                    // Smooth focal radial falloff approximating HTML5 createRadialGradient(x, y-0.25r, 0, x, y, r).
+                    let dist_outer = d2_outer.sqrt() * inv_r;
+                    let dist_focal = (dx2 + dy_f2).sqrt() * inv_r;
                     let t = (0.65 * dist_outer + 0.35 * dist_focal).clamp(0.0, 1.0);
                     let src_a = 0.5 * (1.0 - t);
                     if src_a <= 0.001 {
                         continue;
                     }
                     let inv_a = 1.0 - src_a;
-                    let dst = &mut buf[row_off + px];
                     dst[0] = sr * src_a + dst[0] * inv_a;
                     dst[1] = sg * src_a + dst[1] * inv_a;
                     dst[2] = sb * src_a + dst[2] * inv_a;
@@ -741,23 +751,23 @@ impl SkyBackdrop {
         // 2. Twinkling starfield fading out as altitude rises (0.1 -> 0.5).
         let star_vis = 1.0 - smoothstep(0.1, 0.5, up);
         if star_vis > 0.005 {
-            let time_ms = time_s * 1000.0;
+            let time_phase = (time_s * 1000.0) / 900.0;
             let star_scale = sx.min(sy).max(0.6);
-            for i in 0..STAR_COUNT {
-                let fi = i as f64;
-                let y = (hash(fi + 9.0) as f32) * 340.0;
-                let twinkle = 0.75 + 0.25 * ((time_ms / 900.0 + fi).sin() as f32);
-                let size = if hash(fi + 200.0) > 0.93 { 1.9 } else { 1.05 } * star_scale;
-                let alpha =
-                    star_vis * (0.2 + 0.7 * (hash(fi + 50.0) as f32)) * (1.0 - y / 400.0) * twinkle;
+            let y_shift = up * 90.0;
+            for star in star_specs() {
+                let twinkle = 0.75 + 0.25 * ((time_phase + star.phase).sin() as f32);
+                let alpha = star_vis * star.base_alpha * twinkle;
                 if alpha <= 0.01 {
                     continue;
                 }
-                let px = map_x((hash(fi) as f32) * CANONICAL_WIDTH);
-                let py = map_y(y + up * 90.0);
+                let px = map_x(star.x);
+                let py = map_y(star.y + y_shift);
                 let color = rgb_to_color32(self.config.palette.star_tint, alpha);
                 painter.rect_filled(
-                    Rect::from_min_size(Pos2::new(px, py), Vec2::splat(size)),
+                    Rect::from_min_size(
+                        Pos2::new(px, py),
+                        Vec2::splat(star.base_size * star_scale),
+                    ),
                     CornerRadius::ZERO,
                     color,
                 );
@@ -795,7 +805,10 @@ impl SkyBackdrop {
 
             let grad_top_y = map_y(row_y - 80.0);
             let grad_bot_y = map_y(row_y + 130.0);
-            let grad_span = (grad_bot_y - grad_top_y).max(1.0);
+            let inv_grad_span = 1.0 / (grad_bot_y - grad_top_y).max(1.0);
+            let bot_t = ((rect.bottom() - grad_top_y) * inv_grad_span).clamp(0.0, 1.0);
+            let bot_color = rgb_to_color32(rgb_lerp(ridge_top_rgb, ridge_bot_rgb, bot_t), 1.0);
+            let tall_scale = row.tall * 1.5;
 
             let mut mesh = Mesh::default();
             mesh.reserve_vertices(RIDGE_SAMPLES * 2);
@@ -804,13 +817,11 @@ impl SkyBackdrop {
             let mut crest = Vec::with_capacity(RIDGE_SAMPLES);
             for (i, &h_val) in row.heights.iter().enumerate() {
                 let x = map_x((i as f32) * 3.0);
-                let crest_y = map_y(row_y - (h_val - 0.42) * row.tall * 1.5);
+                let crest_y = map_y(row_y - (h_val - 0.42) * tall_scale);
                 crest.push(Pos2::new(x, crest_y));
 
-                let top_t = ((crest_y - grad_top_y) / grad_span).clamp(0.0, 1.0);
-                let bot_t = ((rect.bottom() - grad_top_y) / grad_span).clamp(0.0, 1.0);
+                let top_t = ((crest_y - grad_top_y) * inv_grad_span).clamp(0.0, 1.0);
                 let top_color = rgb_to_color32(rgb_lerp(ridge_top_rgb, ridge_bot_rgb, top_t), 1.0);
-                let bot_color = rgb_to_color32(rgb_lerp(ridge_top_rgb, ridge_bot_rgb, bot_t), 1.0);
 
                 let idx = (i * 2) as u32;
                 mesh.colored_vertex(Pos2::new(x, crest_y), top_color);
@@ -958,6 +969,47 @@ fn paint_sky_gradient(painter: &Painter, rect: Rect, stop: &SkyStop, horizon_y: 
     painter.add(Shape::from(mesh));
 }
 
+#[derive(Clone, Copy)]
+struct StarSpec {
+    x: f32,
+    y: f32,
+    base_size: f32,
+    base_alpha: f32,
+    phase: f64,
+}
+
+fn star_specs() -> &'static [StarSpec; STAR_COUNT] {
+    static STARS: OnceLock<[StarSpec; STAR_COUNT]> = OnceLock::new();
+    STARS.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let fi = i as f64;
+            let y = (hash(fi + 9.0) as f32) * 340.0;
+            let base_size = if hash(fi + 200.0) > 0.93 { 1.9 } else { 1.05 };
+            let base_alpha = (0.2 + 0.7 * (hash(fi + 50.0) as f32)) * (1.0 - y / 400.0);
+            let x = (hash(fi) as f32) * CANONICAL_WIDTH;
+            StarSpec {
+                x,
+                y,
+                base_size,
+                base_alpha,
+                phase: fi,
+            }
+        })
+    })
+}
+
+const RADIAL_GLOW_SEGMENTS: usize = 40;
+
+fn radial_unit_circle() -> &'static [(f32, f32); RADIAL_GLOW_SEGMENTS] {
+    static UNIT_CIRCLE: OnceLock<[(f32, f32); RADIAL_GLOW_SEGMENTS]> = OnceLock::new();
+    UNIT_CIRCLE.get_or_init(|| {
+        std::array::from_fn(|s| {
+            let angle = (s as f32) * (std::f32::consts::TAU / RADIAL_GLOW_SEGMENTS as f32);
+            (angle.cos(), angle.sin())
+        })
+    })
+}
+
 /// Paints a smooth 3-ring radial gradient glow mesh centered at `center`.
 fn paint_radial_glow(
     painter: &Painter,
@@ -971,9 +1023,10 @@ fn paint_radial_glow(
     if rx <= 1.0 || ry <= 1.0 || peak_alpha <= 0.005 {
         return;
     }
-    const SEGMENTS: usize = 40;
+    const SEGMENTS: usize = RADIAL_GLOW_SEGMENTS;
     const RINGS: [(f32, f32); 3] = [(0.34, 0.62), (0.68, 0.22), (1.0, 0.0)];
 
+    let unit_circle = radial_unit_circle();
     let mut mesh = Mesh::default();
     mesh.reserve_vertices(1 + RINGS.len() * SEGMENTS);
     mesh.reserve_triangles(SEGMENTS + (RINGS.len() - 1) * SEGMENTS * 2);
@@ -985,13 +1038,11 @@ fn paint_radial_glow(
             rgb_lerp(inner_rgb, outer_rgb, radius_frac),
             peak_alpha * alpha_frac,
         );
+        let ring_rx = rx * radius_frac;
+        let ring_ry = ry * radius_frac;
         let ring_start = (1 + ring_idx * SEGMENTS) as u32;
-        for s in 0..SEGMENTS {
-            let angle = (s as f32) * (std::f32::consts::TAU / SEGMENTS as f32);
-            let p = Pos2::new(
-                center.x + angle.cos() * rx * radius_frac,
-                center.y + angle.sin() * ry * radius_frac,
-            );
+        for &(cos_a, sin_a) in unit_circle {
+            let p = Pos2::new(center.x + cos_a * ring_rx, center.y + sin_a * ring_ry);
             mesh.colored_vertex(p, color);
         }
 
@@ -1095,25 +1146,27 @@ fn paint_altimeter_rail(
     let rail_height = 368.0 * sy;
     let total_ticks = steps * 4;
 
+    let clamped_sx = sx.clamp(0.7, 1.3);
+    let major_w = 13.0 * clamped_sx;
+    let minor_w = 7.0 * clamped_sx;
+    let inv_total_ticks = 1.0 / (total_ticks as f32);
+    let color_done = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 255);
+    let color_major = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 153);
+    let color_minor = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 77);
+
     for i in 0..=total_ticks {
-        let part = (i as f32) / (total_ticks as f32);
+        let part = (i as f32) * inv_total_ticks;
         let y = rail_top + (1.0 - part) * rail_height;
         let is_major = i % 4 == 0;
         let is_done = part <= progress + 1e-4;
-        let width = if is_major { 13.0 } else { 7.0 } * sx.clamp(0.7, 1.3);
-        let alpha: f32 = if is_done {
-            1.0
+        let width = if is_major { major_w } else { minor_w };
+        let color = if is_done {
+            color_done
         } else if is_major {
-            0.60
+            color_major
         } else {
-            0.30
+            color_minor
         };
-        let color = Color32::from_rgba_unmultiplied(
-            accent.r(),
-            accent.g(),
-            accent.b(),
-            (alpha * 255.0).round() as u8,
-        );
         painter.line_segment(
             [Pos2::new(rail_left, y), Pos2::new(rail_left + width, y)],
             Stroke::new(1.5, color),
@@ -1121,7 +1174,7 @@ fn paint_altimeter_rail(
     }
 
     let needle_y = rail_top + (1.0 - progress) * rail_height;
-    let needle_w = 20.0 * sx.clamp(0.7, 1.3);
+    let needle_w = 20.0 * clamped_sx;
     painter.line_segment(
         [
             Pos2::new(rail_left, needle_y),
@@ -1426,7 +1479,7 @@ pub fn paint_share_art(
     paint_pill_badge(
         painter,
         tag_center,
-        &tag_text,
+        tag_text,
         11.5 * scale,
         c.paper,
         c.ink,
@@ -1469,13 +1522,13 @@ pub fn paint_share_art(
         };
         paint_sky_chip(painter, Pos2::new(chips_x, arrow_y), label, true, scale, &c);
     } else {
-        let shown: Vec<&String> = spec.recipients.iter().take(3).collect();
+        let shown = &spec.recipients[..spec.recipients.len().min(3)];
         let chip_h = 32.0 * scale;
         let gap = 8.0 * scale;
         let total_h =
             (shown.len() as f32) * chip_h + ((shown.len().saturating_sub(1)) as f32) * gap;
         let start_y = arrow_y - total_h * 0.5 + chip_h * 0.5;
-        for (idx, recipient) in shown.into_iter().enumerate() {
+        for (idx, recipient) in shown.iter().enumerate() {
             let cy = start_y + (idx as f32) * (chip_h + gap);
             paint_sky_chip(painter, Pos2::new(chips_x, cy), recipient, false, scale, &c);
         }
@@ -1757,13 +1810,13 @@ fn paint_traffic_dots(painter: &Painter, top_left: Pos2, radius: f32, gap: f32) 
 fn paint_pill_badge(
     painter: &Painter,
     center: Pos2,
-    text: &str,
+    text: impl Into<String>,
     font_size: f32,
     fill: Color32,
     fg: Color32,
     stroke: Stroke,
 ) {
-    let galley = painter.layout_no_wrap(text.to_owned(), font_semibold(font_size), fg);
+    let galley = painter.layout_no_wrap(text.into(), font_semibold(font_size), fg);
     let pad_x = font_size * 0.85;
     let h = (font_size * 1.9).max(20.0);
     let w = galley.size().x + pad_x * 2.0;

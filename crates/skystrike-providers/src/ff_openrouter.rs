@@ -104,24 +104,40 @@ impl CoordinateSpace {
 /// - Any model containing `"gemini"` (case-insensitive) uses `Norm1000`.
 /// - Everything else (including `qwen2.5-vl`) uses `Pixels`.
 pub fn model_space(model: &str) -> CoordinateSpace {
-    let lower = model.to_ascii_lowercase();
-    let leaf = lower.rsplit('/').next().unwrap_or(lower.as_str());
-    if has_norm1000_name_prefix(leaf) || lower.contains("gemini") {
+    let leaf = model.rsplit('/').next().unwrap_or(model);
+    if has_norm1000_name_prefix(leaf) || contains_ascii_case_insensitive(model, b"gemini") {
         CoordinateSpace::Norm1000
     } else {
         CoordinateSpace::Pixels
     }
 }
 
+fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &[u8]) -> Option<&'a str> {
+    let bytes = s.as_bytes();
+    if bytes.len() >= prefix.len() && bytes[..prefix.len()].eq_ignore_ascii_case(prefix) {
+        Some(&s[prefix.len()..])
+    } else {
+        None
+    }
+}
+
+fn contains_ascii_case_insensitive(haystack: &str, needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
 fn has_norm1000_name_prefix(name: &str) -> bool {
-    let rest = if let Some(after) = name
-        .strip_prefix("qwen3-vl")
-        .or_else(|| name.strip_prefix("qwen3.5"))
+    let rest = if let Some(after) = strip_ascii_prefix_ignore_case(name, b"qwen3-vl")
+        .or_else(|| strip_ascii_prefix_ignore_case(name, b"qwen3.5"))
     {
         after
-    } else if let Some(after_holo) = name
-        .strip_prefix("holo-3")
-        .or_else(|| name.strip_prefix("holo3"))
+    } else if let Some(after_holo) = strip_ascii_prefix_ignore_case(name, b"holo-3")
+        .or_else(|| strip_ascii_prefix_ignore_case(name, b"holo3"))
     {
         if let Some(after_dot) = after_holo.strip_prefix('.') {
             let digits = after_dot.bytes().take_while(|b| b.is_ascii_digit()).count();
@@ -142,7 +158,7 @@ fn has_norm1000_name_prefix(name: &str) -> bool {
 /// HTTP 400 `"only 1 is allowed"` to any temperature other than `1`.
 pub fn requires_unit_temperature(model: &str) -> bool {
     let leaf = model.rsplit('/').next().unwrap_or(model);
-    leaf.to_ascii_lowercase().starts_with("kimi-")
+    strip_ascii_prefix_ignore_case(leaf, b"kimi-").is_some()
 }
 
 /// Chat participant role in an OpenRouter Chat Completions conversation.
@@ -241,7 +257,13 @@ impl Frame {
 
     /// Returns a `data:<mime>;base64,...` URI suitable for OpenAI-compatible `image_url.url`.
     pub fn data_url(&self) -> String {
-        format!("data:{};base64,{}", self.mime, self.base64_data())
+        let b64_len = self.bytes.len().div_ceil(3).saturating_mul(4);
+        let mut out = String::with_capacity(13 + self.mime.len() + b64_len);
+        out.push_str("data:");
+        out.push_str(&self.mime);
+        out.push_str(";base64,");
+        base64::engine::general_purpose::STANDARD.encode_string(&self.bytes, &mut out);
+        out
     }
 }
 
@@ -504,7 +526,7 @@ pub fn is_reasoning_mandatory(err: &OpenRouterError) -> bool {
 /// String-level predicate matching `openrouter.py::reasoning_mandatory`.
 pub fn reasoning_mandatory_message(text: &str) -> bool {
     text.starts_with("HTTP 400 from ")
-        && text.to_ascii_lowercase().contains("reasoning is mandatory")
+        && contains_ascii_case_insensitive(text, b"reasoning is mandatory")
 }
 
 /// Parses a `Retry-After` header in delta-seconds form (HTTP dates are ignored).
@@ -533,10 +555,10 @@ pub fn redact_with_key(text: &str, api_key: &str) -> String {
 
 /// Truncates a string to at most `max_chars` Unicode scalar values.
 fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
+    match text.char_indices().nth(max_chars) {
+        Some((idx, _)) => text[..idx].to_string(),
+        None => text.to_string(),
     }
-    text.chars().take(max_chars).collect()
 }
 
 /// Extracts a concise, credential-scrubbed error message from an HTTP error body.
@@ -654,48 +676,45 @@ pub fn build_base_payload(
     images: &[Frame],
     max_tokens: u32,
 ) -> Value {
-    let mut out: Vec<Map<String, Value>> = messages
-        .iter()
-        .map(|m| {
-            let mut obj = Map::new();
-            obj.insert(
-                "role".to_string(),
-                Value::String(m.role.as_str().to_string()),
-            );
-            obj.insert("content".to_string(), Value::String(m.content.clone()));
-            obj
-        })
-        .collect();
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len() + usize::from(!images.is_empty()));
+    for m in messages {
+        let mut obj = Map::with_capacity(2);
+        obj.insert(
+            "role".to_string(),
+            Value::String(m.role.as_str().to_string()),
+        );
+        obj.insert("content".to_string(), Value::String(m.content.clone()));
+        out.push(Value::Object(obj));
+    }
 
     if !images.is_empty() {
         let last_is_user = out
             .last()
+            .and_then(Value::as_object)
             .and_then(|m| m.get("role"))
             .and_then(Value::as_str)
             == Some("user");
         if !last_is_user {
-            let mut user_msg = Map::new();
+            let mut user_msg = Map::with_capacity(2);
             user_msg.insert("role".to_string(), Value::String("user".to_string()));
             user_msg.insert("content".to_string(), Value::String(String::new()));
-            out.push(user_msg);
+            out.push(Value::Object(user_msg));
         }
-        if let Some(last) = out.last_mut() {
-            let existing_text = last
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let mut parts: Vec<Value> = images
-                .iter()
-                .map(|frame| {
-                    json!({
-                        "type": "image_url",
-                        "image_url": {
-                            "url": frame.data_url(),
-                        }
-                    })
-                })
-                .collect();
+        if let Some(last) = out.last_mut().and_then(Value::as_object_mut) {
+            let existing_text = match last.remove("content") {
+                Some(Value::String(s)) => s,
+                _ => String::new(),
+            };
+            let mut parts: Vec<Value> =
+                Vec::with_capacity(images.len() + usize::from(!existing_text.is_empty()));
+            for frame in images {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": frame.data_url(),
+                    }
+                }));
+            }
             if !existing_text.is_empty() {
                 parts.push(json!({
                     "type": "text",
@@ -714,7 +733,7 @@ pub fn build_base_payload(
 
     json!({
         "model": model,
-        "messages": out.into_iter().map(Value::Object).collect::<Vec<_>>(),
+        "messages": out,
         "stream": true,
         "max_tokens": max_tokens,
         "temperature": temperature,
@@ -758,7 +777,7 @@ pub fn build_headers(api_key: &str) -> Result<HeaderMap, OpenRouterError> {
     if trimmed.is_empty() {
         return Err(OpenRouterError::MissingApiKey);
     }
-    let mut headers = HeaderMap::new();
+    let mut headers = HeaderMap::with_capacity(3);
     headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
     let mut auth = HeaderValue::from_str(&format!("Bearer {trimmed}")).map_err(|_| {
         OpenRouterError::InvalidHeader("authorization contains invalid bytes".into())
@@ -832,34 +851,42 @@ impl SseJsonParser {
     /// Feeds raw bytes from the HTTP response body and returns any complete JSON object events.
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<Value>, OpenRouterError> {
         let mut events = Vec::new();
-        for &byte in chunk {
-            if self.done {
-                break;
-            }
+        let mut pos = 0;
+        while pos < chunk.len() && !self.done {
             if self.saw_cr {
                 self.saw_cr = false;
-                if byte == b'\n' {
+                if chunk[pos] == b'\n' {
+                    pos += 1;
                     continue;
                 }
             }
-            match byte {
-                b'\r' => {
+            let rest = &chunk[pos..];
+            if let Some(rel) = rest.iter().position(|&b| b == b'\r' || b == b'\n') {
+                let seg = &rest[..rel];
+                if seg.len() > MAX_SSE_LINE_BYTES - self.line_buf.len() {
+                    return Err(OpenRouterError::Transport(format!(
+                        "SSE line exceeded {MAX_SSE_LINE_BYTES} bytes"
+                    )));
+                }
+                if rest[rel] == b'\r' {
                     self.saw_cr = true;
-                    let line = self.take_line()?;
+                }
+                if self.line_buf.is_empty() {
+                    let line = String::from_utf8_lossy(seg);
                     self.process_line(&line, &mut events);
+                } else {
+                    self.line_buf.extend_from_slice(seg);
+                    self.process_buffered_line(&mut events);
                 }
-                b'\n' => {
-                    let line = self.take_line()?;
-                    self.process_line(&line, &mut events);
+                pos += rel + 1;
+            } else {
+                if rest.len() > MAX_SSE_LINE_BYTES - self.line_buf.len() {
+                    return Err(OpenRouterError::Transport(format!(
+                        "SSE line exceeded {MAX_SSE_LINE_BYTES} bytes"
+                    )));
                 }
-                other => {
-                    if self.line_buf.len() >= MAX_SSE_LINE_BYTES {
-                        return Err(OpenRouterError::Transport(format!(
-                            "SSE line exceeded {MAX_SSE_LINE_BYTES} bytes"
-                        )));
-                    }
-                    self.line_buf.push(other);
-                }
+                self.line_buf.extend_from_slice(rest);
+                break;
             }
         }
         Ok(events)
@@ -875,8 +902,7 @@ impl SseJsonParser {
     ) -> Result<Vec<Value>, OpenRouterError> {
         let mut events = Vec::new();
         if !self.done && !self.line_buf.is_empty() {
-            let line = self.take_line()?;
-            self.process_line(&line, &mut events);
+            self.process_buffered_line(&mut events);
         }
         if !self.done {
             if !self.saw_data {
@@ -895,9 +921,14 @@ impl SseJsonParser {
         Ok(events)
     }
 
-    fn take_line(&mut self) -> Result<String, OpenRouterError> {
-        let bytes = std::mem::take(&mut self.line_buf);
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    fn process_buffered_line(&mut self, events: &mut Vec<Value>) {
+        let mut bytes = std::mem::take(&mut self.line_buf);
+        {
+            let line = String::from_utf8_lossy(&bytes);
+            self.process_line(&line, events);
+        }
+        bytes.clear();
+        self.line_buf = bytes;
     }
 
     fn process_line(&mut self, line: &str, events: &mut Vec<Value>) {
@@ -1106,19 +1137,19 @@ impl OpenRouterSseParser {
 /// array; returns [`OpenRouterError::InvalidJson`] or [`OpenRouterError::UnexpectedResponse`] for
 /// malformed or non-object bodies.
 pub fn parse_models_response(body: &[u8], host: &str) -> Result<Vec<Value>, OpenRouterError> {
-    let data: Value = serde_json::from_slice(body).map_err(|_| OpenRouterError::InvalidJson {
-        host: host.to_string(),
-    })?;
-    let Some(obj) = data.as_object() else {
+    let mut data: Value =
+        serde_json::from_slice(body).map_err(|_| OpenRouterError::InvalidJson {
+            host: host.to_string(),
+        })?;
+    let Some(obj) = data.as_object_mut() else {
         return Err(OpenRouterError::UnexpectedResponse {
             host: host.to_string(),
         });
     };
-    Ok(obj
-        .get("data")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default())
+    Ok(match obj.remove("data") {
+        Some(Value::Array(items)) => items,
+        _ => Vec::new(),
+    })
 }
 
 /// Fetches OpenRouter's public `/models` catalog using a freshly built keep-alive client.
@@ -1331,7 +1362,7 @@ impl OpenRouterProvider {
     /// without transmitting any prompt, key, or screenshot data.
     pub async fn warm(&self) -> bool {
         if self.base_url.is_empty()
-            || !self.base_url.to_ascii_lowercase().starts_with("https://")
+            || strip_ascii_prefix_ignore_case(&self.base_url, b"https://").is_none()
             || is_loopback_url(&self.base_url)
         {
             return false;
@@ -1466,7 +1497,9 @@ impl OpenRouterProvider {
             Ok(c) => c,
             Err(e) => return Err(Box::new((e, false, timing))),
         };
-        self.client = Some(client.clone());
+        if self.client.is_none() {
+            self.client = Some(client.clone());
+        }
 
         let url = self.chat_completions_url();
         let host = extract_host(&url);
@@ -1526,6 +1559,7 @@ impl OpenRouterProvider {
         let mut accumulated = String::new();
         let mut emitted_any = false;
 
+        let mut events = Vec::new();
         loop {
             let next_chunk = await_with_cancel(resp.chunk(), &mut cancel).await;
             let maybe_bytes = match next_chunk {
@@ -1544,9 +1578,9 @@ impl OpenRouterProvider {
             let Some(bytes) = maybe_bytes else {
                 break;
             };
-            let mut events = Vec::new();
+            events.clear();
             let push_res = parser.push_chunk_into(&bytes, &mut events);
-            for ev in events {
+            for ev in events.drain(..) {
                 match ev {
                     OpenRouterStreamEvent::TextDelta(delta) => {
                         emitted_any = true;
@@ -1565,9 +1599,9 @@ impl OpenRouterProvider {
             }
         }
 
-        let mut events = Vec::new();
+        events.clear();
         let finish_res = parser.finish_into(&host, &content_type, &mut events);
-        for ev in events {
+        for ev in events.drain(..) {
             if let OpenRouterStreamEvent::TextDelta(delta) = ev {
                 emitted_any = true;
                 accumulated.push_str(&delta);

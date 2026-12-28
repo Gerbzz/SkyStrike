@@ -457,10 +457,7 @@ impl RgbaFrame {
     #[must_use]
     pub fn filled(width: u32, height: u32, rgba: [u8; 4]) -> Self {
         let count = (width as usize).saturating_mul(height as usize);
-        let mut pixels = Vec::with_capacity(count.saturating_mul(4));
-        for _ in 0..count {
-            pixels.extend_from_slice(&rgba);
-        }
+        let pixels = rgba.repeat(count);
         Self {
             width,
             height,
@@ -544,32 +541,40 @@ impl RgbaFrame {
         }
     }
 
-    /// Crops `rect` (clamped to frame bounds).
-    #[must_use]
-    pub fn crop(&self, rect: PixelRect) -> Self {
+    fn clamped_rect(&self, rect: PixelRect) -> PixelRect {
         let x0 = rect.x.min(self.width);
         let y0 = rect.y.min(self.height);
         let x1 = rect.x.saturating_add(rect.width).min(self.width);
         let y1 = rect.y.saturating_add(rect.height).min(self.height);
-        let w = x1.saturating_sub(x0);
-        let h = y1.saturating_sub(y0);
-        if w == 0 || h == 0 {
+        PixelRect {
+            x: x0,
+            y: y0,
+            width: x1.saturating_sub(x0),
+            height: y1.saturating_sub(y0),
+        }
+    }
+
+    /// Crops `rect` (clamped to frame bounds).
+    #[must_use]
+    pub fn crop(&self, rect: PixelRect) -> Self {
+        let r = self.clamped_rect(rect);
+        if r.is_empty() {
             return Self {
                 width: 0,
                 height: 0,
                 pixels: Vec::new(),
             };
         }
-        let mut out = Vec::with_capacity((w as usize) * (h as usize) * 4);
+        let mut out = Vec::with_capacity((r.width as usize) * (r.height as usize) * 4);
         let src_stride = (self.width as usize) * 4;
-        let row_bytes = (w as usize) * 4;
-        for row in y0..y1 {
-            let start = (row as usize) * src_stride + (x0 as usize) * 4;
+        let row_bytes = (r.width as usize) * 4;
+        for row in r.y..(r.y + r.height) {
+            let start = (row as usize) * src_stride + (r.x as usize) * 4;
             out.extend_from_slice(&self.pixels[start..start + row_bytes]);
         }
         Self {
-            width: w,
-            height: h,
+            width: r.width,
+            height: r.height,
             pixels: out,
         }
     }
@@ -586,8 +591,11 @@ impl RgbaFrame {
                 pixels: Vec::new(),
             };
         }
-        if let Some(src) = image::RgbaImage::from_raw(self.width, self.height, self.pixels.clone())
-        {
+        if let Some(src) = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(
+            self.width,
+            self.height,
+            self.pixels.as_slice(),
+        ) {
             let resized = image::imageops::resize(&src, w, h, FilterType::Triangle);
             Self {
                 width: resized.width(),
@@ -779,43 +787,53 @@ pub fn patch_matches(
     if old == current {
         return true;
     }
-    let (Ok(a), Ok(b)) = (
-        region(old, step, None, area),
-        region(current, step, None, area),
-    ) else {
-        return false;
+    let rect_a = match place_of(old.size(), step, area) {
+        Some(p) => old.clamped_rect(p),
+        None => PixelRect::new(0, 0, old.width(), old.height()),
     };
-    let size = a.size();
-    if size != b.size() || size.is_empty() {
+    let rect_b = match place_of(current.size(), step, area) {
+        Some(p) => current.clamped_rect(p),
+        None => PixelRect::new(0, 0, current.width(), current.height()),
+    };
+    if rect_a.width != rect_b.width || rect_a.height != rect_b.height || rect_a.is_empty() {
         return false;
     }
-    let first = a.pixels();
-    let second = b.pixels();
-    if first.is_empty() || first.len() != second.len() {
-        return false;
-    }
-    let pixel_count = first.len() / 4;
+    let size = PixelSize::new(rect_a.width, rect_a.height);
+    let first = old.pixels();
+    let second = current.pixels();
+    let stride_a = (old.width() as usize) * 4;
+    let stride_b = (current.width() as usize) * 4;
+    let x_off_a = (rect_a.x as usize) * 4;
+    let x_off_b = (rect_b.x as usize) * 4;
+    let pixel_count = (size.width as usize) * (size.height as usize);
     let min_floor = if area.is_some() { FEW_PIXELS } else { 0 };
     let limit = ((pixel_count as f64 * PATCH_DIFF_FRACTION).ceil() as usize)
         .max(min_floor)
         .min(PATCH_DIFF_LIMIT_MAX);
     let own = except.map(|pt| around(size, pt, BESIDE_PATCH));
     let mut different = 0usize;
-    for p in 0..pixel_count {
-        let i = p * 4;
-        if !pixel_differs(first, second, i) {
-            continue;
-        }
-        if let Some(o) = own {
-            let x = (p as u32) % size.width;
-            let y = (p as u32) / size.width;
-            if x >= o.x && y >= o.y && x < o.x + o.width && y < o.y + o.height {
+    for y in 0..size.height {
+        let row_a = ((rect_a.y + y) as usize) * stride_a + x_off_a;
+        let row_b = ((rect_b.y + y) as usize) * stride_b + x_off_b;
+        let a_row = &first[row_a..];
+        let b_row = &second[row_b..];
+        let row_in_own = own.is_some_and(|o| y >= o.y && y < o.y + o.height);
+        for x in 0..size.width {
+            let off = (x as usize) * 4;
+            if rgb_apart(a_row, b_row, off) <= PIXEL_DIFF_THRESHOLD {
                 continue;
             }
-        }
-        different += 1;
-        if different > limit {
-            return false;
+            if row_in_own
+                && let Some(o) = own
+                && x >= o.x
+                && x < o.x + o.width
+            {
+                continue;
+            }
+            different += 1;
+            if different > limit {
+                return false;
+            }
         }
     }
     true
@@ -836,41 +854,37 @@ pub struct MovementRegion {
 }
 
 impl MovementRegion {
-    fn block_of(&self, index: usize) -> u32 {
-        let w = self.place.width;
-        let x = (index as u32) % w;
-        let y = (index as u32) / w;
-        (y / MOVEMENT_BLOCK) * w + (x / MOVEMENT_BLOCK)
-    }
-
-    fn crop_checked(&self, frame: &RgbaFrame) -> Option<RgbaFrame> {
+    fn checked_rect(&self, frame: &RgbaFrame) -> Option<PixelRect> {
         if frame.is_empty() || frame.size() != self.size {
             return None;
         }
-        let cropped = frame.crop(self.place);
-        if cropped.is_empty() {
-            None
-        } else {
-            Some(cropped)
-        }
+        let r = frame.clamped_rect(self.place);
+        if r.is_empty() { None } else { Some(r) }
     }
 
     /// Returns whether the target spot interior still matches between `old` and `now`.
     #[must_use]
     pub fn spot_matches(&self, old: &RgbaFrame, now: &RgbaFrame) -> bool {
-        let (Some(a), Some(b)) = (self.crop_checked(old), self.crop_checked(now)) else {
+        let (Some(ra), Some(rb)) = (self.checked_rect(old), self.checked_rect(now)) else {
             return false;
         };
-        let (pa, pb) = (a.pixels(), b.pixels());
-        if pa.len() != pb.len() {
+        if ra.width != rb.width || ra.height != rb.height {
             return false;
         }
+        let (pa, pb) = (old.pixels(), now.pixels());
+        let stride = (self.size.width as usize) * 4;
+        let x_off = (ra.x as usize) * 4;
+        let w = ra.width as usize;
         let mut different = 0usize;
-        for (idx, &inside_spot) in self.in_spot.iter().enumerate() {
-            if inside_spot && pixel_differs(pa, pb, idx * 4) {
-                different += 1;
-                if different > self.spot_limit {
-                    return false;
+        for y in 0..(ra.height as usize) {
+            let row_start = (ra.y as usize + y) * stride + x_off;
+            let spot_row = y * w;
+            for x in 0..w {
+                if self.in_spot[spot_row + x] && pixel_differs(pa, pb, row_start + x * 4) {
+                    different += 1;
+                    if different > self.spot_limit {
+                        return false;
+                    }
                 }
             }
         }
@@ -880,19 +894,29 @@ impl MovementRegion {
     /// Returns whether every block that stood still during tracking still matches.
     #[must_use]
     pub fn rest_matches(&self, old: &RgbaFrame, now: &RgbaFrame) -> bool {
-        let (Some(a), Some(b)) = (self.crop_checked(old), self.crop_checked(now)) else {
+        let (Some(ra), Some(rb)) = (self.checked_rect(old), self.checked_rect(now)) else {
             return false;
         };
-        let (pa, pb) = (a.pixels(), b.pixels());
-        if pa.len() != pb.len() {
+        if ra.width != rb.width || ra.height != rb.height {
             return false;
         }
+        let (pa, pb) = (old.pixels(), now.pixels());
+        let stride = (self.size.width as usize) * 4;
+        let x_off = (ra.x as usize) * 4;
+        let w = ra.width;
         let mut different = 0usize;
-        for idx in 0..(pa.len() / 4) {
-            if !self.moved_blocks.contains(&self.block_of(idx)) && pixel_differs(pa, pb, idx * 4) {
-                different += 1;
-                if different > FEW_PIXELS {
-                    return false;
+        for y in 0..ra.height {
+            let row_start = ((ra.y + y) as usize) * stride + x_off;
+            let block_row = (y / MOVEMENT_BLOCK) * w;
+            for x in 0..w {
+                let block_key = block_row + (x / MOVEMENT_BLOCK);
+                if !self.moved_blocks.contains(&block_key)
+                    && pixel_differs(pa, pb, row_start + (x as usize) * 4)
+                {
+                    different += 1;
+                    if different > FEW_PIXELS {
+                        return false;
+                    }
                 }
             }
         }
@@ -1046,29 +1070,33 @@ impl MovementTracker {
             Some(p) => p,
             None => return MovementStatus::CameToRest,
         };
-        let pixel_count = now.len() / 4;
         if first.len() != now.len() || second.len() != now.len() {
             return MovementStatus::CameToRest;
         }
         let mut any = 0usize;
         let mut all = 0usize;
         let mut own = 0usize;
-        for i in 0..pixel_count {
-            let offset = i * 4;
-            let gap = rgb_apart(&first, &second, offset).max(rgb_apart(&second, &now, offset));
-            if gap > 0 {
-                any += 1;
-            }
-            if gap <= MOVEMENT_GAP_THRESHOLD {
-                continue;
-            }
-            let x = (i as u32) % place.width;
-            let y = (i as u32) / place.width;
-            let block_key = (y / MOVEMENT_BLOCK) * place.width + (x / MOVEMENT_BLOCK);
-            self.moved_blocks.insert(block_key);
-            all += 1;
-            if self.in_spot[i] {
-                own += 1;
+        let w = place.width;
+        let h = place.height;
+        for y in 0..h {
+            let row_px = (y as usize) * (w as usize);
+            let block_row = (y / MOVEMENT_BLOCK) * w;
+            for x in 0..w {
+                let i = row_px + (x as usize);
+                let offset = i * 4;
+                let gap = rgb_apart(&first, &second, offset).max(rgb_apart(&second, &now, offset));
+                if gap > 0 {
+                    any += 1;
+                }
+                if gap <= MOVEMENT_GAP_THRESHOLD {
+                    continue;
+                }
+                let block_key = block_row + (x / MOVEMENT_BLOCK);
+                self.moved_blocks.insert(block_key);
+                all += 1;
+                if self.in_spot[i] {
+                    own += 1;
+                }
             }
         }
         self.first = Some(now);
@@ -1121,20 +1149,19 @@ pub fn left_text(old: &RgbaFrame, current: &RgbaFrame, area: NormalizedRect, tex
     if thin && !patch_matches(old, current, &step, Some(area), None) {
         return true;
     }
-    let (Ok(a), Ok(b)) = (
-        region(old, &step, None, Some(area)),
-        region(current, &step, None, Some(area)),
-    ) else {
-        return false;
-    };
-    let size = a.size();
-    if size != b.size() || size.is_empty() {
-        return false;
-    }
     let full = old.size();
     let Some(place) = place_of(full, &step, Some(area)) else {
         return false;
     };
+    let Some(place_b) = place_of(current.size(), &step, Some(area)) else {
+        return false;
+    };
+    let rect_a = old.clamped_rect(place);
+    let rect_b = current.clamped_rect(place_b);
+    if rect_a.width != rect_b.width || rect_a.height != rect_b.height || rect_a.is_empty() {
+        return false;
+    }
+    let size = PixelSize::new(rect_a.width, rect_a.height);
     let y = (area.y * full.height as f64) / COORD_SCALE - place.y as f64;
     let h = (area.h * full.height as f64) / COORD_SCALE;
     let trim = if thin {
@@ -1146,24 +1173,41 @@ pub fn left_text(old: &RgbaFrame, current: &RgbaFrame, area: NormalizedRect, tex
     let bottom = ((y + h).ceil() as i64 - trim)
         .max(0)
         .min(size.height as i64) as u32;
-    let first = a.pixels();
-    let second = b.pixels();
+    let first = old.pixels();
+    let second = current.pixels();
     let letters = text.chars().filter(|c| !c.is_whitespace()).count();
     let wide = (letters as f64 * 1.5)
         .min(40.0)
         .min(size.width as f64 / 2.0)
         .max(4.0);
-    let mut columns = HashSet::new();
-    let mut rows = HashSet::new();
     let width = size.width as usize;
-    let start_px = (top as usize) * width;
-    let end_px = ((bottom as usize) * width).min(first.len() / 4);
-    for p in start_px..end_px {
-        if pixel_differs(first, second, p * 4) {
-            columns.insert(p % width);
-            rows.insert(p / width);
-            if (columns.len() as f64) >= wide && (thin || rows.len() > 1) {
-                return true;
+    let stride_a = (old.width() as usize) * 4;
+    let stride_b = (current.width() as usize) * 4;
+    let x_off_a = (rect_a.x as usize) * 4;
+    let x_off_b = (rect_b.x as usize) * 4;
+    let mut seen_cols = vec![false; width];
+    let mut col_count = 0usize;
+    let mut row_count = 0usize;
+    for row in top..bottom {
+        let row_a = ((rect_a.y + row) as usize) * stride_a + x_off_a;
+        let row_b = ((rect_b.y + row) as usize) * stride_b + x_off_b;
+        let a_row = &first[row_a..];
+        let b_row = &second[row_b..];
+        let mut row_hit = false;
+        for (x, seen) in seen_cols.iter_mut().enumerate().take(width) {
+            let off = x * 4;
+            if rgb_apart(a_row, b_row, off) > PIXEL_DIFF_THRESHOLD {
+                if !*seen {
+                    *seen = true;
+                    col_count += 1;
+                }
+                if !row_hit {
+                    row_hit = true;
+                    row_count += 1;
+                }
+                if (col_count as f64) >= wide && (thin || row_count > 1) {
+                    return true;
+                }
             }
         }
     }
@@ -1184,42 +1228,62 @@ pub fn small_change(
         return false;
     }
     let step = ReviewStep::new("wait");
-    let (Ok(a), Ok(b)) = (
-        region(old, &step, None, area),
-        region(current, &step, None, area),
-    ) else {
-        return false;
-    };
-    let size = a.size();
-    if size != b.size() || size.is_empty() {
-        return false;
-    }
     let full = old.size();
     let place =
         place_of(full, &step, area).unwrap_or(PixelRect::new(0, 0, full.width, full.height));
+    let place_b = place_of(current.size(), &step, area).unwrap_or(PixelRect::new(
+        0,
+        0,
+        current.width(),
+        current.height(),
+    ));
+    let rect_a = old.clamped_rect(place);
+    let rect_b = current.clamped_rect(place_b);
+    if rect_a.width != rect_b.width || rect_a.height != rect_b.height || rect_a.is_empty() {
+        return false;
+    }
     let own = except.map(|pt| around(full, pt, BESIDE_PATCH));
-    let first = a.pixels();
-    let second = b.pixels();
-    let width = size.width as usize;
-    let mut columns = HashSet::new();
-    let mut rows = HashSet::new();
-    for p in 0..(first.len() / 4) {
-        if !pixel_differs(first, second, p * 4) {
-            continue;
-        }
-        let x = (p % width) as u32;
-        let y = (p / width) as u32;
-        if let Some(o) = own {
-            let fx = place.x + x;
-            let fy = place.y + y;
-            if fx >= o.x && fy >= o.y && fx < o.x + o.width && fy < o.y + o.height {
+    let first = old.pixels();
+    let second = current.pixels();
+    let width = rect_a.width as usize;
+    let stride_a = (old.width() as usize) * 4;
+    let stride_b = (current.width() as usize) * 4;
+    let x_off_a = (rect_a.x as usize) * 4;
+    let x_off_b = (rect_b.x as usize) * 4;
+    let mut seen_cols = vec![false; width];
+    let mut col_count = 0usize;
+    let mut row_count = 0usize;
+    for y in 0..rect_a.height {
+        let row_a = ((rect_a.y + y) as usize) * stride_a + x_off_a;
+        let row_b = ((rect_b.y + y) as usize) * stride_b + x_off_b;
+        let a_row = &first[row_a..];
+        let b_row = &second[row_b..];
+        let fy = place.y + y;
+        let row_in_own = own.is_some_and(|o| fy >= o.y && fy < o.y + o.height);
+        let mut row_hit = false;
+        for x in 0..rect_a.width {
+            let off = (x as usize) * 4;
+            if rgb_apart(a_row, b_row, off) <= PIXEL_DIFF_THRESHOLD {
                 continue;
             }
+            if row_in_own && let Some(o) = own {
+                let fx = place.x + x;
+                if fx >= o.x && fx < o.x + o.width {
+                    continue;
+                }
+            }
+            let xi = x as usize;
+            if !seen_cols[xi] {
+                seen_cols[xi] = true;
+                col_count += 1;
+            }
+            if !row_hit {
+                row_hit = true;
+                row_count += 1;
+            }
         }
-        columns.insert(x);
-        rows.insert(y);
     }
-    columns.len() > 3 && rows.len() > 1 && columns.len() * 4 >= rows.len()
+    col_count > 3 && row_count > 1 && col_count * 4 >= row_count
 }
 
 /// Builds the preview image (and optional target marker) displayed in the review card.

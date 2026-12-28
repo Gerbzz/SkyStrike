@@ -813,7 +813,7 @@ async fn run_gemini_session(mut ctx: WorkerContext) -> Result<(), ProviderError>
         _ = ctx.shutdown_notify.notified() => return Ok(()),
         conn = tokio::time::timeout(
             WS_HANDSHAKE_TIMEOUT,
-            tokio_tungstenite::connect_async_with_config(request, Some(live_ws_config()), false),
+            tokio_tungstenite::connect_async_with_config(request, Some(live_ws_config()), true),
         ) => {
             let conn = conn.map_err(|_| {
                 ProviderError::Transport("Gemini Live WebSocket handshake timed out".to_string())
@@ -966,6 +966,18 @@ async fn run_gemini_session(mut ctx: WorkerContext) -> Result<(), ProviderError>
             ctrl = ctx.ctrl_rx.recv() => {
                 match ctrl {
                     Some(ControlCommand::SendText(text)) => {
+                        let pending = ctx
+                            .latest_frame
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some(frame) = pending {
+                            frame_limiter.mark_sent(Instant::now());
+                            let media = MediaFrame::jpeg(frame.jpeg)
+                                .with_dimensions(frame.width, frame.height);
+                            let payload = ff_live_gemini::build_video_input_message(&media);
+                            send_json_ws(&mut ws_tx, &payload, &ctx.cfg.api_key).await?;
+                        }
                         tracker.on_user_text();
                         let payload = ff_live_gemini::build_text_input_message(&text);
                         send_json_ws(&mut ws_tx, &payload, &ctx.cfg.api_key).await?;
@@ -1096,7 +1108,7 @@ async fn run_openai_session(mut ctx: WorkerContext) -> Result<(), ProviderError>
         _ = ctx.shutdown_notify.notified() => return Ok(()),
         conn = tokio::time::timeout(
             WS_HANDSHAKE_TIMEOUT,
-            tokio_tungstenite::connect_async_with_config(request, Some(live_ws_config()), false),
+            tokio_tungstenite::connect_async_with_config(request, Some(live_ws_config()), true),
         ) => {
             let conn = conn.map_err(|_| {
                 ProviderError::Transport("OpenAI Realtime WebSocket handshake timed out".to_string())
@@ -1180,6 +1192,21 @@ async fn run_openai_session(mut ctx: WorkerContext) -> Result<(), ProviderError>
             ctrl = ctx.ctrl_rx.recv() => {
                 match ctrl {
                     Some(ControlCommand::SendText(text)) => {
+                        let pending = ctx
+                            .latest_frame
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .take();
+                        if let Some(frame) = pending {
+                            frame_limiter.mark_sent(Instant::now());
+                            let rt_frame =
+                                RealtimeFrame::jpeg(frame.jpeg, frame.width, frame.height);
+                            if let Some(payloads) = image_budget.plan_frame(&rt_frame, "") {
+                                for payload in payloads {
+                                    send_json_ws(&mut ws_tx, &payload, &ctx.cfg.api_key).await?;
+                                }
+                            }
+                        }
                         tracker.on_user_text();
                         let create_item = json!({
                             "type": "conversation.item.create",

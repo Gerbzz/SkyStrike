@@ -17,6 +17,7 @@
 //! - Destructive confirmations enforce anti-accidental-click arming (`APPROVE_SETTLE_SECS` +
 //!   `POINTER_REST_SECS`), pause countdown while hovered, and immediately honor `Esc` / Cancel.
 
+use std::borrow::Cow;
 use std::time::Duration;
 
 use egui::text::{LayoutJob, TextFormat};
@@ -260,9 +261,25 @@ impl CompanionNotice {
 
     /// Fits `text` onto a single line within `limit` characters: whole words, then `"…"`.
     pub fn fit(text: &str, limit: usize) -> String {
-        let collapsed: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-        if collapsed.chars().count() <= limit {
-            return collapsed;
+        let mut total_chars = 0usize;
+        let mut total_bytes = 0usize;
+        for (word_count, word) in text.split_whitespace().enumerate() {
+            if word_count > 0 {
+                total_chars += 1;
+                total_bytes += 1;
+            }
+            total_chars += word.chars().count();
+            total_bytes += word.len();
+        }
+        if total_chars <= limit {
+            let mut out = String::with_capacity(total_bytes);
+            for (idx, word) in text.split_whitespace().enumerate() {
+                if idx > 0 {
+                    out.push(' ');
+                }
+                out.push_str(word);
+            }
+            return out;
         }
         if limit <= 1 {
             return if limit == 1 {
@@ -272,9 +289,13 @@ impl CompanionNotice {
             };
         }
 
-        let mut out = String::new();
+        let mut out = String::with_capacity(total_bytes.min(limit.saturating_mul(4)) + 3);
         let mut out_len = 0usize;
-        for word in collapsed.split(' ') {
+        let mut first_word: Option<&str> = None;
+        for word in text.split_whitespace() {
+            if first_word.is_none() {
+                first_word = Some(word);
+            }
             let w_len = word.chars().count();
             let candidate_len = if out.is_empty() {
                 w_len
@@ -292,8 +313,10 @@ impl CompanionNotice {
             out_len += w_len;
         }
 
-        if out.is_empty() {
-            out = collapsed.chars().take(limit - 1).collect();
+        if out.is_empty()
+            && let Some(word) = first_word
+        {
+            out.extend(word.chars().take(limit - 1));
         }
         while out.ends_with([',', ';', ':', '-']) {
             out.pop();
@@ -544,18 +567,20 @@ impl AnswerBlock {
     /// Parses a concise Markdown subset into structured blocks.
     pub fn parse(text: &str) -> Vec<Self> {
         let mut out = Vec::new();
-        let mut para: Vec<String> = Vec::new();
-        let mut code: Option<Vec<String>> = None;
+        let mut para: Vec<&str> = Vec::new();
+        let mut code: Option<Vec<&str>> = None;
 
-        let flush_para = |para: &mut Vec<String>, out: &mut Vec<Self>| {
+        let flush_para = |para: &mut Vec<&str>, out: &mut Vec<Self>| {
             if !para.is_empty() {
                 out.push(Self::Paragraph(para.join(" ")));
                 para.clear();
             }
         };
 
-        let normalized = text.replace("\r\n", "\n");
-        for raw in normalized.split('\n') {
+        for raw in text
+            .split('\n')
+            .map(|line| line.strip_suffix('\r').unwrap_or(line))
+        {
             let line = raw.trim();
             if line.starts_with("```") {
                 if let Some(lines) = code.take() {
@@ -567,7 +592,7 @@ impl AnswerBlock {
                 continue;
             }
             if let Some(lines) = code.as_mut() {
-                lines.push(raw.to_string());
+                lines.push(raw);
                 continue;
             }
             if line.is_empty() {
@@ -593,7 +618,7 @@ impl AnswerBlock {
                     text: body.to_string(),
                 });
             } else {
-                para.push(line.to_string());
+                para.push(line);
             }
         }
 
@@ -733,7 +758,11 @@ pub enum InlineSpan {
 
 /// Parses inline `**bold**`, `*italic*`, and `` `code` `` after stripping any hyperlinks.
 pub fn parse_inline_spans(raw: &str) -> Vec<InlineSpan> {
-    let text = strip_markdown_links(raw);
+    let text: Cow<'_, str> = if raw.contains('[') || raw.contains('<') {
+        Cow::Owned(strip_markdown_links(raw))
+    } else {
+        Cow::Borrowed(raw)
+    };
     let mut spans = Vec::new();
     let mut plain = String::new();
     let bytes = text.as_bytes();
@@ -1683,6 +1712,8 @@ pub fn show_answer_card_inline(
     let mut body_clicked = false;
     let mut hover_inside = false;
 
+    let copied_active = state.is_copied_active(now);
+
     ui.scope(|ui| {
         ui.multiply_opacity(opacity);
 
@@ -1703,57 +1734,50 @@ pub fn show_answer_card_inline(
 
                 match &state.kind {
                     AnswerCardKind::Answer { title, markdown } => {
-                        let title_clone = title.clone();
-                        let md_clone = markdown.clone();
-                        let copied_active = state.is_copied_active(now);
-                        let secret_flag = asks_for_secret(&md_clone);
+                        let secret_flag = asks_for_secret(markdown);
                         action = render_answer_card(
                             ui,
                             &v,
                             accent,
                             &state.id,
                             &state.brand_label,
-                            title_clone.as_deref(),
-                            &md_clone,
+                            title.as_deref(),
+                            markdown,
                             copied_active,
                             secret_flag,
                             &state.actions,
                         );
                     }
                     AnswerCardKind::Confirm(confirm) => {
-                        let c_snapshot = confirm.clone();
                         action = render_confirm_card(
                             ui,
                             &v,
                             accent,
                             &state.id,
                             &state.brand_label,
-                            &c_snapshot,
+                            confirm,
                             now,
                         );
                     }
                     AnswerCardKind::Note { text } => {
-                        let text_clone = text.clone();
                         action = render_note_card(
                             ui,
                             &v,
                             accent,
                             &state.id,
                             &state.brand_label,
-                            &text_clone,
+                            text,
                             &state.actions,
                         );
                     }
                     AnswerCardKind::Notice(notice) => {
-                        let notice_clone = notice.clone();
-                        let copied_active = state.is_copied_active(now);
                         action = render_notice_card(
                             ui,
                             &v,
                             accent,
                             &state.id,
                             &state.brand_label,
-                            &notice_clone,
+                            notice,
                             copied_active,
                             &state.actions,
                         );
@@ -2095,8 +2119,16 @@ fn render_note_card(
         });
     });
 
-    let safe_text = strip_markdown_links(text);
-    ui.label(RichText::new(safe_text).font(font_body(12.5)).color(v.ink));
+    let safe_text: Cow<'_, str> = if text.contains('[') || text.contains('<') {
+        Cow::Owned(strip_markdown_links(text))
+    } else {
+        Cow::Borrowed(text)
+    };
+    ui.label(
+        RichText::new(safe_text.as_ref())
+            .font(font_body(12.5))
+            .color(v.ink),
+    );
 
     if !actions.is_empty() {
         paint_hairline(ui, v.hairline);
@@ -2276,7 +2308,11 @@ fn build_inline_job(
             InlineSpan::Code(s) => {
                 let mut fmt = TextFormat::simple(font_mono((base_size - 1.0).max(11.0)), v.ink);
                 fmt.background = v.elevated_bg;
-                job.append(&format!(" {s} "), 0.0, fmt);
+                let mut padded = String::with_capacity(s.len() + 2);
+                padded.push(' ');
+                padded.push_str(&s);
+                padded.push(' ');
+                job.append(&padded, 0.0, fmt);
             }
         }
     }
@@ -2327,12 +2363,13 @@ fn paint_brand_mark(ui: &mut Ui, brand: &str, disc: Color32, ink: Color32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
     let center = rect.center();
     ui.painter().circle_filled(center, 7.5, disc);
+    let mut buf = [0u8; 4];
     let initial = brand
         .chars()
         .next()
         .unwrap_or('S')
         .to_ascii_uppercase()
-        .to_string();
+        .encode_utf8(&mut buf);
     ui.painter().text(
         center,
         egui::Align2::CENTER_CENTER,

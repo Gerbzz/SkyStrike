@@ -748,6 +748,22 @@ fn report_progress(progress: &mut impl FnMut(f64), done: u64, got: u64, total: u
     progress(frac);
 }
 
+fn sha256_matches_hex(digest: &[u8], expected_hex: &str) -> bool {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let expected = expected_hex.as_bytes();
+    if expected.len() != digest.len() * 2 {
+        return false;
+    }
+    for (i, &byte) in digest.iter().enumerate() {
+        if expected[i * 2] != HEX[(byte >> 4) as usize]
+            || expected[i * 2 + 1] != HEX[(byte & 0x0f) as usize]
+        {
+            return false;
+        }
+    }
+    true
+}
+
 fn save_sync_reader(
     mut reader: impl Read,
     folder: &Path,
@@ -779,8 +795,7 @@ fn save_sync_reader(
     if got != file_spec.size {
         return Ok(false);
     }
-    let digest = format!("{:x}", hasher.finalize());
-    if digest != file_spec.sha256 {
+    if !sha256_matches_hex(&hasher.finalize(), file_spec.sha256) {
         return Ok(false);
     }
     guard.commit(out, target)?;
@@ -814,8 +829,7 @@ async fn save_async_stream(
     if got != file_spec.size {
         return Ok(false);
     }
-    let digest = format!("{:x}", hasher.finalize());
-    if digest != file_spec.sha256 {
+    if !sha256_matches_hex(&hasher.finalize(), file_spec.sha256) {
         return Ok(false);
     }
     guard.commit(out, target)?;
@@ -840,19 +854,19 @@ fn try_local_sources(
     progress: &mut impl FnMut(f64),
 ) -> Result<bool, LocalSpeechError> {
     let (done, total) = progress_span;
-    let candidates = std::iter::once(target.to_path_buf()).chain(
+    let candidates = std::iter::once(std::borrow::Cow::Borrowed(target)).chain(
         copies
             .iter()
-            .map(|d| d.join(model.folder).join(file_spec.remote_path)),
+            .map(|d| std::borrow::Cow::Owned(d.join(model.folder).join(file_spec.remote_path))),
     );
     for path in candidates {
-        let Ok(meta) = fs::metadata(&path) else {
+        let Ok(meta) = fs::metadata(path.as_ref()) else {
             continue;
         };
         if !meta.is_file() || meta.len() != file_spec.size {
             continue;
         }
-        let Ok(file) = File::open(&path) else {
+        let Ok(file) = File::open(path.as_ref()) else {
             continue;
         };
         if save_sync_reader(file, folder, target, file_spec, done, total, progress)? {
@@ -1152,11 +1166,7 @@ pub fn remove(spec: &str) -> Result<(), LocalSpeechError> {
 /// Normalizes a locale tag (e.g. `"it_IT.UTF-8"`, `"fr-FR@euro"`) to its
 /// lowercase primary language subtag (`"it"`, `"fr"`).
 pub fn normalize_language_tag(tag: &str) -> String {
-    let before_dot = tag.split('.').next().unwrap_or("");
-    let before_at = before_dot.split('@').next().unwrap_or("");
-    let normalized = before_at.replace('_', "-");
-    normalized
-        .split('-')
+    tag.split(['.', '@', '_', '-'])
         .next()
         .unwrap_or("")
         .to_ascii_lowercase()
@@ -1170,8 +1180,14 @@ pub fn language_from<'a>(supported: &'a [&'a str], candidates: &[&str]) -> Optio
         return None;
     }
     for tag in candidates {
-        let code = normalize_language_tag(tag);
-        if let Some(&matched) = supported.iter().find(|&&lang| lang == code) {
+        let primary = tag.split(['.', '@', '_', '-']).next().unwrap_or("");
+        if let Some(&matched) = supported.iter().find(|&&lang| {
+            lang.len() == primary.len()
+                && primary
+                    .bytes()
+                    .map(|b| b.to_ascii_lowercase())
+                    .eq(lang.bytes())
+        }) {
             return Some(matched);
         }
     }
@@ -1212,31 +1228,33 @@ pub fn pcm16_to_f32_resampled(pcm: &[u8], rate: u32) -> Vec<f32> {
     if sample_count == 0 {
         return Vec::new();
     }
-    let wave: Vec<f32> = pcm[..sample_count * 2]
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|pair| i16::from_le_bytes(*pair) as f32 / 32_768.0)
-        .collect();
+    let chunks = pcm[..sample_count * 2].as_chunks::<2>().0;
     if rate == RATE || rate == 0 {
-        return wave;
+        return chunks
+            .iter()
+            .map(|pair| i16::from_le_bytes(*pair) as f32 / 32_768.0)
+            .collect();
     }
-    let out_len = (wave.len() as f64 * RATE as f64 / rate as f64) as usize;
+    let rate_f = rate as f64;
+    let out_len = (sample_count as f64 * RATE as f64 / rate_f) as usize;
     if out_len == 0 {
         return Vec::new();
     }
-    let last = wave.len() - 1;
+    let last = sample_count - 1;
+    let last_f = last as f64;
+    let sample_at =
+        |idx: usize| -> f64 { (i16::from_le_bytes(chunks[idx]) as f32 / 32_768.0) as f64 };
     let mut out = Vec::with_capacity(out_len);
     for i in 0..out_len {
-        let pos = i as f64 * rate as f64 / RATE as f64;
+        let pos = i as f64 * rate_f / RATE as f64;
         let sample = if pos <= 0.0 {
-            wave[0]
-        } else if pos >= last as f64 {
-            wave[last]
+            sample_at(0) as f32
+        } else if pos >= last_f {
+            sample_at(last) as f32
         } else {
             let lo = pos.floor() as usize;
             let frac = pos - lo as f64;
-            ((wave[lo] as f64) * (1.0 - frac) + (wave[lo + 1] as f64) * frac) as f32
+            (sample_at(lo) * (1.0 - frac) + sample_at(lo + 1) * frac) as f32
         };
         out.push(sample);
     }
@@ -1322,9 +1340,18 @@ impl Model {
         if is_too_short(&wave) {
             return Ok(String::new());
         }
-        let lang = self.effective_language(language_hint).map(str::to_owned);
-        let text = self.backend.recognize(&wave, RATE, lang.as_deref())?;
-        Ok(text.trim().to_owned())
+        let lang = if self.model.languages.contains(&language_hint) {
+            Some(language_hint)
+        } else {
+            self.default_language.as_deref()
+        };
+        let text = self.backend.recognize(&wave, RATE, lang)?;
+        let trimmed = text.trim();
+        if trimmed.len() == text.len() {
+            Ok(text)
+        } else {
+            Ok(trimmed.to_owned())
+        }
     }
 }
 

@@ -28,6 +28,7 @@ use std::error::Error as StdError;
 use std::future::Future;
 use std::io::ErrorKind;
 use std::pin::Pin;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use futures_util::{Stream, StreamExt, stream};
@@ -369,8 +370,10 @@ pub fn parse_deepseek_models(payload: &Value) -> Result<Vec<DeepSeekModel>, Deep
     // Locale-like case-insensitive sort with exact byte tie-breaker (matches JS localeCompare
     // for ASCII model IDs).
     models.sort_by(|a, b| {
-        a.id.to_ascii_lowercase()
-            .cmp(&b.id.to_ascii_lowercase())
+        a.id.as_bytes()
+            .iter()
+            .map(u8::to_ascii_lowercase)
+            .cmp(b.id.as_bytes().iter().map(u8::to_ascii_lowercase))
             .then_with(|| a.id.cmp(&b.id))
     });
 
@@ -381,50 +384,52 @@ pub fn parse_deepseek_models(payload: &Value) -> Result<Vec<DeepSeekModel>, Deep
 /// with `"thinking": { "type": "disabled" }` (`DeepSeek.prototype.options`).
 pub fn deepseek_request_options(base_options: Option<&Map<String, Value>>) -> Map<String, Value> {
     let mut merged = base_options.cloned().unwrap_or_default();
-    merged.insert(
-        "thinking".to_string(),
-        json!({ "type": ThinkingConfig::disabled().kind }),
-    );
+    merged.insert("thinking".to_string(), json!({ "type": "disabled" }));
     merged
 }
 
 /// Builds the default OpenSky `desktop` function tool definition for Chat Completions.
 pub fn default_desktop_tool() -> Value {
-    json!({
-        "type": "function",
-        "function": {
-            "name": DEFAULT_TOOL_NAME,
-            "description": format!(
-                "Perform 1–{MAX_STEPS_PER_ROUND} ordered actions per call, including waits. All positions and dimensions use 0 to 1000 on each axis. For copy_region give x, y, w and h of the requested image. To copy text, use the app's Copy command. Inspect the new screen before the next batch."
-            ),
-            "parameters": {
-                "type": "object",
-                "required": ["steps"],
-                "properties": {
-                    "steps": {
-                        "type": "array",
-                        "minItems": 1,
-                        "maxItems": MAX_STEPS_PER_ROUND,
-                        "items": {
-                            "type": "object",
-                            "required": ["action", "effect"],
-                            "properties": {
-                                "action": { "type": "string", "enum": DESKTOP_ACTIONS },
-                                "x": { "type": "number", "minimum": 0, "maximum": 1000 },
-                                "y": { "type": "number", "minimum": 0, "maximum": 1000 },
-                                "w": { "type": "number", "minimum": 0, "maximum": 1000 },
-                                "h": { "type": "number", "minimum": 0, "maximum": 1000 },
-                                "text": { "type": "string" },
-                                "dy": { "type": "integer", "minimum": -3000, "maximum": 3000 },
-                                "seconds": { "type": "number" },
-                                "effect": { "type": "string", "enum": STEP_EFFECTS }
+    static DEFAULT_DESKTOP_TOOL: OnceLock<Value> = OnceLock::new();
+    DEFAULT_DESKTOP_TOOL
+        .get_or_init(|| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": DEFAULT_TOOL_NAME,
+                    "description": format!(
+                        "Perform 1–{MAX_STEPS_PER_ROUND} ordered actions per call, including waits. All positions and dimensions use 0 to 1000 on each axis. For copy_region give x, y, w and h of the requested image. To copy text, use the app's Copy command. Inspect the new screen before the next batch."
+                    ),
+                    "parameters": {
+                        "type": "object",
+                        "required": ["steps"],
+                        "properties": {
+                            "steps": {
+                                "type": "array",
+                                "minItems": 1,
+                                "maxItems": MAX_STEPS_PER_ROUND,
+                                "items": {
+                                    "type": "object",
+                                    "required": ["action", "effect"],
+                                    "properties": {
+                                        "action": { "type": "string", "enum": DESKTOP_ACTIONS },
+                                        "x": { "type": "number", "minimum": 0, "maximum": 1000 },
+                                        "y": { "type": "number", "minimum": 0, "maximum": 1000 },
+                                        "w": { "type": "number", "minimum": 0, "maximum": 1000 },
+                                        "h": { "type": "number", "minimum": 0, "maximum": 1000 },
+                                        "text": { "type": "string" },
+                                        "dy": { "type": "integer", "minimum": -3000, "maximum": 3000 },
+                                        "seconds": { "type": "number" },
+                                        "effect": { "type": "string", "enum": STEP_EFFECTS }
+                                    }
+                                }
                             }
                         }
                     }
                 }
-            }
-        }
-    })
+            })
+        })
+        .clone()
 }
 
 /// Builds a DeepSeek Chat Completions request body matching `ChatCompletions.payload`
@@ -442,7 +447,9 @@ pub fn build_chat_payload(
     desktop_tool: Option<&Value>,
     extra_options: Option<&Map<String, Value>>,
 ) -> Value {
-    let mut body = Map::new();
+    let capacity =
+        3 + usize::from(stream) + usize::from(!dialogue) + extra_options.map_or(0, Map::len);
+    let mut body = Map::with_capacity(capacity);
     body.insert("model".to_string(), Value::String(model.to_string()));
     if stream {
         body.insert("stream".to_string(), Value::Bool(true));
@@ -452,9 +459,12 @@ pub fn build_chat_payload(
         let tool = desktop_tool.cloned().unwrap_or_else(default_desktop_tool);
         body.insert("tools".to_string(), Value::Array(vec![tool]));
     }
-    for (k, v) in deepseek_request_options(extra_options) {
-        body.insert(k, v);
+    if let Some(extra) = extra_options {
+        for (k, v) in extra {
+            body.insert(k.clone(), v.clone());
+        }
     }
+    body.insert("thinking".to_string(), json!({ "type": "disabled" }));
     Value::Object(body)
 }
 
@@ -652,7 +662,7 @@ impl DeepSeekTransport for ReqwestDeepSeekTransport {
                 return Err(DeepSeekError::Aborted);
             }
 
-            let mut header_map = HeaderMap::new();
+            let mut header_map = HeaderMap::with_capacity(request.headers.len());
             for (name, value) in &request.headers {
                 let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
                     .map_err(|_| DeepSeekError::network(NetworkFailureKind::Other))?;
@@ -1167,25 +1177,19 @@ pub fn validate_basic_steps(steps: Option<&Value>, max_steps: usize) -> ToolVali
             }
         }
 
-        if action == "press" {
-            let shortcut = obj.get("text").and_then(Value::as_str).unwrap_or("");
-            if !is_basic_supported_shortcut(shortcut) {
-                return ToolValidationOutcome::RecoverableInvalidPlan {
-                    message: "Unsupported shortcut".to_string(),
-                    hint: "Use press for one key or chord such as down, enter, primary+l or primary+c."
-                        .to_string(),
-                };
-            }
+        let text_str = obj.get("text").and_then(Value::as_str);
+        if action == "press" && !is_basic_supported_shortcut(text_str.unwrap_or("")) {
+            return ToolValidationOutcome::RecoverableInvalidPlan {
+                message: "Unsupported shortcut".to_string(),
+                hint: "Use press for one key or chord such as down, enter, primary+l or primary+c."
+                    .to_string(),
+            };
         }
 
-        let text = obj
-            .get("text")
-            .and_then(Value::as_str)
-            .map(ToString::to_string);
-        let signature = step_signature(obj, action);
+        let signature = step_signature(obj, action, text_str.unwrap_or_default());
         fingerprints.push(StepFingerprint {
             action: action.to_string(),
-            text,
+            text: text_str.map(ToString::to_string),
             signature,
         });
     }
@@ -1202,50 +1206,55 @@ fn is_basic_supported_shortcut(shortcut: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    let parts: Vec<String> = trimmed
-        .split('+')
-        .map(|p| p.trim().to_ascii_lowercase())
-        .collect();
-    if parts.is_empty() || parts.len() > 5 {
+    let mut parts = [""; 5];
+    let mut len = 0usize;
+    for part in trimmed.split('+') {
+        if len == parts.len() {
+            return false;
+        }
+        parts[len] = part.trim();
+        len += 1;
+    }
+    if len == 0 {
         return false;
     }
-    let (modifiers, key) = (&parts[..parts.len() - 1], &parts[parts.len() - 1]);
-    let mods_ok = modifiers
-        .iter()
-        .all(|m| matches!(m.as_str(), "primary" | "ctrl" | "alt" | "shift" | "meta"));
+    let (modifiers, key) = (&parts[..len - 1], parts[len - 1]);
+    let mods_ok = modifiers.iter().all(|m| {
+        m.eq_ignore_ascii_case("primary")
+            || m.eq_ignore_ascii_case("ctrl")
+            || m.eq_ignore_ascii_case("alt")
+            || m.eq_ignore_ascii_case("shift")
+            || m.eq_ignore_ascii_case("meta")
+    });
     if !mods_ok {
         return false;
     }
     if key.len() == 1 {
-        let b = key.as_bytes()[0];
+        let b = key.as_bytes()[0].to_ascii_lowercase();
         return b.is_ascii_lowercase()
             || b.is_ascii_digit()
             || matches!(b, b',' | b'.' | b'/' | b'=' | b'[' | b']' | b'-');
     }
-    matches!(
-        key.as_str(),
-        "space"
-            | "enter"
-            | "tab"
-            | "escape"
-            | "backspace"
-            | "delete"
-            | "home"
-            | "end"
-            | "left"
-            | "right"
-            | "up"
-            | "down"
-            | "pageup"
-            | "pagedown"
-    )
+    key.eq_ignore_ascii_case("space")
+        || key.eq_ignore_ascii_case("enter")
+        || key.eq_ignore_ascii_case("tab")
+        || key.eq_ignore_ascii_case("escape")
+        || key.eq_ignore_ascii_case("backspace")
+        || key.eq_ignore_ascii_case("delete")
+        || key.eq_ignore_ascii_case("home")
+        || key.eq_ignore_ascii_case("end")
+        || key.eq_ignore_ascii_case("left")
+        || key.eq_ignore_ascii_case("right")
+        || key.eq_ignore_ascii_case("up")
+        || key.eq_ignore_ascii_case("down")
+        || key.eq_ignore_ascii_case("pageup")
+        || key.eq_ignore_ascii_case("pagedown")
 }
 
-fn step_signature(obj: &Map<String, Value>, action: &str) -> String {
+fn step_signature(obj: &Map<String, Value>, action: &str, text: &str) -> String {
     let x = obj.get("x").and_then(Value::as_i64).unwrap_or_default();
     let y = obj.get("y").and_then(Value::as_i64).unwrap_or_default();
     let dy = obj.get("dy").and_then(Value::as_i64).unwrap_or_default();
-    let text = obj.get("text").and_then(Value::as_str).unwrap_or_default();
     // Bucket coordinates to 25-unit cells to mirror OpenSky's `repeats` tolerance.
     format!("{action}:{}:{}:{dy}:{text}", x / 25, y / 25)
 }
@@ -1673,9 +1682,10 @@ impl<T: DeepSeekTransport> DeepSeekSession<T> {
                 ToolValidationOutcome::Fatal(msg) => Err(DeepSeekError::ActionFailed(msg)),
             }
         } else if let Some(answer) = message.non_empty_content() {
+            let text = answer.to_string();
             Ok(RoundDecision::Answer {
-                text: answer.to_string(),
-                reasoning_content: message.reasoning_content.clone(),
+                text,
+                reasoning_content: message.reasoning_content,
             })
         } else if acted && is_correction {
             Ok(RoundDecision::CannotTell)

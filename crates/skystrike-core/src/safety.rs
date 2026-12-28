@@ -361,12 +361,7 @@ impl SafetyGate {
             }
         }
 
-        if mode != AgentMode::DryRun
-            && matches!(
-                cmd,
-                Action::Type { .. } | Action::Press { .. } | Action::WindowSnap { .. }
-            )
-        {
+        if mode != AgentMode::DryRun && matches!(cmd, Action::Type { .. } | Action::Press { .. }) {
             let Some(focus) = focused_element.and_then(|el| verified_focus(el, elements)) else {
                 return SafetyDecision::Block {
                     reason: "Missing, unsafe or ambiguous keyboard focus".into(),
@@ -427,7 +422,9 @@ pub fn verified_focus<'a>(focus: &'a UiElement, elements: &[UiElement]) -> Optio
         .then_some(focus)
 }
 
-/// Unmodified Enter/Delete are plain editing only in a known scratch editor.
+/// Unmodified Delete is plain editing only in a known scratch editor, while
+/// plain unmodified Enter is allowed on generic non-sensitive canvas, viewport,
+/// and editor controls (never on chat/mail/search/submit fields or buttons).
 fn sensitive_shortcut(combo: &str, focus: &UiElement, process: Option<&str>) -> Option<String> {
     let keys: Vec<_> = combo
         .split('+')
@@ -436,28 +433,67 @@ fn sensitive_shortcut(combo: &str, focus: &UiElement, process: Option<&str>) -> 
     let has = |k: &str| keys.iter().any(|v| v == k);
     let label = focus.name.to_ascii_lowercase();
     let sensitive = is_irreversible_control(&label);
-    let scratch = process.is_some_and(|p| {
-        p.eq_ignore_ascii_case("notepad.exe") || p.eq_ignore_ascii_case("notepad")
-    }) && matches!(focus.control_type.as_str(), "Edit" | "Document")
+    let proc_stem = process.map(|p| {
+        let file = p
+            .rsplit(['\\', '/'])
+            .next()
+            .unwrap_or(p)
+            .trim()
+            .to_ascii_lowercase();
+        file.strip_suffix(".exe").unwrap_or(&file).to_owned()
+    });
+    let submit_or_chat_label = [
+        "message",
+        "compose",
+        "chat",
+        "recipient",
+        "search",
+        "find",
+        "email",
+        "mail",
+        "body",
+        "reply",
+        "comment",
+        "address",
+        "query",
+    ]
+    .iter()
+    .any(|k| label.contains(k));
+    let chat_or_mail_app = proc_stem.as_deref().is_some_and(|p| {
+        matches!(
+            p,
+            "outlook"
+                | "olk"
+                | "hxoutlook"
+                | "thunderbird"
+                | "mail"
+                | "chat"
+                | "discord"
+                | "slack"
+                | "teams"
+                | "ms-teams"
+                | "telegram"
+                | "whatsapp"
+                | "signal"
+        )
+    });
+    let scratch = proc_stem.as_deref() == Some("notepad")
+        && matches!(focus.control_type.as_str(), "Edit" | "Document")
         && !sensitive
-        && ![
-            "message",
-            "compose",
-            "chat",
-            "recipient",
-            "search",
-            "find",
-            "email",
-        ]
-        .iter()
-        .any(|k| label.contains(k));
+        && !submit_or_chat_label;
+    let plain_enter_surface = matches!(
+        focus.control_type.as_str(),
+        "Edit" | "Document" | "Pane" | "Custom" | "Window" | "Group" | "Image"
+    ) && !sensitive
+        && !chat_or_mail_app
+        && !submit_or_chat_label;
     let reason = if has("alt") && has("f4") {
         "Close active window"
     } else if has("shift") && has("del") {
         "Permanent deletion"
     } else if has("del") && (!scratch || keys.len() != 1) {
         "Possible item deletion"
-    } else if has("enter") && (!scratch || keys.len() != 1) {
+    } else if has("enter") && (!plain_enter_surface || keys.len() != 1) {
         "Possible submission or activation"
     } else if has("space") && sensitive {
         "Sensitive activation"
@@ -489,7 +525,8 @@ pub fn is_coordinate_gesture(cmd: &Action) -> bool {
     )
 }
 
-/// Both drag endpoints must identify distinct controls throughout the F8 round trip.
+/// Discrete UIA drag targets identify both endpoints throughout the F8 round trip;
+/// freehand canvas/viewport drags carry `(None, None)` after password & irreversible checks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ActionTargets {
     pub primary: Option<UiElement>,
@@ -524,11 +561,13 @@ impl ActionTargets {
     }
 
     pub fn needs_drag_review(&self) -> bool {
-        [&self.primary, &self.destination].into_iter().any(|point| {
-            point
-                .as_ref()
-                .is_none_or(|el| is_irreversible_control(&el.name))
-        })
+        match (&self.primary, &self.destination) {
+            (None, None) => false,
+            (Some(source), Some(destination)) => {
+                is_irreversible_control(&source.name) || is_irreversible_control(&destination.name)
+            }
+            _ => true,
+        }
     }
 
     fn for_review(cmd: &Action, elements: &[UiElement], focus: Option<&UiElement>) -> Option<Self> {
@@ -601,13 +640,28 @@ pub fn action_targets(cmd: &Action, elements: &[UiElement]) -> Result<ActionTarg
             (point_element(elements, x, y, false)?, None)
         }
         Action::Drag { x1, y1, x2, y2 } => {
-            let missing = "A drag needs identifiable source and destination controls";
-            let source = point_element(elements, x1, y1, true)?.ok_or(missing)?;
-            let destination = point_element(elements, x2, y2, true)?.ok_or(missing)?;
-            if source.runtime_id == destination.runtime_id {
-                return Err("A drag needs two distinct controls".into());
+            let sensitive_source = point_element(elements, x1, y1, false)?;
+            let sensitive_destination = point_element(elements, x2, y2, false)?;
+            if let (Ok(Some(source)), Ok(Some(destination))) = (
+                point_element(elements, x1, y1, true),
+                point_element(elements, x2, y2, true),
+            ) && source.runtime_id != destination.runtime_id
+            {
+                (Some(source), Some(destination))
+            } else if sensitive_source.is_some() || sensitive_destination.is_some() {
+                let destination = if sensitive_source
+                    .as_ref()
+                    .zip(sensitive_destination.as_ref())
+                    .is_some_and(|(s, d)| s.runtime_id == d.runtime_id)
+                {
+                    None
+                } else {
+                    sensitive_destination
+                };
+                (sensitive_source, destination)
+            } else {
+                (None, None)
             }
-            (Some(source), Some(destination))
         }
         _ => (action_element(cmd, elements)?.cloned(), None),
     };
@@ -1060,7 +1114,7 @@ mod tests {
     }
 
     #[test]
-    fn raw_or_indistinguishable_drag_endpoints_cannot_be_approved() {
+    fn blank_canvas_drags_are_allowed_while_sensitive_and_protected_drags_stay_guarded() {
         let cmd = Action::Drag {
             x1: 55,
             y1: 5,
@@ -1070,20 +1124,87 @@ mod tests {
         let source = button("File", 0);
         let mut duplicate = button("Folder", 50);
         duplicate.runtime_id.clone_from(&source.runtime_id);
-        let mut surface = button("Delete", 50);
-        surface.control_type = "Custom".into();
+        let canvas = UiElement {
+            runtime_id: vec![99, 1],
+            name: "Canvas".into(),
+            control_type: "Pane".into(),
+            bounds: [0, 0, 200, 200],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        // Freehand/canvas/viewport/same-container drags execute cleanly in Drive mode
+        // without hitting password or irreversible controls, while staying blocked in
+        // Guide/Background and previewed in DryRun.
         for els in [
             vec![],
+            vec![canvas],
             vec![source.clone()],
-            vec![button("Delete", 50)],
             vec![source.clone(), button("", 50)],
-            vec![source.clone(), surface],
-            vec![source, duplicate],
+            vec![source.clone(), duplicate],
         ] {
+            let targets = action_targets(&cmd, &els).expect("canvas drag should resolve cleanly");
+            assert_eq!(
+                targets,
+                ActionTargets {
+                    primary: None,
+                    destination: None,
+                }
+            );
+            assert!(!targets.needs_drag_review());
+            let gate = SafetyGate::default();
+            for perm in [
+                PermissionMode::RequestReview,
+                PermissionMode::Auto,
+                PermissionMode::Turbo,
+            ] {
+                assert_eq!(
+                    gate.evaluate_with_elements(AgentMode::Drive, perm, &cmd, &els),
+                    SafetyDecision::Allow
+                );
+            }
+            assert!(matches!(
+                gate.evaluate_with_elements(AgentMode::DryRun, PermissionMode::Auto, &cmd, &els),
+                SafetyDecision::RequireConfirm { .. }
+            ));
+            assert!(matches!(
+                gate.evaluate_with_elements(AgentMode::Guide, PermissionMode::Turbo, &cmd, &els),
+                SafetyDecision::Block { .. }
+            ));
+            assert_eq!(
+                gate.evaluate_with_elements(
+                    AgentMode::Background,
+                    PermissionMode::Turbo,
+                    &cmd,
+                    &els
+                ),
+                SafetyDecision::Block {
+                    reason: BACKGROUND_POINTER_HELP.into()
+                }
+            );
+        }
+
+        // Single-sided or non-discrete irreversible targets NEVER slip through as freehand drags.
+        let mut surface = button("Delete", 50);
+        surface.control_type = "Custom".into();
+        let mut big_delete = button("Delete", 0);
+        big_delete.bounds = [0, 0, 200, 200];
+        for els in [
+            vec![button("Delete", 50)],
+            vec![source, surface],
+            vec![big_delete],
+        ] {
+            let targets = action_targets(&cmd, &els).expect("sensitive endpoint captured");
+            assert!(targets.needs_drag_review());
             let mut gate = SafetyGate::default();
             assert!(matches!(
                 gate.evaluate_with_elements(AgentMode::Drive, PermissionMode::Turbo, &cmd, &els),
-                SafetyDecision::Block { .. }
+                SafetyDecision::RequireConfirm {
+                    tier: RiskTier::Tier3Critical,
+                    ..
+                }
             ));
             assert!(
                 gate.arm_pending_with_elements(cmd.clone(), &els, "Review".into(), 0)
@@ -1693,6 +1814,26 @@ mod tests {
             ("Edit", "Text editor", "notepad.exe", "Alt+F4", true),
             ("Document", "Text editor", "notepad.exe", "Delete", false),
             ("Edit", "Text editor", "Notepad.exe", "Enter", false),
+            // Creative viewports, canvases, and generic non-sensitive editors allow plain Enter.
+            ("Pane", "3D Viewport", "blender.exe", "Enter", false),
+            ("Custom", "Canvas", "mspaint.exe", "Enter", false),
+            ("Window", "Blender", "blender.exe", "Enter", false),
+            ("Edit", "Editor", "code.exe", "Enter", false),
+            ("Document", "Notes", "wordpad.exe", "Enter", false),
+            // Chat/mail/search/submit fields and modified Enter stay Tier3Critical.
+            ("Edit", "Message #general", "discord.exe", "Enter", true),
+            ("Document", "Text area", "discord.exe", "Enter", true),
+            (
+                "Edit",
+                "Address and search bar",
+                "chrome.exe",
+                "Enter",
+                true,
+            ),
+            ("Edit", "Editor", "code.exe", "Ctrl+Enter", true),
+            ("Pane", "3D Viewport", "blender.exe", "Alt+F4", true),
+            ("Custom", "Canvas", "mspaint.exe", "Shift+Delete", true),
+            ("Pane", "3D Viewport", "blender.exe", "Delete", true),
         ] {
             let focus = UiElement {
                 control_type: role.into(),
@@ -1715,6 +1856,43 @@ mod tests {
             );
             assert!(!matches!(r, SafetyDecision::Block { .. }));
         }
+    }
+
+    #[test]
+    fn window_snap_does_not_require_uia_focus_in_drive_mode() {
+        let cmd = ActionCommand::WindowSnap {
+            direction: crate::types::SnapDirection::Maximize,
+        };
+        for perm in [
+            PermissionMode::RequestReview,
+            PermissionMode::Auto,
+            PermissionMode::Turbo,
+        ] {
+            assert_eq!(
+                SafetyGate.evaluate_with_context(AgentMode::Drive, perm, &cmd, &[], None),
+                SafetyDecision::Allow
+            );
+        }
+        assert!(matches!(
+            SafetyGate.evaluate_with_context(
+                AgentMode::DryRun,
+                PermissionMode::Auto,
+                &cmd,
+                &[],
+                None
+            ),
+            SafetyDecision::RequireConfirm { .. }
+        ));
+        assert!(matches!(
+            SafetyGate.evaluate_with_context(
+                AgentMode::Guide,
+                PermissionMode::Turbo,
+                &cmd,
+                &[],
+                None
+            ),
+            SafetyDecision::Block { .. }
+        ));
     }
 
     #[test]

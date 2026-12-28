@@ -183,10 +183,13 @@ const KEY_ALIASES: &[(&str, &str)] = &[
 /// Canonicalizes planner key aliases (`pgup`, `command`, `del`, `minus`, ...)
 /// into the key names expected by [`virtual_key`].
 pub fn normalize_key_alias(key: &str) -> String {
-    let lower = key.trim().to_lowercase();
-    match KEY_ALIASES.iter().find(|(alias, _)| *alias == lower) {
+    let trimmed = key.trim();
+    match KEY_ALIASES
+        .iter()
+        .find(|(alias, _)| trimmed.eq_ignore_ascii_case(alias))
+    {
         Some((_, canonical)) => (*canonical).into(),
-        None => lower,
+        None => trimmed.to_lowercase(),
     }
 }
 
@@ -220,26 +223,27 @@ pub enum Vk {
 
 /// Resolves a key name into a Windows virtual-key code or layout-dependent character.
 pub fn virtual_key(key: &str) -> Result<Vk, String> {
-    let k = key.to_ascii_lowercase();
-    if let Some((_, vk)) = NAMED.iter().find(|(n, _)| *n == k) {
+    if let Some((_, vk)) = NAMED.iter().find(|(n, _)| key.eq_ignore_ascii_case(n)) {
         return Ok(Vk::Code(*vk));
     }
-    if let Some(n) = k.strip_prefix('f').and_then(|n| n.parse::<u16>().ok())
+    if let Some(n) = key
+        .strip_prefix(['f', 'F'])
+        .and_then(|n| n.parse::<u16>().ok())
         && (1..=12).contains(&n)
     {
         return Ok(Vk::Code(0x70 + n - 1));
     }
-    let mut chars = k.chars();
+    let mut chars = key.chars();
     match (chars.next(), chars.next()) {
         (Some(c), None) if c.is_ascii_alphanumeric() => Ok(Vk::Code(c.to_ascii_uppercase() as u16)),
-        (Some(c), None) => Ok(Vk::NeedsLayout(c)),
+        (Some(c), None) => Ok(Vk::NeedsLayout(c.to_ascii_lowercase())),
         _ => Err(format!("unsupported Windows key: {key}")),
     }
 }
 
 /// Returns `true` when `key` requires [`KEYEVENTF_EXTENDEDKEY`].
 pub fn is_extended(key: &str) -> bool {
-    EXTENDED.contains(&key.to_ascii_lowercase().as_str())
+    EXTENDED.iter().any(|n| key.eq_ignore_ascii_case(n))
 }
 
 /// Maps a global pixel coordinate into `SendInput`'s `0..=65535` absolute space
@@ -265,20 +269,33 @@ pub enum Typed {
     Unit(u16),
 }
 
+fn for_each_typed(text: &str, mut f: impl FnMut(Typed)) {
+    let mut buf = [0u16; 2];
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                chars.next_if_eq(&'\n');
+                f(Typed::Key(VK_RETURN));
+            }
+            '\n' => f(Typed::Key(VK_RETURN)),
+            '\t' => f(Typed::Key(VK_TAB)),
+            _ => {
+                for u in ch.encode_utf16(&mut buf) {
+                    f(Typed::Unit(*u));
+                }
+            }
+        }
+    }
+}
+
 /// Typed text as Windows should receive it: line breaks as `VK_RETURN` (CRLF
 /// collapses to one) and tabs as `VK_TAB`, since most controls ignore raw LF or
 /// TAB Unicode packets; every other character becomes its UTF-16 units
 /// (including surrogate pairs).
 pub fn typed(text: &str) -> Vec<Typed> {
-    let mut out = Vec::new();
-    let mut buf = [0u16; 2];
-    for ch in text.replace("\r\n", "\n").chars() {
-        match ch {
-            '\n' | '\r' => out.push(Typed::Key(VK_RETURN)),
-            '\t' => out.push(Typed::Key(VK_TAB)),
-            _ => out.extend(ch.encode_utf16(&mut buf).iter().map(|&u| Typed::Unit(u))),
-        }
-    }
+    let mut out = Vec::with_capacity(text.len());
+    for_each_typed(text, |piece| out.push(piece));
     out
 }
 
@@ -446,20 +463,32 @@ impl Held {
 /// [`TYPE_GAP_MS`] pauses between characters. Returns `(paced_events, is_gap)`.
 /// Surrogate pairs stay in one character event and `\r\n` collapses to `\n`.
 pub fn pace_typing(events: &[PlannedEvent]) -> (Vec<PlannedEvent>, Vec<bool>) {
-    let mut out = Vec::with_capacity(events.len());
-    let mut gap = Vec::with_capacity(events.len());
+    let cap: usize = events
+        .iter()
+        .map(|e| match e {
+            PlannedEvent::Unicode { text } => text.len().saturating_mul(2),
+            _ => 1,
+        })
+        .sum();
+    let mut out = Vec::with_capacity(cap);
+    let mut gap = Vec::with_capacity(cap);
     for e in events {
         let PlannedEvent::Unicode { text } = e else {
             out.push(e.clone());
             gap.push(false);
             continue;
         };
-        let text = text.replace("\r\n", "\n");
-        for (i, ch) in text.chars().enumerate() {
-            if i > 0 {
+        let mut chars = text.chars().peekable();
+        let mut first = true;
+        while let Some(mut ch) = chars.next() {
+            if ch == '\r' && chars.next_if_eq(&'\n').is_some() {
+                ch = '\n';
+            }
+            if !first {
                 out.push(PlannedEvent::Sleep { ms: TYPE_GAP_MS });
                 gap.push(true);
             }
+            first = false;
             out.push(PlannedEvent::Unicode {
                 text: ch.to_string(),
             });
@@ -475,22 +504,37 @@ const START_CHORDS: [&[u16]; 3] = [&[0x5B], &[0x53, 0x5B], &[0x1B, 0xA2]];
 /// Returns `true` if `events` represents a single balanced Start-key chord
 /// (`win`, `win+s`, or `ctrl+esc`) where every pressed key is also released.
 pub fn is_start_key(events: &[PlannedEvent]) -> bool {
-    let (mut down, mut up) = (Vec::new(), Vec::new());
+    let mut down = [0u16; 2];
+    let mut up = [0u16; 2];
+    let (mut down_len, mut up_len) = (0usize, 0usize);
     for e in events {
-        let (list, key) = match e {
-            PlannedEvent::KeyDown { key } => (&mut down, key),
-            PlannedEvent::KeyUp { key } => (&mut up, key),
+        let (buf, len, key) = match e {
+            PlannedEvent::KeyDown { key } => (&mut down, &mut down_len, key),
+            PlannedEvent::KeyUp { key } => (&mut up, &mut up_len, key),
             PlannedEvent::Sleep { .. } => continue,
             _ => return false,
         };
+        if *len == 2 {
+            return false;
+        }
         match virtual_key(key) {
-            Ok(Vk::Code(vk)) => list.push(vk),
+            Ok(Vk::Code(vk)) => {
+                buf[*len] = vk;
+                *len += 1;
+            }
             _ => return false,
         }
     }
+    if down_len != up_len {
+        return false;
+    }
+    let down = &mut down[..down_len];
+    let up = &mut up[..up_len];
     down.sort_unstable();
     up.sort_unstable();
-    down == up && START_CHORDS.contains(&down.as_slice())
+    let down: &[u16] = down;
+    let up: &[u16] = up;
+    down == up && START_CHORDS.contains(&down)
 }
 
 /// Returns `true` if `events` contains only [`PlannedEvent::Sleep`] items.
@@ -503,19 +547,17 @@ pub fn only_pauses(events: &[PlannedEvent]) -> bool {
 /// Returns `true` when `path` is Windows Start menu or Start search under
 /// `Windows\SystemApps\<package>\(SearchHost|SearchApp|StartMenuExperienceHost).exe`.
 pub fn is_start_image(path: &str) -> bool {
-    let parts: Vec<String> = path
-        .split(['\\', '/'])
-        .map(str::to_ascii_lowercase)
-        .collect();
-    let [.., windows, system_apps, _package, name] = parts.as_slice() else {
+    let mut parts = path.rsplit(['\\', '/']);
+    let (Some(name), Some(_package), Some(system_apps), Some(windows)) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
         return false;
     };
-    windows == "windows"
-        && system_apps == "systemapps"
-        && matches!(
-            name.as_str(),
-            "searchhost.exe" | "searchapp.exe" | "startmenuexperiencehost.exe"
-        )
+    windows.eq_ignore_ascii_case("windows")
+        && system_apps.eq_ignore_ascii_case("systemapps")
+        && (name.eq_ignore_ascii_case("searchhost.exe")
+            || name.eq_ignore_ascii_case("searchapp.exe")
+            || name.eq_ignore_ascii_case("startmenuexperiencehost.exe"))
 }
 
 /// Per-character guard checked between typed characters in Drive mode.
@@ -688,10 +730,13 @@ pub fn drive(
 ) -> Result<(), String> {
     let (paced, gaps) = pace_typing(events);
     let events = &paced[..];
-    let per_event: Vec<Vec<Record>> = events
-        .iter()
-        .map(|e| records_with(std::slice::from_ref(e), screen, layout))
-        .collect::<Result<_, _>>()?;
+    let mut all_records = Vec::with_capacity(events.len());
+    let mut offsets = Vec::with_capacity(events.len() + 1);
+    offsets.push(0);
+    for e in events {
+        push_event_records(e, screen, layout, &mut all_records)?;
+        offsets.push(all_records.len());
+    }
     let mut i = 0;
     while i < events.len() {
         if let PlannedEvent::Sleep { ms } = events[i] {
@@ -711,21 +756,22 @@ pub fn drive(
         let end = (i..events.len())
             .find(|&k| matches!(events[k], PlannedEvent::Sleep { .. }))
             .unwrap_or(events.len());
-        let batch: Vec<Record> = per_event[i..end].iter().flatten().cloned().collect();
+        let batch = &all_records[offsets[i]..offsets[end]];
         let sent = if batch.is_empty() {
             0
         } else {
-            send(&batch).min(batch.len())
+            send(batch).min(batch.len())
         };
         let mut left = sent;
         let mut dangling = Vec::new();
         for k in i..end {
-            let n = per_event[k].len();
+            let ev_records = &all_records[offsets[k]..offsets[k + 1]];
+            let n = ev_records.len();
             if left >= n {
                 held.apply(&events[k]);
                 left -= n;
             } else {
-                dangling = ups_for(&per_event[k][..left]);
+                dangling = ups_for(&ev_records[..left]);
                 break;
             }
         }
@@ -792,11 +838,14 @@ fn records_each(
     screen: VirtualScreen,
     layout: &dyn Fn(char) -> Option<i16>,
 ) -> Vec<Record> {
-    events
-        .iter()
-        .filter_map(|e| records_with(std::slice::from_ref(e), screen, layout).ok())
-        .flatten()
-        .collect()
+    let mut out = Vec::with_capacity(events.len());
+    for e in events {
+        let start = out.len();
+        if push_event_records(e, screen, layout, &mut out).is_err() {
+            out.truncate(start);
+        }
+    }
+    out
 }
 
 /// Synthesizes key-up and mouse-button-up records for a partially sent prefix.
@@ -875,84 +924,95 @@ pub fn records_with(
     screen: VirtualScreen,
     layout: &dyn Fn(char) -> Option<i16>,
 ) -> Result<Vec<Record>, String> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(events.len());
     for e in events {
-        match e {
-            PlannedEvent::MouseMove { x, y } => out.push(Record::Mouse {
-                dx: absolute(*x, screen[0], screen[2])?,
-                dy: absolute(*y, screen[1], screen[3])?,
-                data: 0,
-                flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
-            }),
-            PlannedEvent::MouseDown { button } => out.push(Record::Mouse {
-                dx: 0,
-                dy: 0,
-                data: 0,
-                flags: buttons(*button).0,
-            }),
-            PlannedEvent::MouseUp { button } => out.push(Record::Mouse {
-                dx: 0,
-                dy: 0,
-                data: 0,
-                flags: buttons(*button).1,
-            }),
-            PlannedEvent::Scroll { dx, dy } => {
-                // Lines are positive up or left; Win32 wheel deltas are positive up or right.
-                let (Some(up), Some(left)) = (wheel_units(*dy), wheel_units(*dx)) else {
-                    return Err("scroll distance exceeds the Windows wheel range".into());
-                };
-                for (flags, data) in [
-                    (MOUSEEVENTF_WHEEL, i32::from(up)),
-                    (MOUSEEVENTF_HWHEEL, -i32::from(left)),
-                ] {
-                    if data != 0 {
-                        out.push(Record::Mouse {
-                            dx: 0,
-                            dy: 0,
-                            data,
-                            flags,
-                        });
-                    }
-                }
-            }
-            PlannedEvent::KeyDown { key } | PlannedEvent::KeyUp { key } => {
-                let vk = match virtual_key(key)? {
-                    Vk::Code(vk) => vk,
-                    Vk::NeedsLayout(c) => match layout(c) {
-                        Some(scan) => layout_vk(c, scan)?,
-                        None => {
-                            return Err(format!("key {c:?} needs the target's keyboard layout"));
-                        }
-                    },
-                };
-                let mut flags = if is_extended(key) {
-                    KEYEVENTF_EXTENDEDKEY
-                } else {
-                    0
-                };
-                if matches!(e, PlannedEvent::KeyUp { .. }) {
-                    flags |= KEYEVENTF_KEYUP;
-                }
-                out.push(Record::Key { vk, scan: 0, flags });
-            }
-            PlannedEvent::Unicode { text } => {
-                for piece in typed(text) {
-                    let (vk, scan, flags) = match piece {
-                        Typed::Key(vk) => (vk, 0, 0),
-                        Typed::Unit(unit) => (0, unit, KEYEVENTF_UNICODE),
-                    };
-                    out.push(Record::Key { vk, scan, flags });
-                    out.push(Record::Key {
-                        vk,
-                        scan,
-                        flags: flags | KEYEVENTF_KEYUP,
+        push_event_records(e, screen, layout, &mut out)?;
+    }
+    Ok(out)
+}
+
+fn push_event_records(
+    e: &PlannedEvent,
+    screen: VirtualScreen,
+    layout: &dyn Fn(char) -> Option<i16>,
+    out: &mut Vec<Record>,
+) -> Result<(), String> {
+    match e {
+        PlannedEvent::MouseMove { x, y } => out.push(Record::Mouse {
+            dx: absolute(*x, screen[0], screen[2])?,
+            dy: absolute(*y, screen[1], screen[3])?,
+            data: 0,
+            flags: MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK,
+        }),
+        PlannedEvent::MouseDown { button } => out.push(Record::Mouse {
+            dx: 0,
+            dy: 0,
+            data: 0,
+            flags: buttons(*button).0,
+        }),
+        PlannedEvent::MouseUp { button } => out.push(Record::Mouse {
+            dx: 0,
+            dy: 0,
+            data: 0,
+            flags: buttons(*button).1,
+        }),
+        PlannedEvent::Scroll { dx, dy } => {
+            // Lines are positive up or left; Win32 wheel deltas are positive up or right.
+            let (Some(up), Some(left)) = (wheel_units(*dy), wheel_units(*dx)) else {
+                return Err("scroll distance exceeds the Windows wheel range".into());
+            };
+            for (flags, data) in [
+                (MOUSEEVENTF_WHEEL, i32::from(up)),
+                (MOUSEEVENTF_HWHEEL, -i32::from(left)),
+            ] {
+                if data != 0 {
+                    out.push(Record::Mouse {
+                        dx: 0,
+                        dy: 0,
+                        data,
+                        flags,
                     });
                 }
             }
-            PlannedEvent::Sleep { ms } => out.push(Record::Sleep { ms: *ms }),
         }
+        PlannedEvent::KeyDown { key } | PlannedEvent::KeyUp { key } => {
+            let vk = match virtual_key(key)? {
+                Vk::Code(vk) => vk,
+                Vk::NeedsLayout(c) => match layout(c) {
+                    Some(scan) => layout_vk(c, scan)?,
+                    None => {
+                        return Err(format!("key {c:?} needs the target's keyboard layout"));
+                    }
+                },
+            };
+            let mut flags = if is_extended(key) {
+                KEYEVENTF_EXTENDEDKEY
+            } else {
+                0
+            };
+            if matches!(e, PlannedEvent::KeyUp { .. }) {
+                flags |= KEYEVENTF_KEYUP;
+            }
+            out.push(Record::Key { vk, scan: 0, flags });
+        }
+        PlannedEvent::Unicode { text } => {
+            out.reserve(text.len().saturating_mul(2));
+            for_each_typed(text, |piece| {
+                let (vk, scan, flags) = match piece {
+                    Typed::Key(vk) => (vk, 0, 0),
+                    Typed::Unit(unit) => (0, unit, KEYEVENTF_UNICODE),
+                };
+                out.push(Record::Key { vk, scan, flags });
+                out.push(Record::Key {
+                    vk,
+                    scan,
+                    flags: flags | KEYEVENTF_KEYUP,
+                });
+            });
+        }
+        PlannedEvent::Sleep { ms } => out.push(Record::Sleep { ms: *ms }),
     }
-    Ok(out)
+    Ok(())
 }
 
 /// Builds a hardware scan-code keyboard [`Record`] (`KEYEVENTF_SCANCODE`).
@@ -1004,17 +1064,16 @@ pub fn parse_combo_tokens(combo: &str) -> Result<Vec<String>, String> {
 /// Drive-mode [`records_with`] or [`drive`].
 pub fn action_to_planned_events(cmd: &ActionCommand) -> Result<Vec<PlannedEvent>, String> {
     let click_seq = |x: i32, y: i32, button: MouseButton, count: u8| -> Vec<PlannedEvent> {
-        let mv = PlannedEvent::MouseMove {
+        let mut out = Vec::with_capacity(1 + usize::from(count) * 2);
+        out.push(PlannedEvent::MouseMove {
             x: f64::from(x),
             y: f64::from(y),
-        };
-        let clicks = (0..count).flat_map(move |_| {
-            [
-                PlannedEvent::MouseDown { button },
-                PlannedEvent::MouseUp { button },
-            ]
         });
-        std::iter::once(mv).chain(clicks).collect()
+        for _ in 0..count {
+            out.push(PlannedEvent::MouseDown { button });
+            out.push(PlannedEvent::MouseUp { button });
+        }
+        out
     };
 
     match cmd {
@@ -1160,7 +1219,8 @@ pub fn record_to_win32_input(
 #[cfg(windows)]
 pub fn send_input_records(records: &[Record]) -> usize {
     use windows::Win32::UI::Input::KeyboardAndMouse::{INPUT, SendInput};
-    let inputs: Vec<INPUT> = records.iter().filter_map(record_to_win32_input).collect();
+    let mut inputs = Vec::with_capacity(records.len());
+    inputs.extend(records.iter().filter_map(record_to_win32_input));
     if inputs.is_empty() {
         return records.len();
     }

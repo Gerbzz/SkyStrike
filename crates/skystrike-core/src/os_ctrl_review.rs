@@ -673,19 +673,28 @@ pub fn left_text(
 
     let stride_a = (old.width as usize) * 4;
     let stride_b = (current.width as usize) * 4;
-    let mut columns = HashSet::new();
-    let mut rows = HashSet::new();
+    let mut seen_cols = vec![false; width as usize];
+    let mut col_count = 0usize;
+    let mut row_count = 0usize;
 
     for row in top..bottom {
         let base_a = (rect_a.y + row) as usize * stride_a + rect_a.x as usize * 4;
         let base_b = (rect_b.y + row) as usize * stride_b + rect_b.x as usize * 4;
+        let mut row_diff = false;
         for col in 0..width {
             let off_a = base_a + col as usize * 4;
             let off_b = base_b + col as usize * 4;
             if pixel_differs(old.pixels, off_a, current.pixels, off_b) {
-                columns.insert(col);
-                rows.insert(row);
-                if (columns.len() as f64) >= wide && (thin || rows.len() > 1) {
+                let c = col as usize;
+                if !seen_cols[c] {
+                    seen_cols[c] = true;
+                    col_count += 1;
+                }
+                if !row_diff {
+                    row_diff = true;
+                    row_count += 1;
+                }
+                if (col_count as f64) >= wide && (thin || row_count > 1) {
                     return true;
                 }
             }
@@ -737,12 +746,14 @@ pub fn small_change(
     let own = except.map(|pt| around(old.size(), pt, BESIDE_PATCH));
     let stride_a = (old.width as usize) * 4;
     let stride_b = (current.width as usize) * 4;
-    let mut columns = HashSet::new();
-    let mut rows = HashSet::new();
+    let mut seen_cols = vec![false; rect_a.width as usize];
+    let mut col_count = 0usize;
+    let mut row_count = 0usize;
 
     for row in 0..rect_a.height {
         let base_a = (rect_a.y + row) as usize * stride_a + rect_a.x as usize * 4;
         let base_b = (rect_b.y + row) as usize * stride_b + rect_b.x as usize * 4;
+        let mut row_diff = false;
         for col in 0..rect_a.width {
             let off_a = base_a + col as usize * 4;
             let off_b = base_b + col as usize * 4;
@@ -752,18 +763,18 @@ pub fn small_change(
             if own.is_some_and(|ex| ex.contains(rect_a.x + col, rect_a.y + row)) {
                 continue;
             }
-            columns.insert(col);
-            rows.insert(row);
+            let c = col as usize;
+            if !seen_cols[c] {
+                seen_cols[c] = true;
+                col_count += 1;
+            }
+            if !row_diff {
+                row_diff = true;
+                row_count += 1;
+            }
         }
     }
-    columns.len() > 3 && rows.len() > 1 && columns.len() * 4 >= rows.len()
-}
-
-/// Computes the `8×8` spatial block key for pixel index `i` inside a patch of `patch_width`.
-#[inline]
-fn movement_block_of(i: usize, patch_width: usize) -> usize {
-    let block = MOVEMENT_BLOCK as usize;
-    ((i / patch_width) / block) * patch_width + ((i % patch_width) / block)
+    col_count > 3 && row_count > 1 && col_count * 4 >= row_count
 }
 
 /// Result of feeding a frame into [`MovementTracker::push_frame`].
@@ -801,7 +812,11 @@ impl MovementModel {
     /// between `old` and `now`.
     #[must_use]
     pub fn spot_matches(&self, old: Option<FrameBitmap<'_>>, now: Option<FrameBitmap<'_>>) -> bool {
-        self.same_masked(old, now, self.limit, |i| self.in_spot(i))
+        self.same_masked(old, now, self.limit, |row, col| {
+            let x = self.place.x + col as u32;
+            let y = self.place.y + row as u32;
+            self.spot.contains_pixel(x, y)
+        })
     }
 
     /// Returns `true` if everything that previously stood still (outside `moved_blocks`)
@@ -809,18 +824,12 @@ impl MovementModel {
     #[must_use]
     pub fn rest_matches(&self, old: Option<FrameBitmap<'_>>, now: Option<FrameBitmap<'_>>) -> bool {
         let patch_width = self.place.width as usize;
-        self.same_masked(old, now, FEW_PIXELS, |i| {
+        let block = MOVEMENT_BLOCK as usize;
+        self.same_masked(old, now, FEW_PIXELS, |row, col| {
             !self
                 .moved_blocks
-                .contains(&movement_block_of(i, patch_width))
+                .contains(&(((row / block) * patch_width) + (col / block)))
         })
-    }
-
-    fn in_spot(&self, i: usize) -> bool {
-        let w = self.place.width as usize;
-        let x = self.place.x + (i % w) as u32;
-        let y = self.place.y + (i / w) as u32;
-        self.spot.contains_pixel(x, y)
     }
 
     fn same_masked<F>(
@@ -831,7 +840,7 @@ impl MovementModel {
         counts: F,
     ) -> bool
     where
-        F: Fn(usize) -> bool,
+        F: Fn(usize, usize) -> bool,
     {
         let (Some(old), Some(now)) = (old, now) else {
             return false;
@@ -850,8 +859,7 @@ impl MovementModel {
         for row in 0..ph {
             let base = (self.place.y as usize + row) * stride + (self.place.x as usize) * 4;
             for col in 0..pw {
-                let idx = row * pw + col;
-                if !counts(idx) {
+                if !counts(row, col) {
                     continue;
                 }
                 let off = base + col * 4;
@@ -983,32 +991,37 @@ impl MovementTracker {
         let place = self.place.expect("initialized with first frame");
         let spot = self.spot.expect("initialized with first frame");
         let patch_width = place.width as usize;
-        let pixel_count = now.pixels.len() / 4;
+        let patch_height = (now.pixels.len() / 4) / patch_width;
+        let block = MOVEMENT_BLOCK as usize;
 
         let mut any = 0usize;
         let mut all = 0usize;
         let mut own = 0usize;
 
-        for i in 0..pixel_count {
-            let off = i * 4;
-            let gap = pixel_apart(&first.pixels, off, &second.pixels, off).max(pixel_apart(
-                &second.pixels,
-                off,
-                &now.pixels,
-                off,
-            ));
-            if gap > 0 {
-                any += 1;
-            }
-            if gap <= MOVEMENT_GAP_THRESHOLD {
-                continue;
-            }
-            self.moved_blocks.insert(movement_block_of(i, patch_width));
-            all += 1;
-            let x = place.x + (i % patch_width) as u32;
-            let y = place.y + (i / patch_width) as u32;
-            if spot.contains_pixel(x, y) {
-                own += 1;
+        for row in 0..patch_height {
+            let row_block_base = (row / block) * patch_width;
+            let row_off = row * patch_width;
+            let y = place.y + row as u32;
+            for col in 0..patch_width {
+                let off = (row_off + col) * 4;
+                let gap = pixel_apart(&first.pixels, off, &second.pixels, off).max(pixel_apart(
+                    &second.pixels,
+                    off,
+                    &now.pixels,
+                    off,
+                ));
+                if gap > 0 {
+                    any += 1;
+                }
+                if gap <= MOVEMENT_GAP_THRESHOLD {
+                    continue;
+                }
+                self.moved_blocks.insert(row_block_base + (col / block));
+                all += 1;
+                let x = place.x + col as u32;
+                if spot.contains_pixel(x, y) {
+                    own += 1;
+                }
             }
         }
 
@@ -1076,18 +1089,17 @@ pub fn resize_bitmap_nearest(src: FrameBitmap<'_>, target: Size) -> OwnedFrameBi
             pixels: Vec::new(),
         };
     }
-    let mut out = vec![0u8; target.pixel_count() * 4];
+    let mut out = Vec::with_capacity(target.pixel_count() * 4);
     let src_w = src.width as usize;
     let src_h = src.height as usize;
     let dst_w = target.width as usize;
     let dst_h = target.height as usize;
     for dy in 0..dst_h {
-        let sy = (dy * src_h) / dst_h;
+        let sy_off = ((dy * src_h) / dst_h) * src_w;
         for dx in 0..dst_w {
             let sx = (dx * src_w) / dst_w;
-            let s_off = (sy * src_w + sx) * 4;
-            let d_off = (dy * dst_w + dx) * 4;
-            out[d_off..d_off + 4].copy_from_slice(&src.pixels[s_off..s_off + 4]);
+            let s_off = (sy_off + sx) * 4;
+            out.extend_from_slice(&src.pixels[s_off..s_off + 4]);
         }
     }
     OwnedFrameBitmap {
@@ -1511,7 +1523,7 @@ impl ReviewCoordinator {
         let Some(session) = self.pending.take() else {
             return Vec::new();
         };
-        let mut effects = Vec::new();
+        let mut effects = Vec::with_capacity(5);
         if session.shortcut_registered {
             effects.push(ReviewEffect::UnregisterGlobalShortcut(REVIEW_SHORTCUT));
         }

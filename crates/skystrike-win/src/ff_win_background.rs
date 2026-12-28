@@ -291,19 +291,24 @@ pub fn wheel_units(lines: i64) -> Option<i16> {
 /// Returns `true` when `key` names a modifier key (including platform aliases
 /// such as `⌘`, `⌃`, `⌥`, `⇧`, `super`, `meta`, `opt`, `ctl`, `fn`).
 pub fn is_modifier_key_name(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    MODIFIER_NAMES.contains(&lower.as_str())
+    let trimmed = key.trim();
+    MODIFIER_NAMES
+        .iter()
+        .any(|name| trimmed.eq_ignore_ascii_case(name))
 }
 
 /// Maps a key name or single character to a Windows virtual-key code or a
 /// layout-dependent character.
 pub fn virtual_key(key: &str) -> Result<VirtualKey, String> {
-    let k = key.trim().to_ascii_lowercase();
-    if let Some((_, vk)) = NAMED_VKS.iter().find(|(name, _)| *name == k) {
+    let k = key.trim();
+    if let Some((_, vk)) = NAMED_VKS
+        .iter()
+        .find(|(name, _)| k.eq_ignore_ascii_case(name))
+    {
         return Ok(VirtualKey::Code(*vk));
     }
     if let Some(n) = k
-        .strip_prefix('f')
+        .strip_prefix(['f', 'F'])
         .and_then(|s| s.parse::<u16>().ok())
         .filter(|n| (1..=12).contains(n))
     {
@@ -329,22 +334,33 @@ pub fn utf16_units(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
 
+fn for_each_typed_piece(text: &str, mut f: impl FnMut(TypedPiece)) {
+    let mut buf = [0u16; 2];
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                f(TypedPiece::Key(VK_RETURN));
+            }
+            '\n' => f(TypedPiece::Key(VK_RETURN)),
+            '\t' => f(TypedPiece::Key(VK_TAB)),
+            _ => {
+                for u in ch.encode_utf16(&mut buf) {
+                    f(TypedPiece::Unit(*u));
+                }
+            }
+        }
+    }
+}
+
 /// Splits typed Unicode text into `VK_RETURN` / `VK_TAB` key presses and UTF-16
 /// `WM_CHAR` units, collapsing `\r\n` to a single `VK_RETURN`.
 pub fn typed_pieces(text: &str) -> Vec<TypedPiece> {
-    let mut out = Vec::new();
-    let mut buf = [0u16; 2];
-    for ch in text.replace("\r\n", "\n").chars() {
-        match ch {
-            '\n' | '\r' => out.push(TypedPiece::Key(VK_RETURN)),
-            '\t' => out.push(TypedPiece::Key(VK_TAB)),
-            _ => out.extend(
-                ch.encode_utf16(&mut buf)
-                    .iter()
-                    .map(|&u| TypedPiece::Unit(u)),
-            ),
-        }
-    }
+    let mut out = Vec::with_capacity(text.len());
+    for_each_typed_piece(text, |piece| out.push(piece));
     out
 }
 
@@ -353,7 +369,7 @@ pub fn typed_pieces(text: &str) -> Vec<TypedPiece> {
 /// Mouse clicks and scrolls require a preceding `MouseMove` point. Modifier
 /// keys are refused because `PostMessageW` does not alter system key state.
 pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
-    let mut out = Vec::new();
+    let mut out = Vec::with_capacity(events.len());
     let mut at: Option<(f64, f64)> = None;
     let mut buttons = 0usize;
 
@@ -401,10 +417,11 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
                     VirtualKey::Code(vk) => vk,
                     VirtualKey::NeedsLayout(c) => {
                         if matches!(event, PlannedEvent::KeyDown { .. }) {
+                            let mut buf = [0u16; 2];
                             out.extend(
-                                utf16_units(&c.to_string())
-                                    .into_iter()
-                                    .map(|unit| Msg::Char { unit }),
+                                c.encode_utf16(&mut buf)
+                                    .iter()
+                                    .map(|&unit| Msg::Char { unit }),
                             );
                         }
                         continue;
@@ -418,18 +435,17 @@ pub fn messages(events: &[PlannedEvent]) -> Result<Vec<Msg>, String> {
                 out.push(Msg::Key { msg, vk });
             }
             PlannedEvent::Unicode { text } => {
-                for piece in typed_pieces(text) {
-                    match piece {
-                        TypedPiece::Key(vk) => {
-                            out.push(Msg::Key {
-                                msg: WM_KEYDOWN,
-                                vk,
-                            });
-                            out.push(Msg::Key { msg: WM_KEYUP, vk });
-                        }
-                        TypedPiece::Unit(unit) => out.push(Msg::Char { unit }),
+                out.reserve(text.len());
+                for_each_typed_piece(text, |piece| match piece {
+                    TypedPiece::Key(vk) => {
+                        out.push(Msg::Key {
+                            msg: WM_KEYDOWN,
+                            vk,
+                        });
+                        out.push(Msg::Key { msg: WM_KEYUP, vk });
                     }
-                }
+                    TypedPiece::Unit(unit) => out.push(Msg::Char { unit }),
+                });
             }
             PlannedEvent::Sleep { ms } => out.push(Msg::Sleep { ms: *ms }),
         }
@@ -558,8 +574,8 @@ pub fn planned_events_from_command(cmd: &ActionCommand) -> Result<Vec<PlannedEve
                 let _ = virtual_key(token)?;
                 events.push(PlannedEvent::KeyDown { key: token.clone() });
             }
-            for token in tokens.iter().rev() {
-                events.push(PlannedEvent::KeyUp { key: token.clone() });
+            for token in tokens.into_iter().rev() {
+                events.push(PlannedEvent::KeyUp { key: token });
             }
             Ok(events)
         }
@@ -618,26 +634,70 @@ pub fn has_unicode_text(events: &[PlannedEvent]) -> bool {
 /// batches, control characters like `\n`/`\t`, empty text, or strings over
 /// [`MAX_READBACK_CHARS`]).
 pub fn readback_target(events: &[PlannedEvent]) -> Option<String> {
-    let mut expected = String::new();
+    let mut total_bytes = 0usize;
+    let mut total_chars = 0usize;
     for event in events {
         match event {
-            PlannedEvent::Unicode { text } => expected.push_str(text),
+            PlannedEvent::Unicode { text } => {
+                total_bytes += text.len();
+                for ch in text.chars() {
+                    if ch.is_control() {
+                        return None;
+                    }
+                    total_chars += 1;
+                    if total_chars > MAX_READBACK_CHARS {
+                        return None;
+                    }
+                }
+            }
             PlannedEvent::Sleep { .. } => {}
             _ => return None,
         }
     }
-    if expected.is_empty()
-        || expected.chars().any(char::is_control)
-        || expected.chars().count() > MAX_READBACK_CHARS
-    {
+    if total_bytes == 0 {
         return None;
+    }
+    let mut expected = String::with_capacity(total_bytes);
+    for event in events {
+        if let PlannedEvent::Unicode { text } = event {
+            expected.push_str(text);
+        }
     }
     Some(expected)
 }
 
 /// Normalizes `\r\n` and `\r` line endings to `\n`.
 pub fn normalize_newlines(s: &str) -> String {
-    s.replace("\r\n", "\n").replace('\r', "\n")
+    if !s.as_bytes().contains(&b'\r') {
+        return s.to_owned();
+    }
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' {
+            out.push_str(&s[start..i]);
+            out.push('\n');
+            if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                i += 2;
+            } else {
+                i += 1;
+            }
+            start = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&s[start..]);
+    out
+}
+
+fn normalize_newlines_cow(s: &str) -> std::borrow::Cow<'_, str> {
+    if !s.as_bytes().contains(&b'\r') {
+        return std::borrow::Cow::Borrowed(s);
+    }
+    std::borrow::Cow::Owned(normalize_newlines(s))
 }
 
 /// Returns `true` when the batch is a `click` or `double` line: one move
@@ -663,10 +723,10 @@ pub fn is_click_batch(events: &[PlannedEvent]) -> bool {
 }
 
 fn unchanged_is_plausible(before: &FieldSnapshot, expected: &str) -> bool {
-    let expected = normalize_newlines(expected);
+    let expected = normalize_newlines_cow(expected);
     match before.selection.as_deref() {
-        Some(sel) => normalize_newlines(sel) == expected,
-        None => normalize_newlines(&before.text).contains(&expected),
+        Some(sel) => normalize_newlines_cow(sel).as_ref() == expected.as_ref(),
+        None => normalize_newlines_cow(&before.text).contains(expected.as_ref()),
     }
 }
 
@@ -687,12 +747,12 @@ pub fn verify_typed(
     if expected.is_empty() || unchanged_is_plausible(before, expected) {
         return Ok(());
     }
-    let before_text = normalize_newlines(&before.text);
+    let before_text = normalize_newlines_cow(&before.text);
     let mut changed_within = |limit: u64| -> Option<bool> {
         let mut waited = 0u64;
         loop {
             let after = read_after()?;
-            if normalize_newlines(&after) != before_text {
+            if normalize_newlines_cow(&after).as_ref() != before_text.as_ref() {
                 return Some(true);
             }
             if waited >= limit {
@@ -722,8 +782,11 @@ pub fn verify_typed(
 /// Returns `true` for classic and DirectWrite Win32 text-editing control
 /// classes (`Edit` and `RichEdit*`, including `RichEditD2DPT`).
 pub fn is_text_control_class(class: &str) -> bool {
-    let lower = class.trim().to_ascii_lowercase();
-    lower == "edit" || lower.starts_with("richedit")
+    let trimmed = class.trim();
+    trimmed.eq_ignore_ascii_case("edit")
+        || trimmed
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("richedit"))
 }
 
 /// Metadata for a descendant child window under the target's top-level window.
@@ -829,8 +892,24 @@ pub fn select_background_key_target(
         LastClickState::Lost => return Ok(BackgroundKeyTarget::TopFallback(fallback)),
         LastClickState::Window(c) => Some(c),
     };
-    let writable: Vec<&ChildWindowInfo> =
-        children.iter().filter(|c| c.is_writable_text()).collect();
+    let mut writable_count = 0usize;
+    let mut first_writable_hwnd = 0isize;
+    let mut under_writable_count = 0usize;
+    let mut first_under_writable_hwnd = 0isize;
+    for c in children {
+        if c.is_writable_text() {
+            if writable_count == 0 {
+                first_writable_hwnd = c.hwnd;
+            }
+            writable_count += 1;
+            if c.under_clicked {
+                if under_writable_count == 0 {
+                    first_under_writable_hwnd = c.hwnd;
+                }
+                under_writable_count += 1;
+            }
+        }
+    }
     let mut clicked_window = None;
     if let Some(clicked_hwnd) = clicked {
         let Some(exact) = children.iter().find(|c| c.hwnd == clicked_hwnd) else {
@@ -842,20 +921,15 @@ pub fn select_background_key_target(
         if exact.is_writable_text() {
             return Ok(BackgroundKeyTarget::ClickedText(clicked_hwnd));
         }
-        let under: Vec<isize> = writable
-            .iter()
-            .filter(|c| c.under_clicked)
-            .map(|c| c.hwnd)
-            .collect();
-        if under.len() == 1 {
-            return Ok(BackgroundKeyTarget::ClickedText(under[0]));
+        if under_writable_count == 1 {
+            return Ok(BackgroundKeyTarget::ClickedText(first_under_writable_hwnd));
         }
         clicked_window = Some(exact);
     }
-    if writable.len() == 1 {
-        return Ok(BackgroundKeyTarget::UniqueText(writable[0].hwnd));
+    if writable_count == 1 {
+        return Ok(BackgroundKeyTarget::UniqueText(first_writable_hwnd));
     }
-    if writable.len() > 1 {
+    if writable_count > 1 {
         return Ok(BackgroundKeyTarget::AmbiguousText(fallback));
     }
     if let Some(c) = clicked_window.filter(|c| c.visible && c.enabled) {

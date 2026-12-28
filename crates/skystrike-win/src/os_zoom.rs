@@ -222,18 +222,22 @@ impl ZoomError {
         if !self.is_recoverable() {
             return None;
         }
+        const SUFFIX: &str = "Do not repeat earlier actions. Send a corrected plan in a new desktop call, or answer if no action is needed.";
         let raw_msg = self.to_string();
         let trimmed = raw_msg.strip_suffix('.').unwrap_or(&raw_msg);
-        let mut parts = Vec::with_capacity(3);
-        parts.push(format!("Nothing ran. {trimmed}."));
-        if let Some(h) = self.hint().filter(|s| !s.is_empty()) {
-            parts.push(h.to_string());
+        let hint = self.hint().filter(|s| !s.is_empty());
+        let cap = 14 + trimmed.len() + hint.map_or(0, |h| 1 + h.len()) + 1 + SUFFIX.len();
+        let mut out = String::with_capacity(cap);
+        out.push_str("Nothing ran. ");
+        out.push_str(trimmed);
+        out.push('.');
+        if let Some(h) = hint {
+            out.push(' ');
+            out.push_str(h);
         }
-        parts.push(
-            "Do not repeat earlier actions. Send a corrected plan in a new desktop call, or answer if no action is needed."
-                .to_string(),
-        );
-        Some(parts.join(" "))
+        out.push(' ');
+        out.push_str(SUFFIX);
+        Some(out)
     }
 }
 
@@ -715,35 +719,45 @@ pub fn is_valid_inline_image(image: &str) -> bool {
             .all(|&b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
 }
 
-/// Encodes raw bytes as standard RFC-4648 base64 with `=` padding.
-pub fn encode_base64(bytes: &[u8]) -> String {
-    let out_len = bytes.len().div_ceil(3) * 4;
-    let mut out = Vec::with_capacity(out_len);
+fn encode_base64_into(bytes: &[u8], out: &mut Vec<u8>) {
     let (chunks, remainder) = bytes.as_chunks::<3>();
     for chunk in chunks {
         let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
-        out.push(BASE64_ALPHABET[((n >> 18) & 0x3F) as usize]);
-        out.push(BASE64_ALPHABET[((n >> 12) & 0x3F) as usize]);
-        out.push(BASE64_ALPHABET[((n >> 6) & 0x3F) as usize]);
-        out.push(BASE64_ALPHABET[(n & 0x3F) as usize]);
+        out.extend_from_slice(&[
+            BASE64_ALPHABET[((n >> 18) & 0x3F) as usize],
+            BASE64_ALPHABET[((n >> 12) & 0x3F) as usize],
+            BASE64_ALPHABET[((n >> 6) & 0x3F) as usize],
+            BASE64_ALPHABET[(n & 0x3F) as usize],
+        ]);
     }
     match remainder {
         [b0] => {
             let n = u32::from(*b0) << 16;
-            out.push(BASE64_ALPHABET[((n >> 18) & 0x3F) as usize]);
-            out.push(BASE64_ALPHABET[((n >> 12) & 0x3F) as usize]);
-            out.push(b'=');
-            out.push(b'=');
+            out.extend_from_slice(&[
+                BASE64_ALPHABET[((n >> 18) & 0x3F) as usize],
+                BASE64_ALPHABET[((n >> 12) & 0x3F) as usize],
+                b'=',
+                b'=',
+            ]);
         }
         [b0, b1] => {
             let n = (u32::from(*b0) << 16) | (u32::from(*b1) << 8);
-            out.push(BASE64_ALPHABET[((n >> 18) & 0x3F) as usize]);
-            out.push(BASE64_ALPHABET[((n >> 12) & 0x3F) as usize]);
-            out.push(BASE64_ALPHABET[((n >> 6) & 0x3F) as usize]);
-            out.push(b'=');
+            out.extend_from_slice(&[
+                BASE64_ALPHABET[((n >> 18) & 0x3F) as usize],
+                BASE64_ALPHABET[((n >> 12) & 0x3F) as usize],
+                BASE64_ALPHABET[((n >> 6) & 0x3F) as usize],
+                b'=',
+            ]);
         }
         _ => {}
     }
+}
+
+/// Encodes raw bytes as standard RFC-4648 base64 with `=` padding.
+pub fn encode_base64(bytes: &[u8]) -> String {
+    let out_len = bytes.len().div_ceil(3) * 4;
+    let mut out = Vec::with_capacity(out_len);
+    encode_base64_into(bytes, &mut out);
     // SAFETY of UTF-8 invariant via safe check: every byte in `out` is ASCII from BASE64_ALPHABET or `=`.
     String::from_utf8(out).unwrap_or_default()
 }
@@ -753,10 +767,11 @@ pub fn encode_jpeg_data_url(jpeg_bytes: &[u8]) -> Result<String, ZoomError> {
     if jpeg_bytes.is_empty() {
         return Err(ZoomError::MissingScreenImage);
     }
-    let mut url = String::with_capacity(23 + jpeg_bytes.len().div_ceil(3) * 4);
-    url.push_str("data:image/jpeg;base64,");
-    url.push_str(&encode_base64(jpeg_bytes));
-    Ok(url)
+    const PREFIX: &[u8] = b"data:image/jpeg;base64,";
+    let mut out = Vec::with_capacity(PREFIX.len() + jpeg_bytes.len().div_ceil(3) * 4);
+    out.extend_from_slice(PREFIX);
+    encode_base64_into(jpeg_bytes, &mut out);
+    Ok(String::from_utf8(out).unwrap_or_default())
 }
 
 /// Formats raw PNG bytes as an inline `data:image/png;base64,...` data URL.
@@ -764,10 +779,11 @@ pub fn encode_png_data_url(png_bytes: &[u8]) -> Result<String, ZoomError> {
     if png_bytes.is_empty() {
         return Err(ZoomError::MissingScreenImage);
     }
-    let mut url = String::with_capacity(22 + png_bytes.len().div_ceil(3) * 4);
-    url.push_str("data:image/png;base64,");
-    url.push_str(&encode_base64(png_bytes));
-    Ok(url)
+    const PREFIX: &[u8] = b"data:image/png;base64,";
+    let mut out = Vec::with_capacity(PREFIX.len() + png_bytes.len().div_ceil(3) * 4);
+    out.extend_from_slice(PREFIX);
+    encode_base64_into(png_bytes, &mut out);
+    Ok(String::from_utf8(out).unwrap_or_default())
 }
 
 /// Verifies that the actual cropped [`CropRegion`] aligns with the requested [`ZoomBox`] (`matchesCrop`
@@ -1112,23 +1128,6 @@ fn extract_reference_step(steps: &[ModelStep]) -> Result<Option<&ModelStep>, Zoo
     Ok(Some(step))
 }
 
-const VALID_ACTIONS: &[&str] = &[
-    "open",
-    "move",
-    "click",
-    "double_click",
-    "right_click",
-    "scroll",
-    "press",
-    "type",
-    "label",
-    "box",
-    "line",
-    "copy_region",
-    "record",
-    "wait",
-];
-
 /// Validates a batch of executable desktop steps (`validate` in `commands.js`).
 ///
 /// Note that `"zoom"` is intentionally rejected here (`Unsupported action`) because `"zoom"` is a
@@ -1146,7 +1145,23 @@ pub fn validate_steps(steps: &[ModelStep]) -> Result<Vec<ModelStep>, ZoomError> 
             return Err(ZoomError::UnsupportedAction);
         }
         let a = step.action.as_str();
-        if !VALID_ACTIONS.contains(&a) {
+        if !matches!(
+            a,
+            "open"
+                | "move"
+                | "click"
+                | "double_click"
+                | "right_click"
+                | "scroll"
+                | "press"
+                | "type"
+                | "label"
+                | "box"
+                | "line"
+                | "copy_region"
+                | "record"
+                | "wait"
+        ) {
             return Err(ZoomError::InvalidPlan {
                 message: "Unsupported action".into(),
                 hint: Some(UNSUPPORTED_ACTION_HINT.into()),
@@ -1660,7 +1675,7 @@ impl<C: ZoomClient> ZoomView<C> {
             if !matches_crop(&requested_box, &shot.region, self.bounds) {
                 return Err(ZoomError::InvalidCropRegion);
             }
-            (shot.frame, shot.image, Some(shot.region))
+            (Some(shot.frame), shot.image, Some(shot.region))
         } else {
             let full_frame = self.client.frame()?;
             if !is_current() {
@@ -1671,22 +1686,22 @@ impl<C: ZoomClient> ZoomView<C> {
             {
                 return Err(ZoomError::MissingScreenImage);
             }
-            let clone = full_frame.clone();
-            (full_frame, clone, None)
+            (None, full_frame, None)
         };
 
-        let observed_hint = self.client.observe(&frame, zoom_box.is_none())?;
+        let frame_ref = frame.as_deref().unwrap_or(&image);
+        let observed_hint = self.client.observe(frame_ref, zoom_box.is_none())?;
         if !is_current() {
             return Ok(None);
         }
 
-        let Some(next_run) = self.client.bind(&frame)? else {
+        let Some(next_run) = self.client.bind(frame_ref)? else {
             return Err(ZoomError::TargetChanged);
         };
         self.run = Some(next_run);
 
         if zoom_box.is_none() && self.client.supports_zoom() {
-            self.source = Some(frame);
+            self.source = Some(image.clone());
         }
 
         let prompt = if zoom_box.is_some() {
@@ -1863,7 +1878,7 @@ enum AsyncReadPhase<'a> {
     PollingObserve {
         zoom_box: Option<ZoomBox>,
         outdated: bool,
-        frame: String,
+        frame: Option<String>,
         image: String,
         next_region: Option<CropRegion>,
         fut: BoxZoomFuture<'a, Result<Option<String>, ZoomError>>,
@@ -1956,7 +1971,7 @@ where
                         this.phase = AsyncReadPhase::PollingObserve {
                             zoom_box: Some(requested_box),
                             outdated: false,
-                            frame: shot.frame,
+                            frame: Some(shot.frame),
                             image: shot.image,
                             next_region: Some(shot.region),
                             fut: obs_fut,
@@ -1993,7 +2008,7 @@ where
                         this.phase = AsyncReadPhase::PollingObserve {
                             zoom_box: None,
                             outdated,
-                            frame: full_frame.clone(),
+                            frame: None,
                             image: full_frame,
                             next_region: None,
                             fut: obs_fut,
@@ -2024,14 +2039,15 @@ where
                         if !(this.is_current)() {
                             return Poll::Ready(Ok(None));
                         }
-                        let next_run = match this.client.bind(&frame) {
+                        let frame_ref = frame.as_deref().unwrap_or(&image);
+                        let next_run = match this.client.bind(frame_ref) {
                             Ok(Some(r)) => r,
                             Ok(None) => return Poll::Ready(Err(ZoomError::TargetChanged)),
                             Err(err) => return Poll::Ready(Err(err)),
                         };
                         *this.run = Some(next_run);
                         if zoom_box.is_none() && this.client.supports_zoom() {
-                            *this.source = Some(frame);
+                            *this.source = Some(image.clone());
                         }
                         let prompt = if zoom_box.is_some() {
                             DETAIL_PROMPT.to_string()
@@ -2435,12 +2451,11 @@ pub fn extract_closeup_bgra(
     let rx = rect.x as usize;
     let ry = rect.y as usize;
 
-    let mut out = vec![0u8; dst_stride * (rect.height as usize)];
+    let mut out = Vec::with_capacity(dst_stride * (rect.height as usize));
+    let rx_bytes = rx * 4;
     for row in 0..(rect.height as usize) {
-        let src_offset = (ry + row) * src_stride + rx * 4;
-        let dst_offset = row * dst_stride;
-        out[dst_offset..dst_offset + dst_stride]
-            .copy_from_slice(&frame_bgra[src_offset..src_offset + dst_stride]);
+        let src_offset = (ry + row) * src_stride + rx_bytes;
+        out.extend_from_slice(&frame_bgra[src_offset..src_offset + dst_stride]);
     }
 
     Ok(CroppedBgraCloseup {
@@ -2488,15 +2503,26 @@ pub fn verify_zoom_region_stable(
     let stride = (frame_w as usize) * 4;
     let rx = rect.x as usize;
     let ry = rect.y as usize;
+    let rx_bytes = rx * 4;
+    let row_bytes = (rect.width as usize) * 4;
     let mut changed = 0usize;
 
     for row in 0..(rect.height as usize) {
-        let base = (ry + row) * stride + rx * 4;
-        for col in 0..(rect.width as usize) {
-            let idx = base + col * 4;
-            let db = (i32::from(baseline_bgra[idx]) - i32::from(live_bgra[idx])).abs();
-            let dg = (i32::from(baseline_bgra[idx + 1]) - i32::from(live_bgra[idx + 1])).abs();
-            let dr = (i32::from(baseline_bgra[idx + 2]) - i32::from(live_bgra[idx + 2])).abs();
+        let base = (ry + row) * stride + rx_bytes;
+        let base_row = &baseline_bgra[base..base + row_bytes];
+        let live_row = &live_bgra[base..base + row_bytes];
+        if base_row == live_row {
+            continue;
+        }
+        for (b_px, l_px) in base_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(live_row.as_chunks::<4>().0)
+        {
+            let db = u16::from(b_px[0].abs_diff(l_px[0]));
+            let dg = u16::from(b_px[1].abs_diff(l_px[1]));
+            let dr = u16::from(b_px[2].abs_diff(l_px[2]));
             if db + dg + dr > 84 {
                 changed += 1;
                 if changed > limit {
@@ -2538,44 +2564,50 @@ pub fn downscale_bgra_max_edge(
     let dst_w = (js_math_round(f64::from(width) * scale) as u32).max(1);
     let dst_h = (js_math_round(f64::from(height) * scale) as u32).max(1);
 
-    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let dst_w_usize = dst_w as usize;
+    let dst_h_usize = dst_h as usize;
+    let dst_stride = dst_w_usize * 4;
+    let mut out = vec![0u8; dst_stride * dst_h_usize];
     let src_stride = (width as usize) * 4;
     let max_sx = (width - 1) as usize;
     let max_sy = (height - 1) as usize;
 
-    for dy in 0..(dst_h as usize) {
-        let sy_fp =
-            (((dy * 2 + 1) * (height as usize) * 128) / (dst_h as usize)).saturating_sub(128);
+    let mut x_lut = Vec::with_capacity(dst_w_usize);
+    for dx in 0..dst_w_usize {
+        let sx_fp = (((dx * 2 + 1) * (width as usize) * 128) / dst_w_usize).saturating_sub(128);
+        let sx0 = (sx_fp >> 8).min(max_sx);
+        let sx1 = (sx0 + 1).min(max_sx);
+        let wx = (sx_fp & 0xFF) as u32;
+        x_lut.push((sx0 * 4, sx1 * 4, wx, 256 - wx));
+    }
+
+    for (dy, dst_row) in out.chunks_exact_mut(dst_stride).enumerate() {
+        let sy_fp = (((dy * 2 + 1) * (height as usize) * 128) / dst_h_usize).saturating_sub(128);
         let sy0 = (sy_fp >> 8).min(max_sy);
         let sy1 = (sy0 + 1).min(max_sy);
         let wy = (sy_fp & 0xFF) as u32;
         let iwy = 256 - wy;
 
-        for dx in 0..(dst_w as usize) {
-            let sx_fp =
-                (((dx * 2 + 1) * (width as usize) * 128) / (dst_w as usize)).saturating_sub(128);
-            let sx0 = (sx_fp >> 8).min(max_sx);
-            let sx1 = (sx0 + 1).min(max_sx);
-            let wx = (sx_fp & 0xFF) as u32;
-            let iwx = 256 - wx;
+        let row0 = &bgra[sy0 * src_stride..(sy0 + 1) * src_stride];
+        let row1 = &bgra[sy1 * src_stride..(sy1 + 1) * src_stride];
 
-            let p00 = sy0 * src_stride + sx0 * 4;
-            let p10 = sy0 * src_stride + sx1 * 4;
-            let p01 = sy1 * src_stride + sx0 * 4;
-            let p11 = sy1 * src_stride + sx1 * 4;
+        for (dst_px, &(x0, x1, wx, iwx)) in dst_row.as_chunks_mut::<4>().0.iter_mut().zip(&x_lut) {
+            let p00 = &row0[x0..x0 + 4];
+            let p10 = &row0[x1..x1 + 4];
+            let p01 = &row1[x0..x0 + 4];
+            let p11 = &row1[x1..x1 + 4];
 
             let w00 = iwx * iwy;
             let w10 = wx * iwy;
             let w01 = iwx * wy;
             let w11 = wx * wy;
 
-            let dst_idx = (dy * (dst_w as usize) + dx) * 4;
             for c in 0..4 {
-                let acc = u32::from(bgra[p00 + c]) * w00
-                    + u32::from(bgra[p10 + c]) * w10
-                    + u32::from(bgra[p01 + c]) * w01
-                    + u32::from(bgra[p11 + c]) * w11;
-                out[dst_idx + c] = ((acc + 32_768) >> 16) as u8;
+                let acc = u32::from(p00[c]) * w00
+                    + u32::from(p10[c]) * w10
+                    + u32::from(p01[c]) * w01
+                    + u32::from(p11[c]) * w11;
+                dst_px[c] = ((acc + 32_768) >> 16) as u8;
             }
         }
     }
@@ -2605,19 +2637,37 @@ where
     }
 
     let cropped = extract_closeup_bgra(live_bgra, frame_w, frame_h, zoom_box)?;
-    let (ov_bgra, ov_w, ov_h) =
-        downscale_bgra_max_edge(live_bgra, frame_w, frame_h, MAX_CLOSEUP_EDGE_PX)?;
-    let (cu_bgra, cu_w, cu_h) = downscale_bgra_max_edge(
-        &cropped.bgra,
-        cropped.rect.width,
-        cropped.rect.height,
-        MAX_CLOSEUP_EDGE_PX,
-    )?;
-
-    let ov_jpeg =
-        encode_jpeg(&ov_bgra, ov_w, ov_h, OVERVIEW_JPEG_QUALITY).map_err(ZoomError::Client)?;
-    let cu_jpeg =
-        encode_jpeg(&cu_bgra, cu_w, cu_h, CLOSEUP_JPEG_QUALITY).map_err(ZoomError::Client)?;
+    let ov_jpeg = if frame_w.max(frame_h) <= MAX_CLOSEUP_EDGE_PX {
+        let expected = (frame_w as usize) * (frame_h as usize) * 4;
+        encode_jpeg(
+            &live_bgra[..expected],
+            frame_w,
+            frame_h,
+            OVERVIEW_JPEG_QUALITY,
+        )
+        .map_err(ZoomError::Client)?
+    } else {
+        let (ov_bgra, ov_w, ov_h) =
+            downscale_bgra_max_edge(live_bgra, frame_w, frame_h, MAX_CLOSEUP_EDGE_PX)?;
+        encode_jpeg(&ov_bgra, ov_w, ov_h, OVERVIEW_JPEG_QUALITY).map_err(ZoomError::Client)?
+    };
+    let cu_jpeg = if cropped.rect.width.max(cropped.rect.height) <= MAX_CLOSEUP_EDGE_PX {
+        encode_jpeg(
+            &cropped.bgra,
+            cropped.rect.width,
+            cropped.rect.height,
+            CLOSEUP_JPEG_QUALITY,
+        )
+        .map_err(ZoomError::Client)?
+    } else {
+        let (cu_bgra, cu_w, cu_h) = downscale_bgra_max_edge(
+            &cropped.bgra,
+            cropped.rect.width,
+            cropped.rect.height,
+            MAX_CLOSEUP_EDGE_PX,
+        )?;
+        encode_jpeg(&cu_bgra, cu_w, cu_h, CLOSEUP_JPEG_QUALITY).map_err(ZoomError::Client)?
+    };
 
     Ok(ZoomShot {
         frame: encode_jpeg_data_url(&ov_jpeg)?,
@@ -2724,11 +2774,16 @@ fn encode_bgra_jpeg_wic_quality(
             .map_err(|e| format!("WIC SetPixelFormat failed: {e}"))?;
 
         bgr_buf.clear();
-        bgr_buf.reserve(px_count * 3);
-        for px in bgra.as_chunks::<4>().0.iter().take(px_count) {
-            bgr_buf.push(px[0]);
-            bgr_buf.push(px[1]);
-            bgr_buf.push(px[2]);
+        bgr_buf.resize(px_count * 3, 0);
+        for (dst, px) in bgr_buf
+            .as_chunks_mut::<3>()
+            .0
+            .iter_mut()
+            .zip(bgra.as_chunks::<4>().0)
+        {
+            dst[0] = px[0];
+            dst[1] = px[1];
+            dst[2] = px[2];
         }
 
         frame_encode

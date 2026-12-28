@@ -16,7 +16,7 @@
 //!   formatting, and the deterministic gated routine replay state machine.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::OnceLock;
 
 use regex_automata::meta::Regex;
@@ -668,7 +668,7 @@ impl FrameRing {
     pub fn new(capacity: usize) -> Self {
         Self {
             capacity,
-            frames: VecDeque::new(),
+            frames: VecDeque::with_capacity(capacity.min(64)),
             last_seq: 0,
             notify_count: 0,
         }
@@ -852,11 +852,9 @@ impl TaskStore {
     }
 
     pub fn activate(&mut self, task_id: i64) -> Option<StoredTask> {
-        if !self.tasks.iter().any(|t| t.id == task_id) {
-            return None;
-        }
+        let idx = self.tasks.iter().position(|t| t.id == task_id)?;
         self.deactivate();
-        let task = self.tasks.iter_mut().find(|t| t.id == task_id)?;
+        let task = &mut self.tasks[idx];
         task.status = TaskState::Active;
         Some(task.clone())
     }
@@ -1208,10 +1206,26 @@ impl RoutineElementTable {
 
 /// Normalize a routine name for case-insensitive whitespace-collapsed lookup.
 pub fn routine_key(name: &str) -> String {
-    name.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    let mut out = String::with_capacity(name.len());
+    if name.is_ascii() {
+        for word in name.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            for b in word.bytes() {
+                out.push(b.to_ascii_lowercase() as char);
+            }
+        }
+        out
+    } else {
+        for word in name.split_whitespace() {
+            if !out.is_empty() {
+                out.push(' ');
+            }
+            out.push_str(word);
+        }
+        out.to_lowercase()
+    }
 }
 
 /// Validate and index a `routines.set` catalog payload.
@@ -1264,16 +1278,23 @@ pub fn routine_match<'a>(
     text: &str,
     exact: bool,
 ) -> Option<&'a RoutineSpec> {
-    let normalized = routine_key(text);
-    let (verb, name) = normalized.split_once(' ')?;
-    if verb != "run" {
+    if routines.is_empty() {
         return None;
     }
-    if exact || routines.contains_key(name) {
-        return routines.get(name);
+    let first = text.split_whitespace().next()?;
+    if !first.eq_ignore_ascii_case("run") {
+        return None;
     }
-    let trimmed = name.strip_suffix('.').unwrap_or(name);
-    routines.get(trimmed)
+    let normalized = routine_key(text);
+    let (_, name) = normalized.split_once(' ')?;
+    if let Some(spec) = routines.get(name) {
+        return Some(spec);
+    }
+    if exact {
+        return None;
+    }
+    name.strip_suffix('.')
+        .and_then(|trimmed| routines.get(trimmed))
 }
 
 /// Build the planner handoff hint when a saved routine delegates mid-way.
@@ -1471,7 +1492,11 @@ pub fn redact_basic(text: &str) -> String {
     for m in rx.find_iter(text) {
         out.push_str(&text[last..m.start()]);
         let slice = &text[m.start()..m.end()];
-        if slice.to_ascii_lowercase().starts_with("bearer ") {
+        if slice
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"bearer "))
+        {
             out.push_str("Bearer ");
             out.push_str(REDACT_MARK);
         } else if let Some(scheme_end) = slice.find("://") {
@@ -1503,23 +1528,51 @@ pub fn redact_event_value(value: &EventValue) -> EventValue {
     }
 }
 
+fn redact_event_value_in_place(value: &mut EventValue) {
+    match value {
+        EventValue::Str(s) => *s = redact_basic(s),
+        EventValue::Array(items) => {
+            for item in items {
+                redact_event_value_in_place(item);
+            }
+        }
+        EventValue::Object(map) => {
+            for val in map.values_mut() {
+                redact_event_value_in_place(val);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Apply `Session.emit`'s selective scrubbing rules.
 pub fn scrub_event_payload(
     kind: &str,
     mut data: BTreeMap<String, EventValue>,
 ) -> BTreeMap<String, EventValue> {
     if SCRUBBED_KINDS.contains(&kind) {
-        return data
-            .into_iter()
-            .map(|(k, v)| (k, redact_event_value(&v)))
-            .collect();
+        for val in data.values_mut() {
+            redact_event_value_in_place(val);
+        }
+        return data;
     }
     for field in SCRUBBED_FIELDS {
-        if let Some(val) = data.get(*field).cloned() {
-            data.insert((*field).to_string(), redact_event_value(&val));
+        if let Some(val) = data.get_mut(*field) {
+            redact_event_value_in_place(val);
         }
     }
     data
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 /// Format a one-line user-facing reason when Live mode fails to start.
@@ -1538,16 +1591,23 @@ pub fn live_start_reason(exc_type: &str, exc_text: &str, spec: &str) -> String {
         );
     }
     let scrubbed = redact_basic(&format!("{exc_type}: {exc_text}"));
-    let collapsed = scrubbed.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = collapse_whitespace(&scrubbed);
     truncate_chars(&collapsed, 300)
 }
 
 fn strip_fence_markers(text: &str, extra_markers: &[&str]) -> String {
     let mut out = text.to_string();
     for marker in extra_markers {
-        out = out.replace(marker, "");
+        if out.contains(marker) {
+            out = out.replace(marker, "");
+        }
     }
-    out = out.replace("<<<", "").replace(">>>", "");
+    if out.contains("<<<") {
+        out = out.replace("<<<", "");
+    }
+    if out.contains(">>>") {
+        out = out.replace(">>>", "");
+    }
     out
 }
 
@@ -1573,16 +1633,14 @@ pub fn history_hint(history: &[(String, String, bool)]) -> String {
             } else {
                 "Task not typed by the user (written by a model or another app)"
             };
-            let clean_q =
-                strip_fence_markers(q, &[HISTORY_START, HISTORY_END, MEMORY_START, MEMORY_END])
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
-            let clean_a =
-                strip_fence_markers(a, &[HISTORY_START, HISTORY_END, MEMORY_START, MEMORY_END])
-                    .split_whitespace()
-                    .collect::<Vec<_>>()
-                    .join(" ");
+            let clean_q = collapse_whitespace(&strip_fence_markers(
+                q,
+                &[HISTORY_START, HISTORY_END, MEMORY_START, MEMORY_END],
+            ));
+            let clean_a = collapse_whitespace(&strip_fence_markers(
+                a,
+                &[HISTORY_START, HISTORY_END, MEMORY_START, MEMORY_END],
+            ));
             format!("- {label}: {clean_q:?}; result: {clean_a}")
         })
         .collect::<Vec<_>>()
@@ -1596,15 +1654,23 @@ pub fn history_hint(history: &[(String, String, bool)]) -> String {
 
 /// Normalize text typed by `answer.insert`: strip Unicode Cc/Cf chars and collapse whitespace.
 pub fn insert_text(text: &str) -> String {
-    text.split_whitespace()
-        .map(|word| {
-            word.chars()
-                .filter(|&ch| !is_cc_or_cf(ch))
-                .collect::<String>()
-        })
-        .filter(|w| !w.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(text.len());
+    for word in text.split_whitespace() {
+        let start_len = out.len();
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        let word_start = out.len();
+        for ch in word.chars() {
+            if !is_cc_or_cf(ch) {
+                out.push(ch);
+            }
+        }
+        if out.len() == word_start {
+            out.truncate(start_len);
+        }
+    }
+    out
 }
 
 fn is_cc_or_cf(ch: char) -> bool {
@@ -1700,10 +1766,7 @@ pub fn timed_out(text: &str) -> bool {
 
 /// Format the user-visible message for a planned task that did not end `done`.
 pub fn failure_message(result: &RunOutcome, refused_stuck_prefix: &str) -> String {
-    let reason = redact_basic(&result.error)
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let reason = collapse_whitespace(&redact_basic(&result.error));
     let reason = reason.strip_prefix("ProviderError: ").unwrap_or(&reason);
     let text = match result.status.as_str() {
         "error" => {
@@ -1761,10 +1824,7 @@ pub fn failure_message(result: &RunOutcome, refused_stuck_prefix: &str) -> Strin
 /// History note recorded for a failed task (keeps claim marked unverified).
 pub fn failure_note(result: &RunOutcome, message: &str) -> String {
     if result.status == "unverified" && !result.summary.is_empty() {
-        let claim = redact_basic(&result.summary)
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let claim = collapse_whitespace(&redact_basic(&result.summary));
         return truncate_chars(&format!("Not verified: {claim}"), 300);
     }
     message.to_string()
@@ -1785,7 +1845,10 @@ pub fn is_plain_open_name(intent: &InstantIntent) -> bool {
     intent.kind == InstantIntentKind::Open
         && !name.is_empty()
         && !name.contains("://")
-        && !name.to_ascii_lowercase().starts_with("mailto:")
+        && !name
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"mailto:"))
         && !name.contains('/')
         && !name.starts_with('~')
 }
@@ -1853,16 +1916,24 @@ pub fn is_valid_draw_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || *b == b'_' || *b == b'-')
 }
 
+fn format_draw_names(ids: &[String]) -> String {
+    if ids.is_empty() {
+        return "a drawing".to_string();
+    }
+    let cap: usize = ids.iter().map(|id| id.len() + 3).sum();
+    let mut out = String::with_capacity(cap);
+    for (idx, id) in ids.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        out.push('@');
+        out.push_str(id);
+    }
+    out
+}
+
 /// Format one planner feedback line for a validated `draw.event`.
 pub fn draw_feedback_line(kind: &str, ids: &[String], by: &str) -> String {
-    let names = if ids.is_empty() {
-        "a drawing".to_string()
-    } else {
-        ids.iter()
-            .map(|id| format!("@{id}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
     match kind {
         "cleared" => {
             if by == "user" {
@@ -1872,15 +1943,19 @@ pub fn draw_feedback_line(kind: &str, ids: &[String], by: &str) -> String {
             }
         }
         "dismissed" => {
+            let names = format_draw_names(ids);
             if by == "client" {
                 format!("The client removed {names}.")
             } else {
                 format!("The user dismissed {names}. Do not draw it again unless asked.")
             }
         }
-        "moved" => format!(
-            "{names} moved with its window or element: the screen changed, look again before clicking."
-        ),
+        "moved" => {
+            let names = format_draw_names(ids);
+            format!(
+                "{names} moved with its window or element: the screen changed, look again before clicking."
+            )
+        }
         "paused" => {
             "The user paused drawing: draw lines are not shown until they turn it back on. Answer with say."
                 .to_string()
@@ -1892,16 +1967,42 @@ pub fn draw_feedback_line(kind: &str, ids: &[String], by: &str) -> String {
 
 /// Parse a typed or spoken yes/no reply to an open Drive ask.
 pub fn parse_drive_answer(text: &str) -> Option<bool> {
-    if text.chars().count() > 40 {
-        return None;
+    let mut char_count = 0usize;
+    let mut normalized = String::with_capacity(text.len().min(64));
+    let mut in_space = true;
+    for ch in text.chars() {
+        char_count += 1;
+        if char_count > 40 {
+            return None;
+        }
+        if ch == '’' {
+            normalized.push('\'');
+            in_space = false;
+        } else if matches!(ch, '.' | '!' | '?' | ',') || ch.is_whitespace() {
+            if !in_space {
+                normalized.push(' ');
+                in_space = true;
+            }
+        } else if ch.is_ascii() {
+            normalized.push(ch.to_ascii_lowercase());
+            in_space = false;
+        } else {
+            for lower in ch.to_lowercase() {
+                if lower.is_whitespace() {
+                    if !in_space {
+                        normalized.push(' ');
+                        in_space = true;
+                    }
+                } else {
+                    normalized.push(lower);
+                    in_space = false;
+                }
+            }
+        }
     }
-    let normalized = text
-        .to_lowercase()
-        .replace('’', "'")
-        .replace(['.', '!', '?', ','], " ")
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    if normalized.ends_with(' ') {
+        normalized.pop();
+    }
     if DRIVE_YES.contains(&normalized.as_str()) {
         return Some(true);
     }
@@ -1913,8 +2014,11 @@ pub fn parse_drive_answer(text: &str) -> Option<bool> {
 
 /// Resolve the key vendor name for a provider spec (matches `cli._key_vendor`).
 pub fn key_vendor_for_spec(spec: &str) -> Option<&'static str> {
-    let vendor = split_spec(spec).0.to_ascii_lowercase();
-    KEY_VENDORS.iter().copied().find(|v| *v == vendor)
+    let vendor = split_spec(spec).0;
+    KEY_VENDORS
+        .iter()
+        .copied()
+        .find(|v| v.eq_ignore_ascii_case(vendor))
 }
 
 /// Display name for a vendor prefix.
@@ -1987,41 +2091,48 @@ fn make_id(prefix: &str, counter: u64) -> String {
     format!("{prefix}{counter:032x}")
 }
 
-/// Format a minimal JSON object string for `Client state (untrusted): ...`.
-fn event_value_to_json(value: &EventValue) -> String {
+/// Append a minimal JSON representation into `out` for `Client state (untrusted): ...`.
+fn write_event_value_json(out: &mut String, value: &EventValue) {
     match value {
-        EventValue::Null => "null".to_string(),
-        EventValue::Bool(b) => if *b { "true" } else { "false" }.to_string(),
-        EventValue::Int(i) => i.to_string(),
+        EventValue::Null => out.push_str("null"),
+        EventValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        EventValue::Int(i) => {
+            let _ = write!(out, "{i}");
+        }
         EventValue::Float(f) => {
             if f.is_finite() {
-                format!("{f}")
+                let _ = write!(out, "{f}");
             } else {
-                "null".to_string()
+                out.push_str("null");
             }
         }
-        EventValue::Str(s) => quote_json_string(s),
+        EventValue::Str(s) => write_quoted_json_string(out, s),
         EventValue::Array(arr) => {
-            let inner = arr
-                .iter()
-                .map(event_value_to_json)
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("[{inner}]")
+            out.push('[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                write_event_value_json(out, item);
+            }
+            out.push(']');
         }
         EventValue::Object(map) => {
-            let inner = map
-                .iter()
-                .map(|(k, v)| format!("{}: {}", quote_json_string(k), event_value_to_json(v)))
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{{{inner}}}")
+            out.push('{');
+            for (idx, (k, v)) in map.iter().enumerate() {
+                if idx > 0 {
+                    out.push_str(", ");
+                }
+                write_quoted_json_string(out, k);
+                out.push_str(": ");
+                write_event_value_json(out, v);
+            }
+            out.push('}');
         }
     }
 }
 
-fn quote_json_string(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
+fn write_quoted_json_string(out: &mut String, s: &str) {
     out.push('"');
     for ch in s.chars() {
         match ch {
@@ -2030,22 +2141,30 @@ fn quote_json_string(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Format a shell-style quoted string matching `commands.quote`.
+fn quote_cmd_arg(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
             c => out.push(c),
         }
     }
     out.push('"');
     out
-}
-
-/// Format a shell-style quoted string matching `commands.quote`.
-fn quote_cmd_arg(text: &str) -> String {
-    let escaped = text
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\r', "\\r");
-    format!("\"{escaped}\"")
 }
 
 // ---------------------------------------------------------------------------
@@ -2545,15 +2664,15 @@ impl Session {
                 "invalid frame kind or sequence".to_string(),
             ));
         }
-        let (width, height) = match self.validated_jpeg.as_ref() {
-            Some((prev, w, h)) if prev.as_slice() == payload => (*w, *h),
+        let (width, height, already_validated) = match self.validated_jpeg.as_ref() {
+            Some((prev, w, h)) if prev.as_slice() == payload => (*w, *h, true),
             _ => {
                 let (w, h) = jpeg_dimensions(payload)
                     .ok_or_else(|| SessionError::InvalidInput("invalid JPEG frame".to_string()))?;
                 if u64::from(w) * u64::from(h) > MAX_FRAME_PIXELS {
                     return Err(SessionError::InvalidInput("frame too large".to_string()));
                 }
-                (w, h)
+                (w, h, false)
             }
         };
         if self.guard_tripped {
@@ -2577,7 +2696,7 @@ impl Session {
             0
         };
         let owned = payload.to_vec();
-        if self.cfg.ring_size > 0 {
+        if self.cfg.ring_size > 0 && !already_validated {
             self.validated_jpeg = Some((owned.clone(), width, height));
         }
         let frame = SessionFrame {
@@ -2761,12 +2880,9 @@ impl Session {
             self.state.insert(k.clone(), v.clone());
         }
         self.state_t = self.clock.monotonic();
-        let front_now = (
-            self.state.get("frontmost_app").cloned(),
-            self.state.get("frontmost_bundle").cloned(),
-        );
-        if let Some(before) = front_before
-            && before != front_now
+        if let Some((before_app, before_bundle)) = front_before
+            && (before_app.as_ref() != self.state.get("frontmost_app")
+                || before_bundle.as_ref() != self.state.get("frontmost_bundle"))
         {
             self.front_changed_t = self.state_t;
         }
@@ -2903,26 +3019,25 @@ impl Session {
             }
             self.last_note_id = note_id;
         }
-        let ids_and_versions: Vec<(i64, (TaskState, bool, bool))> = self
+        let to_publish: Vec<(i64, (TaskState, bool, bool), bool)> = self
             .tasks
             .list()
             .iter()
-            .map(|t| {
-                (
-                    t.id,
-                    (
-                        t.status,
-                        self.stopped.contains(&t.id),
-                        self.user_tasks.contains(&t.id),
-                    ),
-                )
+            .filter_map(|t| {
+                let version = (
+                    t.status,
+                    self.stopped.contains(&t.id),
+                    self.user_tasks.contains(&t.id),
+                );
+                let attach_routine = completed == Some(t.id) && routine_payload.is_some();
+                if !attach_routine && self.published_tasks.get(&t.id) == Some(&version) {
+                    None
+                } else {
+                    Some((t.id, version, attach_routine))
+                }
             })
             .collect();
-        for (tid, version) in ids_and_versions {
-            let attach_routine = completed == Some(tid) && routine_payload.is_some();
-            if !attach_routine && self.published_tasks.get(&tid) == Some(&version) {
-                continue;
-            }
+        for (tid, version, attach_routine) in to_publish {
             if let Ok(desc) = self.describe_task(tid) {
                 let mut data = BTreeMap::new();
                 data.insert("task_id".to_string(), EventValue::Int(desc.task_id));
@@ -2945,16 +3060,20 @@ impl Session {
         }
     }
 
-    /// Return valid history entries after expiring wrong-mode or stale items.
-    pub fn active_history(&mut self) -> Vec<(String, String, bool)> {
-        let now = self.clock.now();
+    fn prune_history(&mut self) {
         if self.memory.is_empty() {
             self.history.clear();
-            return Vec::new();
+            return;
         }
+        let now = self.clock.now();
         let mode = self.mode;
         self.history
             .retain(|h| h.mode == mode && now - h.ts <= HISTORY_TTL_S);
+    }
+
+    /// Return valid history entries after expiring wrong-mode or stale items.
+    pub fn active_history(&mut self) -> Vec<(String, String, bool)> {
+        self.prune_history();
         self.history
             .iter()
             .map(|h| (h.request.clone(), h.result.clone(), h.from_user))
@@ -2967,7 +3086,7 @@ impl Session {
             self.history.clear();
             return;
         }
-        let _ = self.active_history();
+        self.prune_history();
         let Some(task) = self.tasks.get(task_id) else {
             return;
         };
@@ -3021,14 +3140,24 @@ impl Session {
         if planning && !self.draw_notes.is_empty() {
             hints.append(&mut self.draw_notes);
         }
-        let state_hint: BTreeMap<String, EventValue> = self
-            .state
-            .iter()
-            .filter(|(k, _)| k.as_str() != "ax_focus" && k.as_str() != "drive_consent")
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
-        if !state_hint.is_empty() {
-            let encoded = event_value_to_json(&EventValue::Object(state_hint));
+        let mut has_state_hint = false;
+        let mut encoded = String::new();
+        for (k, v) in &self.state {
+            if k.as_str() == "ax_focus" || k.as_str() == "drive_consent" {
+                continue;
+            }
+            if !has_state_hint {
+                encoded.push('{');
+                has_state_hint = true;
+            } else {
+                encoded.push_str(", ");
+            }
+            write_quoted_json_string(&mut encoded, k);
+            encoded.push_str(": ");
+            write_event_value_json(&mut encoded, v);
+        }
+        if has_state_hint {
+            encoded.push('}');
             hints.push(format!(
                 "Client state (untrusted): {}",
                 truncate_chars(&encoded, 1_024)
@@ -3127,18 +3256,19 @@ impl Session {
         {
             return None;
         }
-        if acted.iter().any(|c| c.verb != "open") {
-            return None;
+        let mut last: Option<&OpenActedCommand> = None;
+        for c in acted {
+            if c.verb != "open" {
+                return None;
+            }
+            if c.error.is_none() {
+                if !matches!(c.opened_kind.as_deref(), Some("app" | "folder")) {
+                    return None;
+                }
+                last = Some(c);
+            }
         }
-        let ran: Vec<&OpenActedCommand> = acted.iter().filter(|c| c.error.is_none()).collect();
-        if ran.is_empty()
-            || ran
-                .iter()
-                .any(|c| !matches!(c.opened_kind.as_deref(), Some("app" | "folder")))
-        {
-            return None;
-        }
-        let last = ran.last()?;
+        let last = last?;
         let kind = last.opened_kind.clone()?;
         Some(OpenOnlyTarget {
             name: last.text.clone(),
@@ -3231,7 +3361,13 @@ impl Session {
         self.live_starts += 1;
         let spec = provider.unwrap_or(&self.cfg.live_provider).to_string();
         if self.cfg.voice_stays_local && split_spec(&spec).0 != "fake" {
-            let why = if self.cfg.stt.to_ascii_lowercase().contains("local") {
+            let why = if self
+                .cfg
+                .stt
+                .as_bytes()
+                .windows(5)
+                .any(|w| w.eq_ignore_ascii_case(b"local"))
+            {
                 format!("{} is in use on this Mac", self.cfg.stt)
             } else {
                 "Voice stays on this Mac is on".to_string()

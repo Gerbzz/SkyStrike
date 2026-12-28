@@ -13,6 +13,7 @@
 //!   (`png_size`), PowerShell AMSI error detection, and data-URL encoding.
 
 use std::collections::hash_map::RandomState;
+use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, BufRead, BufReader, ErrorKind, IsTerminal, Read, Write};
@@ -177,10 +178,20 @@ fn is_unicode_other(ch: char) -> bool {
     )
 }
 
+fn push_escaped_unit(out: &mut String, unit: u16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('\\');
+    out.push('u');
+    out.push(HEX[((unit >> 12) & 0xF) as usize] as char);
+    out.push(HEX[((unit >> 8) & 0xF) as usize] as char);
+    out.push(HEX[((unit >> 4) & 0xF) as usize] as char);
+    out.push(HEX[(unit & 0xF) as usize] as char);
+}
+
 fn push_escaped_char(out: &mut String, ch: char) {
     let mut buf = [0u16; 2];
     for &mut unit in ch.encode_utf16(&mut buf) {
-        out.push_str(&escape_code_unit(unit));
+        push_escaped_unit(out, unit);
     }
 }
 
@@ -200,40 +211,39 @@ pub fn printable(text: &str) -> String {
     out
 }
 
+fn push_quoted(out: &mut String, text: &str) {
+    out.push('"');
+    for ch in text.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{0008}' => out.push_str("\\b"),
+            '\u{000C}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => push_escaped_unit(out, c as u16),
+            c if is_unicode_other(c)
+                || matches!(
+                    c,
+                    // \p{Zl} (U+2028), \p{Zp} (U+2029), Hangul fillers
+                    '\u{2028}' | '\u{2029}' | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}'
+                ) =>
+            {
+                push_escaped_char(out, c);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
 /// JSON-quotes `text` and escapes control, format, line/paragraph separators,
 /// and Hangul filler characters so the rendered value is reversible and safe.
 #[must_use]
 pub fn quote(text: &str) -> String {
-    let mut json_quoted = String::with_capacity(text.len() + 2);
-    json_quoted.push('"');
-    for ch in text.chars() {
-        match ch {
-            '"' => json_quoted.push_str("\\\""),
-            '\\' => json_quoted.push_str("\\\\"),
-            '\u{0008}' => json_quoted.push_str("\\b"),
-            '\u{000C}' => json_quoted.push_str("\\f"),
-            '\n' => json_quoted.push_str("\\n"),
-            '\r' => json_quoted.push_str("\\r"),
-            '\t' => json_quoted.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                json_quoted.push_str(&escape_code_unit(c as u16));
-            }
-            c => json_quoted.push(c),
-        }
-    }
-    json_quoted.push('"');
-
-    let sanitized = printable(&json_quoted);
-    let mut out = String::with_capacity(sanitized.len());
-    for ch in sanitized.chars() {
-        match ch {
-            // \p{Zl} (U+2028), \p{Zp} (U+2029), Hangul fillers
-            '\u{2028}' | '\u{2029}' | '\u{115F}' | '\u{1160}' | '\u{3164}' | '\u{FFA0}' => {
-                push_escaped_char(&mut out, ch);
-            }
-            _ => out.push(ch),
-        }
-    }
+    let mut out = String::with_capacity(text.len() + 2);
+    push_quoted(&mut out, text);
     out
 }
 
@@ -243,59 +253,79 @@ pub fn is_pointer_action(action: &str) -> bool {
     action == "move" || action.contains("click") || action == "scroll"
 }
 
-fn format_js_number(value: f64) -> String {
-    let normalized = if value == 0.0 { 0.0 } else { value };
-    format!("{normalized}")
+fn normalize_js_number(value: f64) -> f64 {
+    if value == 0.0 { 0.0 } else { value }
 }
 
-/// Formats a single validated [`ApprovalStep`] for terminal display.
-#[must_use]
-pub fn describe_step(step: &ApprovalStep) -> String {
-    let mut parts: Vec<String> = Vec::with_capacity(4);
-    let action_label = step.action.replace('_', " ");
-    if !action_label.is_empty() {
-        parts.push(action_label);
+fn format_js_number(value: f64) -> String {
+    format!("{}", normalize_js_number(value))
+}
+
+fn write_step_description(out: &mut String, step: &ApprovalStep) {
+    let start_len = out.len();
+    if !step.action.is_empty() {
+        if step.action.contains('_') {
+            for ch in step.action.chars() {
+                out.push(if ch == '_' { ' ' } else { ch });
+            }
+        } else {
+            out.push_str(&step.action);
+        }
     }
 
     if is_pointer_action(&step.action)
         && let Some(x) = step.x
     {
-        let y_str = match step.y {
-            Some(y) => format_js_number(y / 10.0),
-            None => "NaN".to_string(),
-        };
-        parts.push(format!(
-            "at {}% across, {}% down",
-            format_js_number(x / 10.0),
-            y_str
-        ));
+        if out.len() > start_len {
+            out.push(' ');
+        }
+        let _ = write!(out, "at {}% across, ", normalize_js_number(x / 10.0));
+        match step.y {
+            Some(y) => {
+                let _ = write!(out, "{}% down", normalize_js_number(y / 10.0));
+            }
+            None => out.push_str("NaN% down"),
+        }
     }
 
     if step.action == "scroll"
         && let Some(dy) = step.dy
     {
-        parts.push(format!("by {}", format_js_number(dy)));
+        if out.len() > start_len {
+            out.push(' ');
+        }
+        let _ = write!(out, "by {}", normalize_js_number(dy));
     }
 
     if matches!(step.action.as_str(), "type" | "press" | "open" | "label") {
-        parts.push(quote(step.text.as_deref().unwrap_or("")));
+        if out.len() > start_len {
+            out.push(' ');
+        }
+        push_quoted(out, step.text.as_deref().unwrap_or(""));
     }
+}
 
-    parts.join(" ")
+/// Formats a single validated [`ApprovalStep`] for terminal display.
+#[must_use]
+pub fn describe_step(step: &ApprovalStep) -> String {
+    let mut out = String::with_capacity(step.action.len() + 32);
+    write_step_description(&mut out, step);
+    out
 }
 
 /// Renders the full terminal prompt presented for a batch of steps.
 #[must_use]
 pub fn format_approval_prompt(steps: &[ApprovalStep], expected_code: &str) -> String {
-    let mut out = String::from("\nOpensky wants to:\n");
+    let mut out = String::with_capacity(96 + steps.len() * 48);
+    out.push_str("\nOpensky wants to:\n");
     for step in steps {
         out.push_str("  ");
-        out.push_str(&describe_step(step));
+        write_step_description(&mut out, step);
         out.push('\n');
     }
-    out.push_str(&format!(
-        "Type {expected_code} and press Enter to allow, anything else to refuse: "
-    ));
+    out.push_str("Type ");
+    out.push_str(expected_code);
+    out.push_str(" and press Enter to allow, anything else to refuse: ");
     out
 }
 
@@ -761,43 +791,73 @@ pub fn is_amsi_blocked_stderr(stderr: &str) -> bool {
     })
 }
 
+fn encode_base64_with_prefix(prefix: &str, input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = Vec::with_capacity(prefix.len() + input.len().div_ceil(3) * 4);
+    out.extend_from_slice(prefix.as_bytes());
+    let (chunks, rem) = input.as_chunks::<3>();
+    for &[b0, b1, b2] in chunks {
+        let triple = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
+        out.extend_from_slice(&[
+            TABLE[((triple >> 18) & 0x3F) as usize],
+            TABLE[((triple >> 12) & 0x3F) as usize],
+            TABLE[((triple >> 6) & 0x3F) as usize],
+            TABLE[(triple & 0x3F) as usize],
+        ]);
+    }
+    match rem {
+        [] => {}
+        [b0] => {
+            let triple = u32::from(*b0) << 16;
+            out.extend_from_slice(&[
+                TABLE[((triple >> 18) & 0x3F) as usize],
+                TABLE[((triple >> 12) & 0x3F) as usize],
+                b'=',
+                b'=',
+            ]);
+        }
+        [b0, b1] => {
+            let triple = (u32::from(*b0) << 16) | (u32::from(*b1) << 8);
+            out.extend_from_slice(&[
+                TABLE[((triple >> 18) & 0x3F) as usize],
+                TABLE[((triple >> 12) & 0x3F) as usize],
+                TABLE[((triple >> 6) & 0x3F) as usize],
+                b'=',
+            ]);
+        }
+        _ => unreachable!(),
+    }
+    String::from_utf8(out).unwrap_or_default()
+}
+
 /// Encodes raw bytes as standard RFC 4648 base64.
 #[must_use]
 pub fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = if chunk.len() > 1 {
-            u32::from(chunk[1])
-        } else {
-            0
-        };
-        let b2 = if chunk.len() > 2 {
-            u32::from(chunk[2])
-        } else {
-            0
-        };
-        let triple = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((triple >> 18) & 0x3F) as usize] as char);
-        out.push(TABLE[((triple >> 12) & 0x3F) as usize] as char);
-        if chunk.len() > 1 {
-            out.push(TABLE[((triple >> 6) & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-        if chunk.len() > 2 {
-            out.push(TABLE[(triple & 0x3F) as usize] as char);
-        } else {
-            out.push('=');
-        }
-    }
-    out
+    encode_base64_with_prefix("", input)
 }
 
 /// Validates and decodes strict base64 (`^[A-Za-z0-9+/]+=*$`).
 #[must_use]
 pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
+    const INVALID: u8 = 0xFF;
+    const TABLE: [u8; 256] = {
+        let mut t = [INVALID; 256];
+        let mut i = 0u8;
+        while i < 26 {
+            t[(b'A' + i) as usize] = i;
+            t[(b'a' + i) as usize] = i + 26;
+            i += 1;
+        }
+        let mut d = 0u8;
+        while d < 10 {
+            t[(b'0' + d) as usize] = d + 52;
+            d += 1;
+        }
+        t[b'+' as usize] = 62;
+        t[b'/' as usize] = 63;
+        t
+    };
+
     if input.is_empty() {
         return None;
     }
@@ -809,37 +869,47 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
     if !bytes[pad_start..].iter().all(|&b| b == b'=') {
         return None;
     }
-    let mut vals = Vec::with_capacity(bytes.len());
-    for &b in &bytes[..pad_start] {
-        let v = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' => 62,
-            b'/' => 63,
-            _ => return None,
-        };
-        vals.push(v);
-    }
-    let mut out = Vec::with_capacity((vals.len() * 3) / 4);
-    let mut idx = 0;
-    while idx < vals.len() {
-        let rem = vals.len() - idx;
-        if rem == 1 {
-            break;
+    let data = &bytes[..pad_start];
+    let mut out = Vec::with_capacity((data.len() * 3) / 4);
+    let (chunks, rem) = data.as_chunks::<4>();
+    for &[b0, b1, b2, b3] in chunks {
+        let v0 = TABLE[b0 as usize];
+        let v1 = TABLE[b1 as usize];
+        let v2 = TABLE[b2 as usize];
+        let v3 = TABLE[b3 as usize];
+        if (v0 | v1 | v2 | v3) == INVALID {
+            return None;
         }
-        let v0 = u32::from(vals[idx]);
-        let v1 = u32::from(vals[idx + 1]);
-        out.push(((v0 << 2) | (v1 >> 4)) as u8);
-        if rem >= 3 {
-            let v2 = u32::from(vals[idx + 2]);
-            out.push((((v1 & 0x0F) << 4) | (v2 >> 2)) as u8);
-            if rem >= 4 {
-                let v3 = u32::from(vals[idx + 3]);
-                out.push((((v2 & 0x03) << 6) | v3) as u8);
+        out.push((v0 << 2) | (v1 >> 4));
+        out.push((v1 << 4) | (v2 >> 2));
+        out.push((v2 << 6) | v3);
+    }
+    match rem {
+        [] => {}
+        [b0] => {
+            if TABLE[*b0 as usize] == INVALID {
+                return None;
             }
         }
-        idx += 4;
+        [b0, b1] => {
+            let v0 = TABLE[*b0 as usize];
+            let v1 = TABLE[*b1 as usize];
+            if (v0 | v1) == INVALID {
+                return None;
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+        }
+        [b0, b1, b2] => {
+            let v0 = TABLE[*b0 as usize];
+            let v1 = TABLE[*b1 as usize];
+            let v2 = TABLE[*b2 as usize];
+            if (v0 | v1 | v2) == INVALID {
+                return None;
+            }
+            out.push((v0 << 2) | (v1 >> 4));
+            out.push((v1 << 4) | (v2 >> 2));
+        }
+        _ => unreachable!(),
     }
     Some(out)
 }
@@ -847,13 +917,13 @@ pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
 /// Wraps JPEG bytes in a `data:image/jpeg;base64,...` data URL.
 #[must_use]
 pub fn jpeg_data_url(bytes: &[u8]) -> String {
-    format!("data:image/jpeg;base64,{}", encode_base64(bytes))
+    encode_base64_with_prefix("data:image/jpeg;base64,", bytes)
 }
 
 /// Wraps PNG bytes in a `data:image/png;base64,...` data URL.
 #[must_use]
 pub fn png_data_url(bytes: &[u8]) -> String {
-    format!("data:image/png;base64,{}", encode_base64(bytes))
+    encode_base64_with_prefix("data:image/png;base64,", bytes)
 }
 
 /// Builds the PowerShell screen-capture script for a full frame (`crop == None`)
@@ -1519,8 +1589,19 @@ impl<R: CommandRunner, N: NativeDisplayProvider> ScreenCapture for MacScreen<R, 
             ],
             signal,
         )?;
-        let png_bytes = fs::read(&png_path).map_err(|e| CaptureError::Io(e.to_string()))?;
-        let dims = png_size(&png_bytes)?;
+        let mut header = [0u8; 24];
+        let mut png_file = File::open(&png_path).map_err(|e| CaptureError::Io(e.to_string()))?;
+        let mut read = 0;
+        while read < header.len() {
+            let n = png_file
+                .read(&mut header[read..])
+                .map_err(|e| CaptureError::Io(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            read += n;
+        }
+        let dims = png_size(&header[..read])?;
 
         let mut sips_args = vec![
             "-s".to_string(),
@@ -1608,8 +1689,8 @@ impl<R: CommandRunner, N: NativeDisplayProvider> WindowsScreen<R, N> {
             ],
             signal,
         )?;
-        let trimmed = String::from_utf8_lossy(&out).trim().to_string();
-        decode_base64(&trimmed).ok_or(CaptureError::InvalidPowerShellImage)
+        let text = String::from_utf8_lossy(&out);
+        decode_base64(text.trim()).ok_or(CaptureError::InvalidPowerShellImage)
     }
 }
 
@@ -1772,42 +1853,44 @@ impl<'a> JsonParser<'a> {
         }
         self.pos += 1;
         let mut out = String::new();
-        while let Some(&b) = self.bytes.get(self.pos) {
+        while self.pos < self.bytes.len() {
+            let chunk_start = self.pos;
+            while let Some(&b) = self.bytes.get(self.pos) {
+                if b == b'"' || b == b'\\' {
+                    break;
+                }
+                self.pos += 1;
+            }
+            if self.pos > chunk_start {
+                let slice = std::str::from_utf8(&self.bytes[chunk_start..self.pos]).ok()?;
+                out.push_str(slice);
+            }
+            let b = *self.bytes.get(self.pos)?;
             self.pos += 1;
-            match b {
-                b'"' => return Some(out),
-                b'\\' => {
-                    let esc = *self.bytes.get(self.pos)?;
-                    self.pos += 1;
-                    match esc {
-                        b'"' => out.push('"'),
-                        b'\\' => out.push('\\'),
-                        b'/' => out.push('/'),
-                        b'b' => out.push('\u{0008}'),
-                        b'f' => out.push('\u{000C}'),
-                        b'n' => out.push('\n'),
-                        b'r' => out.push('\r'),
-                        b't' => out.push('\t'),
-                        b'u' => {
-                            let hex = self.bytes.get(self.pos..self.pos + 4)?;
-                            let hex_str = std::str::from_utf8(hex).ok()?;
-                            let code = u16::from_str_radix(hex_str, 16).ok()?;
-                            self.pos += 4;
-                            if let Some(ch) = char::from_u32(u32::from(code)) {
-                                out.push(ch);
-                            }
-                        }
-                        _ => return None,
+            if b == b'"' {
+                return Some(out);
+            }
+            let esc = *self.bytes.get(self.pos)?;
+            self.pos += 1;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'b' => out.push('\u{0008}'),
+                b'f' => out.push('\u{000C}'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'u' => {
+                    let hex = self.bytes.get(self.pos..self.pos + 4)?;
+                    let hex_str = std::str::from_utf8(hex).ok()?;
+                    let code = u16::from_str_radix(hex_str, 16).ok()?;
+                    self.pos += 4;
+                    if let Some(ch) = char::from_u32(u32::from(code)) {
+                        out.push(ch);
                     }
                 }
-                _ => {
-                    // Copy UTF-8 character slice directly.
-                    let start = self.pos - 1;
-                    let rest = std::str::from_utf8(&self.bytes[start..]).ok()?;
-                    let ch = rest.chars().next()?;
-                    out.push(ch);
-                    self.pos = start + ch.len_utf8();
-                }
+                _ => return None,
             }
         }
         None

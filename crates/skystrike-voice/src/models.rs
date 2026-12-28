@@ -1144,7 +1144,10 @@ pub fn extract_tar_lzma2_dlls(
             continue;
         };
         let is_shared_lib = if cfg!(windows) {
-            file_name.to_ascii_lowercase().ends_with(".dll")
+            file_name
+                .as_bytes()
+                .last_chunk::<4>()
+                .is_some_and(|ext| ext.eq_ignore_ascii_case(b".dll"))
         } else if cfg!(target_os = "macos") {
             file_name.ends_with(".dylib")
         } else {
@@ -1236,8 +1239,12 @@ pub fn extract_zip_win_x64_dlls(
             .map_err(|e| VoiceError::Bridge(format!("Invalid UTF-8 ORT zip entry name: {e}")))?;
         cursor = name_end + extra_len + comment_len;
 
-        let normalized = entry_name.replace('\\', "/");
-        let rel = Path::new(&normalized);
+        let normalized: std::borrow::Cow<'_, str> = if entry_name.contains('\\') {
+            std::borrow::Cow::Owned(entry_name.replace('\\', "/"))
+        } else {
+            std::borrow::Cow::Borrowed(entry_name)
+        };
+        let rel = Path::new(normalized.as_ref());
         for c in rel.components() {
             if matches!(
                 c,
@@ -1249,9 +1256,14 @@ pub fn extract_zip_win_x64_dlls(
             }
         }
 
-        let lower = normalized.to_ascii_lowercase();
-        let is_win_x64_dll =
-            lower.starts_with("runtimes/win-x64/native/") && lower.ends_with(".dll");
+        const WIN_X64_PREFIX: &[u8] = b"runtimes/win-x64/native/";
+        let norm_bytes = normalized.as_bytes();
+        let is_win_x64_dll = norm_bytes
+            .get(..WIN_X64_PREFIX.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(WIN_X64_PREFIX))
+            && norm_bytes
+                .last_chunk::<4>()
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(b".dll"));
         if !is_win_x64_dll {
             continue;
         }
@@ -1278,25 +1290,22 @@ pub fn extract_zip_win_x64_dlls(
             ));
         }
         let raw_payload = &bytes[data_start..data_end];
-        let payload = match method {
-            0 => raw_payload.to_vec(),
+        let out_path = dest_dir.join(file_name);
+        match method {
+            0 => {
+                let mut src = raw_payload;
+                install_file(&out_path, &mut src)?;
+            }
             8 => {
                 let mut decoder = DeflateDecoder::new(raw_payload);
-                let mut out = Vec::new();
-                decoder.read_to_end(&mut out).map_err(|e| {
-                    VoiceError::Bridge(format!("Deflate decode failed for {file_name}: {e}"))
-                })?;
-                out
+                install_file(&out_path, &mut decoder)?;
             }
             other => {
                 return Err(VoiceError::Bridge(format!(
                     "Unsupported ORT zip compression method {other} for {file_name}"
                 )));
             }
-        };
-
-        let out_path = dest_dir.join(file_name);
-        install_file(&out_path, &mut payload.as_slice())?;
+        }
         extracted.push(out_path);
     }
 
@@ -1423,10 +1432,16 @@ fn extract_model_files(archive_path: &Path, dest_dir: &Path) -> Result<Vec<PathB
         let rel = entry
             .path()
             .map_err(|e| VoiceError::Bridge(format!("Invalid tar path: {e}")))?;
-        let mut comps = Vec::new();
+        let mut first_comp = None;
+        let mut comp_count = 0usize;
         for c in rel.components() {
             match c {
-                Component::Normal(seg) => comps.push(seg.to_os_string()),
+                Component::Normal(seg) => {
+                    if first_comp.is_none() {
+                        first_comp = Some(seg);
+                    }
+                    comp_count += 1;
+                }
                 Component::CurDir => {}
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                     return Err(VoiceError::Bridge(format!(
@@ -1436,9 +1451,13 @@ fn extract_model_files(archive_path: &Path, dest_dir: &Path) -> Result<Vec<PathB
                 }
             }
         }
-        if comps.len() > 1 {
-            top_dirs.insert(comps[0].clone());
-        } else if comps.len() == 1 && entry.header().entry_type().is_file() {
+        if comp_count > 1 {
+            if let Some(top) = first_comp
+                && !top_dirs.contains(top)
+            {
+                top_dirs.insert(top.to_os_string());
+            }
+        } else if comp_count == 1 && entry.header().entry_type().is_file() {
             has_root_files = true;
         }
     }
@@ -1458,27 +1477,32 @@ fn extract_model_files(archive_path: &Path, dest_dir: &Path) -> Result<Vec<PathB
         if !entry.header().entry_type().is_file() {
             continue;
         }
-        let rel = entry
-            .path()
-            .map_err(|e| VoiceError::Bridge(format!("Invalid tar path: {e}")))?
-            .into_owned();
-        let mut clean_parts: Vec<PathBuf> = rel
-            .components()
-            .filter_map(|c| match c {
-                Component::Normal(s) => Some(PathBuf::from(s)),
+        let out_path = {
+            let rel = entry
+                .path()
+                .map_err(|e| VoiceError::Bridge(format!("Invalid tar path: {e}")))?;
+            let mut parts = rel.components().filter_map(|c| match c {
+                Component::Normal(s) => Some(s),
                 _ => None,
-            })
-            .collect();
-        if strip_wrapper && clean_parts.len() > 1 {
-            clean_parts.remove(0);
-        }
-        if clean_parts.is_empty() {
-            continue;
-        }
-        let mut out_path = dest_dir.to_path_buf();
-        for part in clean_parts {
-            out_path.push(part);
-        }
+            });
+            let Some(first) = parts.next() else {
+                continue;
+            };
+            let mut out_path = dest_dir.to_path_buf();
+            if strip_wrapper {
+                if let Some(second) = parts.next() {
+                    out_path.push(second);
+                } else {
+                    out_path.push(first);
+                }
+            } else {
+                out_path.push(first);
+            }
+            for part in parts {
+                out_path.push(part);
+            }
+            out_path
+        };
         if let Some(parent) = out_path.parent() {
             fs::create_dir_all(parent)
                 .map_err(|e| VoiceError::Bridge(format!("Create parent dir failed: {e}")))?;

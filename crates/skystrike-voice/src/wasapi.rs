@@ -1421,6 +1421,47 @@ impl Drop for WasapiCaptureStream {
     }
 }
 
+#[cfg(windows)]
+unsafe fn write_mono_slices_to_render_buffer(
+    dst_ptr: *mut u8,
+    first: &[i16],
+    second: &[i16],
+    ch: usize,
+    sample_fmt: WasapiSampleFormat,
+) {
+    let total = first.len() + second.len();
+    let samples = first.iter().chain(second.iter());
+    match sample_fmt {
+        WasapiSampleFormat::Float32 => {
+            let out = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut f32, total * ch) };
+            for (frame, &s) in out.chunks_exact_mut(ch).zip(samples) {
+                frame.fill((s as f32) / 32768.0);
+            }
+        }
+        WasapiSampleFormat::Pcm16 => {
+            let out = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut i16, total * ch) };
+            for (frame, &s) in out.chunks_exact_mut(ch).zip(samples) {
+                frame.fill(s);
+            }
+        }
+        WasapiSampleFormat::Pcm24 => {
+            let out = unsafe { std::slice::from_raw_parts_mut(dst_ptr, total * ch * 3) };
+            for (frame, &s) in out.chunks_exact_mut(ch * 3).zip(samples) {
+                let bytes = (i32::from(s) << 8).to_le_bytes();
+                for sample in frame.as_chunks_mut::<3>().0 {
+                    sample.copy_from_slice(&bytes[..3]);
+                }
+            }
+        }
+        WasapiSampleFormat::Pcm32 => {
+            let out = unsafe { std::slice::from_raw_parts_mut(dst_ptr as *mut i32, total * ch) };
+            for (frame, &s) in out.chunks_exact_mut(ch).zip(samples) {
+                frame.fill(i32::from(s) << 16);
+            }
+        }
+    }
+}
+
 /// Shared playback queue & barge-in flush state for [`WasapiRenderStream`].
 #[derive(Debug, Default)]
 struct RenderQueueState {
@@ -1590,76 +1631,35 @@ impl WasapiRenderStream {
                             q.acknowledge_played(padding);
                             if avail > 0 {
                                 let count = q.samples.len().min(avail);
-                                let to_write: Vec<i16> = q.samples.drain(..count).collect();
-                                if !to_write.is_empty() {
-                                    let nframes = to_write.len() as u32;
+                                if count > 0 {
+                                    let nframes = count as u32;
+                                    let Ok(dst_ptr) = render.GetBuffer(nframes) else {
+                                        break;
+                                    };
+                                    let (raw_first, raw_second) = q.samples.as_slices();
+                                    let n1 = raw_first.len().min(count);
+                                    let n2 = count - n1;
+                                    write_mono_slices_to_render_buffer(
+                                        dst_ptr,
+                                        &raw_first[..n1],
+                                        &raw_second[..n2],
+                                        mix_ch as usize,
+                                        sample_fmt,
+                                    );
+                                    q.samples.drain(..count);
                                     // Reserve this range before dropping the lock. Only
                                     // a subsequent successful padding poll can acknowledge it.
                                     q.submitted += u64::from(nframes);
                                     drop(q);
-                                    if let Ok(dst_ptr) = render.GetBuffer(nframes) {
-                                        let ch = mix_ch as usize;
-                                        match sample_fmt {
-                                            WasapiSampleFormat::Float32 => {
-                                                let out = std::slice::from_raw_parts_mut(
-                                                    dst_ptr as *mut f32,
-                                                    to_write.len() * ch,
-                                                );
-                                                for (frame, &s) in
-                                                    out.chunks_exact_mut(ch).zip(to_write.iter())
-                                                {
-                                                    frame.fill((s as f32) / 32768.0);
-                                                }
-                                            }
-                                            WasapiSampleFormat::Pcm16 => {
-                                                let out = std::slice::from_raw_parts_mut(
-                                                    dst_ptr as *mut i16,
-                                                    to_write.len() * ch,
-                                                );
-                                                for (frame, &s) in
-                                                    out.chunks_exact_mut(ch).zip(to_write.iter())
-                                                {
-                                                    frame.fill(s);
-                                                }
-                                            }
-                                            WasapiSampleFormat::Pcm24 => {
-                                                let out = std::slice::from_raw_parts_mut(
-                                                    dst_ptr,
-                                                    to_write.len() * ch * 3,
-                                                );
-                                                for (frame, &s) in out
-                                                    .chunks_exact_mut(ch * 3)
-                                                    .zip(to_write.iter())
-                                                {
-                                                    let bytes = (i32::from(s) << 8).to_le_bytes();
-                                                    for sample in frame.as_chunks_mut::<3>().0 {
-                                                        sample.copy_from_slice(&bytes[..3]);
-                                                    }
-                                                }
-                                            }
-                                            WasapiSampleFormat::Pcm32 => {
-                                                let out = std::slice::from_raw_parts_mut(
-                                                    dst_ptr as *mut i32,
-                                                    to_write.len() * ch,
-                                                );
-                                                for (frame, &s) in
-                                                    out.chunks_exact_mut(ch).zip(to_write.iter())
-                                                {
-                                                    frame.fill(i32::from(s) << 16);
-                                                }
-                                            }
-                                        }
-                                        let cancelled = worker_generation.load(Ordering::Acquire)
-                                            != active_generation;
-                                        if render
-                                            .ReleaseBuffer(if cancelled { 0 } else { nframes }, 0)
-                                            .is_err()
-                                        {
-                                            break;
-                                        }
-                                        continue;
+                                    let cancelled = worker_generation.load(Ordering::Acquire)
+                                        != active_generation;
+                                    if render
+                                        .ReleaseBuffer(if cancelled { 0 } else { nframes }, 0)
+                                        .is_err()
+                                    {
+                                        break;
                                     }
-                                    break;
+                                    continue;
                                 }
                             }
                             drop(q);
@@ -1775,13 +1775,27 @@ impl WasapiRenderStream {
         if samples.is_empty() || sample_rate_hz == 0 || self.stop.is_stopped() {
             return None;
         }
-        let pcm_24k = resample_mono_i16(samples, sample_rate_hz, 24_000);
-        let resampled_mix = resample_mono_i16(samples, sample_rate_hz, self.mix_sample_rate);
+        let pcm_24k: std::borrow::Cow<'_, [i16]> = if sample_rate_hz == 24_000 {
+            std::borrow::Cow::Borrowed(samples)
+        } else {
+            std::borrow::Cow::Owned(resample_mono_i16(samples, sample_rate_hz, 24_000))
+        };
+        let resampled_mix: std::borrow::Cow<'_, [i16]> = if sample_rate_hz == self.mix_sample_rate {
+            std::borrow::Cow::Borrowed(samples)
+        } else if self.mix_sample_rate == 24_000 {
+            std::borrow::Cow::Borrowed(pcm_24k.as_ref())
+        } else {
+            std::borrow::Cow::Owned(resample_mono_i16(
+                samples,
+                sample_rate_hz,
+                self.mix_sample_rate,
+            ))
+        };
         let mut q = self.queue.lock().ok()?;
         if self.stop.is_stopped() || q.generation != generation {
             return None;
         }
-        q.samples.extend(resampled_mix);
+        q.samples.extend(resampled_mix.iter().copied());
         let receipt = track_reply.then(|| q.track_reply());
         drop(q);
         if let Ok(mut pm) = self.playback_match.lock()
@@ -2270,6 +2284,44 @@ mod tests {
         downmix_i32_to_mono_i16_into(&pcm32, 2, &mut scratch);
         assert_eq!(scratch, [4_000]);
         assert_eq!(scratch.as_ptr(), initial_ptr);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn write_mono_slices_handles_wrapped_ring_buffer_across_formats() {
+        let mut deque = VecDeque::with_capacity(4);
+        deque.push_back(1);
+        deque.push_back(2);
+        deque.pop_front();
+        deque.pop_front();
+        deque.extend([1000i16, -2000, 3000, -4000]);
+        let (first, second) = deque.as_slices();
+        assert!(!first.is_empty() && !second.is_empty());
+
+        let mut pcm16 = vec![0i16; 8];
+        unsafe {
+            write_mono_slices_to_render_buffer(
+                pcm16.as_mut_ptr().cast(),
+                first,
+                second,
+                2,
+                WasapiSampleFormat::Pcm16,
+            );
+        }
+        assert_eq!(pcm16, [1000, 1000, -2000, -2000, 3000, 3000, -4000, -4000]);
+
+        let mut f32buf = vec![0f32; 8];
+        unsafe {
+            write_mono_slices_to_render_buffer(
+                f32buf.as_mut_ptr().cast(),
+                first,
+                second,
+                2,
+                WasapiSampleFormat::Float32,
+            );
+        }
+        assert!((f32buf[0] - 1000.0 / 32768.0).abs() < 1e-6);
+        assert!((f32buf[7] + 4000.0 / 32768.0).abs() < 1e-6);
     }
 
     #[test]

@@ -321,15 +321,19 @@ fn is_loopback_url(url: &str) -> bool {
     } else {
         hostport.split(':').next().unwrap_or("")
     };
-    let host_lower = host.trim().to_ascii_lowercase();
-    if host_lower.is_empty() {
+    let host = host.trim();
+    if host.is_empty() {
         return false;
     }
-    if host_lower == "localhost" || host_lower.ends_with(".localhost") {
+    if host.eq_ignore_ascii_case("localhost")
+        || host
+            .as_bytes()
+            .last_chunk::<10>()
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(b".localhost"))
+    {
         return true;
     }
-    host_lower
-        .parse::<IpAddr>()
+    host.parse::<IpAddr>()
         .map(|ip| ip.is_loopback())
         .unwrap_or(false)
 }
@@ -475,10 +479,7 @@ pub fn resample_pcm16(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> {
         return pcm.to_vec();
     }
     let sample_count = pcm.len() / 2;
-    let mut samples = Vec::with_capacity(sample_count);
-    for chunk in pcm[..sample_count * 2].as_chunks::<2>().0 {
-        samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
-    }
+    let pairs = pcm[..sample_count * 2].as_chunks::<2>().0;
 
     let out_count = ((sample_count as f64 * dst_rate as f64 / src_rate as f64) as usize).max(1);
     let ratio = src_rate as f64 / dst_rate as f64;
@@ -487,8 +488,12 @@ pub fn resample_pcm16(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> {
         let x = i as f64 * ratio;
         let j = x as usize;
         let frac = x - j as f64;
-        let s0 = *samples.get(j).unwrap_or_else(|| samples.last().unwrap());
-        let s1 = *samples.get(j + 1).unwrap_or(&s0);
+        let p0 = pairs.get(j).unwrap_or(&pairs[sample_count - 1]);
+        let s0 = i16::from_le_bytes(*p0);
+        let s1 = pairs
+            .get(j + 1)
+            .map(|p| i16::from_le_bytes(*p))
+            .unwrap_or(s0);
         let interp = (s0 as f64 + (s1 as f64 - s0 as f64) * frac)
             .clamp(i16::MIN as f64, i16::MAX as f64) as i16;
         out.extend_from_slice(&interp.to_le_bytes());
@@ -500,10 +505,12 @@ pub fn resample_pcm16(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> {
 ///
 /// Accepts either a single event object or a batch envelope `{"events": [...]}`.
 pub fn decode_events_str(raw: &str) -> Result<Vec<Value>, ProviderError> {
-    let data: Value = serde_json::from_str(raw)
+    let mut data: Value = serde_json::from_str(raw)
         .map_err(|e| ProviderError::Transport(format!("invalid Gemini Interactions JSON: {e}")))?;
-    if let Some(arr) = data.get("events").and_then(Value::as_array) {
-        Ok(arr.iter().filter(|v| v.is_object()).cloned().collect())
+    if data.get("events").is_some_and(Value::is_array)
+        && let Some(Value::Array(arr)) = data.as_object_mut().and_then(|m| m.remove("events"))
+    {
+        Ok(arr.into_iter().filter(Value::is_object).collect())
     } else if data.is_object() {
         Ok(vec![data])
     } else {
@@ -708,13 +715,10 @@ impl EventMapper {
             }
             "output.transcript.start" => {
                 let tid = value_to_id(ev.get("transcript_id"));
-                let src = ev
-                    .get("source")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                self.sources.insert(tid, src.clone());
-                if src == "user" {
+                let src = ev.get("source").and_then(Value::as_str).unwrap_or_default();
+                let is_user = src == "user";
+                self.sources.insert(tid, src.to_string());
+                if is_user {
                     vec![LiveEvent::Activity { active: true }]
                 } else {
                     Vec::new()
@@ -724,41 +728,36 @@ impl EventMapper {
                 if ev.get("transcription_type").and_then(Value::as_str) == Some("interim") {
                     return Vec::new();
                 }
+                let text = ev.get("text").and_then(Value::as_str).unwrap_or_default();
+                if text.is_empty() {
+                    return Vec::new();
+                }
                 let tid = value_to_id(ev.get("transcript_id"));
                 let src = ev
                     .get("source")
                     .and_then(Value::as_str)
                     .filter(|s| !s.is_empty())
-                    .map(ToString::to_string)
-                    .or_else(|| self.sources.get(&tid).cloned())
+                    .or_else(|| self.sources.get(&tid).map(String::as_str))
                     .unwrap_or_default();
-                let text = ev
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                if text.is_empty() {
-                    return Vec::new();
-                }
                 if src == "user" {
-                    self.said.entry(tid).or_default().push_str(&text);
+                    self.said.entry(tid).or_default().push_str(text);
                     vec![LiveEvent::TranscriptIn {
-                        text,
+                        text: text.to_string(),
                         final_utterance: false,
                     }]
                 } else {
-                    vec![LiveEvent::TranscriptOut { text }]
+                    vec![LiveEvent::TranscriptOut {
+                        text: text.to_string(),
+                    }]
                 }
             }
             "output.transcript.stop" => {
                 let tid = value_to_id(ev.get("transcript_id"));
-                let src = self.sources.remove(&tid).unwrap_or_else(|| {
-                    ev.get("source")
-                        .and_then(Value::as_str)
-                        .unwrap_or_default()
-                        .to_string()
-                });
-                if src == "user" {
+                let is_user = match self.sources.remove(&tid) {
+                    Some(s) => s == "user",
+                    None => ev.get("source").and_then(Value::as_str) == Some("user"),
+                };
+                if is_user {
                     // The final transcript is the whole utterance, never empty:
                     // the agent replaces what it has with a final one.
                     let said = self.said.remove(&tid).unwrap_or_default();
@@ -1573,8 +1572,14 @@ impl GeminiInteractionsBackend {
             return Ok(());
         }
         self.state.lock().unwrap().last_audio = (self.clock)();
-        let resampled = resample_pcm16(pcm, rate, IN_RATE);
-        let data = BASE64_STANDARD.encode(resampled);
+        let resampled;
+        let audio_bytes = if rate == IN_RATE || pcm.len() < 2 || rate == 0 {
+            pcm
+        } else {
+            resampled = resample_pcm16(pcm, rate, IN_RATE);
+            &resampled
+        };
+        let data = BASE64_STANDARD.encode(audio_bytes);
         self.send_payload(&json!({
             "event_type": "input.audio.append",
             "data": data,
@@ -1584,7 +1589,25 @@ impl GeminiInteractionsBackend {
 
     /// Send a screen JPEG frame (scaled to [`MAX_EDGE`] via `frame_scaler` if configured).
     pub async fn send_frame(&self, frame: &Frame, _note: &str) -> Result<bool, ProviderError> {
-        let jpeg = fit_frame_with(frame, self.max_edge, self.frame_scaler.as_ref());
+        let scaled;
+        let jpeg = if self.max_edge == 0 || frame.width.max(frame.height) <= self.max_edge {
+            frame.jpeg.as_slice()
+        } else {
+            let (dst_w, dst_h) = scaled_dimensions(frame.width, frame.height, self.max_edge);
+            if let Some(scale_fn) = self.frame_scaler.as_ref() {
+                scaled = scale_fn(&frame.jpeg, frame.width, frame.height, dst_w, dst_h);
+                scaled.as_slice()
+            } else {
+                debug!(
+                    src_w = frame.width,
+                    src_h = frame.height,
+                    dst_w,
+                    dst_h,
+                    "frame exceeds max_edge without a configured FrameScaler; sending original JPEG"
+                );
+                frame.jpeg.as_slice()
+            }
+        };
         let data = BASE64_STANDARD.encode(jpeg);
         self.send_payload(&json!({
             "event_type": "input.video.append",

@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::f64::consts::PI;
 use std::fmt;
+use std::sync::OnceLock;
 
 use serde::de::{self, MapAccess, Visitor};
 use serde::ser::SerializeStruct;
@@ -169,32 +170,50 @@ impl AnswerText {
     /// - Truncates to [`WireLimits::TYPE_CHARS`] Unicode scalars.
     /// - Returns `None` if nothing remains.
     pub fn for_insert(text: &str) -> Option<String> {
-        let mut out = String::new();
-        for raw_word in text.split(char::is_whitespace) {
-            let cleaned: String = raw_word
-                .chars()
-                .filter(|&c| !is_control_or_format(c))
-                .collect();
-            if cleaned.is_empty() {
-                continue;
+        let mut out = String::with_capacity(text.len().min(WireLimits::TYPE_CHARS * 4));
+        let mut scalars = 0usize;
+        let mut pending_space = false;
+        'outer: for raw_word in text.split(char::is_whitespace) {
+            for c in raw_word.chars() {
+                if is_control_or_format(c) {
+                    continue;
+                }
+                if pending_space {
+                    out.push(' ');
+                    scalars += 1;
+                    pending_space = false;
+                    if scalars == WireLimits::TYPE_CHARS {
+                        break 'outer;
+                    }
+                }
+                out.push(c);
+                scalars += 1;
+                if scalars == WireLimits::TYPE_CHARS {
+                    break 'outer;
+                }
             }
             if !out.is_empty() {
-                out.push(' ');
+                pending_space = true;
             }
-            out.push_str(&cleaned);
         }
-        if out.is_empty() {
-            return None;
-        }
-        Some(prefix_scalars(&out, WireLimits::TYPE_CHARS))
+        if out.is_empty() { None } else { Some(out) }
     }
 
     /// Formats the sanitized answer as a quoted DSL `type "..."` command line,
     /// escaping `\` and `"`.
     pub fn type_line(text: &str) -> Option<String> {
         let sanitized = Self::for_insert(text)?;
-        let escaped = sanitized.replace('\\', "\\\\").replace('"', "\\\"");
-        Some(format!("type \"{escaped}\""))
+        let mut out = String::with_capacity(sanitized.len() + 7);
+        out.push_str("type \"");
+        for c in sanitized.chars() {
+            match c {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                _ => out.push(c),
+            }
+        }
+        out.push('"');
+        Some(out)
     }
 
     /// Prepares text for clipboard Copy: trims surrounding whitespace while
@@ -431,7 +450,7 @@ impl Shortcut {
 
     /// Compact glyph display, e.g. `"⌃Space"` or `"⌥⌘K"`.
     pub fn display(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(self.modifiers.len() * 3 + 12);
         for m in &self.modifiers {
             out.push_str(m.symbol());
         }
@@ -725,13 +744,21 @@ impl ShortcutRules {
                 blocking: true,
             });
         }
-        for &(combo, name, blocking) in KNOWN_SYSTEM_SHORTCUTS {
-            if let Some(known) = Shortcut::parse_combo(combo)
-                && &known == shortcut
-            {
+        static PARSED_SYSTEM_SHORTCUTS: OnceLock<Vec<(Shortcut, &'static str, bool)>> =
+            OnceLock::new();
+        let known_shortcuts = PARSED_SYSTEM_SHORTCUTS.get_or_init(|| {
+            KNOWN_SYSTEM_SHORTCUTS
+                .iter()
+                .filter_map(|&(combo, name, blocking)| {
+                    Shortcut::parse_combo(combo).map(|known| (known, name, blocking))
+                })
+                .collect()
+        });
+        for (known, name, blocking) in known_shortcuts {
+            if known == shortcut {
                 return Some(ShortcutConflict {
                     message: format!("{} is used by macOS for {name}.", shortcut.display()),
-                    blocking,
+                    blocking: *blocking,
                 });
             }
         }
@@ -1208,18 +1235,27 @@ impl CompanionNotice {
     /// whitespace/newlines, preserves whole words, trims trailing `,;:-`, and
     /// appends `"…"` when truncated.
     pub fn fit(text: &str, limit: usize) -> String {
-        let one: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
         if limit == 0 {
             return String::new();
         }
-        if one.chars().count() <= limit {
+        let mut one = String::with_capacity(text.len());
+        let mut total_chars = 0usize;
+        for word in text.split_whitespace() {
+            if !one.is_empty() {
+                one.push(' ');
+                total_chars += 1;
+            }
+            one.push_str(word);
+            total_chars += word.chars().count();
+        }
+        if total_chars <= limit {
             return one;
         }
         if limit == 1 {
             return "…".to_string();
         }
         let max_prefix = limit - 1;
-        let mut out = String::new();
+        let mut out = String::with_capacity(max_prefix + 3);
         let mut out_chars = 0usize;
         for word in one.split(' ') {
             let word_chars = word.chars().count();
@@ -1257,13 +1293,14 @@ impl CompanionNotice {
     /// retains the full message (plus next-step guidance for model errors).
     pub fn error(code: &str, message: &str) -> Self {
         let msg = message.trim();
-        if !msg.is_empty() && msg.chars().count() <= Self::LIMIT {
-            return Self::new(msg, Self::with_next_step(msg, code));
+        if !msg.is_empty() && msg.chars().nth(Self::LIMIT).is_none() {
+            return Self::new(msg, Self::with_next_step(msg, code, None));
         }
-        let lower = msg.to_lowercase();
+        let mut lower_cache: Option<String> = None;
         let short = match code {
             "timeout" => "Took too long, so I stopped",
             "stuck" => {
+                let lower = lower_cache.get_or_insert_with(|| msg.to_lowercase());
                 if lower.contains("same text was typed") {
                     "Typed the same text again, so I stopped"
                 } else {
@@ -1278,12 +1315,19 @@ impl CompanionNotice {
             "acting_lock" => "Cannot create the acting lock",
             "audio" | "audio_busy" | "audio_empty" => "I could not hear that",
             "capture_start" => "Screen capture stopped",
-            _ => Self::model_problem(&lower)
-                .map(|(s, _)| s)
-                .unwrap_or("That did not work"),
+            _ => {
+                let lower = lower_cache.get_or_insert_with(|| msg.to_lowercase());
+                Self::model_problem(lower)
+                    .map(|(s, _)| s)
+                    .unwrap_or("That did not work")
+            }
         };
-        let full_src = if msg.is_empty() { short } else { msg };
-        Self::new(short, Self::with_next_step(full_src, code))
+        let (full_src, cached_lower) = if msg.is_empty() {
+            (short, None)
+        } else {
+            (msg, lower_cache.as_deref())
+        };
+        Self::new(short, Self::with_next_step(full_src, code, cached_lower))
     }
 
     fn model_problem(lower: &str) -> Option<(&'static str, &'static str)> {
@@ -1310,7 +1354,7 @@ impl CompanionNotice {
         }
     }
 
-    fn with_next_step(full: &str, code: &str) -> String {
+    fn with_next_step(full: &str, code: &str, cached_lower: Option<&str>) -> String {
         const NAMED: &[&str] = &[
             "timeout",
             "stuck",
@@ -1328,7 +1372,15 @@ impl CompanionNotice {
         if NAMED.contains(&code) {
             return full.to_string();
         }
-        let Some((_, step)) = Self::model_problem(&full.to_lowercase()) else {
+        let owned_lower;
+        let lower = match cached_lower {
+            Some(l) => l,
+            None => {
+                owned_lower = full.to_lowercase();
+                owned_lower.as_str()
+            }
+        };
+        let Some((_, step)) = Self::model_problem(lower) else {
             return full.to_string();
         };
         const KNOWN: &[&str] = &[
@@ -1607,6 +1659,9 @@ impl CompanionBubble {
 
     /// Slice of `text` visible at `time` (safe on UTF-8 boundaries).
     pub fn visible_text(&self, time: f64) -> &str {
+        if self.style != BubbleStyle::Say {
+            return &self.text;
+        }
         let count = self.visible_chars(time);
         match self.text.char_indices().nth(count) {
             Some((byte_idx, _)) => &self.text[..byte_idx],
@@ -2340,7 +2395,7 @@ impl CompanionMachine {
         injected_reason: Option<&str>,
         now: f64,
     ) -> Vec<CompanionEvent> {
-        let Some(c) = self.confirm.clone() else {
+        let Some(c) = self.confirm.as_ref() else {
             return Vec::new();
         };
         if approved {
@@ -2349,13 +2404,15 @@ impl CompanionMachine {
                 ConfirmPrompt::approval_refusal(now - c.start, injected_reason, source, rested)
             {
                 return vec![CompanionEvent::ConfirmApprovalIgnored {
-                    id: c.id,
+                    id: c.id.clone(),
                     source,
                     reason,
                 }];
             }
         }
-        self.confirm = None;
+        let Some(c) = self.confirm.take() else {
+            return Vec::new();
+        };
         if !approved {
             self.cancel_preview(self.last_pointer, now);
         }
@@ -2555,7 +2612,7 @@ impl CompanionMachine {
 
         // Motion: pen trace > flight > damped spring toward pointer.
         let flight_done = self.flight.map(|f| f.finished(now)).unwrap_or(true);
-        if let Some(tr) = self.trace_path.clone()
+        if let Some(ref tr) = self.trace_path
             && now >= tr.start
             && flight_done
         {
@@ -2612,15 +2669,14 @@ impl CompanionMachine {
 
         // Landing callbacks due at `now`.
         if !self.landing.is_empty() {
-            let mut remaining = Vec::with_capacity(self.landing.len());
-            for &(due_at, token) in &self.landing {
+            self.landing.retain(|&(due_at, token)| {
                 if due_at <= now {
                     events.push(CompanionEvent::LandingReady { token });
+                    false
                 } else {
-                    remaining.push((due_at, token));
+                    true
                 }
-            }
-            self.landing = remaining;
+            });
         }
 
         // Idle breathing starts 2 s after the last state change.

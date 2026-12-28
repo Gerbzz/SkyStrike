@@ -14,6 +14,7 @@
 //! - Glowing green signed-in status dots, 1-click model selection, Demo / unconfigured readiness
 //!   offers (`ModelOffer`), and inline + popover Reasoning Effort pills (`Low`, `Medium`, `High`).
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use egui::{
@@ -164,17 +165,36 @@ impl ModelProviderGroup {
 
     /// Maps a vendor prefix or human provider label back to a `ModelProviderGroup`.
     pub fn from_vendor_or_name(raw: &str) -> Option<Self> {
-        let normalized = raw.trim().to_ascii_lowercase();
-        match normalized.as_str() {
-            "antigravity" | "gemini_cli" | "gemini-cli" => Some(Self::Antigravity),
-            "chatgpt" | "chatgpt plan" | "codex" => Some(Self::ChatGpt),
-            "claude" | "claude_code" | "claude-code" | "claude code" => Some(Self::ClaudeCode),
-            "openai-realtime" | "openai realtime" | "realtime" => Some(Self::OpenAiRealtime),
-            "gemini-live" | "gemini live" | "gemini-duplex" => Some(Self::GeminiLive),
-            "local" | "local ai" | "ollama" | "lmstudio" | "lm studio" => Some(Self::LocalAi),
-            "demo" | "demo mode" | "fake" => Some(Self::Demo),
-            _ => None,
-        }
+        const ALIASES: &[(&str, ModelProviderGroup)] = &[
+            ("antigravity", ModelProviderGroup::Antigravity),
+            ("gemini_cli", ModelProviderGroup::Antigravity),
+            ("gemini-cli", ModelProviderGroup::Antigravity),
+            ("chatgpt", ModelProviderGroup::ChatGpt),
+            ("chatgpt plan", ModelProviderGroup::ChatGpt),
+            ("codex", ModelProviderGroup::ChatGpt),
+            ("claude", ModelProviderGroup::ClaudeCode),
+            ("claude_code", ModelProviderGroup::ClaudeCode),
+            ("claude-code", ModelProviderGroup::ClaudeCode),
+            ("claude code", ModelProviderGroup::ClaudeCode),
+            ("openai-realtime", ModelProviderGroup::OpenAiRealtime),
+            ("openai realtime", ModelProviderGroup::OpenAiRealtime),
+            ("realtime", ModelProviderGroup::OpenAiRealtime),
+            ("gemini-live", ModelProviderGroup::GeminiLive),
+            ("gemini live", ModelProviderGroup::GeminiLive),
+            ("gemini-duplex", ModelProviderGroup::GeminiLive),
+            ("local", ModelProviderGroup::LocalAi),
+            ("local ai", ModelProviderGroup::LocalAi),
+            ("ollama", ModelProviderGroup::LocalAi),
+            ("lmstudio", ModelProviderGroup::LocalAi),
+            ("lm studio", ModelProviderGroup::LocalAi),
+            ("demo", ModelProviderGroup::Demo),
+            ("demo mode", ModelProviderGroup::Demo),
+            ("fake", ModelProviderGroup::Demo),
+        ];
+        let trimmed = raw.trim();
+        ALIASES
+            .iter()
+            .find_map(|&(alias, group)| trimmed.eq_ignore_ascii_case(alias).then_some(group))
     }
 }
 
@@ -267,19 +287,14 @@ impl ModelEntry {
         if trimmed.is_empty() {
             return true;
         }
-        let needle = trimmed.to_ascii_lowercase();
-        self.display_name.to_ascii_lowercase().contains(&needle)
-            || self
-                .group
-                .display_name()
-                .to_ascii_lowercase()
-                .contains(&needle)
-            || self.description.to_ascii_lowercase().contains(&needle)
-            || self.id.to_ascii_lowercase().contains(&needle)
+        contains_ascii_ignore_case(&self.display_name, trimmed)
+            || contains_ascii_ignore_case(self.group.display_name(), trimmed)
+            || contains_ascii_ignore_case(&self.description, trimmed)
+            || contains_ascii_ignore_case(&self.id, trimmed)
             || self
                 .badge
                 .as_deref()
-                .is_some_and(|b| b.to_ascii_lowercase().contains(&needle))
+                .is_some_and(|b| contains_ascii_ignore_case(b, trimmed))
     }
 }
 
@@ -386,136 +401,181 @@ pub const fn next_reasoning_effort(effort: ReasoningEffort) -> ReasoningEffort {
     }
 }
 
+#[derive(Clone, Copy)]
+struct BuiltinModelSpec {
+    id: &'static str,
+    display_name: &'static str,
+    group: ModelProviderGroup,
+    description: &'static str,
+    badge: Option<&'static str>,
+    supports_reasoning_effort: bool,
+}
+
+impl BuiltinModelSpec {
+    fn to_entry(self) -> ModelEntry {
+        ModelEntry {
+            id: self.id.to_owned(),
+            display_name: self.display_name.to_owned(),
+            group: self.group,
+            description: self.description.to_owned(),
+            badge: self.badge.map(ToOwned::to_owned),
+            supports_reasoning_effort: self.supports_reasoning_effort,
+            is_dynamic_local: false,
+        }
+    }
+}
+
+const BUILTIN_MODELS: &[BuiltinModelSpec] = &[
+    // Antigravity
+    BuiltinModelSpec {
+        id: "gemini-4-neon",
+        display_name: "Gemini 4 Neon",
+        group: ModelProviderGroup::Antigravity,
+        description: "Fast flagship intelligence for desktop control",
+        badge: None,
+        supports_reasoning_effort: true,
+    },
+    BuiltinModelSpec {
+        id: "gemini-4-carbon",
+        display_name: "Gemini 4 Carbon",
+        group: ModelProviderGroup::Antigravity,
+        description: "Deep multi-step reasoning and precision planning",
+        badge: None,
+        supports_reasoning_effort: true,
+    },
+    BuiltinModelSpec {
+        id: "gemini-4-hydrogen",
+        display_name: "Gemini 4 Hydrogen",
+        group: ModelProviderGroup::Antigravity,
+        description: "Lightweight low-latency everyday speed",
+        badge: None,
+        supports_reasoning_effort: true,
+    },
+    // ChatGPT
+    BuiltinModelSpec {
+        id: "gpt-6.3-astra",
+        display_name: "GPT-6.3-Astra",
+        group: ModelProviderGroup::ChatGpt,
+        description: "Flagship agentic vision and reasoning model",
+        badge: None,
+        supports_reasoning_effort: true,
+    },
+    BuiltinModelSpec {
+        id: "gpt-6.3-sol",
+        display_name: "GPT-6.3-Sol",
+        group: ModelProviderGroup::ChatGpt,
+        description: "Balanced speed and accuracy for daily workflows",
+        badge: None,
+        supports_reasoning_effort: true,
+    },
+    BuiltinModelSpec {
+        id: "gpt-6.3-terra",
+        display_name: "GPT-6.3-Terra",
+        group: ModelProviderGroup::ChatGpt,
+        description: "Compact responsive planner for quick actions",
+        badge: None,
+        supports_reasoning_effort: true,
+    },
+    // Claude Code
+    BuiltinModelSpec {
+        id: "claude-opus-5-6",
+        display_name: "Claude Opus 5.6",
+        group: ModelProviderGroup::ClaudeCode,
+        description: "Maximum-depth reasoning for complex tasks",
+        badge: None,
+        supports_reasoning_effort: true,
+    },
+    BuiltinModelSpec {
+        id: "claude-sonnet-5-6",
+        display_name: "Claude Sonnet 5.6",
+        group: ModelProviderGroup::ClaudeCode,
+        description: "Fast high-precision coding and interface control",
+        badge: None,
+        supports_reasoning_effort: true,
+    },
+    // OpenAI Realtime
+    BuiltinModelSpec {
+        id: "openai-realtime",
+        display_name: "OpenAI Realtime",
+        group: ModelProviderGroup::OpenAiRealtime,
+        description: "Full-duplex live voice and screen conversation",
+        badge: Some("Live Voice"),
+        supports_reasoning_effort: false,
+    },
+    // Gemini Live
+    BuiltinModelSpec {
+        id: "gemini-live",
+        display_name: "Gemini Live",
+        group: ModelProviderGroup::GeminiLive,
+        description: "Real-time multimodal live voice and screen vision",
+        badge: Some("Live Voice"),
+        supports_reasoning_effort: false,
+    },
+    // Local AI
+    BuiltinModelSpec {
+        id: DEFAULT_LOCAL_VISION_MODEL,
+        display_name: "Qwen3 Vision Local",
+        group: ModelProviderGroup::LocalAi,
+        description: "Private on-device vision via local Ollama",
+        badge: Some("On-Device"),
+        supports_reasoning_effort: false,
+    },
+];
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let needle = needle.as_bytes();
+    if needle.is_empty() {
+        return true;
+    }
+    let haystack = haystack.as_bytes();
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack
+        .windows(needle.len())
+        .any(|window| window.eq_ignore_ascii_case(needle))
+}
+
+fn is_vision_model_name(name: &str) -> bool {
+    VISION_HINTS
+        .iter()
+        .any(|hint| contains_ascii_ignore_case(name, hint))
+}
+
+fn has_local_vision_model(pulled: &[String]) -> bool {
+    pulled.iter().any(|raw| {
+        let name = raw.trim();
+        !name.is_empty() && (name == DEFAULT_LOCAL_VISION_MODEL || is_vision_model_name(name))
+    })
+}
+
 /// Canonical built-in model catalog with full readable names across all 6 provider groups.
 pub fn builtin_model_catalog() -> Vec<ModelEntry> {
-    vec![
-        // Antigravity
-        ModelEntry {
-            id: "gemini-4-neon".into(),
-            display_name: "Gemini 4 Neon".into(),
-            group: ModelProviderGroup::Antigravity,
-            description: "Fast flagship intelligence for desktop control".into(),
-            badge: None,
-            supports_reasoning_effort: true,
-            is_dynamic_local: false,
-        },
-        ModelEntry {
-            id: "gemini-4-carbon".into(),
-            display_name: "Gemini 4 Carbon".into(),
-            group: ModelProviderGroup::Antigravity,
-            description: "Deep multi-step reasoning and precision planning".into(),
-            badge: None,
-            supports_reasoning_effort: true,
-            is_dynamic_local: false,
-        },
-        ModelEntry {
-            id: "gemini-4-hydrogen".into(),
-            display_name: "Gemini 4 Hydrogen".into(),
-            group: ModelProviderGroup::Antigravity,
-            description: "Lightweight low-latency everyday speed".into(),
-            badge: None,
-            supports_reasoning_effort: true,
-            is_dynamic_local: false,
-        },
-        // ChatGPT
-        ModelEntry {
-            id: "gpt-6.3-astra".into(),
-            display_name: "GPT-6.3-Astra".into(),
-            group: ModelProviderGroup::ChatGpt,
-            description: "Flagship agentic vision and reasoning model".into(),
-            badge: None,
-            supports_reasoning_effort: true,
-            is_dynamic_local: false,
-        },
-        ModelEntry {
-            id: "gpt-6.3-sol".into(),
-            display_name: "GPT-6.3-Sol".into(),
-            group: ModelProviderGroup::ChatGpt,
-            description: "Balanced speed and accuracy for daily workflows".into(),
-            badge: None,
-            supports_reasoning_effort: true,
-            is_dynamic_local: false,
-        },
-        ModelEntry {
-            id: "gpt-6.3-terra".into(),
-            display_name: "GPT-6.3-Terra".into(),
-            group: ModelProviderGroup::ChatGpt,
-            description: "Compact responsive planner for quick actions".into(),
-            badge: None,
-            supports_reasoning_effort: true,
-            is_dynamic_local: false,
-        },
-        // Claude Code
-        ModelEntry {
-            id: "claude-opus-5-6".into(),
-            display_name: "Claude Opus 5.6".into(),
-            group: ModelProviderGroup::ClaudeCode,
-            description: "Maximum-depth reasoning for complex tasks".into(),
-            badge: None,
-            supports_reasoning_effort: true,
-            is_dynamic_local: false,
-        },
-        ModelEntry {
-            id: "claude-sonnet-5-6".into(),
-            display_name: "Claude Sonnet 5.6".into(),
-            group: ModelProviderGroup::ClaudeCode,
-            description: "Fast high-precision coding and interface control".into(),
-            badge: None,
-            supports_reasoning_effort: true,
-            is_dynamic_local: false,
-        },
-        // OpenAI Realtime
-        ModelEntry {
-            id: "openai-realtime".into(),
-            display_name: "OpenAI Realtime".into(),
-            group: ModelProviderGroup::OpenAiRealtime,
-            description: "Full-duplex live voice and screen conversation".into(),
-            badge: Some("Live Voice".into()),
-            supports_reasoning_effort: false,
-            is_dynamic_local: false,
-        },
-        // Gemini Live
-        ModelEntry {
-            id: "gemini-live".into(),
-            display_name: "Gemini Live".into(),
-            group: ModelProviderGroup::GeminiLive,
-            description: "Real-time multimodal live voice and screen vision".into(),
-            badge: Some("Live Voice".into()),
-            supports_reasoning_effort: false,
-            is_dynamic_local: false,
-        },
-        // Local AI
-        ModelEntry {
-            id: DEFAULT_LOCAL_VISION_MODEL.into(),
-            display_name: "Qwen3 Vision Local".into(),
-            group: ModelProviderGroup::LocalAi,
-            description: "Private on-device vision via local Ollama".into(),
-            badge: Some("On-Device".into()),
-            supports_reasoning_effort: false,
-            is_dynamic_local: false,
-        },
-    ]
+    let mut entries = Vec::with_capacity(BUILTIN_MODELS.len());
+    for &spec in BUILTIN_MODELS {
+        entries.push(spec.to_entry());
+    }
+    entries
 }
 
 /// Picks a pulled local Ollama vision model: prefers [`DEFAULT_LOCAL_VISION_MODEL`] when pulled,
 /// otherwise the first pulled model matching [`VISION_HINTS`].
 /// Clean-room port of `ModelChoice.visionModel`.
 pub fn select_local_vision_model(pulled: &[String]) -> Option<String> {
-    let cleaned: Vec<&str> = pulled
-        .iter()
-        .map(|name| name.trim())
-        .filter(|name| !name.is_empty())
-        .collect();
-    if cleaned.contains(&DEFAULT_LOCAL_VISION_MODEL) {
-        return Some(DEFAULT_LOCAL_VISION_MODEL.to_owned());
+    let mut first_hint: Option<&str> = None;
+    for raw in pulled {
+        let name = raw.trim();
+        if name.is_empty() {
+            continue;
+        }
+        if name == DEFAULT_LOCAL_VISION_MODEL {
+            return Some(DEFAULT_LOCAL_VISION_MODEL.to_owned());
+        }
+        if first_hint.is_none() && is_vision_model_name(name) {
+            first_hint = Some(name);
+        }
     }
-    cleaned
-        .into_iter()
-        .find(|candidate| {
-            let lower = candidate.to_ascii_lowercase();
-            VISION_HINTS.iter().any(|hint| lower.contains(hint))
-        })
-        .map(ToOwned::to_owned)
+    first_hint.map(ToOwned::to_owned)
 }
 
 /// Formats a pulled local Ollama tag into a crisp, full readable display name.
@@ -528,40 +588,41 @@ pub fn humanize_local_model_name(raw: &str) -> String {
         .split_once(':')
         .map_or((trimmed, None), |(base, tag)| (base, Some(tag)));
     let leaf = base_raw.rsplit('/').next().unwrap_or(base_raw);
-    let mut words = Vec::new();
+    let mut result = String::with_capacity(trimmed.len() + 16);
     for token in leaf.split(['-', '_']).filter(|part| !part.is_empty()) {
-        let lower = token.to_ascii_lowercase();
-        let word = match lower.as_str() {
-            "vl" => "Vision".to_owned(),
-            "ai" => "AI".to_owned(),
-            "minicpm" => "MiniCPM".to_owned(),
-            "v" => "Vision".to_owned(),
-            _ => {
-                let mut chars = token.chars();
-                match chars.next() {
-                    Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
-                    None => String::new(),
+        if !result.is_empty() {
+            result.push(' ');
+        }
+        if token.eq_ignore_ascii_case("vl") || token.eq_ignore_ascii_case("v") {
+            result.push_str("Vision");
+        } else if token.eq_ignore_ascii_case("ai") {
+            result.push_str("AI");
+        } else if token.eq_ignore_ascii_case("minicpm") {
+            result.push_str("MiniCPM");
+        } else {
+            let mut chars = token.chars();
+            if let Some(first) = chars.next() {
+                for upper in first.to_uppercase() {
+                    result.push(upper);
                 }
+                result.push_str(chars.as_str());
             }
-        };
-        if !word.is_empty() {
-            words.push(word);
         }
     }
-    let title = if words.is_empty() {
-        trimmed.to_owned()
-    } else {
-        words.join(" ")
-    };
-    let mut result = if title.to_ascii_lowercase().contains("local") {
-        title
-    } else {
-        format!("{title} Local")
-    };
+    if result.is_empty() {
+        result.push_str(trimmed);
+    }
+    if !contains_ascii_ignore_case(&result, "local") {
+        result.push_str(" Local");
+    }
     if let Some(tag) = tag_raw.map(str::trim).filter(|t| !t.is_empty()) {
-        let clean_tag = tag.split('-').next().unwrap_or(tag).to_ascii_uppercase();
-        if !clean_tag.is_empty() && clean_tag != "LATEST" {
-            result.push_str(&format!(" ({clean_tag})"));
+        let clean_tag = tag.split('-').next().unwrap_or(tag);
+        if !clean_tag.is_empty() && !clean_tag.eq_ignore_ascii_case("latest") {
+            result.push_str(" (");
+            for ch in clean_tag.chars() {
+                result.push(ch.to_ascii_uppercase());
+            }
+            result.push(')');
         }
     }
     result
@@ -627,7 +688,7 @@ pub fn needs_real_model(
             .copied()
             .unwrap_or_default()
             .is_ready();
-        return !status_ready && select_local_vision_model(pulled_local_models).is_none();
+        return !status_ready && !has_local_vision_model(pulled_local_models);
     }
     !statuses
         .get(&selected_group)
@@ -773,7 +834,7 @@ impl ModelPickerState {
 
     /// Returns the sign-in readiness status for `group`.
     pub fn provider_status(&self, group: ModelProviderGroup) -> ProviderSignInStatus {
-        if group.is_local() && select_local_vision_model(&self.pulled_local_models).is_some() {
+        if group.is_local() && has_local_vision_model(&self.pulled_local_models) {
             return ProviderSignInStatus::SignedIn;
         }
         self.provider_statuses
@@ -790,7 +851,7 @@ impl ModelPickerState {
     /// Updates the list of pulled local Ollama vision models shown under **Local AI**.
     pub fn set_pulled_local_models(&mut self, models: Vec<String>) {
         self.pulled_local_models = models;
-        if select_local_vision_model(&self.pulled_local_models).is_some() {
+        if has_local_vision_model(&self.pulled_local_models) {
             self.provider_statuses
                 .insert(ModelProviderGroup::LocalAi, ProviderSignInStatus::SignedIn);
         }
@@ -801,12 +862,7 @@ impl ModelPickerState {
         let mut entries = builtin_model_catalog();
         for raw in &self.pulled_local_models {
             let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                continue;
-            }
-            let lower = trimmed.to_ascii_lowercase();
-            let is_vision = VISION_HINTS.iter().any(|hint| lower.contains(hint));
-            if !is_vision {
+            if trimmed.is_empty() || !is_vision_model_name(trimmed) {
                 continue;
             }
             let already_listed = entries.iter().any(|entry| {
@@ -841,11 +897,30 @@ impl ModelPickerState {
                 is_dynamic_local: false,
             };
         }
-        if let Some(found) = self.catalog().into_iter().find(|entry| {
-            entry.group == self.selected_group
-                && entry.id.eq_ignore_ascii_case(&self.selected_model_id)
+        if let Some(&spec) = BUILTIN_MODELS.iter().find(|spec| {
+            spec.group == self.selected_group
+                && spec.id.eq_ignore_ascii_case(&self.selected_model_id)
         }) {
-            return found;
+            return spec.to_entry();
+        }
+        if self.selected_group == ModelProviderGroup::LocalAi {
+            for raw in &self.pulled_local_models {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() || !is_vision_model_name(trimmed) {
+                    continue;
+                }
+                if trimmed.eq_ignore_ascii_case(&self.selected_model_id) {
+                    return ModelEntry {
+                        id: trimmed.to_owned(),
+                        display_name: humanize_local_model_name(trimmed),
+                        group: ModelProviderGroup::LocalAi,
+                        description: "Discovered local Ollama vision model".into(),
+                        badge: Some("On-Device".into()),
+                        supports_reasoning_effort: false,
+                        is_dynamic_local: true,
+                    };
+                }
+            }
         }
         ModelEntry {
             id: self.selected_model_id.clone(),
@@ -864,7 +939,16 @@ impl ModelPickerState {
 
     /// True when the active model supports reasoning effort controls.
     pub fn selected_supports_effort(&self) -> bool {
-        self.selected_entry().supports_reasoning_effort
+        if self.selected_group == ModelProviderGroup::Demo {
+            return false;
+        }
+        if let Some(&spec) = BUILTIN_MODELS.iter().find(|spec| {
+            spec.group == self.selected_group
+                && spec.id.eq_ignore_ascii_case(&self.selected_model_id)
+        }) {
+            return spec.supports_reasoning_effort;
+        }
+        self.selected_group.supports_reasoning_effort()
     }
 
     /// Selects a provider group and model ID, preserving the previous real selection when switching
@@ -969,14 +1053,19 @@ impl ModelPickerState {
 
     /// Returns groups and models filtered by `self.search_query` in canonical display order.
     pub fn filtered_groups(&self) -> Vec<(ModelProviderGroup, Vec<ModelEntry>)> {
-        let catalog = self.catalog();
-        let mut out = Vec::new();
-        for &group in ModelProviderGroup::PICKER_GROUPS {
-            let matches: Vec<ModelEntry> = catalog
+        let mut buckets: [Vec<ModelEntry>; ModelProviderGroup::PICKER_GROUPS.len()] =
+            std::array::from_fn(|_| Vec::new());
+        for entry in self.catalog() {
+            if let Some(idx) = ModelProviderGroup::PICKER_GROUPS
                 .iter()
-                .filter(|entry| entry.group == group && entry.matches_query(&self.search_query))
-                .cloned()
-                .collect();
+                .position(|&g| g == entry.group)
+                && entry.matches_query(&self.search_query)
+            {
+                buckets[idx].push(entry);
+            }
+        }
+        let mut out = Vec::with_capacity(ModelProviderGroup::PICKER_GROUPS.len());
+        for (&group, matches) in ModelProviderGroup::PICKER_GROUPS.iter().zip(buckets) {
             if !matches.is_empty() {
                 out.push((group, matches));
             }
@@ -984,9 +1073,34 @@ impl ModelPickerState {
         out
     }
 
+    fn pill_label_cow(&self) -> Cow<'static, str> {
+        if self.selected_group == ModelProviderGroup::Demo {
+            return Cow::Borrowed("Demo Mode");
+        }
+        if let Some(&spec) = BUILTIN_MODELS.iter().find(|spec| {
+            spec.group == self.selected_group
+                && spec.id.eq_ignore_ascii_case(&self.selected_model_id)
+        }) {
+            return Cow::Borrowed(spec.display_name);
+        }
+        if self.selected_group == ModelProviderGroup::LocalAi {
+            for raw in &self.pulled_local_models {
+                let trimmed = raw.trim();
+                if !trimmed.is_empty()
+                    && is_vision_model_name(trimmed)
+                    && trimmed.eq_ignore_ascii_case(&self.selected_model_id)
+                {
+                    return Cow::Owned(humanize_local_model_name(trimmed));
+                }
+            }
+            return Cow::Owned(humanize_local_model_name(&self.selected_model_id));
+        }
+        Cow::Borrowed(self.selected_group.display_name())
+    }
+
     /// Builds the full readable label shown inside the inline trigger pill.
     pub fn pill_label(&self) -> String {
-        self.selected_entry().display_name
+        self.pill_label_cow().into_owned()
     }
 }
 
@@ -1171,7 +1285,7 @@ fn render_model_pill(
     tokens: &GlassTokens,
     max_width: f32,
 ) -> egui::Response {
-    let label = state.pill_label();
+    let label = state.pill_label_cow();
     let status = state.provider_status(state.selected_group);
     let font = font_semibold(13.0);
     let measured = measure_text_width(ui, &label, font.clone());
@@ -1258,9 +1372,13 @@ fn render_inline_effort_quick_pill(
     current: ReasoningEffort,
     tokens: &GlassTokens,
 ) -> Option<ReasoningEffort> {
-    let label = format!("{} Effort", effort_full_label(current));
+    let label = match current {
+        ReasoningEffort::Low => "Low Effort",
+        ReasoningEffort::Medium => "Medium Effort",
+        ReasoningEffort::High => "High Effort",
+    };
     let font = font_semibold(12.0);
-    let width = (measure_text_width(ui, &label, font.clone()) + 24.0)
+    let width = (measure_text_width(ui, label, font.clone()) + 24.0)
         .ceil()
         .max(82.0);
     let height = 32.0;
@@ -1294,7 +1412,7 @@ fn render_inline_effort_quick_pill(
         Stroke::new(1.0, border_color),
         StrokeKind::Inside,
     );
-    paint_centered_label(ui, rect.center(), &label, font, tokens.accent_text);
+    paint_centered_label(ui, rect.center(), label, font, tokens.accent_text);
 
     if response.clicked() {
         Some(next_reasoning_effort(current))

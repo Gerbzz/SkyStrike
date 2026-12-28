@@ -17,6 +17,7 @@
 //!    packets 20–40 ms little-endian chunks, computes dBFS meter levels, preserves hardware tap
 //!    format selection and safe stop-before-remove-tap ordering, and tracks stream stalls.
 
+use std::borrow::Cow;
 use std::collections::VecDeque;
 use std::future::Future;
 use std::pin::Pin;
@@ -473,13 +474,13 @@ impl LocalSpeechAdapter {
 
 impl OnDeviceRecognizer for LocalSpeechAdapter {
     fn supports_on_device(&self, locale: &str) -> bool {
-        let needle = locale.trim().to_ascii_lowercase();
+        let needle = locale.trim();
         if needle.is_empty() {
             return false;
         }
         self.supported_locales
             .iter()
-            .any(|supported| supported.eq_ignore_ascii_case(&needle))
+            .any(|supported| supported.eq_ignore_ascii_case(needle))
     }
 
     fn authorize(&self) -> BoxFuture<'_, bool> {
@@ -878,7 +879,7 @@ impl OpenAiSpeechInner {
 
     async fn drain(&self, generation: u64) {
         while let Some(text) = self.next_line(generation) {
-            let mut pending: Vec<u8> = Vec::new();
+            let mut pending: Vec<u8> = Vec::with_capacity(OpenAiSpeech::CHUNK_BYTES);
             let mut played = false;
             let req = self.build_request(&text);
             let mut stream = (self.fetch)(req, self.key.clone());
@@ -890,14 +891,33 @@ impl OpenAiSpeechInner {
                 }
                 match item {
                     Ok(bytes) => {
-                        pending.extend_from_slice(&bytes);
-                        while pending.len() >= OpenAiSpeech::CHUNK_BYTES {
-                            let chunk: Vec<u8> =
-                                pending.drain(..OpenAiSpeech::CHUNK_BYTES).collect();
-                            if !self.play_chunk(&chunk, generation) {
-                                return;
+                        if pending.is_empty() && bytes.len() >= OpenAiSpeech::CHUNK_BYTES {
+                            let mut offset = 0;
+                            while bytes.len() - offset >= OpenAiSpeech::CHUNK_BYTES {
+                                let end = offset + OpenAiSpeech::CHUNK_BYTES;
+                                if !self.play_chunk(&bytes[offset..end], generation) {
+                                    return;
+                                }
+                                played = true;
+                                offset = end;
                             }
-                            played = true;
+                            if offset < bytes.len() {
+                                pending.extend_from_slice(&bytes[offset..]);
+                            }
+                        } else {
+                            pending.extend_from_slice(&bytes);
+                            let mut offset = 0;
+                            while pending.len() - offset >= OpenAiSpeech::CHUNK_BYTES {
+                                let end = offset + OpenAiSpeech::CHUNK_BYTES;
+                                if !self.play_chunk(&pending[offset..end], generation) {
+                                    return;
+                                }
+                                played = true;
+                                offset = end;
+                            }
+                            if offset > 0 {
+                                pending.drain(..offset);
+                            }
                         }
                     }
                     Err(err) => {
@@ -1014,13 +1034,23 @@ impl OpenAiSpeech {
         self.inner.drain(generation).await;
     }
 
+    fn clip_input(trimmed: &str) -> String {
+        if trimmed.len() <= Self::MAX_INPUT_CHARS {
+            return trimmed.to_string();
+        }
+        match trimmed.char_indices().nth(Self::MAX_INPUT_CHARS) {
+            Some((idx, _)) => trimmed[..idx].to_string(),
+            None => trimmed.to_string(),
+        }
+    }
+
     /// Enqueues `text` without spawning a background worker (paired with [`Self::drain_now`]).
     pub fn enqueue_for_drain(&self, text: &str) {
         let trimmed = text.trim();
         if trimmed.is_empty() {
             return;
         }
-        let clipped: String = trimmed.chars().take(Self::MAX_INPUT_CHARS).collect();
+        let clipped = Self::clip_input(trimmed);
         lock_unpoison(&self.inner.state).queue.push_back(clipped);
     }
 
@@ -1124,6 +1154,9 @@ async fn next_reqwest_chunk(
     loop {
         match stream.next().await {
             Some(Ok(chunk)) => {
+                if buf.is_empty() && chunk.len() == OpenAiSpeech::CHUNK_BYTES {
+                    return Some(Ok(chunk));
+                }
                 buf.extend_from_slice(&chunk);
                 if buf.len() >= OpenAiSpeech::CHUNK_BYTES {
                     return Some(Ok(buf.drain(..OpenAiSpeech::CHUNK_BYTES).collect()));
@@ -1152,10 +1185,10 @@ impl SpeechEngine for OpenAiSpeech {
         if trimmed.is_empty() {
             return;
         }
-        let clipped: String = trimmed.chars().take(Self::MAX_INPUT_CHARS).collect();
+        let clipped = Self::clip_input(trimmed);
         let (should_start, generation) = {
             let mut guard = lock_unpoison(&self.inner.state);
-            guard.queue.push_back(clipped.clone());
+            guard.queue.push_back(clipped);
             (guard.worker.is_none(), guard.generation)
         };
         if !should_start {
@@ -1370,7 +1403,8 @@ impl PcmAudioBuffer {
     pub fn from_interleaved_f32(format: PcmAudioFormat, samples: &[f32]) -> Self {
         let ch_count = format.channels.max(1) as usize;
         let frames = samples.len() / ch_count;
-        let mut channels = vec![Vec::with_capacity(frames); ch_count];
+        let mut channels: Vec<Vec<f32>> =
+            (0..ch_count).map(|_| Vec::with_capacity(frames)).collect();
         for frame in samples.chunks_exact(ch_count) {
             for (ch, &sample) in frame.iter().enumerate() {
                 channels[ch].push(sample);
@@ -1384,7 +1418,8 @@ impl PcmAudioBuffer {
     pub fn from_interleaved_i16(format: PcmAudioFormat, samples: &[i16]) -> Self {
         let ch_count = format.channels.max(1) as usize;
         let frames = samples.len() / ch_count;
-        let mut channels = vec![Vec::with_capacity(frames); ch_count];
+        let mut channels: Vec<Vec<f32>> =
+            (0..ch_count).map(|_| Vec::with_capacity(frames)).collect();
         for frame in samples.chunks_exact(ch_count) {
             for (ch, &sample) in frame.iter().enumerate() {
                 channels[ch].push(f32::from(sample) / 32_768.0);
@@ -1476,35 +1511,36 @@ impl PcmConverter {
         let in_rate = buffer.format.sample_rate;
         let out_rate = Self::OUTPUT_FORMAT.sample_rate;
         if (in_rate - out_rate).abs() < f64::EPSILON {
-            return mono.into_iter().map(float_to_i16).collect();
+            return mono.iter().copied().map(float_to_i16).collect();
         }
         let out_frames = ((frames as f64) * (out_rate / in_rate)).floor() as usize;
         if out_frames == 0 {
             return Vec::new();
         }
         let step = in_rate / out_rate;
+        let last = frames - 1;
         let mut out = Vec::with_capacity(out_frames);
         for i in 0..out_frames {
             let src_pos = (i as f64) * step;
             let idx = src_pos.floor() as usize;
             let frac = (src_pos - idx as f64) as f32;
-            let s0 = mono[idx.min(frames - 1)];
-            let s1 = mono[(idx + 1).min(frames - 1)];
+            let s0 = mono[idx.min(last)];
+            let s1 = mono[(idx + 1).min(last)];
             out.push(float_to_i16(s0 + (s1 - s0) * frac));
         }
         out
     }
 
-    fn downmix_mono(&self, buffer: &PcmAudioBuffer, frames: usize) -> Vec<f32> {
+    fn downmix_mono<'a>(&self, buffer: &'a PcmAudioBuffer, frames: usize) -> Cow<'a, [f32]> {
         if let Some(ref map) = self.channel_map
             && let Some(&ch_idx) = map.first()
             && let Some(ch) = buffer.channels.get(ch_idx)
         {
-            return ch[..frames].to_vec();
+            return Cow::Borrowed(&ch[..frames]);
         }
         let ch_count = buffer.channels.len();
         if ch_count == 1 {
-            return buffer.channels[0][..frames].to_vec();
+            return Cow::Borrowed(&buffer.channels[0][..frames]);
         }
         let inv = 1.0 / (ch_count as f32);
         let mut mono = Vec::with_capacity(frames);
@@ -1512,7 +1548,7 @@ impl PcmConverter {
             let sum: f32 = buffer.channels.iter().map(|ch| ch[frame_idx]).sum();
             mono.push(sum * inv);
         }
-        mono
+        Cow::Owned(mono)
     }
 }
 
@@ -1578,11 +1614,16 @@ impl PcmChunker {
     /// Pushes samples and returns all completed little-endian PCM16 chunks in order.
     pub fn push(&mut self, samples: &[i16]) -> Vec<Vec<u8>> {
         self.pending.extend_from_slice(samples);
-        let mut out = Vec::new();
-        while self.pending.len() >= self.samples_per_chunk {
-            let chunk: Vec<i16> = self.pending.drain(..self.samples_per_chunk).collect();
-            out.push(Self::little_endian(&chunk));
+        if self.samples_per_chunk == 0 || self.pending.len() < self.samples_per_chunk {
+            return Vec::new();
         }
+        let num_chunks = self.pending.len() / self.samples_per_chunk;
+        let consume = num_chunks * self.samples_per_chunk;
+        let mut out = Vec::with_capacity(num_chunks);
+        for chunk in self.pending[..consume].chunks_exact(self.samples_per_chunk) {
+            out.push(Self::little_endian(chunk));
+        }
+        self.pending.drain(..consume);
         out
     }
 
@@ -1591,8 +1632,9 @@ impl PcmChunker {
         if self.pending.is_empty() {
             return None;
         }
-        let tail = std::mem::take(&mut self.pending);
-        Some(Self::little_endian(&tail))
+        let bytes = Self::little_endian(&self.pending);
+        self.pending.clear();
+        Some(bytes)
     }
 
     /// Encodes signed 16-bit samples as packed little-endian bytes.

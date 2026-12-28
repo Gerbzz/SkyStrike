@@ -884,10 +884,15 @@ pub fn scan_secure_tree<E: Clone>(
 ) -> ScanResult {
     let end = ops.now_secs() + deadline_secs;
     let mut out = ScanResult::default();
+    let mut stack: Vec<(E, String, String)> = Vec::with_capacity(roots.len());
+    let mut web_buf: Vec<(E, String, String)> = Vec::new();
 
-    let tag_batch = |els: Vec<E>, ops: &mut dyn UiaOps<E>, capped: &mut bool| {
-        let mut non_web: Vec<(E, String, String)> = Vec::new();
-        let mut web: Vec<(E, String, String)> = Vec::new();
+    let mut tag_batch = |els: Vec<E>,
+                         ops: &mut dyn UiaOps<E>,
+                         stack: &mut Vec<(E, String, String)>,
+                         capped: &mut bool| {
+        stack.reserve(els.len());
+        web_buf.clear();
         for el in els {
             if ops.now_secs() >= end {
                 *capped = true;
@@ -911,17 +916,16 @@ pub fn scan_secure_tree<E: Clone>(
                 String::new()
             };
             if is_web_area(&ct, &fw, &cls) {
-                web.push((el, ct, cls));
+                web_buf.push((el, ct, cls));
             } else {
-                non_web.push((el, ct, cls));
+                stack.push((el, ct, cls));
             }
         }
         // Stack is LIFO: push non-web first so web areas sit on top.
-        non_web.extend(web);
-        non_web
+        stack.append(&mut web_buf);
     };
 
-    let mut stack = tag_batch(roots, ops, &mut out.capped);
+    tag_batch(roots, ops, &mut stack, &mut out.capped);
     let mut seen = 0usize;
 
     while let Some((el, ct, cls)) = stack.pop() {
@@ -941,8 +945,7 @@ pub fn scan_secure_tree<E: Clone>(
             continue;
         }
         if let UiaRead::Value(kids) = ops.children(&el) {
-            let tagged = tag_batch(kids, ops, &mut out.capped);
-            stack.extend(tagged);
+            tag_batch(kids, ops, &mut stack, &mut out.capped);
         }
     }
 
@@ -988,26 +991,34 @@ impl WindowLayerEntry {
     }
 }
 
-/// Normalizes a Windows path for case-insensitive comparison against system root.
-fn normalize_win_path(path: &str) -> String {
+/// Returns `true` when `path` points to `<drive>:\windows\<relative_tail>` on a
+/// valid drive letter (rejecting arbitrary user paths or UNC shares).
+fn is_exact_windows_binary(path: &str, relative_tail: &str) -> bool {
     let trimmed = path.trim();
     let stripped = trimmed
         .strip_prefix(r"\\?\")
         .or_else(|| trimmed.strip_prefix(r"\??\"))
         .unwrap_or(trimmed);
-    stripped.replace('/', "\\").to_ascii_lowercase()
-}
-
-/// Returns `true` when `path` points to `<drive>:\windows\<relative_tail>` on a
-/// valid drive letter (rejecting arbitrary user paths or UNC shares).
-fn is_exact_windows_binary(path: &str, relative_tail: &str) -> bool {
-    let norm = normalize_win_path(path);
-    let bytes = norm.as_bytes();
-    if bytes.len() < 3 || !bytes[0].is_ascii_alphabetic() || bytes[1] != b':' || bytes[2] != b'\\' {
+    let bytes = stripped.as_bytes();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+    {
         return false;
     }
-    let after_drive = &norm[3..];
-    after_drive == format!("windows\\{}", relative_tail.to_ascii_lowercase())
+    let after_drive = &bytes[3..];
+    let tail = relative_tail.as_bytes();
+    if after_drive.len() != 8 + tail.len()
+        || !after_drive[..7].eq_ignore_ascii_case(b"windows")
+        || !matches!(after_drive[7], b'\\' | b'/')
+    {
+        return false;
+    }
+    after_drive[8..]
+        .iter()
+        .zip(tail)
+        .all(|(&a, &b)| (if a == b'/' { b'\\' } else { a }).eq_ignore_ascii_case(&b))
 }
 
 /// Returns `true` ONLY for trusted non-focus Windows shell processes running
@@ -1019,26 +1030,28 @@ pub fn is_system_non_focus_owner(
     pid: u32,
     process_path: &dyn Fn(u32) -> Option<String>,
 ) -> bool {
+    let cls = class_name.trim();
+    let owner = owner_name.map(str::trim);
+    let explorer_ok = NON_FOCUS_EXPLORER_CLASSES
+        .iter()
+        .any(|&c| cls.eq_ignore_ascii_case(c))
+        && owner.is_none_or(|n| {
+            n.eq_ignore_ascii_case("explorer.exe") || n.eq_ignore_ascii_case("explorer")
+        });
+    let dwm_ok =
+        owner.is_none_or(|n| n.eq_ignore_ascii_case("dwm.exe") || n.eq_ignore_ascii_case("dwm"));
+    if !explorer_ok && !dwm_ok {
+        return false;
+    }
     let Some(raw_path) = process_path(pid) else {
         return false;
     };
-    let cls_lower = class_name.trim().to_ascii_lowercase();
-    let owner_lower = owner_name.map(|s| s.trim().to_ascii_lowercase());
 
-    if is_exact_windows_binary(&raw_path, "explorer.exe")
-        && NON_FOCUS_EXPLORER_CLASSES.contains(&cls_lower.as_str())
-        && owner_lower
-            .as_deref()
-            .is_none_or(|n| matches!(n, "explorer.exe" | "explorer"))
-    {
+    if explorer_ok && is_exact_windows_binary(&raw_path, "explorer.exe") {
         return true;
     }
 
-    if is_exact_windows_binary(&raw_path, "system32\\dwm.exe")
-        && owner_lower
-            .as_deref()
-            .is_none_or(|n| matches!(n, "dwm.exe" | "dwm"))
-    {
+    if dwm_ok && is_exact_windows_binary(&raw_path, "system32\\dwm.exe") {
         return true;
     }
 
@@ -1069,7 +1082,7 @@ pub fn is_taskbar_tray_item(entry: &WindowLayerEntry, taskbar_strips: &[MaskRect
 /// Computes each monitor's taskbar strip from `(monitor_rect, work_rect)` pairs
 /// (corresponding to `MONITORINFO.rcMonitor` and `MONITORINFO.rcWork`).
 pub fn taskbar_strips_from_monitors(monitors: &[(MaskRect, MaskRect)]) -> Vec<MaskRect> {
-    let mut strips = Vec::new();
+    let mut strips = Vec::with_capacity(monitors.len());
     for &(mon, work) in monitors {
         if !mon.is_valid() || !work.is_valid() {
             continue;
@@ -1182,13 +1195,10 @@ pub fn wants_manual_accessibility(exe_name: Option<&str>, is_electron: bool) -> 
     let Some(name) = exe_name else {
         return false;
     };
-    let file = name
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or(name)
-        .trim()
-        .to_ascii_lowercase();
-    CHROMIUM_BROWSER_EXES.contains(&file.as_str())
+    let file = name.rsplit(['\\', '/']).next().unwrap_or(name).trim();
+    CHROMIUM_BROWSER_EXES
+        .iter()
+        .any(|&exe| file.eq_ignore_ascii_case(exe))
 }
 
 /// Outcome of requesting accessibility tree enablement on one process.
@@ -1680,13 +1690,15 @@ impl SecureFieldMask {
             };
         };
 
-        let (known, due) = {
+        let due = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             let now = (self.hooks.now_secs)();
-            let known = match &st.last_scan {
-                Some((last_pid, _, rects)) if *last_pid == pid => rects.clone(),
-                _ => Vec::new(),
-            };
+            if page_hold.is_none()
+                && let Some((last_pid, _, rects)) = &st.last_scan
+                && *last_pid == pid
+            {
+                out.extend_from_slice(rects);
+            }
             let due = !st.scanning
                 && match &st.last_scan {
                     Some((last_pid, last_at, _)) => {
@@ -1697,7 +1709,7 @@ impl SecureFieldMask {
             if due {
                 st.scanning = true;
             }
-            (known, due)
+            due
         };
 
         if due {
@@ -1734,7 +1746,6 @@ impl SecureFieldMask {
             return Verdict::Hold(hold);
         }
 
-        out.extend(known);
         Verdict::Mask(out)
     }
 
@@ -2064,6 +2075,42 @@ mod win_uia {
         }
     }
 
+    fn first_visible_hwnd_for_pid(target_pid: u32) -> Option<isize> {
+        struct Ctx {
+            pid: u32,
+            found: Option<isize>,
+        }
+        unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            unsafe {
+                let ctx = &mut *(lparam.0 as *mut Ctx);
+                let mut pid = 0u32;
+                GetWindowThreadProcessId(hwnd, Some(&mut pid));
+                if pid == ctx.pid && IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                    let mut cloaked = 0u32;
+                    let _ = DwmGetWindowAttribute(
+                        hwnd,
+                        DWMWA_CLOAKED,
+                        (&raw mut cloaked).cast(),
+                        std::mem::size_of::<u32>() as u32,
+                    );
+                    if cloaked == 0 {
+                        ctx.found = Some(hwnd.0 as isize);
+                        return BOOL(0);
+                    }
+                }
+            }
+            BOOL(1)
+        }
+        let mut ctx = Ctx {
+            pid: target_pid,
+            found: None,
+        };
+        unsafe {
+            let _ = EnumWindows(Some(cb), LPARAM(std::ptr::from_mut(&mut ctx) as isize));
+        }
+        ctx.found
+    }
+
     fn visible_hwnds_for_pid(target_pid: u32) -> Vec<isize> {
         struct Ctx {
             pid: u32,
@@ -2145,7 +2192,13 @@ mod win_uia {
                     return BOOL(1);
                 }
                 let visible = IsWindowVisible(hwnd).as_bool();
+                if !visible {
+                    return BOOL(1);
+                }
                 let iconic = IsIconic(hwnd).as_bool();
+                if iconic {
+                    return BOOL(1);
+                }
                 let mut cloaked = 0u32;
                 let _ = DwmGetWindowAttribute(
                     hwnd,
@@ -2153,6 +2206,9 @@ mod win_uia {
                     (&raw mut cloaked).cast(),
                     std::mem::size_of::<u32>() as u32,
                 );
+                if cloaked != 0 {
+                    return BOOL(1);
+                }
                 let mut r = RECT::default();
                 if DwmGetWindowAttribute(
                     hwnd,
@@ -2331,8 +2387,7 @@ mod win_uia {
         }
 
         fn app_element(&mut self, pid: u32) -> UiaRead<IUIAutomationElement> {
-            let hwnds = visible_hwnds_for_pid(pid);
-            let Some(&first) = hwnds.first() else {
+            let Some(first) = first_visible_hwnd_for_pid(pid) else {
                 return UiaRead::Absent;
             };
             let h = HWND(first as *mut std::ffi::c_void);
@@ -2468,10 +2523,14 @@ mod win_uia {
         }
 
         fn on_opaque_page(&mut self, page: &IUIAutomationElement) {
-            let id = self.element_id(page);
-            let pid = unsafe { page.CurrentProcessId() }.unwrap_or(0).max(0) as u32;
-            let hwnd = visible_hwnds_for_pid(pid).into_iter().next().unwrap_or(0);
             let runtime_id = read_runtime_id(page).unwrap_or_default();
+            let id = if !runtime_id.is_empty() {
+                hash_runtime_id(&runtime_id)
+            } else {
+                page.as_raw() as usize as u64
+            };
+            let pid = unsafe { page.CurrentProcessId() }.unwrap_or(0).max(0) as u32;
+            let hwnd = first_visible_hwnd_for_pid(pid).unwrap_or(0);
             let mut pages = remembered_pages().lock().unwrap_or_else(|e| e.into_inner());
             if pages.len() >= MAX_REMEMBERED_PAGES {
                 pages.clear();

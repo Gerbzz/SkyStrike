@@ -158,11 +158,15 @@ impl AdaptiveEnergyVad {
         }
         let chunk_ms =
             (((samples.len() as u64) * 1000) / (self.sample_rate_hz as u64)).max(1) as u32;
-        let (_rms, db) = chunk_rms_dbfs(samples);
+        let db = if neural.is_some() {
+            -120.0
+        } else {
+            chunk_rms_dbfs(samples).1
+        };
         let threshold_db = self.min_db.max(self.noise_db + self.margin_db);
         let voiced = neural.unwrap_or(db > threshold_db);
 
-        if !voiced && !self.active {
+        if !voiced && !self.active && neural.is_none() {
             self.noise_db = 0.95 * self.noise_db + 0.05 * db;
         }
 
@@ -239,35 +243,40 @@ impl AdaptiveEnergyVad {
             self.silent_ms = self.silent_ms.saturating_add(chunk_ms);
         }
 
-        if !voiced && !self.early_stt_fired && self.silent_ms >= self.early_stt_ms {
-            self.early_stt_fired = true;
-            out.push(VadSignal::EarlySttTrigger {
-                pcm_so_far: self.utterance.clone(),
-            });
-        }
-
-        if !voiced && !self.shortcut_fired && self.silent_ms >= self.shortcut_pause_ms {
-            self.shortcut_fired = true;
-            out.push(VadSignal::ShortcutPauseReached {
-                pcm: self.utterance.clone(),
-            });
-        }
-
-        if self.active_elapsed_ms >= self.next_partial_ms {
-            self.next_partial_ms = self.next_partial_ms.saturating_add(self.partial_intent_ms);
-            out.push(VadSignal::PartialIntentTrigger {
-                pcm_so_far: self.utterance.clone(),
-                elapsed_ms: self.active_elapsed_ms,
-            });
-        }
-
         let escaped = self.noise_escape_ms > 0 && self.steady_ms >= self.noise_escape_ms;
+        let hangover_expired = self.silent_ms >= self.hangover_ms;
+        let will_end =
+            hangover_expired || escaped || self.active_elapsed_ms >= self.max_utterance_ms;
+
+        if !will_end {
+            if !voiced && !self.early_stt_fired && self.silent_ms >= self.early_stt_ms {
+                self.early_stt_fired = true;
+                out.push(VadSignal::EarlySttTrigger {
+                    pcm_so_far: self.utterance.clone(),
+                });
+            }
+
+            if !voiced && !self.shortcut_fired && self.silent_ms >= self.shortcut_pause_ms {
+                self.shortcut_fired = true;
+                out.push(VadSignal::ShortcutPauseReached {
+                    pcm: self.utterance.clone(),
+                });
+            }
+
+            if self.active_elapsed_ms >= self.next_partial_ms {
+                self.next_partial_ms = self.next_partial_ms.saturating_add(self.partial_intent_ms);
+                out.push(VadSignal::PartialIntentTrigger {
+                    pcm_so_far: self.utterance.clone(),
+                    elapsed_ms: self.active_elapsed_ms,
+                });
+            }
+        }
+
         if escaped {
             self.noise_db = self.noise_db.max(self.steady_hi);
         }
 
-        let hangover_expired = self.silent_ms >= self.hangover_ms;
-        if hangover_expired || escaped || self.active_elapsed_ms >= self.max_utterance_ms {
+        if will_end {
             let mut pcm = std::mem::take(&mut self.utterance);
             if hangover_expired && let Some(pad_ms) = self.trailing_pad_ms {
                 let pad_samples =
@@ -410,6 +419,35 @@ mod tests {
                 .all(|&s| s == 42)
         );
         assert!(!vad.is_active());
+    }
+
+    #[test]
+    fn skips_redundant_clones_when_speech_end_fires_same_chunk_and_preserves_noise_floor_with_neural()
+     {
+        let mut vad = AdaptiveEnergyVad::new(16_000);
+        vad.early_stt_ms = 20;
+        vad.shortcut_pause_ms = 20;
+        vad.hangover_ms = 20;
+        vad.partial_intent_ms = 110;
+        let speech = vec![8_000i16; 320];
+        let silence = vec![0i16; 320];
+
+        for _ in 0..5 {
+            let _ = vad.feed(&speech);
+        }
+        assert!(vad.is_active());
+
+        // Single 20 ms silence hits early_stt, shortcut_pause, partial_intent, AND hangover_ms at once.
+        let sigs = vad.feed(&silence);
+        assert_eq!(sigs.len(), 1);
+        assert!(matches!(sigs[0], VadSignal::SpeechEnd { .. }));
+
+        // Neural classification must not corrupt noise_floor_db with a sentinel -120 dB value.
+        let mut nvad = AdaptiveEnergyVad::new(16_000);
+        let initial_noise = nvad.noise_floor_db();
+        let mut out = Vec::new();
+        nvad.feed_classified_into(&speech, Some(false), &mut out);
+        assert_eq!(nvad.noise_floor_db(), initial_noise);
     }
 
     #[test]

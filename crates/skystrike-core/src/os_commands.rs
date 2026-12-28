@@ -1296,18 +1296,23 @@ impl PlanError {
 /// Format the correction prompt sent back to a model after an invalid call.
 pub fn plan_again(message: &str, hint: Option<&str>) -> String {
     let trimmed = message.strip_suffix('.').unwrap_or(message);
-    let mut parts = Vec::with_capacity(3);
-    parts.push(format!("Nothing ran. {trimmed}."));
-    if let Some(h) = hint
-        && !h.is_empty()
-    {
-        parts.push(h.to_string());
+    const TAIL: &str = "Do not repeat earlier actions. Send a corrected plan in a new desktop call, or answer if no action is needed.";
+    let hint_str = hint.filter(|h| !h.is_empty());
+    let cap = "Nothing ran. ".len()
+        + trimmed.len()
+        + 2
+        + hint_str.map_or(0, |h| h.len() + 1)
+        + TAIL.len();
+    let mut out = String::with_capacity(cap);
+    out.push_str("Nothing ran. ");
+    out.push_str(trimmed);
+    out.push_str(". ");
+    if let Some(h) = hint_str {
+        out.push_str(h);
+        out.push(' ');
     }
-    parts.push(
-        "Do not repeat earlier actions. Send a corrected plan in a new desktop call, or answer if no action is needed."
-            .to_string(),
-    );
-    parts.join(" ")
+    out.push_str(TAIL);
+    out
 }
 
 /// Serializable JSON Schema representation of the `desktop` function tool.
@@ -1506,7 +1511,13 @@ pub fn model_tool(
 
 /// Return the ordered list of allowed `open` app and folder names for `platform`.
 pub fn app_names(platform: Platform) -> Vec<&'static str> {
-    let mut names: Vec<&'static str> = PROGRAMS.iter().map(|p| p.id).collect();
+    let extra = if platform == Platform::Win32 {
+        WINDOWS_APPS.len()
+    } else {
+        0
+    };
+    let mut names: Vec<&'static str> = Vec::with_capacity(PROGRAMS.len() + FOLDERS.len() + extra);
+    names.extend(PROGRAMS.iter().map(|p| p.id));
     names.extend_from_slice(FOLDERS);
     if platform == Platform::Win32 {
         for &name in WINDOWS_APPS {
@@ -1520,7 +1531,7 @@ pub fn app_names(platform: Platform) -> Vec<&'static str> {
 
 /// Normalize an app name or common model alias (e.g. `"Google Chrome.app"` -> `"chrome"`).
 pub fn app_name(text: &str) -> String {
-    let collapsed = collapse_whitespace(&text.trim().to_lowercase());
+    let collapsed = collapse_whitespace_lower(text.trim());
     let name = collapsed.strip_suffix(".app").unwrap_or(&collapsed);
     for &(alias, target) in APP_ALIASES {
         if alias == name {
@@ -1543,14 +1554,17 @@ fn is_supported_app_name(name: &str, platform: Platform) -> bool {
 /// Normalize a shortcut string onto canonical driver keys while keeping empty
 /// components intact so malformed chords like `"+delete"` or `"ctrl++a"` fail validation.
 pub fn normalize_shortcut(value: &str) -> String {
-    let collapsed = collapse_whitespace(&value.to_lowercase());
+    let collapsed = collapse_whitespace_lower(value);
     let trimmed = collapsed.trim();
     let compact = compact_plus(trimmed);
-    compact
-        .split('+')
-        .map(map_key_alias)
-        .collect::<Vec<_>>()
-        .join("+")
+    let mut out = String::with_capacity(compact.len());
+    for (i, part) in compact.split('+').enumerate() {
+        if i > 0 {
+            out.push('+');
+        }
+        out.push_str(map_key_alias(part));
+    }
+    out
 }
 
 fn map_key_alias(part: &str) -> &str {
@@ -1648,11 +1662,30 @@ pub fn without_trailing_punctuation(text: &str) -> &str {
     })
 }
 
+/// Collapse runs of Unicode whitespace into a single ASCII space `' '`, lowercasing in one pass.
+fn collapse_whitespace_lower(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_ws = false;
+    for ch in input.chars() {
+        if ch.is_whitespace() {
+            if !in_ws {
+                out.push(' ');
+                in_ws = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            in_ws = false;
+        }
+    }
+    out
+}
+
 /// Normalize a spoken command for exact phrase matching.
 pub fn spoken(input: &str) -> String {
-    let lowered = input.trim().to_lowercase();
-    let stripped = without_trailing_punctuation(&lowered).trim();
-    let collapsed = collapse_whitespace(stripped);
+    let stripped = without_trailing_punctuation(input.trim()).trim();
+    let collapsed = collapse_whitespace_lower(stripped);
     let no_prefix = without_command_prefix(&collapsed);
     if let Some(rest) = no_prefix.strip_suffix(", please") {
         rest.to_string()
@@ -1751,8 +1784,7 @@ fn normalize_phrase(text: &str) -> String {
             _ => cleaned.push(ch),
         }
     }
-    let lowered = cleaned.to_lowercase();
-    let collapsed = collapse_whitespace(&lowered);
+    let collapsed = collapse_whitespace_lower(&cleaned);
     let trimmed_end = collapsed.trim_end();
     without_trailing_punctuation(trimmed_end).trim().to_string()
 }
@@ -2031,17 +2063,18 @@ pub fn local(input: &str, language: &str, platform: Platform) -> Option<CommandS
         }
         let mut press = normalize_shortcut(&hyphen_between_words_to_space(raw_chord));
         if !press.contains('+') && press.contains(' ') {
-            let mut words: Vec<&str> = press.split(' ').collect();
-            let mut modifiers: Vec<String> = Vec::new();
-            while modifiers.len() < 4 && words.len() > 1 {
-                let key = normalize_shortcut(words[0]);
+            let words: Vec<&str> = press.split(' ').collect();
+            let mut modifiers: Vec<String> = Vec::with_capacity(5);
+            let mut idx = 0;
+            while modifiers.len() < 4 && words.len() - idx > 1 {
+                let key = normalize_shortcut(words[idx]);
                 if !is_modifier(&key) {
                     break;
                 }
                 modifiers.push(key);
-                words.remove(0);
+                idx += 1;
             }
-            let tail = normalize_shortcut(&words.join(" "));
+            let tail = normalize_shortcut(&words[idx..].join(" "));
             modifiers.push(tail);
             press = modifiers.join("+");
         }

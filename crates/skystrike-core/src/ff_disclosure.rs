@@ -142,7 +142,10 @@ impl Consent {
     /// everyone in `recipients`. An empty list (everything stays local) still
     /// requires the first acceptance.
     pub fn covers<S: AsRef<str>>(&self, recipients: &[S]) -> bool {
-        self.accepted.is_some() && self.unaccepted(recipients).is_empty()
+        let Some(set) = self.accepted.as_ref() else {
+            return false;
+        };
+        recipients.iter().all(|r| set.contains(r.as_ref()))
     }
 
     /// Records acceptance ("I understand"): grows the accepted set to include
@@ -183,36 +186,80 @@ impl Consent {
 /// Maps a UI provider name to its brain vendor prefix (matching `BrainLaunch.provider(named:)`).
 /// Unknown names fall back to `"openrouter"`.
 pub fn provider_vendor(provider_name: &str) -> &'static str {
-    match provider_name.to_ascii_lowercase().as_str() {
-        "openrouter" => "openrouter",
-        "openai" => "openai",
-        "anthropic" => "anthropic",
-        "gemini" => "gemini",
-        "deepseek" => "deepseek",
-        "local" => "ollama",
-        "chatgpt plan" => "chatgpt",
-        "demo" => "fake",
-        _ => "openrouter",
+    if provider_name.eq_ignore_ascii_case("openrouter") {
+        "openrouter"
+    } else if provider_name.eq_ignore_ascii_case("openai") {
+        "openai"
+    } else if provider_name.eq_ignore_ascii_case("anthropic") {
+        "anthropic"
+    } else if provider_name.eq_ignore_ascii_case("gemini") {
+        "gemini"
+    } else if provider_name.eq_ignore_ascii_case("deepseek") {
+        "deepseek"
+    } else if provider_name.eq_ignore_ascii_case("local") {
+        "ollama"
+    } else if provider_name.eq_ignore_ascii_case("chatgpt plan") {
+        "chatgpt"
+    } else if provider_name.eq_ignore_ascii_case("demo") {
+        "fake"
+    } else {
+        "openrouter"
     }
+}
+
+fn eq_ignore_ascii_case_any(s: &str, candidates: &[&str]) -> bool {
+    candidates.iter().any(|c| s.eq_ignore_ascii_case(c))
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 /// The company that receives data for a brain vendor prefix; `None` when
 /// nothing leaves the machine (a local model, the scripted Demo).
 pub fn company(vendor: &str) -> Option<&'static str> {
-    match vendor.to_ascii_lowercase().as_str() {
-        "openrouter" => Some("OpenRouter"),
-        "openai" | "openai-responses" | "openai-realtime" | "realtime" | "openai-decisions"
-        | "decisions" | "chatgpt" | "codex" => Some("OpenAI"),
-        "anthropic" | "claude" => Some("Anthropic"),
-        "gemini" | "google" | "gemini-live" | "gemini-duplex" | "gemini-computer-use" => {
-            Some("Google")
-        }
-        "deepseek" => Some("DeepSeek"),
-        "dashscope" | "qwen" | "qwen-omni" => Some("Alibaba Cloud"),
-        "vercel" => Some("Vercel"),
-        "groq" => Some("Groq"),
-        "jev" | "typesafe" => Some("TypeSafe"),
-        _ => None,
+    if vendor.eq_ignore_ascii_case("openrouter") {
+        Some("OpenRouter")
+    } else if eq_ignore_ascii_case_any(
+        vendor,
+        &[
+            "openai",
+            "openai-responses",
+            "openai-realtime",
+            "realtime",
+            "openai-decisions",
+            "decisions",
+            "chatgpt",
+            "codex",
+        ],
+    ) {
+        Some("OpenAI")
+    } else if eq_ignore_ascii_case_any(vendor, &["anthropic", "claude"]) {
+        Some("Anthropic")
+    } else if eq_ignore_ascii_case_any(
+        vendor,
+        &[
+            "gemini",
+            "google",
+            "gemini-live",
+            "gemini-duplex",
+            "gemini-computer-use",
+        ],
+    ) {
+        Some("Google")
+    } else if vendor.eq_ignore_ascii_case("deepseek") {
+        Some("DeepSeek")
+    } else if eq_ignore_ascii_case_any(vendor, &["dashscope", "qwen", "qwen-omni"]) {
+        Some("Alibaba Cloud")
+    } else if vendor.eq_ignore_ascii_case("vercel") {
+        Some("Vercel")
+    } else if vendor.eq_ignore_ascii_case("groq") {
+        Some("Groq")
+    } else if eq_ignore_ascii_case_any(vendor, &["jev", "typesafe"]) {
+        Some("TypeSafe")
+    } else {
+        None
     }
 }
 
@@ -220,21 +267,34 @@ pub fn company(vendor: &str) -> Option<&'static str> {
 /// OpenRouter -> `"Google"`); `None` when the prefix is unknown or absent.
 pub fn model_company(model: &str) -> Option<&'static str> {
     let (prefix, _) = model.split_once('/')?;
-    match prefix.to_ascii_lowercase().as_str() {
-        "google" => Some("Google"),
-        "openai" => Some("OpenAI"),
-        "anthropic" => Some("Anthropic"),
-        "meta-llama" | "meta" => Some("Meta"),
-        "mistralai" | "mistral" => Some("Mistral"),
-        "qwen" => Some("Alibaba Cloud"),
-        "x-ai" | "xai" => Some("xAI"),
-        "deepseek" => Some("DeepSeek"),
-        "moonshotai" => Some("Moonshot AI"),
-        "z-ai" => Some("Zhipu AI"),
-        "amazon" => Some("Amazon"),
-        "microsoft" => Some("Microsoft"),
-        "cohere" => Some("Cohere"),
-        _ => None,
+    if prefix.eq_ignore_ascii_case("google") {
+        Some("Google")
+    } else if prefix.eq_ignore_ascii_case("openai") {
+        Some("OpenAI")
+    } else if prefix.eq_ignore_ascii_case("anthropic") {
+        Some("Anthropic")
+    } else if eq_ignore_ascii_case_any(prefix, &["meta-llama", "meta"]) {
+        Some("Meta")
+    } else if eq_ignore_ascii_case_any(prefix, &["mistralai", "mistral"]) {
+        Some("Mistral")
+    } else if prefix.eq_ignore_ascii_case("qwen") {
+        Some("Alibaba Cloud")
+    } else if eq_ignore_ascii_case_any(prefix, &["x-ai", "xai"]) {
+        Some("xAI")
+    } else if prefix.eq_ignore_ascii_case("deepseek") {
+        Some("DeepSeek")
+    } else if prefix.eq_ignore_ascii_case("moonshotai") {
+        Some("Moonshot AI")
+    } else if prefix.eq_ignore_ascii_case("z-ai") {
+        Some("Zhipu AI")
+    } else if prefix.eq_ignore_ascii_case("amazon") {
+        Some("Amazon")
+    } else if prefix.eq_ignore_ascii_case("microsoft") {
+        Some("Microsoft")
+    } else if prefix.eq_ignore_ascii_case("cohere") {
+        Some("Cohere")
+    } else {
+        None
     }
 }
 
@@ -250,19 +310,24 @@ pub fn planner_name(provider: &str, model: Option<&str>) -> Option<String> {
     Some(co.to_string())
 }
 
-fn self_hosted_label(vendor: &str) -> Option<&'static str> {
-    match vendor {
-        "ollama" => Some("Ollama"),
-        "lmstudio" => Some("LM Studio"),
-        "vllm" => Some("vLLM"),
-        "nemotron" => Some("Nemotron"),
-        "openai-compatible" => Some("model"),
-        _ => None,
+fn self_hosted_info(vendor: &str) -> Option<(&'static str, &'static str)> {
+    if vendor.eq_ignore_ascii_case("ollama") {
+        Some(("ollama", "Ollama"))
+    } else if vendor.eq_ignore_ascii_case("lmstudio") {
+        Some(("lmstudio", "LM Studio"))
+    } else if vendor.eq_ignore_ascii_case("vllm") {
+        Some(("vllm", "vLLM"))
+    } else if vendor.eq_ignore_ascii_case("nemotron") {
+        Some(("nemotron", "Nemotron"))
+    } else if vendor.eq_ignore_ascii_case("openai-compatible") {
+        Some(("openai-compatible", "model"))
+    } else {
+        None
     }
 }
 
 /// Extracts the host component from a URL string (scheme://[userinfo@]host[:port][/...]).
-fn extract_url_host(raw: &str) -> Option<String> {
+fn extract_url_host(raw: &str) -> Option<&str> {
     let (scheme, after_scheme) = raw.split_once("://")?;
     let mut scheme_chars = scheme.chars();
     if !scheme_chars.next().is_some_and(|c| c.is_ascii_alphabetic())
@@ -298,7 +363,7 @@ fn extract_url_host(raw: &str) -> Option<String> {
                 return None;
             }
         }
-        return Some(ipv6.to_string());
+        return Some(ipv6);
     }
 
     let host = match hostport.split_once(':') {
@@ -311,11 +376,7 @@ fn extract_url_host(raw: &str) -> Option<String> {
         None => hostport,
     };
 
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_string())
-    }
+    if host.is_empty() { None } else { Some(host) }
 }
 
 /// A self-hosted server off this machine (`"the vLLM server at gpu-box.lan"`);
@@ -328,7 +389,7 @@ pub fn remote_server(base_url: Option<&str>, label: &str) -> Option<String> {
     let Some(host) = extract_url_host(raw) else {
         return Some(format!("the {label} server at {raw}"));
     };
-    if is_loopback(&host) {
+    if is_loopback(host) {
         None
     } else {
         Some(format!("the {label} server at {host}"))
@@ -362,26 +423,26 @@ fn recipient_inner(
         Some((v, r)) => (v, r),
         None => (raw, ""),
     };
-    let vendor = raw_vendor.trim().to_ascii_lowercase();
+    let vendor = raw_vendor.trim();
     let rest = raw_rest.trim();
 
-    if OFFLINE_SPECS.contains(&vendor.as_str()) {
+    if eq_ignore_ascii_case_any(vendor, OFFLINE_SPECS) {
         return None;
     }
-    if vendor == "structured" {
+    if vendor.eq_ignore_ascii_case("structured") {
         return recipient_inner(Some(rest), base_url);
     }
-    if (vendor == "jev" || vendor == "typesafe")
-        && rest.to_ascii_lowercase().starts_with("openrouter:")
+    if eq_ignore_ascii_case_any(vendor, &["jev", "typesafe"])
+        && starts_with_ignore_ascii_case(rest, "openrouter:")
     {
         return Some("OpenRouter".to_string());
     }
-    if let Some(label) = self_hosted_label(&vendor) {
-        let url = base_url(&vendor);
+    if let Some((canonical, label)) = self_hosted_info(vendor) {
+        let url = base_url(canonical);
         return remote_server(url.as_deref(), label);
     }
-    let Some(co) = company(&vendor) else {
-        return Some(vendor);
+    let Some(co) = company(vendor) else {
+        return Some(vendor.to_ascii_lowercase());
     };
     if let Some(routed) = model_company(rest)
         && routed != co
@@ -446,24 +507,23 @@ pub fn decider_company(spec: Option<&str>) -> Option<&'static str> {
         Some((v, r)) => (v, r),
         None => (raw, ""),
     };
-    match raw_vendor.to_ascii_lowercase().as_str() {
-        "gemini-decision" | "gemini" => Some("Google"),
-        "jev" | "typesafe" => {
-            if rest.to_ascii_lowercase().starts_with("openrouter:") {
-                Some("OpenRouter")
-            } else {
-                Some("TypeSafe")
-            }
+    if eq_ignore_ascii_case_any(raw_vendor, &["gemini-decision", "gemini"]) {
+        Some("Google")
+    } else if eq_ignore_ascii_case_any(raw_vendor, &["jev", "typesafe"]) {
+        if starts_with_ignore_ascii_case(rest, "openrouter:") {
+            Some("OpenRouter")
+        } else {
+            Some("TypeSafe")
         }
-        "structured" => {
-            let inner = rest.split(':').find(|s| !s.is_empty())?;
-            if inner.eq_ignore_ascii_case("openai") {
-                None
-            } else {
-                company(inner)
-            }
+    } else if raw_vendor.eq_ignore_ascii_case("structured") {
+        let inner = rest.split(':').find(|s| !s.is_empty())?;
+        if inner.eq_ignore_ascii_case("openai") {
+            None
+        } else {
+            company(inner)
         }
-        _ => None,
+    } else {
+        None
     }
 }
 
@@ -483,28 +543,38 @@ pub fn decider_spec(env: &HashMap<String, String>, config_text: Option<&str>) ->
 /// too.
 pub fn config_value(wanted: &str, wanted_key: &str, config_text: Option<&str>) -> Option<String> {
     let text = config_text?;
-    let mut section = String::new();
-    let dotted = if wanted.is_empty() {
-        wanted_key.to_string()
-    } else {
-        format!("{wanted}.{wanted_key}")
-    };
+    let mut section = "";
 
     for raw in text.lines() {
         let line = raw.split('#').next().unwrap_or("");
         let t = line.trim();
         if t.starts_with('[') {
-            section = t
-                .trim_matches(|c| c == '[' || c == ']' || c == ' ')
-                .to_string();
+            section = t.trim_matches(|c| c == '[' || c == ']' || c == ' ');
             continue;
         }
         let Some((raw_key, raw_val)) = t.split_once('=') else {
             continue;
         };
-        let key = raw_key.trim().replace('"', "");
-        let value = raw_val.trim().trim_matches(|c| c == '"' || c == '\'');
-        if (section == wanted && key == wanted_key) || (section.is_empty() && key == dotted) {
+        let trimmed_key = raw_key.trim();
+        let key_matches = section == wanted
+            && trimmed_key
+                .bytes()
+                .filter(|&b| b != b'"')
+                .eq(wanted_key.bytes());
+        let dotted_matches = section.is_empty()
+            && if wanted.is_empty() {
+                trimmed_key
+                    .bytes()
+                    .filter(|&b| b != b'"')
+                    .eq(wanted_key.bytes())
+            } else {
+                trimmed_key.bytes().filter(|&b| b != b'"').eq(wanted
+                    .bytes()
+                    .chain(std::iter::once(b'.'))
+                    .chain(wanted_key.bytes()))
+            };
+        if key_matches || dotted_matches {
+            let value = raw_val.trim().trim_matches(|c| c == '"' || c == '\'');
             return if value.is_empty() {
                 None
             } else {
@@ -518,13 +588,14 @@ pub fn config_value(wanted: &str, wanted_key: &str, config_text: Option<&str>) -
 /// Returns `true` for `localhost` and loopback addresses (`127.0.0.0/8`, `::1`,
 /// `0:0:0:0:0:0:0:1`), matching the rule the brain uses.
 pub fn is_loopback(host: &str) -> bool {
-    let lower = host.to_ascii_lowercase();
-    let h = lower.trim_matches(|c| c == '[' || c == ']');
-    if h == "localhost" || h == "::1" || h == "0:0:0:0:0:0:0:1" {
+    let h = host.trim_matches(|c| c == '[' || c == ']');
+    if h.eq_ignore_ascii_case("localhost") || h == "::1" || h == "0:0:0:0:0:0:0:1" {
         return true;
     }
-    let parts: Vec<&str> = h.split('.').collect();
-    parts.len() == 4 && parts[0] == "127" && parts.iter().all(|p| p.parse::<u8>().is_ok())
+    let mut parts = h.split('.');
+    parts.next() == Some("127")
+        && (0..3).all(|_| parts.next().is_some_and(|p| p.parse::<u8>().is_ok()))
+        && parts.next().is_none()
 }
 
 /// The Local (Ollama) model's server when it is not on this machine
@@ -548,10 +619,16 @@ pub fn base_url(
     env: &HashMap<String, String>,
     config_text: Option<&str>,
 ) -> Option<String> {
-    let name = format!(
-        "FREEFALL_{}_BASE_URL",
-        vendor.to_ascii_uppercase().replace('-', "_")
-    );
+    let mut name = String::with_capacity("FREEFALL_".len() + vendor.len() + "_BASE_URL".len());
+    name.push_str("FREEFALL_");
+    for ch in vendor.chars() {
+        if ch == '-' {
+            name.push('_');
+        } else {
+            name.push(ch.to_ascii_uppercase());
+        }
+    }
+    name.push_str("_BASE_URL");
     if let Some(v) = env.get(&name)
         && !v.is_empty()
     {
@@ -567,12 +644,18 @@ pub fn list<S: AsRef<str>>(names: &[S]) -> String {
         0 => String::new(),
         1 => names[0].as_ref().to_string(),
         n => {
-            let head = names[..n - 1]
-                .iter()
-                .map(AsRef::as_ref)
-                .collect::<Vec<_>>()
-                .join(", ");
-            format!("{head} and {}", names[n - 1].as_ref())
+            let extra = (n - 2) * 2 + 5;
+            let cap = names.iter().map(|s| s.as_ref().len()).sum::<usize>() + extra;
+            let mut out = String::with_capacity(cap);
+            for (i, name) in names[..n - 1].iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(name.as_ref());
+            }
+            out.push_str(" and ");
+            out.push_str(names[n - 1].as_ref());
+            out
         }
     }
 }
@@ -700,16 +783,27 @@ pub fn menu_bar_title<S: AsRef<str>>(
     if recipients.is_empty() {
         return "Stays on this Mac".to_string();
     }
-    let comma_joined = || {
-        recipients
-            .iter()
-            .map(AsRef::as_ref)
-            .collect::<Vec<_>>()
-            .join(", ")
+    let comma_joined = |prefix: &str| {
+        let sep = " → ";
+        let extra = (recipients.len() - 1) * 2;
+        let cap = prefix.len()
+            + sep.len()
+            + recipients.iter().map(|s| s.as_ref().len()).sum::<usize>()
+            + extra;
+        let mut out = String::with_capacity(cap);
+        out.push_str(prefix);
+        out.push_str(sep);
+        for (i, r) in recipients.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(r.as_ref());
+        }
+        out
     };
     if voice_only {
         return if active {
-            format!("Voice → {}", comma_joined())
+            comma_joined("Voice")
         } else {
             format!("Voice shared with {} when you talk", list(recipients))
         };
@@ -721,7 +815,7 @@ pub fn menu_bar_title<S: AsRef<str>>(
         CaptureMode::Screen => "Screen",
         CaptureMode::App => app.unwrap_or(""),
     };
-    format!("{prefix} → {}", comma_joined())
+    comma_joined(prefix)
 }
 
 /// The indicator sentence for tooltips, popovers, and Settings: what is sent

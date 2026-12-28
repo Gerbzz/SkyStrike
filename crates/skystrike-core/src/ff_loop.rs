@@ -221,11 +221,24 @@ impl Platform {
 
     /// Parses a platform string loosely (`"macos"`, `"darwin"`, `"windows"`, `"win32"`, `"linux"`).
     pub fn from_str_lossy(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "macos" | "darwin" | "osx" => Some(Self::MacOs),
-            "windows" | "win32" | "win" => Some(Self::Windows),
-            "linux" | "x11" | "wayland" => Some(Self::Linux),
-            _ => None,
+        let t = raw.trim();
+        if t.eq_ignore_ascii_case("macos")
+            || t.eq_ignore_ascii_case("darwin")
+            || t.eq_ignore_ascii_case("osx")
+        {
+            Some(Self::MacOs)
+        } else if t.eq_ignore_ascii_case("windows")
+            || t.eq_ignore_ascii_case("win32")
+            || t.eq_ignore_ascii_case("win")
+        {
+            Some(Self::Windows)
+        } else if t.eq_ignore_ascii_case("linux")
+            || t.eq_ignore_ascii_case("x11")
+            || t.eq_ignore_ascii_case("wayland")
+        {
+            Some(Self::Linux)
+        } else {
+            None
         }
     }
 
@@ -565,11 +578,15 @@ impl LoopElement {
 
     /// Primary human-readable name for the element.
     pub fn element_name(&self) -> String {
-        self.shown_names()
-            .into_iter()
-            .next()
-            .unwrap_or_default()
-            .to_string()
+        [
+            self.title.trim(),
+            self.label.trim(),
+            self.placeholder.trim(),
+        ]
+        .into_iter()
+        .find(|s| !s.is_empty())
+        .unwrap_or_default()
+        .to_string()
     }
 
     /// Short description (`role "name"` or `role`).
@@ -612,7 +629,7 @@ impl LoopElement {
                 self.role.as_str(),
                 "AXSecureTextField" | "AXWebArea" | "document"
             )
-            || self.role.to_ascii_lowercase().contains("text")
+            || contains_ignore_ascii_case(&self.role, "text")
     }
 
     /// Whether the element is a clickable button-like control (not a text field).
@@ -620,18 +637,63 @@ impl LoopElement {
         if self.takes_text() {
             return false;
         }
-        let r = self.role.to_ascii_lowercase();
-        r.contains("button") || r.contains("menuitem") || r == "axlink" || r == "link"
+        contains_ignore_ascii_case(&self.role, "button")
+            || contains_ignore_ascii_case(&self.role, "menuitem")
+            || self.role.eq_ignore_ascii_case("axlink")
+            || self.role.eq_ignore_ascii_case("link")
+    }
+
+    fn field_haystack(&self) -> String {
+        let title = self.title.trim();
+        let label = self.label.trim();
+        let placeholder = self.placeholder.trim();
+        let val = self.value.trim();
+        let cap = self.role.len()
+            + self.subrole.len()
+            + title.len()
+            + label.len()
+            + placeholder.len()
+            + val.len()
+            + 6;
+        let mut hay = String::with_capacity(cap);
+        hay.push_str(&self.role);
+        hay.push(' ');
+        hay.push_str(&self.subrole);
+        hay.push(' ');
+        let mut first = true;
+        let mut push_name = |s: &str| {
+            if !s.is_empty() {
+                if !first {
+                    hay.push(' ');
+                }
+                hay.push_str(s);
+                first = false;
+            }
+        };
+        push_name(title);
+        push_name(label);
+        push_name(placeholder);
+        if !val.is_empty() && val != title && val != label && val != placeholder {
+            push_name(val);
+        }
+        hay
     }
 
     /// Whether Return in this field searches/filters rather than sending a message.
     pub fn is_search_field(&self) -> bool {
         let pats = patterns();
-        let names = self.element_names();
-        if names.iter().any(|n| pats.composer_name.is_match(n)) {
+        let title = self.title.trim();
+        let label = self.label.trim();
+        let placeholder = self.placeholder.trim();
+        let val = self.value.trim();
+        if (!title.is_empty() && pats.composer_name.is_match(title))
+            || (!label.is_empty() && pats.composer_name.is_match(label))
+            || (!placeholder.is_empty() && pats.composer_name.is_match(placeholder))
+            || (!val.is_empty() && pats.composer_name.is_match(val))
+        {
             return false;
         }
-        let hay = format!("{} {} {}", self.role, self.subrole, names.join(" "));
+        let hay = self.field_haystack();
         pats.search_field.is_match(&hay)
     }
 
@@ -640,12 +702,7 @@ impl LoopElement {
         if self.is_search_field() {
             return false;
         }
-        let hay = format!(
-            "{} {} {}",
-            self.role,
-            self.subrole,
-            self.element_names().join(" ")
-        );
+        let hay = self.field_haystack();
         patterns().message_field.is_match(&hay)
     }
 
@@ -654,12 +711,7 @@ impl LoopElement {
         if self.role == "AXSecureTextField" || self.role.eq_ignore_ascii_case("password") {
             return true;
         }
-        let hay = format!(
-            "{} {} {}",
-            self.role,
-            self.subrole,
-            self.element_names().join(" ")
-        );
+        let hay = self.field_haystack();
         patterns().sensitive_field.is_match(&hay)
     }
 }
@@ -689,9 +741,9 @@ impl ElementTableSnapshot {
     /// Elements the safety gate judges a pixel line at `(x, y)` by:
     /// the smallest visible hit, plus the smallest hit including `offscreen` if different.
     pub fn gate_hits(&self, x: i32, y: i32) -> Vec<LoopElement> {
-        let visible = self.hit(x, y).map(|(_, el)| el.clone());
+        let visible = self.hit(x, y).map(|(_, el)| el);
         if self.offscreen.is_empty() {
-            return visible.into_iter().collect();
+            return visible.cloned().into_iter().collect();
         }
         let all_pick = self
             .elements
@@ -700,11 +752,11 @@ impl ElementTableSnapshot {
             .enumerate()
             .filter(|(_, el)| el.contains_point(x, y))
             .min_by_key(|(idx, el)| (el.area(), *idx))
-            .map(|(_, el)| el.clone());
+            .map(|(_, el)| el);
         match (visible, all_pick) {
-            (Some(v), Some(p)) if v != p => vec![v, p],
-            (Some(v), _) => vec![v],
-            (None, Some(p)) => vec![p],
+            (Some(v), Some(p)) if v != p => vec![v.clone(), p.clone()],
+            (Some(v), _) => vec![v.clone()],
+            (None, Some(p)) => vec![p.clone()],
             (None, None) => Vec::new(),
         }
     }
@@ -824,12 +876,18 @@ pub fn keeps_window(cmd: &LoopCommand, platform: Platform) -> bool {
                 Platform::MacOs => "cmd",
                 Platform::Windows | Platform::Linux => "control",
             };
-            let rest: BTreeSet<&str> = keys
-                .iter()
-                .map(String::as_str)
-                .filter(|k| *k != "shift")
-                .collect();
-            if !rest.is_empty() && rest.iter().all(|k| IN_WINDOW_KEYS.contains(k)) {
+            let mut has_non_shift = false;
+            let mut all_in_window = true;
+            for k in &keys {
+                if k != "shift" {
+                    has_non_shift = true;
+                    if !IN_WINDOW_KEYS.contains(&k.as_str()) {
+                        all_in_window = false;
+                        break;
+                    }
+                }
+            }
+            if has_non_shift && all_in_window {
                 return true;
             }
             keys.len() == 2
@@ -1545,6 +1603,7 @@ pub struct StreamGuard {
     pub text: String,
     pub attempt: usize,
     got: String,
+    got_chars: usize,
     pending: BTreeMap<usize, String>,
     pub repeats: usize,
     pub reordered: usize,
@@ -1569,6 +1628,7 @@ impl StreamGuard {
         }
         let (offset, text, attempt) = match chunk {
             StreamChunk::Plain(s) => {
+                self.got_chars += s.chars().count();
                 self.got.push_str(&s);
                 return self.emit();
             }
@@ -1586,6 +1646,7 @@ impl StreamGuard {
             self.attempt = attempt;
             self.restarts += 1;
             self.got.clear();
+            self.got_chars = 0;
             self.pending.clear();
         }
         if offset < 0 {
@@ -1594,10 +1655,10 @@ impl StreamGuard {
         let o = offset as usize;
         let len_chars = text.chars().count();
         let end = o.saturating_add(len_chars);
-        let have = self.got.chars().count();
+        let have = self.got_chars;
 
         if end <= have {
-            if slice_chars(&self.got, o, end) != text {
+            if slice_chars_ref(&self.got, o, end) != text {
                 return self.stop("the same part of the reply arrived with different text");
             }
             self.repeats += 1;
@@ -1619,46 +1680,40 @@ impl StreamGuard {
             return String::new();
         }
         let overlap = have - o;
-        if slice_chars(&self.got, o, have) != slice_chars(&text, 0, overlap) {
+        if slice_chars_ref(&self.got, o, have) != slice_chars_ref(&text, 0, overlap) {
             return self.stop("the same part of the reply arrived with different text");
         }
-        self.got.push_str(&slice_chars(&text, overlap, len_chars));
+        self.got
+            .push_str(slice_chars_ref(&text, overlap, len_chars));
+        self.got_chars += len_chars - overlap;
         self.drain();
         self.emit()
     }
 
     fn drain(&mut self) {
-        while !self.pending.is_empty() {
-            let have = self.got.chars().count();
-            let ready: Vec<usize> = self
-                .pending
-                .keys()
-                .copied()
-                .take_while(|&o| o <= have)
-                .collect();
-            if ready.is_empty() {
+        while let Some((&o, _)) = self.pending.first_key_value() {
+            if o > self.got_chars {
                 return;
             }
-            for o in ready {
-                let Some(s) = self.pending.remove(&o) else {
-                    continue;
-                };
-                let cur_have = self.got.chars().count();
-                let s_len = s.chars().count();
-                if o + s_len <= cur_have {
-                    if slice_chars(&self.got, o, o + s_len) != s {
-                        self.stop("the same part of the reply arrived with different text");
-                        return;
-                    }
-                    continue;
-                }
-                let overlap = cur_have - o;
-                if slice_chars(&self.got, o, cur_have) != slice_chars(&s, 0, overlap) {
+            let Some((o, s)) = self.pending.pop_first() else {
+                return;
+            };
+            let cur_have = self.got_chars;
+            let s_len = s.chars().count();
+            if o + s_len <= cur_have {
+                if slice_chars_ref(&self.got, o, o + s_len) != s {
                     self.stop("the same part of the reply arrived with different text");
                     return;
                 }
-                self.got.push_str(&slice_chars(&s, overlap, s_len));
+                continue;
             }
+            let overlap = cur_have - o;
+            if slice_chars_ref(&self.got, o, cur_have) != slice_chars_ref(&s, 0, overlap) {
+                self.stop("the same part of the reply arrived with different text");
+                return;
+            }
+            self.got.push_str(slice_chars_ref(&s, overlap, s_len));
+            self.got_chars += s_len - overlap;
         }
     }
 
@@ -1666,18 +1721,16 @@ impl StreamGuard {
         if self.diverged.is_some() {
             return String::new();
         }
-        let n = self.text.chars().count();
-        let got_len = self.got.chars().count();
-        if got_len <= n {
-            if slice_chars(&self.text, 0, got_len) != self.got {
+        if self.got.len() <= self.text.len() {
+            if !self.text.starts_with(&self.got) {
                 return self.stop("the model started its reply over with different lines");
             }
             return String::new();
         }
-        if slice_chars(&self.got, 0, n) != self.text {
+        if !self.got.starts_with(&self.text) {
             return self.stop("the model started its reply over with different lines");
         }
-        let new = slice_chars(&self.got, n, got_len);
+        let new = self.got[self.text.len()..].to_string();
         self.text.push_str(&new);
         new
     }
@@ -2173,24 +2226,70 @@ fn patterns() -> &'static LoopPatterns {
 
 /// UTF-8-safe character truncation.
 pub fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => s[..idx].to_string(),
+        None => s.to_string(),
+    }
 }
 
 /// UTF-8-safe trailing character slice (equivalent to Python `s[-max_chars:]`).
 pub fn tail_chars(s: &str, max_chars: usize) -> String {
-    let total = s.chars().count();
-    if total <= max_chars {
-        return s.to_string();
-    }
-    s.chars().skip(total - max_chars).collect()
-}
-
-/// UTF-8-safe character range slice `[start..end)`.
-fn slice_chars(s: &str, start: usize, end: usize) -> String {
-    if start >= end {
+    if max_chars == 0 {
         return String::new();
     }
-    s.chars().skip(start).take(end - start).collect()
+    match s.char_indices().rev().nth(max_chars - 1) {
+        Some((idx, _)) => s[idx..].to_string(),
+        None => s.to_string(),
+    }
+}
+
+/// UTF-8-safe borrowed character range slice `[start..end)`.
+fn slice_chars_ref(s: &str, start: usize, end: usize) -> &str {
+    if start >= end {
+        return "";
+    }
+    let mut chars = s.char_indices();
+    let Some((start_byte, _)) = chars.nth(start) else {
+        return "";
+    };
+    let end_byte = chars.nth(end - start - 1).map_or(s.len(), |(idx, _)| idx);
+    &s[start_byte..end_byte]
+}
+
+fn contains_ignore_ascii_case(haystack: &str, needle: &str) -> bool {
+    let n = needle.len();
+    if n == 0 {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(n)
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
+}
+
+fn ends_with_ignore_ascii_case(haystack: &str, suffix: &str) -> bool {
+    let n = suffix.len();
+    haystack.len() >= n
+        && haystack.as_bytes()[haystack.len() - n..].eq_ignore_ascii_case(suffix.as_bytes())
+}
+
+fn strip_prefix_ignore_ascii_case<'a>(haystack: &'a str, prefix: &str) -> Option<&'a str> {
+    let n = prefix.len();
+    if haystack.len() >= n && haystack.as_bytes()[..n].eq_ignore_ascii_case(prefix.as_bytes()) {
+        Some(&haystack[n..])
+    } else {
+        None
+    }
+}
+
+fn append_capped(buf: &mut String, extra: &str, cap: usize) {
+    buf.push_str(extra);
+    if buf.len() > cap
+        && let Some((idx, _)) = buf.char_indices().rev().nth(cap)
+    {
+        let cut = idx + buf[idx..].chars().next().map_or(0, char::len_utf8);
+        buf.drain(..cut);
+    }
 }
 
 /// Strips left/right side prefixes from modifier key names (`lshift` -> `shift`).
@@ -2241,34 +2340,54 @@ pub fn typed_key(ch: char) -> String {
 
 /// Expands `cmd` combined with currently held keys into the chords it puts down.
 pub fn shortcut_chords(cmd: &LoopCommand, held: &BTreeSet<String>) -> Vec<BTreeSet<String>> {
-    let down: BTreeSet<String> = held
-        .iter()
-        .map(|k| unside_key(k))
-        .filter(|k| k != "mouse" && !k.is_empty())
-        .collect();
     match cmd.verb {
         LoopVerb::Press => {
-            let mut combined: Vec<String> = cmd.keys.clone();
-            combined.extend(down.iter().cloned());
-            vec![chord_keys(combined.iter().map(String::as_str))]
+            let mut set = chord_keys(cmd.keys.iter().map(String::as_str));
+            for k in held {
+                let u = unside_key(k);
+                if !u.is_empty() && u != "mouse" && u != "fn" && u != "globe" {
+                    set.insert(u);
+                }
+            }
+            vec![set]
         }
         LoopVerb::Hold if cmd.key.as_deref() != Some("mouse") => {
-            let mut combined = Vec::with_capacity(down.len() + 1);
+            let mut set = BTreeSet::new();
             if let Some(k) = &cmd.key {
-                combined.push(k.clone());
+                let u = unside_key(k);
+                if !u.is_empty() && u != "fn" && u != "globe" {
+                    set.insert(u);
+                }
             }
-            combined.extend(down.iter().cloned());
-            vec![chord_keys(combined.iter().map(String::as_str))]
+            for k in held {
+                let u = unside_key(k);
+                if !u.is_empty() && u != "mouse" && u != "fn" && u != "globe" {
+                    set.insert(u);
+                }
+            }
+            vec![set]
         }
-        LoopVerb::Type | LoopVerb::ElType
-            if down.iter().any(|k| CHORD_MODIFIERS.contains(&k.as_str())) =>
-        {
+        LoopVerb::Type | LoopVerb::ElType => {
+            if held.is_empty() {
+                return Vec::new();
+            }
+            let down: BTreeSet<String> = held
+                .iter()
+                .map(|k| unside_key(k))
+                .filter(|k| !k.is_empty() && k != "mouse" && k != "fn" && k != "globe")
+                .collect();
+            if !down.iter().any(|k| CHORD_MODIFIERS.contains(&k.as_str())) {
+                return Vec::new();
+            }
             cmd.text
                 .chars()
                 .map(|ch| {
-                    let mut combined: Vec<String> = down.iter().cloned().collect();
-                    combined.push(typed_key(ch));
-                    chord_keys(combined.iter().map(String::as_str))
+                    let mut set = down.clone();
+                    let tk = unside_key(&typed_key(ch));
+                    if !tk.is_empty() && tk != "fn" && tk != "globe" {
+                        set.insert(tk);
+                    }
+                    set
                 })
                 .collect()
         }
@@ -2294,120 +2413,162 @@ fn matches_combos(
     })
 }
 
-fn global_combos(platform: Platform) -> (Vec<BTreeSet<String>>, Vec<BTreeSet<String>>) {
-    match platform {
-        Platform::MacOs => {
-            let combos = vec![
-                chord_set(&["cmd", "space"]),
-                chord_set(&["cmd", "option", "space"]),
-                chord_set(&["cmd", "tab"]),
-                chord_set(&["cmd", "shift", "tab"]),
-                // SESSION_COMBOS_MACOS
-                chord_set(&["control", "cmd", "q"]),
-                chord_set(&["cmd", "shift", "q"]),
-                chord_set(&["cmd", "option", "shift", "q"]),
-                chord_set(&["cmd", "option", "escape"]),
-                chord_set(&["cmd", "option", "shift", "escape"]),
-                // SYSTEM_COMBOS_MACOS
-                chord_set(&["cmd", "option", "d"]),
-                chord_set(&["cmd", "f5"]),
-                chord_set(&["cmd", "option", "f5"]),
-                chord_set(&["control", "f2"]),
-                chord_set(&["control", "f3"]),
-                chord_set(&["control", "f8"]),
-            ];
-            let exact = vec![
-                chord_set(&["cmd", "space"]),
-                chord_set(&["cmd", "option", "space"]),
-            ];
-            (combos, exact)
-        }
-        Platform::Windows => {
-            let mut combos = vec![
-                chord_set(&["cmd"]),
-                chord_set(&["cmd", "s"]),
-                chord_set(&["cmd", "r"]),
-                chord_set(&["cmd", "tab"]),
-                chord_set(&["control", "escape"]),
-                chord_set(&["option", "tab"]),
-                chord_set(&["option", "shift", "tab"]),
-                chord_set(&["option", "escape"]),
-            ];
-            for k in [
-                "q", "e", "d", "m", "x", "i", "l", "v", "1", "2", "3", "4", "5", "6", "7", "8", "9",
-            ] {
-                combos.push(chord_set(&["cmd", k]));
-            }
-            let exact = vec![chord_set(&["cmd"])];
-            (combos, exact)
-        }
-        Platform::Linux => {
-            let combos = vec![
-                chord_set(&["cmd"]),
-                chord_set(&["cmd", "space"]),
-                chord_set(&["cmd", "tab"]),
-                chord_set(&["cmd", "l"]),
-                chord_set(&["cmd", "d"]),
-                chord_set(&["option", "tab"]),
-                chord_set(&["option", "shift", "tab"]),
-                chord_set(&["option", "escape"]),
-                chord_set(&["option", "f2"]),
-            ];
-            let exact = vec![chord_set(&["cmd"])];
-            (combos, exact)
-        }
-    }
+struct PlatformCombos {
+    global: (Vec<BTreeSet<String>>, Vec<BTreeSet<String>>),
+    screenshot: Vec<BTreeSet<String>>,
+    app_search: Vec<BTreeSet<String>>,
+    address_bar: Vec<BTreeSet<String>>,
 }
 
-fn screenshot_combos(platform: Platform) -> Vec<BTreeSet<String>> {
-    match platform {
-        Platform::MacOs => vec![
-            chord_set(&["cmd", "shift", "3"]),
-            chord_set(&["cmd", "shift", "4"]),
-            chord_set(&["cmd", "shift", "5"]),
-        ],
-        Platform::Windows => vec![
-            chord_set(&["cmd", "shift", "s"]),
-            chord_set(&["cmd", "g"]),
-            chord_set(&["cmd", "option", "r"]),
-        ],
-        Platform::Linux => Vec::new(),
-    }
+struct ComboBank {
+    macos: PlatformCombos,
+    windows: PlatformCombos,
+    linux: PlatformCombos,
 }
 
-fn app_search_combos(platform: Platform) -> Vec<BTreeSet<String>> {
-    match platform {
-        Platform::MacOs => vec![chord_set(&["cmd", "space"])],
-        Platform::Windows => vec![
+fn combo_bank() -> &'static ComboBank {
+    static BANK: OnceLock<ComboBank> = OnceLock::new();
+    BANK.get_or_init(|| {
+        let macos = PlatformCombos {
+            global: (
+                vec![
+                    chord_set(&["cmd", "space"]),
+                    chord_set(&["cmd", "option", "space"]),
+                    chord_set(&["cmd", "tab"]),
+                    chord_set(&["cmd", "shift", "tab"]),
+                    // SESSION_COMBOS_MACOS
+                    chord_set(&["control", "cmd", "q"]),
+                    chord_set(&["cmd", "shift", "q"]),
+                    chord_set(&["cmd", "option", "shift", "q"]),
+                    chord_set(&["cmd", "option", "escape"]),
+                    chord_set(&["cmd", "option", "shift", "escape"]),
+                    // SYSTEM_COMBOS_MACOS
+                    chord_set(&["cmd", "option", "d"]),
+                    chord_set(&["cmd", "f5"]),
+                    chord_set(&["cmd", "option", "f5"]),
+                    chord_set(&["control", "f2"]),
+                    chord_set(&["control", "f3"]),
+                    chord_set(&["control", "f8"]),
+                ],
+                vec![
+                    chord_set(&["cmd", "space"]),
+                    chord_set(&["cmd", "option", "space"]),
+                ],
+            ),
+            screenshot: vec![
+                chord_set(&["cmd", "shift", "3"]),
+                chord_set(&["cmd", "shift", "4"]),
+                chord_set(&["cmd", "shift", "5"]),
+            ],
+            app_search: vec![chord_set(&["cmd", "space"])],
+            address_bar: vec![chord_set(&["cmd", "l"]), chord_set(&["cmd", "t"])],
+        };
+
+        let mut win_global = vec![
             chord_set(&["cmd"]),
             chord_set(&["cmd", "s"]),
+            chord_set(&["cmd", "r"]),
+            chord_set(&["cmd", "tab"]),
             chord_set(&["control", "escape"]),
-        ],
-        Platform::Linux => vec![
-            chord_set(&["cmd"]),
-            chord_set(&["cmd", "space"]),
-            chord_set(&["option", "f2"]),
-        ],
+            chord_set(&["option", "tab"]),
+            chord_set(&["option", "shift", "tab"]),
+            chord_set(&["option", "escape"]),
+        ];
+        for k in [
+            "q", "e", "d", "m", "x", "i", "l", "v", "1", "2", "3", "4", "5", "6", "7", "8", "9",
+        ] {
+            win_global.push(chord_set(&["cmd", k]));
+        }
+        let windows = PlatformCombos {
+            global: (win_global, vec![chord_set(&["cmd"])]),
+            screenshot: vec![
+                chord_set(&["cmd", "shift", "s"]),
+                chord_set(&["cmd", "g"]),
+                chord_set(&["cmd", "option", "r"]),
+            ],
+            app_search: vec![
+                chord_set(&["cmd"]),
+                chord_set(&["cmd", "s"]),
+                chord_set(&["control", "escape"]),
+            ],
+            address_bar: vec![
+                chord_set(&["control", "l"]),
+                chord_set(&["control", "t"]),
+                chord_set(&["option", "d"]),
+            ],
+        };
+
+        let linux = PlatformCombos {
+            global: (
+                vec![
+                    chord_set(&["cmd"]),
+                    chord_set(&["cmd", "space"]),
+                    chord_set(&["cmd", "tab"]),
+                    chord_set(&["cmd", "l"]),
+                    chord_set(&["cmd", "d"]),
+                    chord_set(&["option", "tab"]),
+                    chord_set(&["option", "shift", "tab"]),
+                    chord_set(&["option", "escape"]),
+                    chord_set(&["option", "f2"]),
+                ],
+                vec![chord_set(&["cmd"])],
+            ),
+            screenshot: Vec::new(),
+            app_search: vec![
+                chord_set(&["cmd"]),
+                chord_set(&["cmd", "space"]),
+                chord_set(&["option", "f2"]),
+            ],
+            address_bar: vec![
+                chord_set(&["control", "l"]),
+                chord_set(&["control", "t"]),
+                chord_set(&["option", "d"]),
+            ],
+        };
+
+        ComboBank {
+            macos,
+            windows,
+            linux,
+        }
+    })
+}
+
+fn platform_combos(platform: Platform) -> &'static PlatformCombos {
+    let bank = combo_bank();
+    match platform {
+        Platform::MacOs => &bank.macos,
+        Platform::Windows => &bank.windows,
+        Platform::Linux => &bank.linux,
     }
 }
 
-fn address_bar_combos(platform: Platform) -> Vec<BTreeSet<String>> {
-    match platform {
-        Platform::MacOs => vec![chord_set(&["cmd", "l"]), chord_set(&["cmd", "t"])],
-        Platform::Windows | Platform::Linux => vec![
-            chord_set(&["control", "l"]),
-            chord_set(&["control", "t"]),
-            chord_set(&["option", "d"]),
-        ],
-    }
+fn global_combos(platform: Platform) -> &'static (Vec<BTreeSet<String>>, Vec<BTreeSet<String>>) {
+    &platform_combos(platform).global
+}
+
+fn screenshot_combos(platform: Platform) -> &'static [BTreeSet<String>] {
+    &platform_combos(platform).screenshot
+}
+
+fn app_search_combos(platform: Platform) -> &'static [BTreeSet<String>] {
+    &platform_combos(platform).app_search
+}
+
+fn address_bar_combos(platform: Platform) -> &'static [BTreeSet<String>] {
+    &platform_combos(platform).address_bar
 }
 
 /// True if `cmd` puts down a system-wide shortcut on `platform`.
 pub fn is_global_shortcut(cmd: &LoopCommand, platform: Platform, held: &BTreeSet<String>) -> bool {
+    let chords = shortcut_chords(cmd, held);
+    if chords.is_empty() {
+        return false;
+    }
     let (combos, exact) = global_combos(platform);
-    shortcut_chords(cmd, held)
+    chords
         .iter()
-        .any(|keys| matches_combos(keys, &combos, &exact))
+        .any(|keys| matches_combos(keys, combos, exact))
 }
 
 /// True if `cmd` is refused by Private Drive (system shortcut or screenshot chord).
@@ -2416,13 +2577,19 @@ pub fn is_private_drive_shortcut(
     platform: Platform,
     held: &BTreeSet<String>,
 ) -> bool {
-    if is_global_shortcut(cmd, platform, held) {
+    let chords = shortcut_chords(cmd, held);
+    if chords.is_empty() {
+        return false;
+    }
+    let (global, exact) = global_combos(platform);
+    if chords
+        .iter()
+        .any(|keys| matches_combos(keys, global, exact))
+    {
         return true;
     }
     let combos = screenshot_combos(platform);
-    shortcut_chords(cmd, held)
-        .iter()
-        .any(|keys| matches_combos(keys, &combos, &[]))
+    chords.iter().any(|keys| matches_combos(keys, combos, &[]))
 }
 
 /// Returns whether Linux `XDG_CURRENT_DESKTOP` indicates GNOME or KDE (Super opens a launcher).
@@ -2430,9 +2597,12 @@ pub fn linux_desktop_has_launcher() -> bool {
     let Ok(desktops) = std::env::var("XDG_CURRENT_DESKTOP") else {
         return false;
     };
-    desktops
-        .split(':')
-        .any(|d| LAUNCHER_DESKTOPS.contains(&d.trim().to_ascii_uppercase().as_str()))
+    desktops.split(':').any(|d| {
+        let trimmed = d.trim();
+        LAUNCHER_DESKTOPS
+            .iter()
+            .any(|ld| trimmed.eq_ignore_ascii_case(ld))
+    })
 }
 
 /// Classifies a typed value from the reason string produced by the safety gate.
@@ -2463,19 +2633,21 @@ pub fn leaves_field_at(text: &str) -> Option<usize> {
 
 /// True if `keys` represents an in-place text editing key (Backspace, arrows, Home/End, Select All).
 pub fn edits_in_place(keys: &BTreeSet<String>) -> bool {
-    let rest: BTreeSet<&str> = keys
-        .iter()
-        .map(String::as_str)
-        .filter(|k| *k != "shift")
-        .collect();
-    if !rest.is_empty()
-        && rest.iter().all(|k| {
-            matches!(
-                *k,
+    let mut has_non_shift = false;
+    let mut all_edit_nav = true;
+    for k in keys {
+        if k != "shift" {
+            has_non_shift = true;
+            if !matches!(
+                k.as_str(),
                 "delete" | "forwarddelete" | "left" | "right" | "up" | "down" | "home" | "end"
-            )
-        })
-    {
+            ) {
+                all_edit_nav = false;
+                break;
+            }
+        }
+    }
+    if has_non_shift && all_edit_nav {
         return true;
     }
     if keys.len() == 2 && (keys.contains("cmd") || keys.contains("control")) {
@@ -2577,12 +2749,15 @@ pub fn open_address(text: &str) -> String {
     let host = &host_and_rest[..host_end];
     let rest = &host_and_rest[host_end..];
     let rest = if rest == "/" { "" } else { rest };
-    format!(
-        "{}{}{}",
-        scheme_part.to_ascii_lowercase(),
-        host.to_ascii_lowercase(),
-        rest
-    )
+    let mut out = String::with_capacity(scheme_part.len() + host.len() + rest.len());
+    for b in scheme_part.bytes() {
+        out.push(b.to_ascii_lowercase() as char);
+    }
+    for ch in host.chars() {
+        out.push(ch.to_ascii_lowercase());
+    }
+    out.push_str(rest);
+    out
 }
 
 /// True if `utterance` contains a deictic reference (`this`, `that`, `here`, `it`, ...).
@@ -2619,21 +2794,23 @@ pub fn is_send_task(task: &str) -> bool {
     }
     // `(?<!error )(?<!commit )(?<!log )message`
     for m in pats.word_message.find_iter(task) {
-        let before = task[..m.start()].to_ascii_lowercase();
-        if !(before.ends_with("error ") || before.ends_with("commit ") || before.ends_with("log "))
+        let before = &task[..m.start()];
+        if !(ends_with_ignore_ascii_case(before, "error ")
+            || ends_with_ignore_ascii_case(before, "commit ")
+            || ends_with_ignore_ascii_case(before, "log "))
         {
             return true;
         }
     }
     // `text(?! (?:field|box|area|input|editor|file|into|in)\b)`
     for m in pats.word_text.find_iter(task) {
-        let after = task[m.end()..].to_ascii_lowercase();
+        let after = &task[m.end()..];
         let excluded = [
             " field", " box", " area", " input", " editor", " file", " into", " in",
         ]
         .iter()
         .any(|prefix| {
-            after.strip_prefix(prefix).is_some_and(|rem| {
+            strip_prefix_ignore_ascii_case(after, prefix).is_some_and(|rem| {
                 rem.chars()
                     .next()
                     .is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
@@ -2646,11 +2823,11 @@ pub fn is_send_task(task: &str) -> bool {
     // `tell (?!me\b|us\b)\w+` | `ask (?!me\b|us\b)\w+`
     for m in pats.tell_or_ask.find_iter(task) {
         let matched = &task[m.start()..m.end()];
-        if let Some(word) = matched.split_whitespace().nth(1) {
-            let lw = word.to_ascii_lowercase();
-            if lw != "me" && lw != "us" {
-                return true;
-            }
+        if let Some(word) = matched.split_whitespace().nth(1)
+            && !word.eq_ignore_ascii_case("me")
+            && !word.eq_ignore_ascii_case("us")
+        {
+            return true;
         }
     }
     false
@@ -2707,41 +2884,72 @@ pub fn task_commit_kind(task: &str, apps: &[&str]) -> Option<&'static str> {
 
 /// Normalizes a send-dedup key (collapses whitespace, lowercases).
 pub fn norm_send(s: &str) -> String {
-    s.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    let mut out = String::with_capacity(s.len());
+    for (i, word) in s.split_whitespace().enumerate() {
+        if i > 0 {
+            out.push(' ');
+        }
+        for ch in word.chars() {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+        }
+    }
+    out
 }
 
 /// Loose app-name match (`"Chrome"` matches `"Google Chrome"`, Finder matches folders).
 pub fn same_app(opened: &str, front: &str) -> bool {
-    let clean = |s: &str| -> String {
-        let lower = s.trim().to_ascii_lowercase();
-        lower
-            .strip_suffix(".app")
-            .unwrap_or(&lower)
-            .trim()
-            .to_string()
-    };
+    fn clean(s: &str) -> &str {
+        let t = s.trim();
+        if t.len() >= 4 && t.as_bytes()[t.len() - 4..].eq_ignore_ascii_case(b".app") {
+            t[..t.len() - 4].trim()
+        } else {
+            t
+        }
+    }
     let a = clean(opened);
     let b = clean(front);
-    !a.is_empty() && !b.is_empty() && (b.contains(&a) || a.contains(&b) || b == "finder")
+    !a.is_empty()
+        && !b.is_empty()
+        && (contains_ignore_ascii_case(b, a)
+            || contains_ignore_ascii_case(a, b)
+            || b.eq_ignore_ascii_case("finder"))
 }
 
 /// Truncates and sanitizes a window/app label for terminal confirmation prompts.
 pub fn format_prompt_label(raw: &str) -> String {
-    let cleaned: String = raw
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_chars(&collapsed, 60)
+    let mut out = String::with_capacity(raw.len().min(60));
+    let mut chars_written = 0usize;
+    let mut in_space = true;
+    for c in raw.chars() {
+        if c.is_control() || c.is_whitespace() {
+            if !in_space {
+                in_space = true;
+            }
+        } else {
+            if in_space && chars_written > 0 {
+                if chars_written >= 60 {
+                    break;
+                }
+                out.push(' ');
+                chars_written += 1;
+            }
+            if chars_written >= 60 {
+                break;
+            }
+            out.push(c);
+            chars_written += 1;
+            in_space = false;
+        }
+    }
+    out
 }
 
 /// Extracts partial spoken text from an in-progress `say "..."` buffer while streaming.
 pub fn say_so_far(buffer: &str, thinking: bool) -> Option<String> {
     let s = buffer.trim();
-    if thinking || !s.to_ascii_lowercase().starts_with("say") {
+    if thinking || s.len() < 3 || !s.as_bytes()[..3].eq_ignore_ascii_case(b"say") {
         return None;
     }
     let after = s[3..].trim_start_matches([' ', ':']);
@@ -2750,7 +2958,7 @@ pub fn say_so_far(buffer: &str, thinking: bool) -> Option<String> {
         return None;
     }
     let body = &after[quote.len_utf8()..];
-    let mut out = String::new();
+    let mut out = String::with_capacity(body.len());
     let mut chars = body.chars();
     while let Some(c) = chars.next() {
         if c == '\\' {
@@ -3271,11 +3479,18 @@ impl BrainLoop {
         let front_now = host.frontmost_app();
         let front_moved = !self.cfg.background && front_now.as_deref() != front0;
         if !front_moved && let (Some(w0), Some(wn)) = (wins0, wins_now) {
-            let mut s0 = w0.to_vec();
-            let mut sn = wn.to_vec();
-            s0.sort_unstable();
-            sn.sort_unstable();
-            if s0 == sn && is_outside_target(frame, base, wn) {
+            let same_wins = if w0.len() != wn.len() {
+                false
+            } else if w0 == wn {
+                true
+            } else {
+                let mut s0 = w0.to_vec();
+                let mut sn = wn.to_vec();
+                s0.sort_unstable();
+                sn.sort_unstable();
+                s0 == sn
+            };
+            if same_wins && is_outside_target(frame, base, wn) {
                 host.on_log(TelemetryEvent::new(
                     "replan_skipped",
                     Some(self.turn_no),
@@ -5757,7 +5972,7 @@ impl BrainLoop {
         let Some(bundle) = bundle else {
             return Some("adopt_bundle_unknown");
         };
-        if ADOPT_NEVER.contains(&bundle.to_ascii_lowercase().as_str()) {
+        if ADOPT_NEVER.iter().any(|b| bundle.eq_ignore_ascii_case(b)) {
             return Some("adopt_never");
         }
         let display = name.unwrap_or_else(|| bundle.clone());
@@ -6290,8 +6505,7 @@ impl BrainLoop {
                     focused.to_vec()
                 };
                 if !has_line_break(&cmd.text) {
-                    self.typed =
-                        tail_chars(&format!("{}{}", self.typed, cmd.text), TYPED_BUFFER_CAP);
+                    append_capped(&mut self.typed, &cmd.text, TYPED_BUFFER_CAP);
                 } else {
                     let last_part = cmd.text.split(['\r', '\n']).next_back().unwrap_or("");
                     self.typed = tail_chars(last_part, TYPED_BUFFER_CAP);
@@ -6300,10 +6514,7 @@ impl BrainLoop {
                 let in_search =
                     !effective.is_empty() && effective.iter().all(LoopElement::is_search_field);
                 if !in_opener && !in_search {
-                    self.typed_since_click = tail_chars(
-                        &format!("{}{}", self.typed_since_click, cmd.text),
-                        TYPED_BUFFER_CAP,
-                    );
+                    append_capped(&mut self.typed_since_click, &cmd.text, TYPED_BUFFER_CAP);
                 }
             }
             LoopVerb::Press
@@ -6484,9 +6695,8 @@ impl BrainLoop {
         result: &mut RunResult,
         host: &mut dyn LoopHost,
     ) -> bool {
-        let acts = self.turn_actions.clone();
         self.retyped = false;
-        if acts.is_empty() {
+        if self.turn_actions.is_empty() {
             if self.refused_turn && !self.cfg.guide {
                 self.refused_streak += 1;
                 if self.refused_streak >= REFUSED_TURNS_LIMIT {
@@ -6501,14 +6711,14 @@ impl BrainLoop {
             return false;
         }
         self.refused_streak = 0;
-        if self.open_again_skips == acts.len() {
+        if self.open_again_skips == self.turn_actions.len() {
             self.open_again_streak += 1;
             if self.open_again_streak >= OPEN_AGAIN_STREAK_LIMIT {
                 result.status = RunStatus::Stuck;
                 result.error = Some(truncate_chars(
                     &format!(
                         "the page was already open, and opening it again was skipped in 2 turns in a row: {}",
-                        acts.join("; ")
+                        self.turn_actions.join("; ")
                     ),
                     300,
                 ));
@@ -6527,7 +6737,7 @@ impl BrainLoop {
             && self.turn_action_verbs.iter().all(|v| v.is_pure_draw());
         self.retyped = self.repeats_typing();
         let launched = self.turn_launches;
-        let counted = acts == self.prev_actions
+        let counted = self.turn_actions == self.prev_actions
             && (!moved || (self.prev_done && done) || drawn_only || self.retyped || launched);
 
         if counted {
@@ -6542,11 +6752,11 @@ impl BrainLoop {
             self.repeat_streak = 0;
             self.repeat_reworded = false;
         }
-        self.prev_actions = acts.clone();
+        self.prev_actions = self.turn_actions.clone();
         self.prev_typed_texts = self.turn_typed_texts.clone();
         self.prev_done = done;
 
-        if self.repeat_blocked.len() == acts.len() {
+        if self.repeat_blocked.len() == self.turn_actions.len() {
             result.status = RunStatus::Stuck;
             result.error = Some(truncate_chars(
                 &format!(
@@ -6579,7 +6789,7 @@ impl BrainLoop {
                 "You wrote exactly the same actions as last turn: {}. They did not finish the \
                  task. Do something different, or say what is blocking you. The same actions again \
                  will be skipped.",
-                acts.join("; ")
+                self.turn_actions.join("; ")
             ));
         }
         false
@@ -6591,8 +6801,7 @@ impl BrainLoop {
         result: &mut RunResult,
         host: &mut dyn LoopHost,
     ) -> bool {
-        let lines = self.turn_lines.clone();
-        let prev = self.prev_turn_lines.replace(lines.clone());
+        let prev = self.prev_turn_lines.replace(self.turn_lines.clone());
         if self.cfg.guide {
             return false;
         }
@@ -6610,24 +6819,29 @@ impl BrainLoop {
             self.still_streak = 0;
             return false;
         }
-        let verbs: Vec<LoopVerb> = self
-            .turn_action_verbs
-            .iter()
-            .copied()
-            .filter(|v| !v.is_draw())
-            .collect();
-        if !verbs.is_empty() && self.cfg.dry_run {
+        let mut has_non_draw = false;
+        let mut has_non_still = false;
+        for &v in &self.turn_action_verbs {
+            if !v.is_draw() {
+                has_non_draw = true;
+                if !v.is_still_verb() {
+                    has_non_still = true;
+                    break;
+                }
+            }
+        }
+        if has_non_draw && self.cfg.dry_run {
             return false;
         }
-        if verbs.iter().any(|v| !v.is_still_verb()) {
+        if has_non_still {
             self.still_streak = 0;
             return false;
         }
         let said_again = self.turn_actions.is_empty()
             && self.turn_verbs.contains(&LoopVerb::Say)
-            && prev.as_ref() == Some(&lines)
+            && prev.as_ref() == Some(&self.turn_lines)
             && self.turn_wait_ms < STILL_SAY_WAIT_MS;
-        if verbs.is_empty() && !said_again {
+        if !has_non_draw && !said_again {
             return false;
         }
         self.still_streak += 1;
@@ -6987,10 +7201,11 @@ impl BrainLoop {
     }
 
     fn restore_feedback_preserving_new(&mut self, feedback_before: &[String]) {
-        let mut combined = feedback_before.to_vec();
-        for f in &self.feedback {
-            if !feedback_before.contains(f) {
-                combined.push(f.clone());
+        let mut combined = Vec::with_capacity(feedback_before.len() + self.feedback.len());
+        combined.extend(feedback_before.iter().cloned());
+        for f in std::mem::take(&mut self.feedback) {
+            if !feedback_before.contains(&f) {
+                combined.push(f);
             }
         }
         self.feedback = combined;

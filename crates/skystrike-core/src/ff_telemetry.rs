@@ -367,23 +367,33 @@ impl ActionTiming {
     /// `"obs=... net=... inf=... line=... disp=... app=... fb=... total=... ms"`.
     pub fn format_line(&self) -> String {
         let c = self.clocks();
-        let fmt_cell = |short: &str, v: Option<f64>| -> String {
-            match v {
-                Some(ms) => format!("{short}={ms:.0}"),
-                None => format!("{short}=-"),
+        let pairs = [
+            ("obs", c.observation),
+            ("net", c.transport),
+            ("inf", c.inference),
+            ("line", c.line),
+            ("disp", c.dispatch),
+            ("app", c.app_response),
+            ("fb", c.feedback),
+            ("total", c.total),
+        ];
+        let mut out = String::with_capacity(80);
+        for (i, (short, v)) in pairs.into_iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
             }
-        };
-        format!(
-            "{} {} {} {} {} {} {} {} ms",
-            fmt_cell("obs", c.observation),
-            fmt_cell("net", c.transport),
-            fmt_cell("inf", c.inference),
-            fmt_cell("line", c.line),
-            fmt_cell("disp", c.dispatch),
-            fmt_cell("app", c.app_response),
-            fmt_cell("fb", c.feedback),
-            fmt_cell("total", c.total),
-        )
+            match v {
+                Some(ms) => {
+                    let _ = fmt::Write::write_fmt(&mut out, format_args!("{short}={ms:.0}"));
+                }
+                None => {
+                    out.push_str(short);
+                    out.push_str("=-");
+                }
+            }
+        }
+        out.push_str(" ms");
+        out
     }
 
     /// Formats one display-width-aligned row for [`timing_table`].
@@ -581,14 +591,14 @@ impl TelemetryValue {
 
     /// Serializes this value as compact RFC 8259 JSON (no trailing newline).
     pub fn to_json_string(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(128);
         self.write_json_compact(&mut out);
         out
     }
 
     /// Serializes this value as pretty-printed RFC 8259 JSON with 2-space indent.
     pub fn to_json_pretty(&self) -> String {
-        let mut out = String::new();
+        let mut out = String::with_capacity(256);
         self.write_json_pretty(&mut out, 0);
         out
     }
@@ -598,7 +608,9 @@ impl TelemetryValue {
             Self::Null => out.push_str("null"),
             Self::Bool(true) => out.push_str("true"),
             Self::Bool(false) => out.push_str("false"),
-            Self::Int(n) => out.push_str(&n.to_string()),
+            Self::Int(n) => {
+                let _ = fmt::Write::write_fmt(out, format_args!("{n}"));
+            }
             Self::Float(n) => write_json_float(*n, out),
             Self::Str(s) => write_json_str(s, out),
             Self::Array(items) => {
@@ -774,32 +786,42 @@ fn write_json_float(n: f64, out: &mut String) {
         return;
     }
     let normalized = if n == 0.0 { 0.0 } else { n };
-    let s = normalized.to_string();
-    out.push_str(&s);
-    if !s.contains('.') && !s.contains('e') && !s.contains('E') {
+    let start = out.len();
+    let _ = fmt::Write::write_fmt(out, format_args!("{normalized}"));
+    if !out[start..].contains(['.', 'e', 'E']) {
         out.push_str(".0");
     }
 }
 
 fn write_json_str(s: &str, out: &mut String) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{0008}' => out.push_str("\\b"),
-            '\u{000C}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let code = c as u32;
-                let hex = format!("\\u{code:04x}");
-                out.push_str(&hex);
+    let bytes = s.as_bytes();
+    let mut last = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0C => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1F => {
+                out.push_str(&s[last..i]);
+                out.push_str("\\u00");
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+                last = i + 1;
+                continue;
             }
-            c => out.push(c),
-        }
+            _ => continue,
+        };
+        out.push_str(&s[last..i]);
+        out.push_str(esc);
+        last = i + 1;
     }
+    out.push_str(&s[last..]);
     out.push('"');
 }
 
@@ -1126,11 +1148,15 @@ impl fmt::Display for TypedKind {
 
 /// Checks whether a digit-only string satisfies the Luhn card checksum.
 pub fn luhn_valid(digits: &str) -> bool {
-    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+    luhn_valid_bytes(digits.as_bytes())
+}
+
+fn luhn_valid_bytes(digits: &[u8]) -> bool {
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
         return false;
     }
     let mut total: u32 = 0;
-    for (i, b) in digits.bytes().rev().enumerate() {
+    for (i, &b) in digits.iter().rev().enumerate() {
         let mut d = u32::from(b - b'0');
         if i % 2 == 1 {
             d = if d > 4 { d * 2 - 9 } else { d * 2 };
@@ -1143,14 +1169,19 @@ pub fn luhn_valid(digits: &str) -> bool {
 /// Determines the placeholder kind for `value`: [`TypedKind::CardNumber`] if it
 /// holds 13–19 digits passing the Luhn checksum, otherwise `hint`.
 pub fn typed_kind_of(value: &str, hint: TypedKind) -> TypedKind {
-    let digits: String = value
-        .chars()
-        .filter(|c| !c.is_whitespace() && *c != '-')
-        .collect();
-    if (13..=19).contains(&digits.len())
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && luhn_valid(&digits)
-    {
+    let mut digits = [0u8; 19];
+    let mut len = 0usize;
+    for ch in value.chars() {
+        if ch.is_whitespace() || ch == '-' {
+            continue;
+        }
+        if !ch.is_ascii_digit() || len == 19 {
+            return hint;
+        }
+        digits[len] = ch as u8;
+        len += 1;
+    }
+    if len >= 13 && luhn_valid_bytes(&digits[..len]) {
         TypedKind::CardNumber
     } else {
         hint
@@ -1186,15 +1217,15 @@ impl TypedTextScrubber {
         if value.is_empty() {
             return;
         }
-        let effective = match self.kinds.get(value).copied() {
-            Some(old) => old.max(kind),
-            None => kind,
-        };
-        if self.kinds.contains_key(value) {
+        if let Some(old) = self.kinds.get_mut(value) {
+            *old = (*old).max(kind);
             self.order.retain(|v| v != value);
+            self.order.push_back(value.to_string());
+        } else {
+            let owned = value.to_string();
+            self.order.push_back(owned.clone());
+            self.kinds.insert(owned, kind);
         }
-        self.order.push_back(value.to_string());
-        self.kinds.insert(value.to_string(), effective);
         while self.order.len() > MAX_REMEMBERED_VALUES {
             if let Some(evicted) = self.order.pop_front() {
                 self.kinds.remove(&evicted);
@@ -1234,8 +1265,19 @@ impl TypedTextScrubber {
             return String::new();
         }
         let step1 = self.scrub_quoted_type_lines(text);
-        let step2 = self.scrub_bare_type_lines(&step1);
-        self.scrub_remembered_values(&step2)
+        let step2_owned = match self.scrub_bare_type_lines(&step1) {
+            Cow::Owned(s) => Some(s),
+            Cow::Borrowed(_) => None,
+        };
+        let step2 = match step2_owned {
+            Some(s) => s,
+            None => step1.into_owned(),
+        };
+        if self.kinds.is_empty() {
+            step2
+        } else {
+            self.scrub_remembered_values(step2)
+        }
     }
 
     /// Recursively scrubs every string value inside `value`, keeping object keys intact.
@@ -1255,22 +1297,23 @@ impl TypedTextScrubber {
     }
 
     /// Scrubs quoted `type "..."`, `type #3 "..."`, `write: “...”`, etc.
-    fn scrub_quoted_type_lines(&self, text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut pos = 0;
+    fn scrub_quoted_type_lines<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let bytes = text.as_bytes();
-        while pos < text.len() {
+        let mut out: Option<String> = None;
+        let mut last = 0;
+        let mut pos = 0;
+        while pos < bytes.len() {
+            if !matches!(bytes[pos], b't' | b'T' | b'w' | b'W') {
+                pos += 1;
+                continue;
+            }
             let Some(verb_len) = match_type_or_write_ci(text, pos) else {
-                let ch = text[pos..].chars().next().expect("valid utf8");
-                out.push(ch);
-                pos += ch.len_utf8();
+                pos += 1;
                 continue;
             };
             // Word boundary before verb.
             if pos > 0 && is_word_byte(bytes[pos - 1]) {
-                let ch = text[pos..].chars().next().expect("valid utf8");
-                out.push(ch);
-                pos += ch.len_utf8();
+                pos += 1;
                 continue;
             }
             let verb = &text[pos..pos + verb_len];
@@ -1317,18 +1360,14 @@ impl TypedTextScrubber {
                 }
             }
             if !had_space && !had_colon {
-                let ch = text[pos..].chars().next().expect("valid utf8");
-                out.push(ch);
-                pos += ch.len_utf8();
+                pos += 1;
                 continue;
             }
 
             // Must be followed by an opening quote character.
             let Some((open_q, close_q)) = text[sep_probe..].chars().next().and_then(matching_quote)
             else {
-                let ch = text[pos..].chars().next().expect("valid utf8");
-                out.push(ch);
-                pos += ch.len_utf8();
+                pos += 1;
                 continue;
             };
 
@@ -1340,28 +1379,36 @@ impl TypedTextScrubber {
                 Some(idx) => (&body[..idx], &body[idx + close_q.len_utf8()..]),
                 None => (body, ""),
             };
-            if is_placeholder(value.trim()) {
-                out.push_str(&text[pos..line_end]);
-            } else {
-                out.push_str(verb);
-                out.push_str(el);
-                out.push(' ');
-                out.push_str(&self.placeholder_for(value));
-                out.push_str(tail);
+            if !is_placeholder(value.trim()) {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[last..pos]);
+                buf.push_str(verb);
+                buf.push_str(el);
+                buf.push(' ');
+                buf.push_str(&self.placeholder_for(value));
+                buf.push_str(tail);
+                last = line_end;
             }
             pos = line_end;
         }
-        out
+        match out {
+            Some(mut buf) => {
+                buf.push_str(&text[last..]);
+                Cow::Owned(buf)
+            }
+            None => Cow::Borrowed(text),
+        }
     }
 
     /// Scrubs unquoted `type hunter2`, `type: hunter2`, `type #3 hunter2`, `- write hi`
     /// where a command line stands (start of line, after `": "`, or after `"  "`).
-    fn scrub_bare_type_lines(&self, text: &str) -> String {
-        let mut out = String::with_capacity(text.len());
-        let mut pos = 0;
+    fn scrub_bare_type_lines<'a>(&self, text: &'a str) -> Cow<'a, str> {
         let bytes = text.as_bytes();
+        let mut out: Option<String> = None;
+        let mut last = 0;
+        let mut pos = 0;
 
-        while pos < text.len() {
+        while pos < bytes.len() {
             let valid_anchor = pos == 0
                 || bytes[pos - 1] == b'\n'
                 || (pos >= 2 && &bytes[pos - 2..pos] == b": ")
@@ -1370,16 +1417,23 @@ impl TypedTextScrubber {
             if valid_anchor
                 && let Some((replacement, end_pos)) = self.try_match_bare_command(text, pos)
             {
-                out.push_str(&replacement);
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[last..pos]);
+                buf.push_str(&replacement);
+                last = end_pos;
                 pos = end_pos;
                 continue;
             }
 
-            let ch = text[pos..].chars().next().expect("valid utf8");
-            out.push(ch);
-            pos += ch.len_utf8();
+            pos += 1;
         }
-        out
+        match out {
+            Some(mut buf) => {
+                buf.push_str(&text[last..]);
+                Cow::Owned(buf)
+            }
+            None => Cow::Borrowed(text),
+        }
     }
 
     fn try_match_bare_command(&self, text: &str, start: usize) -> Option<(String, usize)> {
@@ -1471,7 +1525,7 @@ impl TypedTextScrubber {
         ))
     }
 
-    fn scrub_remembered_values(&self, text: &str) -> String {
+    fn scrub_remembered_values(&self, text: String) -> String {
         let mut values: Vec<&str> = self
             .kinds
             .keys()
@@ -1479,13 +1533,16 @@ impl TypedTextScrubber {
             .filter(|v| v.chars().count() >= MIN_VALUE_CHARS)
             .collect();
         if values.is_empty() {
-            return text.to_string();
+            return text;
         }
         // Longest first so a longer remembered value is replaced before any shorter substring.
         values.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
 
-        let mut out = text.to_string();
+        let mut out = text;
         for val in values {
+            if !out.contains(val) {
+                continue;
+            }
             let word_only = val.chars().count() < WORD_ONLY_BELOW;
             let repl = self.placeholder_for(val);
             out = replace_exact(&out, val, &repl, word_only);
@@ -1621,8 +1678,11 @@ pub fn configured_secret_values(extra: &[String]) -> Vec<String> {
         }
     }
     for (k, v) in std::env::vars() {
-        let upper = k.to_ascii_uppercase();
-        if SECRET_ENV_SUFFIXES.iter().any(|s| upper.ends_with(s)) {
+        let kb = k.as_bytes();
+        if SECRET_ENV_SUFFIXES.iter().any(|s| {
+            let sb = s.as_bytes();
+            kb.len() >= sb.len() && kb[kb.len() - sb.len()..].eq_ignore_ascii_case(sb)
+        }) {
             insert_secret_variants(&mut raw, &v);
         }
     }
@@ -1725,13 +1785,23 @@ fn redact_value_inner(
     }
 }
 
+fn apply_cow(target: &mut Cow<'_, str>, f: impl FnOnce(&str) -> Cow<'_, str>) {
+    let owned = match f(target) {
+        Cow::Owned(s) => Some(s),
+        Cow::Borrowed(_) => None,
+    };
+    if let Some(s) = owned {
+        *target = Cow::Owned(s);
+    }
+}
+
 fn scrub_credentials(input: &str, secrets: &[String], keep_tail: bool) -> String {
     let split_at = floor_char_boundary(input, MAX_REDACT_SCAN);
-    let mut head = input[..split_at].to_string();
-    let mut tail = if keep_tail && split_at < input.len() {
-        input[split_at..].to_string()
+    let mut head: Cow<'_, str> = Cow::Borrowed(&input[..split_at]);
+    let mut tail: Cow<'_, str> = if keep_tail && split_at < input.len() {
+        Cow::Borrowed(&input[split_at..])
     } else {
-        String::new()
+        Cow::Borrowed("")
     };
 
     // 1. Configured/extra secret values (case-insensitive, longest first).
@@ -1739,35 +1809,41 @@ fn scrub_credentials(input: &str, secrets: &[String], keep_tail: bool) -> String
         if secret.is_empty() {
             continue;
         }
-        head = replace_case_insensitive(&head, secret, REDACT_MARK);
+        apply_cow(&mut head, |s| {
+            replace_case_insensitive(s, secret, REDACT_MARK)
+        });
         if !tail.is_empty() {
-            tail = replace_case_insensitive(&tail, secret, REDACT_MARK);
+            apply_cow(&mut tail, |s| {
+                replace_case_insensitive(s, secret, REDACT_MARK)
+            });
         }
     }
 
     // 2. Truncated head/tail fragments of key-shaped secrets.
     for secret in secrets {
         if is_key_shaped(secret) {
-            head = scrub_cut_secret(&head, secret);
+            apply_cow(&mut head, |s| scrub_cut_secret(s, secret));
         }
     }
 
     // 3. URL embedded credentials: scheme://user:pass@host -> scheme://[redacted]@host.
-    if head.contains("://") {
-        head = scrub_url_credentials(&head);
+    if head.contains("://") && head.contains('@') {
+        let scrubbed = scrub_url_credentials(&head);
+        head = Cow::Owned(scrubbed);
     }
 
     // 4. Auth headers, query secrets, key-value headers, and provider key shapes.
-    head = scrub_auth_schemes(&head);
-    head = scrub_query_secrets(&head);
-    head = scrub_header_secrets(&head);
-    head = scrub_assign_secrets(&head);
-    head = scrub_provider_token_shapes(&head);
+    apply_cow(&mut head, scrub_auth_schemes);
+    apply_cow(&mut head, scrub_query_secrets);
+    apply_cow(&mut head, scrub_header_secrets);
+    apply_cow(&mut head, scrub_assign_secrets);
+    apply_cow(&mut head, scrub_provider_token_shapes);
 
+    let mut out = head.into_owned();
     if !tail.is_empty() {
-        head.push_str(&tail);
+        out.push_str(&tail);
     }
-    head
+    out
 }
 
 fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
@@ -1781,39 +1857,48 @@ fn floor_char_boundary(s: &str, max_bytes: usize) -> usize {
     idx
 }
 
-fn replace_case_insensitive(text: &str, needle: &str, replacement: &str) -> String {
-    let needle_low = needle.to_lowercase();
-    if needle_low.is_empty() {
-        return text.to_string();
+fn replace_case_insensitive<'a>(text: &'a str, needle: &str, replacement: &str) -> Cow<'a, str> {
+    if needle.is_empty() {
+        return Cow::Borrowed(text);
     }
     // Fast ASCII path (handles 99.9% of API keys and avoids Unicode case-length drift).
     if needle.is_ascii() {
         let tb = text.as_bytes();
         let nb = needle.as_bytes();
         if nb.len() > tb.len() {
-            return text.to_string();
+            return Cow::Borrowed(text);
         }
-        let mut out = String::with_capacity(text.len());
+        let first_lo = nb[0].to_ascii_lowercase();
+        let first_hi = nb[0].to_ascii_uppercase();
+        let mut out: Option<String> = None;
         let mut i = 0;
         let mut last = 0;
         while i + nb.len() <= tb.len() {
-            if tb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
-                out.push_str(&text[last..i]);
-                out.push_str(replacement);
+            let b = tb[i];
+            if (b == first_lo || b == first_hi) && tb[i..i + nb.len()].eq_ignore_ascii_case(nb) {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[last..i]);
+                buf.push_str(replacement);
                 i += nb.len();
                 last = i;
             } else {
                 i += 1;
             }
         }
-        if last == 0 {
-            return text.to_string();
-        }
-        out.push_str(&text[last..]);
-        return out;
+        return match out {
+            Some(mut buf) => {
+                buf.push_str(&text[last..]);
+                Cow::Owned(buf)
+            }
+            None => Cow::Borrowed(text),
+        };
     }
     // Non-ASCII fallback using exact match.
-    text.replace(needle, replacement)
+    if text.contains(needle) {
+        Cow::Owned(text.replace(needle, replacement))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 fn is_key_shaped(value: &str) -> bool {
@@ -1834,16 +1919,21 @@ fn is_key_shaped(value: &str) -> bool {
     has_alpha && has_digit
 }
 
-fn scrub_cut_secret(text: &str, secret: &str) -> String {
+fn scrub_cut_secret<'a>(text: &'a str, secret: &str) -> Cow<'a, str> {
     if secret.len() < CUT_SECRET_LEN || !secret.is_ascii() {
-        return text.to_string();
+        return Cow::Borrowed(text);
     }
     let n = CUT_SECRET_LEN;
     let head = &secret[..n];
     let tail = &secret[secret.len() - n..];
+    let has_head = text.contains(head);
+    let has_tail = text.contains(tail);
+    if !has_head && !has_tail {
+        return Cow::Borrowed(text);
+    }
     let mut out = text.to_string();
 
-    if out.contains(head) {
+    if has_head {
         let mut search = 0;
         while let Some(rel) = out[search..].find(head) {
             let start = search + rel;
@@ -1874,7 +1964,7 @@ fn scrub_cut_secret(text: &str, secret: &str) -> String {
             search = start + REDACT_MARK.len();
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 fn scrub_url_credentials(text: &str) -> String {
@@ -1907,11 +1997,16 @@ fn scrub_url_credentials(text: &str) -> String {
     out
 }
 
-fn scrub_auth_schemes(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn scrub_auth_schemes(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0;
     let mut i = 0;
     while i < bytes.len() {
+        if !matches!(bytes[i], b'b' | b'B') {
+            i += 1;
+            continue;
+        }
         let before_ok = i == 0 || !is_word_byte(bytes[i - 1]);
         if before_ok {
             let scheme_len =
@@ -1934,20 +2029,27 @@ fn scrub_auth_schemes(text: &str) -> String {
                         j += 1;
                     }
                     if j - tok_start >= 6 {
-                        out.push_str(&text[i..i + slen]);
-                        out.push(' ');
-                        out.push_str(REDACT_MARK);
+                        let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                        buf.push_str(&text[last..i]);
+                        buf.push_str(&text[i..i + slen]);
+                        buf.push(' ');
+                        buf.push_str(REDACT_MARK);
+                        last = j;
                         i = j;
                         continue;
                     }
                 }
             }
         }
-        let ch = text[i..].chars().next().expect("valid utf8");
-        out.push(ch);
-        i += ch.len_utf8();
+        i += 1;
     }
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
 }
 
 fn is_bearer_token_byte(b: u8) -> bool {
@@ -1958,24 +2060,31 @@ fn is_value_stop_byte(b: u8) -> bool {
     b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b',' | b';' | b'&' | b'}' | b'<' | b'>')
 }
 
-fn scrub_query_secrets(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn scrub_query_secrets(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0;
     let mut i = 0;
     while i < bytes.len() {
         if matches!(bytes[i], b'?' | b'&' | b';')
             && let Some((key_end, val_end)) = match_query_secret(bytes, i)
         {
-            out.push_str(&text[i..key_end]);
-            out.push_str(REDACT_MARK);
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[last..key_end]);
+            buf.push_str(REDACT_MARK);
+            last = val_end;
             i = val_end;
             continue;
         }
-        let ch = text[i..].chars().next().expect("valid utf8");
-        out.push(ch);
-        i += ch.len_utf8();
+        i += 1;
     }
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
 }
 
 fn match_query_secret(bytes: &[u8], sep_pos: usize) -> Option<(usize, usize)> {
@@ -2000,23 +2109,34 @@ fn match_query_secret(bytes: &[u8], sep_pos: usize) -> Option<(usize, usize)> {
     None
 }
 
-fn scrub_header_secrets(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn scrub_header_secrets(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0;
     let mut i = 0;
     while i < bytes.len() {
+        if !matches!(bytes[i], b'x' | b'X' | b'a' | b'A') {
+            i += 1;
+            continue;
+        }
         let before_ok = i == 0 || !is_word_byte(bytes[i - 1]);
         if before_ok && let Some((prefix_end, val_end)) = match_header_secret(bytes, i) {
-            out.push_str(&text[i..prefix_end]);
-            out.push_str(REDACT_MARK);
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[last..prefix_end]);
+            buf.push_str(REDACT_MARK);
+            last = val_end;
             i = val_end;
             continue;
         }
-        let ch = text[i..].chars().next().expect("valid utf8");
-        out.push(ch);
-        i += ch.len_utf8();
+        i += 1;
     }
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
 }
 
 fn match_header_secret(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
@@ -2122,23 +2242,34 @@ fn starts_with_word_ci(bytes: &[u8], pos: usize, word: &[u8]) -> bool {
     pos + word.len() == bytes.len() || !is_word_byte(bytes[pos + word.len()])
 }
 
-fn scrub_assign_secrets(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn scrub_assign_secrets(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0;
     let mut i = 0;
     while i < bytes.len() {
+        if !matches!(bytes[i], b's' | b'S' | b'a' | b'A') {
+            i += 1;
+            continue;
+        }
         let before_ok = i == 0 || !is_word_byte(bytes[i - 1]);
         if before_ok && let Some((prefix_end, val_end)) = match_assign_secret(bytes, i) {
-            out.push_str(&text[i..prefix_end]);
-            out.push_str(REDACT_MARK);
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[last..prefix_end]);
+            buf.push_str(REDACT_MARK);
+            last = val_end;
             i = val_end;
             continue;
         }
-        let ch = text[i..].chars().next().expect("valid utf8");
-        out.push(ch);
-        i += ch.len_utf8();
+        i += 1;
     }
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
 }
 
 fn match_assign_secret(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
@@ -2184,22 +2315,34 @@ fn match_assign_secret(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
     None
 }
 
-fn scrub_provider_token_shapes(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+fn scrub_provider_token_shapes(text: &str) -> Cow<'_, str> {
     let bytes = text.as_bytes();
+    let mut out: Option<String> = None;
+    let mut last = 0;
     let mut i = 0;
     while i < bytes.len() {
+        if !matches!(bytes[i], b's' | b'x' | b'v' | b'A' | b'e') {
+            i += 1;
+            continue;
+        }
         let before_ok = i == 0 || !is_word_byte(bytes[i - 1]);
         if before_ok && let Some(end) = match_provider_token(bytes, i) {
-            out.push_str(REDACT_MARK);
+            let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+            buf.push_str(&text[last..i]);
+            buf.push_str(REDACT_MARK);
+            last = end;
             i = end;
             continue;
         }
-        let ch = text[i..].chars().next().expect("valid utf8");
-        out.push(ch);
-        i += ch.len_utf8();
+        i += 1;
     }
-    out
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&text[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(text),
+    }
 }
 
 fn match_provider_token(bytes: &[u8], pos: usize) -> Option<usize> {
@@ -3280,8 +3423,7 @@ pub fn parse_iso8601_utc_secs(raw: &str) -> Option<f64> {
         if dlen == 0 {
             return None;
         }
-        let frac_str = format!("0.{}", &after_dot[..dlen]);
-        frac = frac_str.parse::<f64>().ok()?;
+        frac = rest[..1 + dlen].parse::<f64>().ok()?;
         rest = &after_dot[dlen..];
     }
 
@@ -3422,7 +3564,13 @@ fn pad_left(s: &str, width: usize) -> String {
     if w >= width {
         s.to_string()
     } else {
-        format!("{s}{}", " ".repeat(width - w))
+        let pad = width - w;
+        let mut out = String::with_capacity(s.len() + pad);
+        out.push_str(s);
+        for _ in 0..pad {
+            out.push(' ');
+        }
+        out
     }
 }
 
@@ -3431,7 +3579,13 @@ fn pad_right(s: &str, width: usize) -> String {
     if w >= width {
         s.to_string()
     } else {
-        format!("{}{s}", " ".repeat(width - w))
+        let pad = width - w;
+        let mut out = String::with_capacity(s.len() + pad);
+        for _ in 0..pad {
+            out.push(' ');
+        }
+        out.push_str(s);
+        out
     }
 }
 

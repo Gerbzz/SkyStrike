@@ -12,8 +12,8 @@
 use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 use std::str::FromStr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -619,17 +619,17 @@ fn endpoint_from_port_value(
     service: LocalService,
     override_port: Option<&str>,
 ) -> Result<String, LocalServiceError> {
-    let default_str = service.default_port().to_string();
-    let port_str = match override_port {
-        Some(raw) if !raw.is_empty() => raw,
-        _ => default_str.as_str(),
-    };
-    if !is_valid_port_str(port_str) {
-        return Err(LocalServiceError::InvalidPort {
-            service: service.as_str().to_string(),
-        });
+    match override_port {
+        Some(raw) if !raw.is_empty() => {
+            if !is_valid_port_str(raw) {
+                return Err(LocalServiceError::InvalidPort {
+                    service: service.as_str().to_string(),
+                });
+            }
+            Ok(format!("http://127.0.0.1:{raw}"))
+        }
+        _ => Ok(format!("http://127.0.0.1:{}", service.default_port())),
     }
-    Ok(format!("http://127.0.0.1:{port_str}"))
 }
 
 fn is_valid_port_str(port: &str) -> bool {
@@ -705,13 +705,28 @@ pub fn vocabulary_hint(token: &str) -> Option<&'static str> {
         .map(|(_, hint)| *hint)
 }
 
+fn whisper_code_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| WHISPER_CODES.iter().copied().collect())
+}
+
+fn other_language_code_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| OTHER_LANGUAGE_CODES.iter().copied().collect())
+}
+
 /// Maps a language setting to a closed-list Whisper language token, `"auto"`, or `None`.
 ///
 /// Mirrors `whisperLanguage()` in `opensky/app/languages.js`.
 pub fn whisper_language(value: &str) -> Option<&'static str> {
-    let supported = (WHISPER_CODES.contains(&value) || OTHER_LANGUAGE_CODES.contains(&value))
-        && !matches!(value, "tl" | "jw" | "no");
-    if !supported {
+    if matches!(value, "tl" | "jw" | "no") {
+        return Some("auto");
+    }
+    let whisper_codes = whisper_code_set();
+    if let Some(&code) = whisper_codes.get(value) {
+        return Some(code);
+    }
+    if !other_language_code_set().contains(value) {
         return Some("auto");
     }
     let base = value.split('-').next().unwrap_or(value);
@@ -721,7 +736,7 @@ pub fn whisper_language(value: &str) -> Option<&'static str> {
         "nb" => "no",
         other => other,
     };
-    WHISPER_CODES.iter().copied().find(|code| *code == token)
+    whisper_codes.get(token).copied()
 }
 
 /// Computes the weighted likeliest language token from Whisper probability outputs.
@@ -730,7 +745,7 @@ pub fn whisper_language(value: &str) -> Option<&'static str> {
 /// the computer's own languages receive weight `10`, and all other languages receive weight `1`.
 pub fn likeliest_language(odds: &BTreeMap<String, f64>, own: &[String]) -> Option<String> {
     let weighed = own.iter().any(|token| token != "en");
-    let mut best: Option<String> = None;
+    let mut best: Option<&str> = None;
     let mut most = 0.0_f64;
     for (token, &odd) in odds {
         let weight = if !weighed {
@@ -744,11 +759,11 @@ pub fn likeliest_language(odds: &BTreeMap<String, f64>, own: &[String]) -> Optio
         };
         let score = odd * weight;
         if score > most {
-            best = Some(token.clone());
+            best = Some(token.as_str());
             most = score;
         }
     }
-    best
+    best.map(str::to_string)
 }
 
 /// Computes the number of 30-second Whisper decoding parts required for a WAV buffer.
@@ -942,7 +957,14 @@ fn is_modifier(part: &str) -> bool {
 }
 
 fn collapse_ascii_whitespace(input: &str) -> String {
-    input.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(input.len());
+    for word in input.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 fn strip_ascii_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
@@ -1067,14 +1089,24 @@ fn decode_wav_data_url(wav: &str) -> Result<Vec<u8>, LocalServiceError> {
     let (_, encoded) = wav
         .split_once(',')
         .ok_or_else(|| LocalServiceError::Message("Invalid WAV data URL.".to_string()))?;
-    let compact: String = encoded
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
-    BASE64_STANDARD
-        .decode(&compact)
-        .or_else(|_| STANDARD_NO_PAD.decode(compact.trim_end_matches('=')))
-        .map_err(|e| LocalServiceError::Message(format!("Invalid base64 WAV payload: {e}")))
+    let decode_bytes = |bytes: &[u8]| {
+        BASE64_STANDARD
+            .decode(bytes)
+            .or_else(|_| {
+                let end = bytes
+                    .iter()
+                    .rposition(|&b| b != b'=')
+                    .map_or(0, |idx| idx + 1);
+                STANDARD_NO_PAD.decode(&bytes[..end])
+            })
+            .map_err(|e| LocalServiceError::Message(format!("Invalid base64 WAV payload: {e}")))
+    };
+    if !encoded.bytes().any(|b| b.is_ascii_whitespace()) {
+        return decode_bytes(encoded.as_bytes());
+    }
+    let mut compact = Vec::with_capacity(encoded.len());
+    compact.extend(encoded.bytes().filter(|b| !b.is_ascii_whitespace()));
+    decode_bytes(&compact)
 }
 
 struct ReadOutcome {
@@ -1125,8 +1157,8 @@ impl LocalServices {
 
     /// Updates the computer's preferred locale tags, normalized to unique Whisper tokens.
     pub fn expect_languages(&mut self, tags: &[&str]) {
-        let mut seen = HashSet::new();
-        let mut own = Vec::new();
+        let mut seen = HashSet::with_capacity(tags.len());
+        let mut own = Vec::with_capacity(tags.len());
         for tag in tags {
             let base = tag.split('-').next().unwrap_or(tag);
             if let Some(token) = whisper_language(base)
@@ -1191,27 +1223,29 @@ impl LocalServices {
         cancel: Option<&CancelToken>,
     ) -> Result<String, LocalServiceError> {
         let studio_url = self.endpoint(LocalService::Studio)?;
-        let fail = format!(
-            "Load a vision model in MonstarX Studio and check its local API on {studio_url}."
-        );
+        let fail = || {
+            LocalServiceError::Message(format!(
+                "Load a vision model in MonstarX Studio and check its local API on {studio_url}."
+            ))
+        };
         let data = self
             .request_json(LocalService::Studio, "/v1/models", None, cancel)
             .await
-            .map_err(|_| LocalServiceError::Message(fail.clone()))?;
+            .map_err(|_| fail())?;
         let entry = data
             .get("data")
             .and_then(Value::as_array)
             .and_then(|arr| arr.first());
         let Some(entry) = entry else {
-            return Err(LocalServiceError::Message(fail));
+            return Err(fail());
         };
         let owned_by = entry.get("owned_by").and_then(Value::as_str);
         let id = entry.get("id").and_then(Value::as_str);
         let (Some("monstarx-studio"), Some(id)) = (owned_by, id) else {
-            return Err(LocalServiceError::Message(fail));
+            return Err(fail());
         };
         if !studio_id(id) {
-            return Err(LocalServiceError::Message(fail));
+            return Err(fail());
         }
         if entry
             .get("capabilities")
@@ -1455,18 +1489,16 @@ impl LocalServices {
         let ollama = ollama_res.unwrap_or_default();
         let studio = studio_res.unwrap_or_default();
 
-        let mut seen = HashSet::new();
-        let mut tags = Vec::new();
-        for preferred in PREFERRED_OLLAMA_MODELS {
-            if ollama.models.iter().any(|id| id == preferred)
-                && seen.insert((*preferred).to_string())
-            {
-                tags.push((*preferred).to_string());
+        let mut seen = HashSet::with_capacity(ollama.models.len());
+        let mut tags: Vec<&str> = Vec::with_capacity(ollama.models.len());
+        for &preferred in PREFERRED_OLLAMA_MODELS {
+            if ollama.models.iter().any(|id| id == preferred) && seen.insert(preferred) {
+                tags.push(preferred);
             }
         }
-        for id in ollama.models {
-            if seen.insert(id.clone()) {
-                tags.push(id);
+        for id in &ollama.models {
+            if seen.insert(id.as_str()) {
+                tags.push(id.as_str());
             }
         }
 
@@ -1481,10 +1513,10 @@ impl LocalServices {
             let batch_future = async {
                 let futs: Vec<_> = batch
                     .iter()
-                    .map(|id| self.verify_ollama(id, Some(&cancel)))
+                    .map(|&id| self.verify_ollama(id, Some(&cancel)))
                     .collect();
                 let mut outcomes = Vec::with_capacity(futs.len());
-                for (id, outcome) in batch.iter().zip(join_all_bounded(futs).await) {
+                for (&id, outcome) in batch.iter().zip(join_all_bounded(futs).await) {
                     outcomes.push((id, outcome));
                 }
                 outcomes
@@ -1492,7 +1524,7 @@ impl LocalServices {
             match timeout(remaining, batch_future).await {
                 Ok(outcomes) => {
                     if let Some((id, _)) = outcomes.into_iter().find(|(_, res)| res.is_ok()) {
-                        chosen_ollama = id.clone();
+                        chosen_ollama = id.to_string();
                         break;
                     }
                 }
@@ -1553,7 +1585,7 @@ impl LocalServices {
             let first = self
                 .read_whisper(
                     &url,
-                    &audio,
+                    audio.clone(),
                     window.as_deref(),
                     &guess,
                     true,
@@ -1570,7 +1602,7 @@ impl LocalServices {
                 let retry_lang = spoken.as_deref().unwrap_or("auto");
                 self.read_whisper(
                     &url,
-                    &audio,
+                    audio,
                     window.as_deref(),
                     retry_lang,
                     false,
@@ -1591,7 +1623,7 @@ impl LocalServices {
         } else {
             self.read_whisper(
                 &url,
-                &audio,
+                audio,
                 window.as_deref(),
                 token,
                 false,
@@ -1614,7 +1646,7 @@ impl LocalServices {
     async fn read_whisper(
         &self,
         url: &str,
-        audio: &[u8],
+        audio: Vec<u8>,
         window: Option<&str>,
         spoken: &str,
         report: bool,
@@ -1625,7 +1657,7 @@ impl LocalServices {
     ) -> Result<ReadOutcome, LocalServiceError> {
         let hint = vocabulary_hint(spoken);
         let payload = WhisperMultipartRequest {
-            audio: audio.to_vec(),
+            audio,
             audio_ctx: window.map(str::to_string),
             response_format: if report { "verbose_json" } else { "json" }.to_string(),
             temperature: "0".to_string(),
@@ -1695,7 +1727,7 @@ impl LocalServices {
             .and_then(Value::as_str)
             .ok_or_else(|| LocalServiceError::Message("Missing local transcript.".to_string()))?;
 
-        let line = raw_text.split_whitespace().collect::<Vec<_>>().join(" ");
+        let line = collapse_ascii_whitespace(raw_text);
         let trimmed = clean_transcript(&line);
         let text = if is_empty_transcript(&trimmed, hint) {
             String::new()

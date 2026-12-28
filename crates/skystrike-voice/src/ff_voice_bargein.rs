@@ -455,13 +455,11 @@ impl RememberedReply {
             .unwrap_or((0, self.stems.len(), false))
     }
 
-    fn leads(&self, hits: &[usize]) -> bool {
-        let taken: HashSet<usize> = hits.iter().copied().collect();
-        hits.iter()
-            .map(|&h| self.sentence_for(h).0)
-            .collect::<HashSet<usize>>()
-            .into_iter()
-            .any(|start| taken.contains(&start) || taken.contains(&(start + 1)))
+    fn leads_with_taken(&self, hits: &[usize], taken: &HashSet<usize>) -> bool {
+        hits.iter().any(|&h| {
+            let start = self.sentence_for(h).0;
+            taken.contains(&start) || taken.contains(&(start + 1))
+        })
     }
 
     /// Returns `true` when `idx` is an omitted `"or"` alongside at least one adjacent omitted word.
@@ -481,18 +479,30 @@ impl RememberedReply {
     }
 
     fn hear(&mut self, hits: &[usize]) -> Option<AnswerKind> {
-        let answer = self.classify_answer(hits);
-        if !hits.is_empty() && self.leads(hits) {
+        if hits.is_empty() {
+            return None;
+        }
+        let has_question = self.sentences.iter().any(|&(_, _, asks)| asks);
+        let taken: HashSet<usize> = hits.iter().copied().collect();
+        let leads = self.leads_with_taken(hits, &taken);
+        let answer = if has_question {
+            self.classify_answer_with(hits, &taken, leads)
+        } else {
+            None
+        };
+        if leads {
             self.heard_to = hits.last().copied();
         }
         answer
     }
 
-    fn classify_answer(&self, hits: &[usize]) -> Option<AnswerKind> {
-        if hits.is_empty() || !self.sentences.iter().any(|&(_, _, asks)| asks) {
-            return None;
-        }
-        if self.leads(hits) {
+    fn classify_answer_with(
+        &self,
+        hits: &[usize],
+        taken: &HashSet<usize>,
+        leads: bool,
+    ) -> Option<AnswerKind> {
+        if leads {
             return None;
         }
         if let Some(heard_to) = self.heard_to
@@ -500,10 +510,9 @@ impl RememberedReply {
         {
             return None;
         }
-        let taken: HashSet<usize> = hits.iter().copied().collect();
         let first = hits[0];
         let last = hits[hits.len() - 1];
-        if (first..last).any(|i| self.skips_option(i, &taken)) {
+        if (first..last).any(|i| self.skips_option(i, taken)) {
             return Some(AnswerKind::OptionChoice);
         }
         if hits.iter().all(|&h| self.sentence_for(h).2) {
@@ -1402,30 +1411,39 @@ fn stop_phrase_set() -> &'static HashSet<String> {
     &STOP_SET
 }
 
+fn cjk_stop_phrases() -> &'static [&'static str] {
+    static CJK_STOP: LazyLock<Vec<&'static str>> = LazyLock::new(|| {
+        stop_phrase_set()
+            .iter()
+            .filter(|phrase| phrase.chars().count() > 1 && phrase.chars().all(is_no_space_char))
+            .map(String::as_str)
+            .collect()
+    });
+    &CJK_STOP
+}
+
 fn is_stop_normalized(norm: &str) -> bool {
     if norm.is_empty() {
         return false;
     }
-    let mut parts: Vec<&str> = norm.split_whitespace().collect();
-    while let Some(&first) = parts.first() {
-        if POLITE_TOKENS.contains(&first) {
-            parts.remove(0);
-        } else {
-            break;
-        }
+    let parts: Vec<&str> = norm.split_whitespace().collect();
+    let mut start = 0;
+    let mut end = parts.len();
+    while start < end && POLITE_TOKENS.contains(&parts[start]) {
+        start += 1;
     }
-    while let Some(&last) = parts.last() {
-        if POLITE_TOKENS.contains(&last) {
-            parts.pop();
-        } else {
-            break;
-        }
+    while end > start && POLITE_TOKENS.contains(&parts[end - 1]) {
+        end -= 1;
     }
+    let parts = &parts[start..end];
     if parts.is_empty() {
         return false;
     }
-    let trimmed = parts.join(" ");
     let stop_set = stop_phrase_set();
+    if parts.len() == 1 {
+        return stop_set.contains(parts[0]);
+    }
+    let trimmed = parts.join(" ");
     if stop_set.contains(&trimmed) {
         return true;
     }
@@ -1443,18 +1461,25 @@ fn contains_stop_word(words: &[String]) -> bool {
     if words.iter().any(|w| stop_set.contains(w.as_str())) {
         return true;
     }
-    for pair in words.windows(2) {
-        let joined = format!("{} {}", pair[0], pair[1]);
-        if stop_set.contains(&joined) {
-            return true;
+    if words.len() >= 2 {
+        let mut pair_buf = String::new();
+        for pair in words.windows(2) {
+            pair_buf.clear();
+            pair_buf.push_str(&pair[0]);
+            pair_buf.push(' ');
+            pair_buf.push_str(&pair[1]);
+            if stop_set.contains(pair_buf.as_str()) {
+                return true;
+            }
         }
     }
-    let cjk_joined: String = words.iter().map(String::as_str).collect();
-    stop_set.iter().any(|phrase| {
-        phrase.chars().count() > 1
-            && phrase.chars().all(is_no_space_char)
-            && cjk_joined.contains(phrase.as_str())
-    })
+    if words.iter().any(|w| w.chars().any(is_no_space_char)) {
+        let cjk_joined: String = words.iter().map(String::as_str).collect();
+        return cjk_stop_phrases()
+            .iter()
+            .any(|&phrase| cjk_joined.contains(phrase));
+    }
+    false
 }
 
 fn is_no_space_char(c: char) -> bool {
@@ -1537,22 +1562,38 @@ fn clean_noise_tags(text: &str) -> String {
             out.push(ch);
         }
     }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    collapse_whitespace(&out)
+}
+
+fn collapse_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 fn is_noise_group(inner: &str) -> bool {
     if inner.chars().any(|c| c.is_ascii_digit()) {
         return false;
     }
-    let words: Vec<String> = inner
+    let mut has_word = false;
+    for w in inner
         .split(|c: char| !c.is_alphanumeric())
         .filter(|s| !s.is_empty())
-        .map(str::to_lowercase)
-        .collect();
-    if words.is_empty() {
-        return true;
+    {
+        has_word = true;
+        if NOISE_TAG_WORDS
+            .iter()
+            .any(|&tag| tag.eq_ignore_ascii_case(w))
+        {
+            return true;
+        }
     }
-    words.iter().any(|w| NOISE_TAG_WORDS.contains(&w.as_str()))
+    !has_word
 }
 
 fn strip_all_brackets(text: &str) -> String {
@@ -1604,39 +1645,54 @@ fn strip_brackets_inner(text: &str, include_fullwidth: bool) -> String {
 }
 
 fn normalize_text(text: &str) -> String {
-    let lowered = text.replace('’', "'").to_lowercase();
-    let mut buf = String::with_capacity(lowered.len());
-    for ch in lowered.chars() {
-        // Strip Latin combining accents and Arabic short vowels / tatweel.
-        if matches!(
-            ch,
-            '\u{0300}'..='\u{036f}' | '\u{064b}'..='\u{065f}' | '\u{0670}' | '\u{0640}'
-        ) {
-            continue;
-        }
-        let mapped = match ch {
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
-            'ç' => 'c',
-            'è' | 'é' | 'ê' | 'ë' => 'e',
-            'ì' | 'í' | 'î' | 'ï' => 'i',
-            'ñ' => 'n',
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
-            'ù' | 'ú' | 'û' | 'ü' => 'u',
-            'ý' | 'ÿ' => 'y',
-            'أ' | 'إ' | 'آ' => 'ا',
-            _ => ch,
-        };
-        if mapped.is_alphanumeric() || mapped == '\'' || mapped == '-' {
-            buf.push(mapped);
-        } else {
-            buf.push(' ');
+    let mut buf = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for raw in text.chars() {
+        let raw = if raw == '’' { '\'' } else { raw };
+        for ch in raw.to_lowercase() {
+            // Strip Latin combining accents and Arabic short vowels / tatweel.
+            if matches!(
+                ch,
+                '\u{0300}'..='\u{036f}' | '\u{064b}'..='\u{065f}' | '\u{0670}' | '\u{0640}'
+            ) {
+                continue;
+            }
+            let mapped = match ch {
+                'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' => 'a',
+                'ç' => 'c',
+                'è' | 'é' | 'ê' | 'ë' => 'e',
+                'ì' | 'í' | 'î' | 'ï' => 'i',
+                'ñ' => 'n',
+                'ò' | 'ó' | 'ô' | 'õ' | 'ö' => 'o',
+                'ù' | 'ú' | 'û' | 'ü' => 'u',
+                'ý' | 'ÿ' => 'y',
+                'أ' | 'إ' | 'آ' => 'ا',
+                _ => ch,
+            };
+            if mapped.is_alphanumeric() || mapped == '\'' || mapped == '-' {
+                if pending_space && !buf.is_empty() {
+                    buf.push(' ');
+                }
+                pending_space = false;
+                buf.push(mapped);
+            } else if !buf.is_empty() {
+                pending_space = true;
+            }
         }
     }
-    buf.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_matches(|c: char| c == ' ' || c == '\'' || c == '-')
-        .to_owned()
+    let start = buf
+        .find(|c: char| c != ' ' && c != '\'' && c != '-')
+        .unwrap_or(buf.len());
+    let end = buf
+        .rfind(|c: char| c != ' ' && c != '\'' && c != '-')
+        .map_or(start, |i| {
+            i + buf[i..].chars().next().map_or(0, char::len_utf8)
+        });
+    if start == 0 && end == buf.len() {
+        buf
+    } else {
+        buf[start..end].to_owned()
+    }
 }
 
 fn stem_token(word: &str) -> String {
@@ -1657,8 +1713,9 @@ fn stem_token(word: &str) -> String {
         ("s", ""),
     ] {
         if s.ends_with(suffix) && s.len() - suffix.len() >= 3 && !s.ends_with("ss") {
-            let base = &s[..s.len() - suffix.len()];
-            s = format!("{base}{keep}");
+            let new_len = s.len() - suffix.len();
+            s.truncate(new_len);
+            s.push_str(keep);
             break;
         }
     }
@@ -1747,9 +1804,13 @@ fn lcs_positions_in_b(a: &[String], b: &[String]) -> Vec<usize> {
             };
         }
     }
+    let lcs_len = dp[m * width + n] as usize;
+    if lcs_len == 0 {
+        return Vec::new();
+    }
     let mut i = m;
     let mut j = n;
-    let mut hits = Vec::new();
+    let mut hits = Vec::with_capacity(lcs_len);
     while i > 0 && j > 0 {
         if a[i - 1] == b[j - 1] {
             hits.push(j - 1);

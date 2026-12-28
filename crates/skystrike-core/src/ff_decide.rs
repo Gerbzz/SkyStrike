@@ -1129,11 +1129,12 @@ fn decompose_base_without_marks(c: char) -> char {
 
 /// Composes adjacent `(base, combining_mark)` pairs and Hangul Jamo sequences into NFC.
 fn compose_nfc(input: &str) -> String {
-    let mut chars: Vec<char> = Vec::with_capacity(input.len());
+    let mut out = String::with_capacity(input.len());
     for c in input.chars() {
-        if let Some(&prev) = chars.last() {
+        if let Some(prev) = out.chars().next_back() {
             if let Some(composed) = compose_pair(prev, c) {
-                *chars.last_mut().expect("non-empty") = composed;
+                out.pop();
+                out.push(composed);
                 continue;
             }
             // Hangul L + V -> LV syllable.
@@ -1143,7 +1144,8 @@ fn compose_nfc(input: &str) -> String {
                 let l = pu - 0x1100;
                 let v = cu - 0x1161;
                 if let Some(lv) = char::from_u32(0xAC00 + (l * 21 + v) * 28) {
-                    *chars.last_mut().expect("non-empty") = lv;
+                    out.pop();
+                    out.push(lv);
                     continue;
                 }
             }
@@ -1154,20 +1156,24 @@ fn compose_nfc(input: &str) -> String {
             {
                 let t = cu - 0x11A7;
                 if let Some(lvt) = char::from_u32(pu + t) {
-                    *chars.last_mut().expect("non-empty") = lvt;
+                    out.pop();
+                    out.push(lvt);
                     continue;
                 }
             }
         }
-        chars.push(c);
+        out.push(c);
     }
-    chars.into_iter().collect()
+    out
 }
 
-/// Unicode full casefolding matching Python `str.casefold()`.
-fn casefold(input: &str) -> String {
+/// Drops invisible characters and applies Unicode full casefolding matching Python `str.casefold()`.
+fn casefold_visible(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     for c in input.chars() {
+        if is_invisible(c) {
+            continue;
+        }
         match c {
             'ß' | 'ẞ' => out.push_str("ss"),
             'ς' => out.push('σ'),
@@ -1185,57 +1191,106 @@ fn casefold(input: &str) -> String {
     out
 }
 
+fn map_lookalike(c: char) -> char {
+    match c {
+        // Cyrillic lookalikes
+        'а' => 'a',
+        'в' => 'b',
+        'е' => 'e',
+        'ё' => 'e',
+        'з' => '3',
+        'і' => 'i',
+        'ї' => 'i',
+        'ј' => 'j',
+        'к' => 'k',
+        'м' => 'm',
+        'н' => 'h',
+        'о' => 'o',
+        'р' => 'p',
+        'с' => 'c',
+        'т' => 't',
+        'у' => 'y',
+        'х' => 'x',
+        'ѕ' => 's',
+        'ԁ' => 'd',
+        'ԛ' => 'q',
+        'ԝ' => 'w',
+        'һ' => 'h',
+        'ӏ' => 'l',
+        // Greek lookalikes
+        'α' => 'a',
+        'β' => 'b',
+        'ε' => 'e',
+        'η' => 'n',
+        'ι' => 'i',
+        'κ' => 'k',
+        'ν' => 'v',
+        'ο' => 'o',
+        'ρ' => 'p',
+        'τ' => 't',
+        'υ' => 'u',
+        'χ' => 'x',
+        'ϲ' => 'c',
+        'ϳ' => 'j',
+        _ => c,
+    }
+}
+
+fn translate_lookalikes_if_changed(text: &str) -> Option<String> {
+    if text.is_ascii() {
+        return None;
+    }
+    for (idx, c) in text.char_indices() {
+        let mapped = map_lookalike(c);
+        if mapped != c {
+            let mut out = String::with_capacity(text.len());
+            out.push_str(&text[..idx]);
+            out.push(mapped);
+            for rest in text[idx + c.len_utf8()..].chars() {
+                out.push(map_lookalike(rest));
+            }
+            return Some(out);
+        }
+    }
+    None
+}
+
 /// Cyrillic and Greek letters drawn like Latin ones: `"Ѕеnd"` (Cyrillic Ѕ, е)
 /// reads as `"send"`. Applied to a second copy only, so Russian words still
 /// match as Russian.
 fn translate_lookalikes(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        let mapped = match c {
-            // Cyrillic lookalikes
-            'а' => 'a',
-            'в' => 'b',
-            'е' => 'e',
-            'ё' => 'e',
-            'з' => '3',
-            'і' => 'i',
-            'ї' => 'i',
-            'ј' => 'j',
-            'к' => 'k',
-            'м' => 'm',
-            'н' => 'h',
-            'о' => 'o',
-            'р' => 'p',
-            'с' => 'c',
-            'т' => 't',
-            'у' => 'y',
-            'х' => 'x',
-            'ѕ' => 's',
-            'ԁ' => 'd',
-            'ԛ' => 'q',
-            'ԝ' => 'w',
-            'һ' => 'h',
-            'ӏ' => 'l',
-            // Greek lookalikes
-            'α' => 'a',
-            'β' => 'b',
-            'ε' => 'e',
-            'η' => 'n',
-            'ι' => 'i',
-            'κ' => 'k',
-            'ν' => 'v',
-            'ο' => 'o',
-            'ρ' => 'p',
-            'τ' => 't',
-            'υ' => 'u',
-            'χ' => 'x',
-            'ϲ' => 'c',
-            'ϳ' => 'j',
-            _ => c,
-        };
-        out.push(mapped);
+    translate_lookalikes_if_changed(text).unwrap_or_else(|| text.to_owned())
+}
+
+fn strip_marks_if_changed(text: &str) -> Option<String> {
+    if text.is_ascii() {
+        return None;
     }
-    out
+    for (idx, c) in text.char_indices() {
+        if is_nonspacing_mark(c) {
+            let mut out = String::with_capacity(text.len());
+            out.push_str(&text[..idx]);
+            for rest in text[idx + c.len_utf8()..].chars() {
+                if !is_nonspacing_mark(rest) {
+                    out.push(decompose_base_without_marks(rest));
+                }
+            }
+            return Some(out);
+        }
+        let base = decompose_base_without_marks(c);
+        if base != c {
+            let mut out = String::with_capacity(text.len());
+            out.push_str(&text[..idx]);
+            out.push(base);
+            for rest in text[idx + c.len_utf8()..].chars() {
+                if !is_nonspacing_mark(rest) {
+                    out.push(decompose_base_without_marks(rest));
+                }
+            }
+            return Some(out);
+        }
+    }
+    None
 }
 
 /// The text as a reader sees it: compatibility forms folded (fullwidth
@@ -1243,31 +1298,21 @@ fn translate_lookalikes(text: &str) -> String {
 /// decomposed accents are composed), invisible characters dropped, and Unicode
 /// casefolded (`Paßwort` becomes `passwort`).
 pub fn normalize(text: &str) -> String {
+    if text.is_ascii() {
+        return text.to_ascii_lowercase();
+    }
     let mut compat = String::with_capacity(text.len());
     for c in text.chars() {
         push_compat_folded(c, &mut compat);
     }
     let composed = compose_nfc(&compat);
-    let mut visible = String::with_capacity(composed.len());
-    for c in composed.chars() {
-        if !is_invisible(c) {
-            visible.push(c);
-        }
-    }
-    casefold(&visible)
+    casefold_visible(&composed)
 }
 
 /// The text without combining marks: `"submi\u{0307}t"` (casefolded Turkish `İ`,
 /// `i` plus a combining dot) reads as `"submit"`.
 pub fn strip_marks(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if is_nonspacing_mark(c) {
-            continue;
-        }
-        out.push(decompose_base_without_marks(c));
-    }
-    out
+    strip_marks_if_changed(text).unwrap_or_else(|| text.to_owned())
 }
 
 /// `text` the four ways [`risky`] reads it: normalized, without combining
@@ -1420,9 +1465,40 @@ fn match_risk_patterns(text: &str, hinglish: bool) -> bool {
     pats.risky_en.is_match(text)
         || matches_sync_export_external(pats, text)
         || pats.risky_i18n.is_match(text)
-        || pats.risky_i18n_plain.is_match(text)
-        || has_korean_password(text)
+        || (!text.is_ascii() && (pats.risky_i18n_plain.is_match(text) || has_korean_password(text)))
         || (hinglish && matches_hinglish(pats, text))
+}
+
+/// Evaluates `predicate` across distinct normalized/stripped/lookalike readings
+/// (with `'_'` replaced by `' '` and trimmed), short-circuiting on first hit
+/// and avoiding redundant allocations/scans on ASCII or unchanged text.
+fn any_cleaned_reading(text: &str, mut predicate: impl FnMut(&str) -> bool) -> bool {
+    let mut n = normalize(text);
+    if n.contains('_') {
+        n = n.replace('_', " ");
+    }
+    if predicate(n.trim()) {
+        return true;
+    }
+    if n.is_ascii() {
+        return false;
+    }
+    if let Some(nl) = translate_lookalikes_if_changed(&n)
+        && predicate(nl.trim())
+    {
+        return true;
+    }
+    if let Some(s) = strip_marks_if_changed(&n) {
+        if predicate(s.trim()) {
+            return true;
+        }
+        if let Some(sl) = translate_lookalikes_if_changed(&s)
+            && predicate(sl.trim())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 // ---------------------------------------------------------------------------
@@ -1433,16 +1509,14 @@ fn match_risk_patterns(text: &str, hinglish: bool) -> bool {
 /// (e.g. `"Empty Recycle Bin"`, `"Vider la corbeille…"`, `"ゴミ箱を空にする"`).
 pub fn empties_bin(name: &str) -> bool {
     let pats = patterns();
-    for reading in readings(name) {
-        let cleaned = reading.replace('_', " ");
-        let t = cleaned.trim();
+    any_cleaned_reading(name, |t| {
         let empties = find_letter_bounded_spans(&pats.empty_word, t);
         if empties.is_empty() {
-            continue;
+            return false;
         }
         let bins = find_letter_bounded_spans(&pats.bin_word, t);
         if bins.is_empty() {
-            continue;
+            return false;
         }
         for &(es, ee) in &empties {
             for &(bs, be) in &bins {
@@ -1451,8 +1525,8 @@ pub fn empties_bin(name: &str) -> bool {
                 }
             }
         }
-    }
-    false
+        false
+    })
 }
 
 /// Returns `true` if `name` is a short `"Empty"` button label that does not
@@ -1460,14 +1534,7 @@ pub fn empties_bin(name: &str) -> bool {
 /// `"empty_button"`, `"Vider"`, `"Leeren"`).
 pub fn empty_label(name: &str) -> bool {
     let pats = patterns();
-    for reading in readings(name) {
-        let cleaned = reading.replace('_', " ");
-        let t = cleaned.trim();
-        if pats.empty_label_full.is_match(t) {
-            return true;
-        }
-    }
-    false
+    any_cleaned_reading(name, |t| pats.empty_label_full.is_match(t))
 }
 
 /// Returns `true` if `text` names a trash or recycle bin: as its whole name
@@ -1475,19 +1542,13 @@ pub fn empty_label(name: &str) -> bool {
 /// anywhere inside it (`whole = false`, e.g. an ancestor or dialog title).
 pub fn names_bin(text: &str, whole: bool) -> bool {
     let pats = patterns();
-    for reading in readings(text) {
-        let cleaned = reading.replace('_', " ");
-        let t = cleaned.trim();
-        let matched = if whole {
+    any_cleaned_reading(text, |t| {
+        if whole {
             pats.bin_name_full.is_match(t)
         } else {
             has_letter_bounded_match(&pats.bin_word, t)
-        };
-        if matched {
-            return true;
         }
-    }
-    false
+    })
 }
 
 /// Returns `true` if `name` is a dialog back-out button (`"Cancel"`, `"No"`,
@@ -1511,22 +1572,96 @@ pub fn risky(text: &str) -> bool {
     risky_with_hinglish(text, true)
 }
 
+fn check_variant_risk(variant: &str, hinglish: bool) -> bool {
+    if match_risk_patterns(variant, hinglish) {
+        return true;
+    }
+    if let Some(lookalike) = translate_lookalikes_if_changed(variant) {
+        return match_risk_patterns(&lookalike, hinglish);
+    }
+    false
+}
+
+fn check_variant_hinglish_only(pats: &DeciderPatterns, variant: &str) -> bool {
+    if matches_hinglish(pats, variant) {
+        return true;
+    }
+    if let Some(lookalike) = translate_lookalikes_if_changed(variant) {
+        return matches_hinglish(pats, &lookalike);
+    }
+    false
+}
+
+fn risky_normalized(n: &str, hinglish: bool) -> bool {
+    let cleaned = if n.contains('_') {
+        Some(n.replace('_', " "))
+    } else {
+        None
+    };
+    let base = cleaned.as_deref().unwrap_or(n);
+
+    if check_variant_risk(base, hinglish) {
+        return true;
+    }
+    if base.is_ascii() {
+        return false;
+    }
+
+    let pats = patterns();
+    let marked_replaced = if base.contains("pagó") {
+        Some(replace_all(&pats.marked_safe, base, " "))
+    } else {
+        None
+    };
+    let for_strip = marked_replaced.as_deref().unwrap_or(base);
+    if let Some(stripped) = strip_marks_if_changed(for_strip) {
+        return check_variant_risk(&stripped, hinglish);
+    }
+    if let Some(ref replaced) = marked_replaced
+        && replaced != base
+    {
+        return check_variant_risk(replaced, hinglish);
+    }
+    false
+}
+
+fn risky_normalized_hinglish_only(pats: &DeciderPatterns, n: &str) -> bool {
+    let cleaned = if n.contains('_') {
+        Some(n.replace('_', " "))
+    } else {
+        None
+    };
+    let base = cleaned.as_deref().unwrap_or(n);
+
+    if check_variant_hinglish_only(pats, base) {
+        return true;
+    }
+    if base.is_ascii() {
+        return false;
+    }
+
+    let marked_replaced = if base.contains("pagó") {
+        Some(replace_all(&pats.marked_safe, base, " "))
+    } else {
+        None
+    };
+    let for_strip = marked_replaced.as_deref().unwrap_or(base);
+    if let Some(stripped) = strip_marks_if_changed(for_strip) {
+        return check_variant_hinglish_only(pats, &stripped);
+    }
+    if let Some(ref replaced) = marked_replaced
+        && replaced != base
+    {
+        return check_variant_hinglish_only(pats, replaced);
+    }
+    false
+}
+
 /// Like [`risky`], with explicit control over whether Latin-script Hindi
 /// (`RISKY_HINGLISH`) verbs are included.
 pub fn risky_with_hinglish(text: &str, hinglish: bool) -> bool {
-    let pats = patterns();
-    let n = normalize(text).replace('_', " ");
-    let without_marked_safe = replace_all(&pats.marked_safe, &n, " ");
-    let stripped = strip_marks(&without_marked_safe);
-
-    for variant in [n, stripped] {
-        if match_risk_patterns(&variant, hinglish)
-            || match_risk_patterns(&translate_lookalikes(&variant), hinglish)
-        {
-            return true;
-        }
-    }
-    false
+    let n = normalize(text);
+    risky_normalized(&n, hinglish)
 }
 
 fn replace_all(re: &Regex, text: &str, replacement: &str) -> String {
@@ -1541,15 +1676,12 @@ fn replace_all(re: &Regex, text: &str, replacement: &str) -> String {
     out
 }
 
-/// Returns normalized `text` with Hinglish `"don't"` phrases (`"mat bhejo"`,
-/// `"bhejna mat"`, `"nahi bhejna"`, `"bhugtan mat karo"`) removed so they do
-/// not inflate the offline risk score, while leaving compound positive clauses
-/// (`"ruko mat, bhej do"`, `"email bhejna mat bhoolna"`, `"yoga mat kharido"`)
-/// intact.
-pub fn without_negations(text: &str) -> String {
-    let pats = patterns();
-    let n = normalize(text);
-    let mut out = String::with_capacity(n.len());
+fn without_negations_normalized(pats: &DeciderPatterns, n: &str) -> Option<String> {
+    if !n.contains("mat") && !n.contains("nahi") {
+        return None;
+    }
+
+    let mut out: Option<String> = None;
     let mut cursor = 0;
 
     while cursor < n.len() {
@@ -1560,7 +1692,7 @@ pub fn without_negations(text: &str) -> String {
         while search_pos <= n.len() {
             let Some(m) = pats
                 .negated_verb_before
-                .find(Input::new(&n).range(search_pos..))
+                .find(Input::new(n).range(search_pos..))
             else {
                 break;
             };
@@ -1579,7 +1711,7 @@ pub fn without_negations(text: &str) -> String {
         while search_pos <= n.len() {
             let Some(m) = pats
                 .negated_mat_dont
-                .find(Input::new(&n).range(search_pos..))
+                .find(Input::new(n).range(search_pos..))
             else {
                 break;
             };
@@ -1599,7 +1731,7 @@ pub fn without_negations(text: &str) -> String {
         }
 
         // Alt 3: `\bnahin?\s+(?:_INFINITIVES)\b`
-        if let Some(m) = pats.negated_nahi_inf.find(Input::new(&n).range(cursor..))
+        if let Some(m) = pats.negated_nahi_inf.find(Input::new(n).range(cursor..))
             && best.is_none_or(|(bs, _)| m.start() < bs)
         {
             best = Some((m.start(), m.end()));
@@ -1607,18 +1739,32 @@ pub fn without_negations(text: &str) -> String {
 
         match best {
             Some((start, end)) => {
-                out.push_str(&n[cursor..start]);
-                out.push(' ');
+                let buf = out.get_or_insert_with(|| String::with_capacity(n.len()));
+                buf.push_str(&n[cursor..start]);
+                buf.push(' ');
                 cursor = end;
             }
             None => {
-                out.push_str(&n[cursor..]);
+                if let Some(buf) = out.as_mut() {
+                    buf.push_str(&n[cursor..]);
+                }
                 break;
             }
         }
     }
 
     out
+}
+
+/// Returns normalized `text` with Hinglish `"don't"` phrases (`"mat bhejo"`,
+/// `"bhejna mat"`, `"nahi bhejna"`, `"bhugtan mat karo"`) removed so they do
+/// not inflate the offline risk score, while leaving compound positive clauses
+/// (`"ruko mat, bhej do"`, `"email bhejna mat bhoolna"`, `"yoga mat kharido"`)
+/// intact.
+pub fn without_negations(text: &str) -> String {
+    let pats = patterns();
+    let n = normalize(text);
+    without_negations_normalized(pats, &n).unwrap_or(n)
 }
 
 /// Returns `true` if `text` contains an imperative/assistant-directed cue in
@@ -1628,7 +1774,7 @@ pub fn imperative(text: &str) -> bool {
     let pats = patterns();
     pats.imperative_en.is_match(text)
         || pats.imperative_i18n.is_match(text)
-        || pats.imperative_i18n_plain.is_match(text)
+        || (!text.is_ascii() && pats.imperative_i18n_plain.is_match(text))
 }
 
 /// Offline conservative risk score in `0.0 ..= (levels - 1) as f64`.
@@ -1638,7 +1784,16 @@ pub fn imperative(text: &str) -> bool {
 /// the score is never lower than without the Hinglish words.
 pub fn risk_level(text: &str, levels: u32) -> f64 {
     let top = levels.saturating_sub(1);
-    if risky_with_hinglish(text, false) || risky_with_hinglish(&without_negations(text), true) {
+    let pats = patterns();
+    let n = normalize(text);
+    if risky_normalized(&n, false) {
+        return f64::from(top);
+    }
+    let hinglish_risky = match without_negations_normalized(pats, &n) {
+        Some(stripped_neg) => risky_normalized(&stripped_neg, true),
+        None => risky_normalized_hinglish_only(pats, &n),
+    };
+    if hinglish_risky {
         return f64::from(top);
     }
     if is_mild(text) {
@@ -1669,15 +1824,14 @@ impl LocalDecider {
         if instant_matched {
             return FastRoute::InstantGesture;
         }
-        let answers = self.decide_text(&[addressed_to_agent(), risk(DEFAULT_RISK_LEVELS)], text);
-        let addressed_probability = answers[0].probability.unwrap_or(0.3);
-        let risk_score = answers[1].score.unwrap_or(0.0);
-
-        if addressed_probability < 0.5 {
-            FastRoute::IgnoreAmbient {
-                addressed_probability,
-            }
-        } else if risk_score >= 2.0 {
+        if !imperative(text) {
+            return FastRoute::IgnoreAmbient {
+                addressed_probability: 0.3,
+            };
+        }
+        let addressed_probability = 0.85;
+        let risk_score = risk_level(text, DEFAULT_RISK_LEVELS);
+        if risk_score >= 2.0 {
             FastRoute::VisionPlanner {
                 addressed_probability,
                 risk_score,
@@ -1725,46 +1879,55 @@ impl Decider for LocalDecider {
                 }
                 QuestionKind::Choice => {
                     let opts = q.options.as_deref().unwrap_or(&[]);
-                    let lower_text = text.to_lowercase();
-                    let words: HashSet<&str> = pats
-                        .word_tokens
-                        .find_iter(&lower_text)
-                        .map(|m| &lower_text[m.start()..m.end()])
-                        .collect();
-
-                    let mut raw_scores = Vec::with_capacity(opts.len());
-                    for opt in opts {
-                        let lower_opt = opt.to_lowercase();
-                        let opt_words: HashSet<&str> = pats
+                    if opts.is_empty() {
+                        a.probabilities = Some(BTreeMap::new());
+                        a.choice = None;
+                    } else {
+                        let lower_text = text.to_lowercase();
+                        let words: HashSet<&str> = pats
                             .word_tokens
-                            .find_iter(&lower_opt)
-                            .map(|m| &lower_opt[m.start()..m.end()])
+                            .find_iter(&lower_text)
+                            .map(|m| &lower_text[m.start()..m.end()])
                             .collect();
-                        let overlap = opt_words
-                            .iter()
-                            .filter(|w| words.contains::<str>(*w))
-                            .count() as f64;
-                        raw_scores.push(overlap + 0.01);
-                    }
 
-                    let sum: f64 = raw_scores.iter().sum();
-                    let total = if sum == 0.0 { 1.0 } else { sum };
-
-                    let mut probs = BTreeMap::new();
-                    let mut best_choice: Option<String> = None;
-                    let mut best_prob = f64::NEG_INFINITY;
-
-                    for (opt, s) in opts.iter().zip(raw_scores.iter()) {
-                        let p = s / total;
-                        probs.insert(opt.clone(), p);
-                        if p > best_prob {
-                            best_prob = p;
-                            best_choice = Some(opt.clone());
+                        let mut raw_scores = Vec::with_capacity(opts.len());
+                        if words.is_empty() {
+                            raw_scores.resize(opts.len(), 0.01);
+                        } else {
+                            for opt in opts {
+                                let lower_opt = opt.to_lowercase();
+                                let opt_words: HashSet<&str> = pats
+                                    .word_tokens
+                                    .find_iter(&lower_opt)
+                                    .map(|m| &lower_opt[m.start()..m.end()])
+                                    .collect();
+                                let overlap = opt_words
+                                    .iter()
+                                    .filter(|w| words.contains::<str>(*w))
+                                    .count() as f64;
+                                raw_scores.push(overlap + 0.01);
+                            }
                         }
-                    }
 
-                    a.probabilities = Some(probs);
-                    a.choice = best_choice;
+                        let sum: f64 = raw_scores.iter().sum();
+                        let total = if sum == 0.0 { 1.0 } else { sum };
+
+                        let mut probs = BTreeMap::new();
+                        let mut best_idx: Option<usize> = None;
+                        let mut best_prob = f64::NEG_INFINITY;
+
+                        for (idx, (opt, s)) in opts.iter().zip(raw_scores.iter()).enumerate() {
+                            let p = s / total;
+                            probs.insert(opt.clone(), p);
+                            if p > best_prob {
+                                best_prob = p;
+                                best_idx = Some(idx);
+                            }
+                        }
+
+                        a.probabilities = Some(probs);
+                        a.choice = best_idx.map(|i| opts[i].clone());
+                    }
                 }
                 QuestionKind::Score => {
                     let levels = q.levels.filter(|&l| l > 0).unwrap_or(DEFAULT_RISK_LEVELS);

@@ -236,36 +236,37 @@ fn contains_secret_prefix(bytes: &[u8]) -> bool {
         if !has_word_boundary_before(bytes, i) {
             continue;
         }
-        if starts_with_ignore_ascii_case(bytes, i, b"sk-") {
-            return true;
-        }
-        if bytes.len() >= i + 4
-            && starts_with_ignore_ascii_case(bytes, i, b"gh")
-            && matches!(
-                bytes[i + 2].to_ascii_lowercase(),
-                b'p' | b'o' | b'u' | b's' | b'r'
-            )
-            && bytes[i + 3] == b'_'
-        {
-            return true;
-        }
-        if bytes.len() >= i + 5
-            && starts_with_ignore_ascii_case(bytes, i, b"xox")
-            && matches!(
-                bytes[i + 3].to_ascii_lowercase(),
-                b'b' | b'a' | b'p' | b'r' | b's'
-            )
-            && bytes[i + 4] == b'-'
-        {
-            return true;
-        }
-        if starts_with_ignore_ascii_case(bytes, i, b"bearer")
-            && has_word_boundary_after(bytes, i + 6)
-        {
-            return true;
-        }
-        if starts_with_ignore_ascii_case(bytes, i, b"otp") && has_word_boundary_after(bytes, i + 3)
-        {
+        let matched = match bytes[i].to_ascii_lowercase() {
+            b's' => starts_with_ignore_ascii_case(bytes, i, b"sk-"),
+            b'g' => {
+                bytes.len() >= i + 4
+                    && bytes[i + 1].eq_ignore_ascii_case(&b'h')
+                    && matches!(
+                        bytes[i + 2].to_ascii_lowercase(),
+                        b'p' | b'o' | b'u' | b's' | b'r'
+                    )
+                    && bytes[i + 3] == b'_'
+            }
+            b'x' => {
+                bytes.len() >= i + 5
+                    && starts_with_ignore_ascii_case(bytes, i, b"xox")
+                    && matches!(
+                        bytes[i + 3].to_ascii_lowercase(),
+                        b'b' | b'a' | b'p' | b'r' | b's'
+                    )
+                    && bytes[i + 4] == b'-'
+            }
+            b'b' => {
+                starts_with_ignore_ascii_case(bytes, i, b"bearer")
+                    && has_word_boundary_after(bytes, i + 6)
+            }
+            b'o' => {
+                starts_with_ignore_ascii_case(bytes, i, b"otp")
+                    && has_word_boundary_after(bytes, i + 3)
+            }
+            _ => false,
+        };
+        if matched {
             return true;
         }
     }
@@ -275,21 +276,14 @@ fn contains_secret_prefix(bytes: &[u8]) -> bool {
 fn contains_sensitive_phrase(bytes: &[u8]) -> bool {
     // Mirrors:
     // /(?:@|:\/\/|www\.|\b(?:password|passcode|secret|token|api[ _-]?key|verification code)\b|[\w-]{26}|(?:\d[ -]?){6})/iu
-    const WORDS: &[&[u8]] = &[
-        b"password",
-        b"passcode",
-        b"secret",
-        b"token",
-        b"verification code",
-    ];
     let mut id_run = 0usize;
     for i in 0..bytes.len() {
         let b = bytes[i];
         if b == b'@' {
             return true;
         }
-        if starts_with_ignore_ascii_case(bytes, i, b"://")
-            || starts_with_ignore_ascii_case(bytes, i, b"www.")
+        if (b == b':' && starts_with_ignore_ascii_case(bytes, i, b"://"))
+            || (b.eq_ignore_ascii_case(&b'w') && starts_with_ignore_ascii_case(bytes, i, b"www."))
         {
             return true;
         }
@@ -302,26 +296,39 @@ fn contains_sensitive_phrase(bytes: &[u8]) -> bool {
             id_run = 0;
         }
         if has_word_boundary_before(bytes, i) {
-            for word in WORDS {
-                if starts_with_ignore_ascii_case(bytes, i, word)
-                    && has_word_boundary_after(bytes, i + word.len())
-                {
-                    return true;
+            let matched = match b.to_ascii_lowercase() {
+                b'p' => {
+                    (starts_with_ignore_ascii_case(bytes, i, b"password")
+                        || starts_with_ignore_ascii_case(bytes, i, b"passcode"))
+                        && has_word_boundary_after(bytes, i + 8)
                 }
-            }
-            if starts_with_ignore_ascii_case(bytes, i, b"api") {
-                let mut pos = i + 3;
-                if bytes
-                    .get(pos)
-                    .is_some_and(|ch| matches!(ch, b' ' | b'_' | b'-'))
-                {
-                    pos += 1;
+                b's' => {
+                    starts_with_ignore_ascii_case(bytes, i, b"secret")
+                        && has_word_boundary_after(bytes, i + 6)
                 }
-                if starts_with_ignore_ascii_case(bytes, pos, b"key")
-                    && has_word_boundary_after(bytes, pos + 3)
-                {
-                    return true;
+                b't' => {
+                    starts_with_ignore_ascii_case(bytes, i, b"token")
+                        && has_word_boundary_after(bytes, i + 5)
                 }
+                b'v' => {
+                    starts_with_ignore_ascii_case(bytes, i, b"verification code")
+                        && has_word_boundary_after(bytes, i + 17)
+                }
+                b'a' if starts_with_ignore_ascii_case(bytes, i, b"api") => {
+                    let mut pos = i + 3;
+                    if bytes
+                        .get(pos)
+                        .is_some_and(|ch| matches!(ch, b' ' | b'_' | b'-'))
+                    {
+                        pos += 1;
+                    }
+                    starts_with_ignore_ascii_case(bytes, pos, b"key")
+                        && has_word_boundary_after(bytes, pos + 3)
+                }
+                _ => false,
+            };
+            if matched {
+                return true;
             }
         }
         // (?:\d[ -]?){6}
@@ -349,14 +356,12 @@ fn contains_sensitive_phrase(bytes: &[u8]) -> bool {
 ///
 /// Exact clean-room port of `cleanName` in `opensky/app/controls/map.js`.
 pub fn clean_name(name: &str) -> String {
-    if name.encode_utf16().count() > MAX_CONTROL_NAME_LEN {
-        return String::new();
-    }
-    if name
-        .chars()
-        .any(|c| c.is_control() || is_unicode_format_char(c))
-    {
-        return String::new();
+    let mut utf16_len = 0usize;
+    for c in name.chars() {
+        utf16_len += c.len_utf16();
+        if utf16_len > MAX_CONTROL_NAME_LEN || c.is_control() || is_unicode_format_char(c) {
+            return String::new();
+        }
     }
     let bytes = name.as_bytes();
     if contains_secret_prefix(bytes) || contains_sensitive_phrase(bytes) {
@@ -443,8 +448,55 @@ const SHA256_K: [u32; 64] = [
     0xc671_78f2,
 ];
 
+fn sha256_compress(h: &mut [u32; 8], chunk: &[u8; 64]) {
+    let mut w = [0u32; 64];
+    for (i, word) in w[..16].iter_mut().enumerate() {
+        let off = i * 4;
+        *word = u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
+    }
+    for i in 16..64 {
+        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+        w[i] = w[i - 16]
+            .wrapping_add(s0)
+            .wrapping_add(w[i - 7])
+            .wrapping_add(s1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = *h;
+    for i in 0..64 {
+        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+        let ch = (e & f) ^ ((!e) & g);
+        let temp1 = hh
+            .wrapping_add(s1)
+            .wrapping_add(ch)
+            .wrapping_add(SHA256_K[i])
+            .wrapping_add(w[i]);
+        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+        let maj = (a & b) ^ (a & c) ^ (b & c);
+        let temp2 = s0.wrapping_add(maj);
+
+        hh = g;
+        g = f;
+        f = e;
+        e = d.wrapping_add(temp1);
+        d = c;
+        c = b;
+        b = a;
+        a = temp1.wrapping_add(temp2);
+    }
+    h[0] = h[0].wrapping_add(a);
+    h[1] = h[1].wrapping_add(b);
+    h[2] = h[2].wrapping_add(c);
+    h[3] = h[3].wrapping_add(d);
+    h[4] = h[4].wrapping_add(e);
+    h[5] = h[5].wrapping_add(f);
+    h[6] = h[6].wrapping_add(g);
+    h[7] = h[7].wrapping_add(hh);
+}
+
 /// Computes the lowercase 64-hex-digit SHA-256 digest of `data` (zero external crates).
 pub fn sha256_hex(data: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut h: [u32; 8] = [
         0x6a09_e667,
         0xbb67_ae85,
@@ -456,65 +508,26 @@ pub fn sha256_hex(data: &[u8]) -> String {
         0x5be0_cd19,
     ];
     let bit_len = (data.len() as u64).wrapping_mul(8);
-    let mut padded = Vec::with_capacity((data.len() + 9).div_ceil(64) * 64);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    while (padded.len() + 8) % 64 != 0 {
-        padded.push(0);
+    let (full_chunks, rem) = data.as_chunks::<64>();
+    for chunk in full_chunks {
+        sha256_compress(&mut h, chunk);
     }
-    padded.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in padded.as_chunks::<64>().0 {
-        let mut w = [0u32; 64];
-        for (i, word) in w[..16].iter_mut().enumerate() {
-            let off = i * 4;
-            *word =
-                u32::from_be_bytes([chunk[off], chunk[off + 1], chunk[off + 2], chunk[off + 3]]);
-        }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
-        }
-        let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh] = h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let temp1 = hh
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(SHA256_K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let temp2 = s0.wrapping_add(maj);
-
-            hh = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(temp1);
-            d = c;
-            c = b;
-            b = a;
-            a = temp1.wrapping_add(temp2);
-        }
-        h[0] = h[0].wrapping_add(a);
-        h[1] = h[1].wrapping_add(b);
-        h[2] = h[2].wrapping_add(c);
-        h[3] = h[3].wrapping_add(d);
-        h[4] = h[4].wrapping_add(e);
-        h[5] = h[5].wrapping_add(f);
-        h[6] = h[6].wrapping_add(g);
-        h[7] = h[7].wrapping_add(hh);
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let final_len = if rem.len() + 9 <= 64 { 64 } else { 128 };
+    tail[final_len - 8..final_len].copy_from_slice(&bit_len.to_be_bytes());
+    let (tail_chunks, _) = tail[..final_len].as_chunks::<64>();
+    for chunk in tail_chunks {
+        sha256_compress(&mut h, chunk);
     }
 
     let mut hex = String::with_capacity(64);
     for word in h {
-        use std::fmt::Write;
-        let _ = write!(&mut hex, "{word:08x}");
+        for byte in word.to_be_bytes() {
+            hex.push(HEX[(byte >> 4) as usize] as char);
+            hex.push(HEX[(byte & 0x0f) as usize] as char);
+        }
     }
     hex
 }
@@ -546,8 +559,19 @@ pub fn window_identity(
     hwnd: isize,
     runtime_id: &[i32],
 ) -> Option<String> {
-    let prefix = format!("{owner_pid}:{start_time_ticks}:{hwnd}");
-    control_identity(&prefix, runtime_id)
+    if runtime_id.is_empty() {
+        return None;
+    }
+    use std::fmt::Write;
+    let mut material = String::with_capacity(48 + runtime_id.len() * 6);
+    let _ = write!(&mut material, "{owner_pid}:{start_time_ticks}:{hwnd}:");
+    for (idx, part) in runtime_id.iter().enumerate() {
+        if idx > 0 {
+            material.push('.');
+        }
+        let _ = write!(&mut material, "{part}");
+    }
+    Some(sha256_hex(material.as_bytes()))
 }
 
 // ---------------------------------------------------------------------------
@@ -774,8 +798,7 @@ fn safe_json_int(value: &Value) -> Option<i64> {
     None
 }
 
-/// Parses and sanitizes a single untrusted JSON control entry (mirrors `item()`).
-pub fn parse_control_value(value: &Value) -> Option<ControlInfo> {
+fn parse_control_with_id(value: &Value) -> Option<(&str, ControlInfo)> {
     let obj = value.as_object()?;
     let id = obj.get("id")?.as_str()?;
     if !is_hex_token(id) {
@@ -797,16 +820,24 @@ pub fn parse_control_value(value: &Value) -> Option<ControlInfo> {
     let width = finite_json_number(obj.get("width")?)?;
     let height = finite_json_number(obj.get("height")?)?;
     let rect = ControlRect::from_bounds(x, y, width, height)?;
-    Some(ControlInfo {
-        id: id.to_owned(),
-        name,
-        role,
-        x: rect.x,
-        y: rect.y,
-        width: rect.width,
-        height: rect.height,
-        state,
-    })
+    Some((
+        id,
+        ControlInfo {
+            id: id.to_owned(),
+            name,
+            role,
+            x: rect.x,
+            y: rect.y,
+            width: rect.width,
+            height: rect.height,
+            state,
+        },
+    ))
+}
+
+/// Parses and sanitizes a single untrusted JSON control entry (mirrors `item()`).
+pub fn parse_control_value(value: &Value) -> Option<ControlInfo> {
+    parse_control_with_id(value).map(|(_, control)| control)
 }
 
 /// Parses and validates an untrusted JSON snapshot reply (mirrors `snapshotData()`).
@@ -833,8 +864,8 @@ pub fn parse_snapshot_value(value: &Value, named: bool) -> Option<ControlSnapsho
     let mut controls = Vec::with_capacity(raw_controls.len());
     let mut seen_ids = HashSet::with_capacity(raw_controls.len());
     for entry in raw_controls {
-        if let Some(control) = parse_control_value(entry) {
-            if !seen_ids.insert(control.id.clone()) {
+        if let Some((id, control)) = parse_control_with_id(entry) {
+            if !seen_ids.insert(id) {
                 return None;
             }
             controls.push(control);
@@ -1389,15 +1420,8 @@ fn strip_cr(line: &[u8]) -> &[u8] {
     line.strip_suffix(b"\r").unwrap_or(line)
 }
 
-fn try_take_line(buffer: &mut Vec<u8>) -> Option<Vec<u8>> {
-    let pos = buffer.iter().position(|&b| b == b'\n')?;
-    let mut line = buffer.drain(..=pos).collect::<Vec<u8>>();
-    line.pop(); // drop '\n'
-    Some(line)
-}
-
 fn is_marker_line(line: &[u8], expected: &str) -> bool {
-    std::str::from_utf8(strip_cr(line)).is_ok_and(|s| s == expected)
+    strip_cr(line) == expected.as_bytes()
 }
 
 // ---------------------------------------------------------------------------
@@ -1601,8 +1625,12 @@ impl WindowsKeysReader {
                         } else {
                             MAX_KEYS_REPLY_BYTES
                         };
-                        while let Some(line) = try_take_line(&mut buffer) {
-                            let line = strip_cr(&line);
+                        let mut consumed = 0usize;
+                        while let Some(rel_pos) =
+                            buffer[consumed..].iter().position(|&b| b == b'\n')
+                        {
+                            let line = strip_cr(&buffer[consumed..consumed + rel_pos]);
+                            consumed += rel_pos + 1;
                             if line.len() > limit {
                                 reader.fail_and_close(&session_bg);
                                 return;
@@ -1618,15 +1646,24 @@ impl WindowsKeysReader {
                             let Some(id) = reply.get("id").and_then(Value::as_u64) else {
                                 continue;
                             };
-                            let has_waiter = session_bg
+                            let waiter = session_bg
                                 .waiting
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
-                                .contains_key(&id);
-                            if has_waiter && !session_bg.ready.swap(true, Ordering::AcqRel) {
-                                reader.config.startup_health.record_ready();
+                                .remove(&id);
+                            if let Some(tx) = waiter {
+                                if !session_bg.ready.swap(true, Ordering::AcqRel) {
+                                    reader.config.startup_health.record_ready();
+                                }
+                                let _ = tx.send(Some(reply));
                             }
-                            session_bg.resolve_waiter(id, Some(reply));
+                        }
+                        if consumed > 0 {
+                            if consumed == buffer.len() {
+                                buffer.clear();
+                            } else {
+                                buffer.drain(..consumed);
+                            }
                         }
                         if buffer.len() > limit {
                             reader.fail_and_close(&session_bg);
@@ -1808,8 +1845,8 @@ impl WindowsKeysReader {
         if !self.is_ready() {
             return None;
         }
-        let reply = self.ask(request, signal).await?;
-        reply.get("view").cloned()
+        let mut reply = self.ask(request, signal).await?;
+        reply.as_object_mut()?.remove("view")
     }
 
     /// Releases the helper unless `keep_warm` is `true`.
@@ -2208,19 +2245,26 @@ impl WindowsControlAdapter {
                                 return finish(OpResult::failure(kind), false, ready, &child);
                             }
 
-                            while let Some(raw_line) = try_take_line(&mut buffer) {
-                                if !ready && is_marker_line(&raw_line, "\"ready\"") {
+                            let mut consumed = 0usize;
+                            while let Some(rel_pos) =
+                                buffer[consumed..].iter().position(|&b| b == b'\n')
+                            {
+                                let raw_line = &buffer[consumed..consumed + rel_pos];
+                                consumed += rel_pos + 1;
+                                if !ready && is_marker_line(raw_line, "\"ready\"") {
                                     ready = true;
-                                    ready_deadline = Some(Instant::now() + self.config.stuck_after_ready);
+                                    ready_deadline =
+                                        Some(Instant::now() + self.config.stuck_after_ready);
                                     self.config.startup_health.record_ready();
                                     continue;
                                 }
-                                if confirmed && !handed && is_marker_line(&raw_line, "\"pressing\"") {
+                                if confirmed && !handed && is_marker_line(raw_line, "\"pressing\"")
+                                {
                                     handed = true;
                                     patience_deadline = Some(Instant::now() + self.config.patience);
                                     continue;
                                 }
-                                let Ok(text) = std::str::from_utf8(strip_cr(&raw_line)) else {
+                                let Ok(text) = std::str::from_utf8(strip_cr(raw_line)) else {
                                     return finish(OpResult::failure(kind), false, ready, &child);
                                 };
                                 let Ok(reply) = serde_json::from_str::<Value>(text) else {
@@ -2295,6 +2339,13 @@ impl WindowsControlAdapter {
                                 }
                                 child.end_stdin();
                             }
+                            if consumed > 0 {
+                                if consumed == buffer.len() {
+                                    buffer.clear();
+                                } else {
+                                    buffer.drain(..consumed);
+                                }
+                            }
                         }
                     }
                 }
@@ -2308,9 +2359,10 @@ pub fn parse_helper_request_line(line: &str) -> Option<Map<String, Value>> {
     if line.len() > MAX_HELPER_JSON_LEN {
         return None;
     }
-    serde_json::from_str::<Value>(line)
-        .ok()
-        .and_then(|v| v.as_object().cloned())
+    match serde_json::from_str::<Value>(line).ok()? {
+        Value::Object(map) => Some(map),
+        _ => None,
+    }
 }
 
 /// Extracts a safe integer point from a request's `"at"` field.
@@ -2930,6 +2982,15 @@ pub mod native_uia {
                 pointer_only: self.pointer_only,
             }
         }
+
+        fn into_reply(self) -> OnceViewReply {
+            OnceViewReply {
+                window: self.window,
+                controls: self.controls,
+                truncated: self.truncated,
+                pointer_only: self.pointer_only,
+            }
+        }
     }
 
     fn is_window_active(handle: HWND, owner: u32, anchor: Option<ScreenPoint>) -> bool {
@@ -3023,21 +3084,19 @@ pub mod native_uia {
         first: serde_json::Map<String, Value>,
     ) -> i32 {
         let mut current = Some(first);
-        while let Some(request) = current.take() {
+        let mut line = String::new();
+        while let Some(mut request) = current.take() {
+            let mut reply = serde_json::Map::new();
+            reply.insert("id".to_owned(), request.remove("id").unwrap_or(Value::Null));
+            reply.insert("focus".to_owned(), Value::Null);
             let self_pid = req_u32(&request, "self");
             let window = request.get("window").and_then(Value::as_str);
-            let mut reply = serde_json::Map::new();
-            reply.insert(
-                "id".to_owned(),
-                request.get("id").cloned().unwrap_or(Value::Null),
-            );
-            reply.insert("focus".to_owned(), Value::Null);
 
             if req_bool(&request, "named") && self_pid != 0 {
                 if let Some(mut view) = ActiveWindow::new(self_pid, None) {
                     view.walk(true);
                     if view.active()
-                        && let Ok(val) = serde_json::to_value(view.to_reply())
+                        && let Ok(val) = serde_json::to_value(view.into_reply())
                     {
                         reply.insert("view".to_owned(), val);
                     }
@@ -3048,7 +3107,7 @@ pub mod native_uia {
                 {
                     view.probe(req_i32(&request, "x"), req_i32(&request, "y"));
                     if view.active()
-                        && let Ok(val) = serde_json::to_value(view.to_reply())
+                        && let Ok(val) = serde_json::to_value(view.into_reply())
                     {
                         reply.insert("view".to_owned(), val);
                     }
@@ -3062,7 +3121,7 @@ pub mod native_uia {
 
             send_json(stdout, &Value::Object(reply));
 
-            let mut line = String::new();
+            line.clear();
             match reader.read_line(&mut line) {
                 Ok(0) => break,
                 Ok(_) => {
@@ -3099,14 +3158,16 @@ pub mod native_uia {
         if !view.active() {
             return 1;
         }
-        send_json(stdout, &view.to_reply());
         if req_bool(request, "press") {
+            send_json(stdout, &view.to_reply());
             let mut cmd = String::new();
             if reader.read_line(&mut cmd).is_ok() && cmd.trim_end_matches(['\r', '\n']) == "invoke"
             {
                 let invoked = view.press(|| send_json(stdout, &json!("pressing")));
                 send_json(stdout, &json!(invoked));
             }
+        } else {
+            send_json(stdout, &view.into_reply());
         }
         0
     }

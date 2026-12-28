@@ -121,10 +121,16 @@ pub fn app_key(name: &str) -> String {
     let mut key = name.trim().to_lowercase();
     for suffix in [".app", ".exe"] {
         if let Some(stripped) = key.strip_suffix(suffix) {
-            key = stripped.to_string();
+            let new_len = stripped.len();
+            key.truncate(new_len);
         }
     }
-    key.trim().to_string()
+    let trimmed = key.trim();
+    if trimmed.len() == key.len() {
+        key
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Returns the localized display name of a running app when `app` names it
@@ -571,14 +577,22 @@ impl AppNotes {
             return None;
         }
         let notes = self.read_ordered().ok()?;
-        let mut keys = vec![primary];
-        if windows && name.to_ascii_lowercase().ends_with(".exe") && is_windows_abs_path(name) {
+        let ends_with_exe = name
+            .len()
+            .checked_sub(4)
+            .and_then(|start| name.get(start..))
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(".exe"));
+        let fallback = if windows && ends_with_exe && is_windows_abs_path(name) {
             let base_key = app_key(windows_basename(name));
-            if !base_key.is_empty() && !keys.contains(&base_key) {
-                keys.push(base_key);
+            if !base_key.is_empty() && base_key != primary {
+                Some(base_key)
+            } else {
+                None
             }
-        }
-        for key in &keys {
+        } else {
+            None
+        };
+        for key in std::iter::once(&primary).chain(fallback.as_ref()) {
             for (app, lines) in &notes {
                 if app_key(app) == *key {
                     return Some((app.clone(), lines.clone()));
@@ -864,30 +878,32 @@ impl MemoryStore {
         if contents.is_empty() {
             return String::new();
         }
-        let mut lines = Vec::new();
+        let mut out = String::with_capacity(MAX_MEMORY_CONTEXT_CHARS.min(256));
         if !contents.preferences.is_empty() {
-            let joined = contents
-                .preferences
-                .iter()
-                .map(|e| e.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" | ");
-            lines.push(format!("Stated preferences: {joined}"));
+            out.push_str("Stated preferences: ");
+            for (i, e) in contents.preferences.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" | ");
+                }
+                out.push_str(&e.text);
+            }
         }
         if !contents.tasks.is_empty() {
-            let joined = contents
-                .tasks
-                .iter()
-                .map(|e| e.text.as_str())
-                .collect::<Vec<_>>()
-                .join(" | ");
-            lines.push(format!("Recent tasks (newest first): {joined}"));
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str("Recent tasks (newest first): ");
+            for (i, e) in contents.tasks.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" | ");
+                }
+                out.push_str(&e.text);
+            }
         }
-        lines
-            .join("\n")
-            .chars()
-            .take(MAX_MEMORY_CONTEXT_CHARS)
-            .collect()
+        if let Some((byte_idx, _)) = out.char_indices().nth(MAX_MEMORY_CONTEXT_CHARS) {
+            out.truncate(byte_idx);
+        }
+        out
     }
 }
 
@@ -935,15 +951,28 @@ pub fn clean_memory_entry(text: &str) -> Option<String> {
     {
         return None;
     }
-    let words: Vec<&str> = text
-        .split_whitespace()
-        .filter(|w| !looks_secret(w))
-        .collect();
-    let joined = words.join(" ");
-    if joined.is_empty() {
-        return None;
+    let mut out = String::with_capacity(text.len().min(MAX_MEMORY_ENTRY_CHARS * 4));
+    let mut count = 0usize;
+    for word in text.split_whitespace() {
+        if looks_secret(word) {
+            continue;
+        }
+        if count >= MAX_MEMORY_ENTRY_CHARS {
+            break;
+        }
+        if !out.is_empty() {
+            out.push(' ');
+            count += 1;
+        }
+        for c in word.chars() {
+            if count >= MAX_MEMORY_ENTRY_CHARS {
+                break;
+            }
+            out.push(c);
+            count += 1;
+        }
     }
-    Some(joined.chars().take(MAX_MEMORY_ENTRY_CHARS).collect())
+    if out.is_empty() { None } else { Some(out) }
 }
 
 /// Heuristic detector for API keys, bearer tokens, and high-entropy secrets.
@@ -953,12 +982,14 @@ pub fn clean_memory_entry(text: &str) -> Option<String> {
 /// `-_./+=`, with at least one letter and at least one digit.
 pub fn looks_secret(word: &str) -> bool {
     let core = word.trim_matches(is_trim_punctuation);
-    if core.chars().count() < 20 {
+    if core.len() < 20 {
         return false;
     }
+    let mut count = 0usize;
     let mut has_letter = false;
     let mut has_digit = false;
     for c in core.chars() {
+        count += 1;
         if c.is_alphabetic() {
             has_letter = true;
         } else if c.is_numeric() {
@@ -967,7 +998,7 @@ pub fn looks_secret(word: &str) -> bool {
             return false;
         }
     }
-    has_letter && has_digit
+    count >= 20 && has_letter && has_digit
 }
 
 /// Punctuation trimmed around candidate secret tokens (matches Swift's
@@ -1195,6 +1226,8 @@ fn days_from_civil(year: i64, month: u32, day: u32) -> Option<i64> {
 // ---------------------------------------------------------------------------
 
 mod mini_json {
+    use std::fmt::Write as _;
+
     const MAX_DEPTH: usize = 64;
 
     #[derive(Debug, Clone, PartialEq)]
@@ -1233,10 +1266,12 @@ mod mini_json {
         match value {
             JsonValue::Null => out.push_str("null"),
             JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-            JsonValue::Int(n) => out.push_str(&n.to_string()),
+            JsonValue::Int(n) => {
+                let _ = write!(out, "{n}");
+            }
             JsonValue::Float(f) => {
                 if f.is_finite() {
-                    out.push_str(&f.to_string());
+                    let _ = write!(out, "{f}");
                 } else {
                     out.push_str("null");
                 }
@@ -1283,9 +1318,14 @@ mod mini_json {
         }
     }
 
-    fn push_spaces(out: &mut String, count: usize) {
-        for _ in 0..count {
-            out.push(' ');
+    fn push_spaces(out: &mut String, mut count: usize) {
+        const SPACES: &str = "                                ";
+        while count >= SPACES.len() {
+            out.push_str(SPACES);
+            count -= SPACES.len();
+        }
+        if count > 0 {
+            out.push_str(&SPACES[..count]);
         }
     }
 
@@ -1301,7 +1341,7 @@ mod mini_json {
                 '\r' => out.push_str("\\r"),
                 '\t' => out.push_str("\\t"),
                 c if (c as u32) < 0x20 => {
-                    out.push_str(&format!("\\u{:04x}", c as u32));
+                    let _ = write!(out, "\\u{:04x}", c as u32);
                 }
                 c => out.push(c),
             }

@@ -139,17 +139,23 @@ pub const RICHEDIT_CHAR_DELAY_MS: u64 = 15;
 pub const WHEEL_DELTA: i32 = 120;
 /// Hover settle duration (ms) after moving the pointer before clicking so frame-polled
 /// DirectX/Vulkan games update hover/hit-test state across frame boundaries.
-pub const CLICK_HOVER_SETTLE_MS: u64 = 30;
+pub const CLICK_HOVER_SETTLE_MS: u64 = 12;
 /// Mouse button hold duration (ms) between button-down and button-up so frame-polled
-/// DirectX/Vulkan games observe the pressed state across frame boundaries.
-pub const CLICK_HOLD_MS: u64 = 35;
+/// DirectX/Vulkan games observe the pressed state across frame boundaries (`>= 16.7 ms` @ 60fps).
+pub const CLICK_HOLD_MS: u64 = 20;
 /// Inter-batch pacing (ms) for foreground canvas Unicode typing when UIA does not expose a
 /// discrete `Edit` control (e.g., Chrome webpage `<input>`/`<textarea>` or game search bar).
 #[cfg(any(windows, test))]
 const CANVAS_TYPE_BATCH_DELAY_MS: u64 = 4;
 /// Pre-move animation probe interval (ms) used to detect continuously rendering 3D/game surfaces.
 #[cfg(windows)]
-const LIVELY_SURFACE_PROBE_MS: u64 = 25;
+const LIVELY_SURFACE_PROBE_MS: u64 = 12;
+/// Number of interpolated pointer steps for a smooth freehand canvas/viewport drag stroke.
+#[cfg(any(windows, test))]
+const FREEHAND_DRAG_STEPS: usize = 10;
+/// Per-step interval (ms) for a smooth freehand canvas drag (`10 × 4 ms = 40 ms` per stroke).
+#[cfg(any(windows, test))]
+const FREEHAND_DRAG_STEP_MS: u64 = 4;
 
 /// Returns `true` when a Win32 control class (`RichEditD2DPT`, `RichEdit*`, legacy `Edit`)
 /// requires single-codepoint `15 ms/char` `VK_PACKET` pacing instead of 32-unit bursts.
@@ -641,6 +647,9 @@ impl WinInputInjector {
                 ActionCommand::ToggleMute => {
                     return self.send_vk_combo(&[0xAD], None).map_err(WinError::Os);
                 }
+                ActionCommand::Move { x, y } if self.interactive_canvas_input => {
+                    return self.move_pointer_desktop(*x, *y, ui_elements);
+                }
                 _ => {}
             }
         }
@@ -689,7 +698,11 @@ impl WinInputInjector {
             let live =
                 safety::action_targets(cmd, ui_elements).map_err(WinError::PrivacyBlocked)?;
             let review = if matches!(cmd, ActionCommand::Drag { .. }) {
-                live.needs_drag_review()
+                if live.primary.is_none() && live.destination.is_none() {
+                    false
+                } else {
+                    live.needs_drag_review()
+                }
             } else {
                 live.primary.is_some()
             };
@@ -1105,10 +1118,72 @@ impl WinInputInjector {
         }
     }
 
+    fn move_pointer_desktop(
+        &self,
+        x: i32,
+        y: i32,
+        ui_elements: &[UiElement],
+    ) -> Result<(), WinError> {
+        self.ensure_safe().map_err(WinError::Aborted)?;
+        if ui_elements.iter().any(|el| {
+            el.is_password
+                && point_in_padded_rects(
+                    x,
+                    y,
+                    std::slice::from_ref(&el.bounds),
+                    crate::capture::PASSWORD_REDACT_PADDING_PX,
+                )
+        }) {
+            return Err(WinError::PrivacyBlocked(
+                "Pointer input on a password field is blocked".into(),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            if !point_on_virtual_desktop(x, y) {
+                return Err(WinError::Os(
+                    "Pointer destination is outside connected displays".into(),
+                ));
+            }
+            if point_hits_own_process(x, y) {
+                return Err(WinError::Os(
+                    "Pointer destination is on SkyStrike's own window".into(),
+                ));
+            }
+            let masks = crate::capture::visible_password_manager_rects_win()
+                .map_err(WinError::PrivacyBlocked)?;
+            if point_in_padded_rects(x, y, &masks, crate::capture::PASSWORD_REDACT_PADDING_PX) {
+                return Err(WinError::PrivacyBlocked(
+                    "Pointer destination is inside a masked window".into(),
+                ));
+            }
+            let mut guard = PointerGuard::save(self).map_err(WinError::Os)?;
+            send_exact(&[absolute_move(x, y)]).map_err(WinError::Os)?;
+            let actual = crate::hooks::current_cursor_pos()
+                .ok_or_else(|| WinError::Os("Cannot read cursor position".into()))?;
+            if !cursor_within_tolerance(actual, (x, y)) {
+                return Err(WinError::Os("Cursor moved off the requested point".into()));
+            }
+            if point_hits_own_process(actual.0, actual.1) {
+                return Err(WinError::Os(
+                    "Pointer destination is on SkyStrike's own window".into(),
+                ));
+            }
+            self.ensure_safe().map_err(WinError::Aborted)?;
+            guard.restore = false;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (x, y);
+            Err(WinError::Os("Input requires Windows".into()))
+        }
+    }
+
     #[cfg(windows)]
     fn check_cursor(&self, hwnd: isize, expected: Option<(i32, i32)>) -> Result<(), String> {
         let (x, y) = crate::hooks::current_cursor_pos().ok_or("Cannot read cursor position")?;
-        if expected.is_some_and(|p| p != (x, y)) {
+        if expected.is_some_and(|p| !cursor_within_tolerance((x, y), p)) {
             return Err("Cursor moved off the requested point".into());
         }
         self.check_point(hwnd, x, y)
@@ -1228,54 +1303,119 @@ impl WinInputInjector {
         #[cfg(windows)]
         {
             use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_LEFTDOWN;
-            let (Some(source), Some(drop_target)) = (&targets.primary, &targets.destination) else {
-                return Err("Cannot drag without two verified controls".into());
-            };
-            self.check_point(hwnd, x1, y1)?;
-            self.check_point(hwnd, x2, y2)?;
-            let target = self
-                .bind_before_move(hwnd, x1, y1, Some(source), self.baselines[0].as_deref())
-                .await?;
-            let destination = self
-                .bind_before_move(
-                    hwnd,
-                    x2,
-                    y2,
-                    Some(drop_target),
-                    self.baselines[1].as_deref(),
-                )
-                .await?;
-            let mut guard = PointerGuard::save(self)?;
-            move_then_press(
-                || self.move_pointer(hwnd, x1, y1),
-                self.verify_after_move(hwnd, x1, y1, &target),
-                || {
+            match (&targets.primary, &targets.destination) {
+                (Some(source), Some(drop_target)) => {
+                    self.check_point(hwnd, x1, y1)?;
                     self.check_point(hwnd, x2, y2)?;
-                    self.check_cursor(hwnd, Some((x1, y1)))?;
-                    send_exact(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])
-                },
-            )
-            .await?;
-            guard.begin_drag(self.generation, x1, y1);
-            guard
-                .finish_drag(
-                    self.verify_after_move(hwnd, x1, y1, &target),
-                    async {
-                        for step in 1..=8 {
-                            let interpolate = |a: i32, b: i32| {
-                                (i64::from(a) + (i64::from(b) - i64::from(a)) * step / 8) as i32
-                            };
-                            self.move_pointer(hwnd, interpolate(x1, x2), interpolate(y1, y2))?;
-                            tokio::time::sleep(Duration::from_millis(8)).await;
+                    let target = self
+                        .bind_before_move(hwnd, x1, y1, Some(source), self.baselines[0].as_deref())
+                        .await?;
+                    let destination = self
+                        .bind_before_move(
+                            hwnd,
+                            x2,
+                            y2,
+                            Some(drop_target),
+                            self.baselines[1].as_deref(),
+                        )
+                        .await?;
+                    let mut guard = PointerGuard::save(self)?;
+                    move_then_press(
+                        || self.move_pointer(hwnd, x1, y1),
+                        self.verify_after_move(hwnd, x1, y1, &target),
+                        || {
+                            self.check_point(hwnd, x2, y2)?;
+                            self.check_cursor(hwnd, Some((x1, y1)))?;
+                            send_exact(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])
+                        },
+                    )
+                    .await?;
+                    guard.begin_drag(self.generation, x1, y1);
+                    guard
+                        .finish_drag(
+                            self.verify_after_move(hwnd, x1, y1, &target),
+                            async {
+                                for step in 1..=8 {
+                                    let interpolate = |a: i32, b: i32| {
+                                        (i64::from(a) + (i64::from(b) - i64::from(a)) * step / 8)
+                                            as i32
+                                    };
+                                    self.move_pointer(
+                                        hwnd,
+                                        interpolate(x1, x2),
+                                        interpolate(y1, y2),
+                                    )?;
+                                    tokio::time::sleep(Duration::from_millis(8)).await;
+                                }
+                                self.verify_after_move(hwnd, x2, y2, &destination).await
+                            },
+                            self.verify_point_identity(hwnd, x1, y1, &target),
+                            || self.move_pointer(hwnd, x1, y1),
+                            crate::hooks::send_inputs,
+                            crate::hooks::release_cursor,
+                        )
+                        .await
+                }
+                (None, None) => {
+                    // Freehand canvas/viewport drag (Paint, Blender, Figma, sliders, games).
+                    if self.window.is_some_and(|w| w.pid == std::process::id())
+                        || point_hits_own_process(x1, y1)
+                        || point_hits_own_process(x2, y2)
+                    {
+                        return Err("Cannot drag on SkyStrike's own window".into());
+                    }
+                    if self.baselines.iter().flatten().any(|patch| patch.redacted) {
+                        return Err("Masked drag baseline".into());
+                    }
+                    let masks = crate::capture::visible_password_manager_rects_win()?;
+                    let check_freehand_point = |px: i32, py: i32| -> Result<(), String> {
+                        self.ensure_safe()?;
+                        if point_hits_own_process(px, py) {
+                            return Err("Cannot drag on SkyStrike's own window".into());
                         }
-                        self.verify_after_move(hwnd, x2, y2, &destination).await
-                    },
-                    self.verify_point_identity(hwnd, x1, y1, &target),
-                    || self.move_pointer(hwnd, x1, y1),
-                    crate::hooks::send_inputs,
-                    crate::hooks::release_cursor,
-                )
-                .await
+                        if point_in_padded_rects(
+                            px,
+                            py,
+                            &masks,
+                            crate::capture::PASSWORD_REDACT_PADDING_PX,
+                        ) {
+                            return Err("Pointer destination is inside a masked window".into());
+                        }
+                        self.check_point(hwnd, px, py)
+                    };
+                    check_freehand_point(x1, y1)?;
+                    check_freehand_point(x2, y2)?;
+
+                    let mut guard = PointerGuard::save(self)?;
+                    self.move_pointer(hwnd, x1, y1)?;
+                    check_freehand_point(x1, y1)?;
+                    check_freehand_point(x2, y2)?;
+                    self.check_cursor(hwnd, Some((x1, y1)))?;
+                    send_exact(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])?;
+                    guard.begin_drag(self.generation, x1, y1);
+                    guard
+                        .finish_drag(
+                            async { check_freehand_point(x1, y1) },
+                            run_freehand_drag_steps_with(
+                                x1,
+                                y1,
+                                x2,
+                                y2,
+                                FREEHAND_DRAG_STEPS,
+                                FREEHAND_DRAG_STEP_MS,
+                                check_freehand_point,
+                                |ix, iy| self.move_pointer(hwnd, ix, iy),
+                                |ms| tokio::time::sleep(Duration::from_millis(ms)),
+                            ),
+                            async { Err("No cursor rollback on freehand canvas drag".into()) },
+                            || Ok(()),
+                            crate::hooks::send_inputs,
+                            crate::hooks::release_cursor,
+                        )
+                        .await
+                }
+                _ => Err("Cannot drag without two verified controls".into()),
+            }
         }
         #[cfg(not(windows))]
         {
@@ -1748,6 +1888,108 @@ fn typing_batches(text: &str, max_units: usize) -> Result<Vec<&str>, String> {
     Ok(chunks)
 }
 
+/// Returns `true` when `actual` is within `<= 1 px` on each axis of `expected`, absorbing
+/// 1px virtual-desktop DPI quantization on multi-monitor setups without masking cursor drift.
+#[cfg(any(windows, test))]
+fn cursor_within_tolerance(actual: (i32, i32), expected: (i32, i32)) -> bool {
+    actual.0.abs_diff(expected.0) <= 1 && actual.1.abs_diff(expected.1) <= 1
+}
+
+/// Linearly interpolates step `step` in `1..=steps` between `(x1, y1)` and `(x2, y2)`.
+#[cfg(any(windows, test))]
+fn interpolate_drag_point(
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    step: usize,
+    steps: usize,
+) -> (i32, i32) {
+    let total = steps.max(1) as i64;
+    let s = step.min(steps.max(1)) as i64;
+    let ix = (i64::from(x1) + (i64::from(x2) - i64::from(x1)) * s / total) as i32;
+    let iy = (i64::from(y1) + (i64::from(y2) - i64::from(y1)) * s / total) as i32;
+    (ix, iy)
+}
+
+/// Returns `true` when `(x, y)` lies inside any `[left, top, right, bottom]` rectangle
+/// inflated by `pad` pixels on all sides.
+fn point_in_padded_rects(x: i32, y: i32, rects: &[[i32; 4]], pad: i64) -> bool {
+    let px = i64::from(x);
+    let py = i64::from(y);
+    rects.iter().any(|r| {
+        r[0] < r[2]
+            && r[1] < r[3]
+            && px >= i64::from(r[0]) - pad
+            && px < i64::from(r[2]) + pad
+            && py >= i64::from(r[1]) - pad
+            && py < i64::from(r[3]) + pad
+    })
+}
+
+/// Returns `true` when `(x, y)` hits any window belonging to the current SkyStrike process.
+#[cfg(windows)]
+fn point_hits_own_process(x: i32, y: i32) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GetAncestor, GetWindowThreadProcessId, WindowFromPoint,
+    };
+    let self_pid = std::process::id();
+    unsafe {
+        let hit = WindowFromPoint(POINT { x, y });
+        if hit.is_invalid() {
+            return false;
+        }
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hit, Some(&mut pid));
+        if pid == self_pid {
+            return true;
+        }
+        let root = GetAncestor(hit, GA_ROOT);
+        if !root.is_invalid() {
+            let mut root_pid = 0u32;
+            GetWindowThreadProcessId(root, Some(&mut root_pid));
+            if root_pid == self_pid {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `(x, y)` lies on any connected monitor in the virtual desktop.
+#[cfg(windows)]
+fn point_on_virtual_desktop(x: i32, y: i32) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{MONITOR_DEFAULTTONULL, MonitorFromPoint};
+    unsafe { !MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONULL).is_invalid() }
+}
+
+/// Executes smooth interpolated freehand drag steps, invoking `check_step` on every step so
+/// `Esc×2`, physical mouse takeover, occlusion, or masked-window entry aborts immediately.
+#[cfg(any(windows, test))]
+#[allow(clippy::too_many_arguments)]
+async fn run_freehand_drag_steps_with<F: std::future::Future<Output = ()>>(
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    steps: usize,
+    step_ms: u64,
+    mut check_step: impl FnMut(i32, i32) -> Result<(), String>,
+    mut move_to: impl FnMut(i32, i32) -> Result<(), String>,
+    mut sleep_ms: impl FnMut(u64) -> F,
+) -> Result<(), String> {
+    let total = steps.max(1);
+    for step in 1..=total {
+        let (ix, iy) = interpolate_drag_point(x1, y1, x2, y2, step, total);
+        check_step(ix, iy)?;
+        move_to(ix, iy)?;
+        sleep_ms(step_ms).await;
+    }
+    check_step(x2, y2)
+}
+
 #[cfg(windows)]
 async fn move_then_press(
     move_pointer: impl FnOnce() -> Result<(), String>,
@@ -2037,12 +2279,12 @@ fn is_non_game_window_class(class_name: &str) -> bool {
 }
 
 #[cfg(windows)]
-fn window_covers_monitor(window: [i32; 4], monitor: [i32; 4]) -> bool {
+fn window_is_interactive_canvas(window: [i32; 4], monitor: [i32; 4]) -> bool {
     let mw = i64::from(monitor[2]) - i64::from(monitor[0]);
     let mh = i64::from(monitor[3]) - i64::from(monitor[1]);
     let ww = i64::from(window[2]) - i64::from(window[0]);
     let wh = i64::from(window[3]) - i64::from(window[1]);
-    mw > 0 && mh > 0 && ww * 10 >= mw * 9 && wh * 10 >= mh * 9
+    mw > 0 && mh > 0 && ww >= 320 && wh >= 240
 }
 
 #[cfg(windows)]
@@ -2051,9 +2293,7 @@ fn is_fullscreen_opaque_game_window(hwnd: isize) -> bool {
     use windows::Win32::Graphics::Gdi::{
         GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
     };
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GW_CHILD, GetClassNameW, GetWindow, GetWindowRect,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetWindowRect};
 
     let h = HWND(hwnd as _);
     unsafe {
@@ -2064,9 +2304,6 @@ fn is_fullscreen_opaque_game_window(hwnd: isize) -> bool {
         }
         let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
         if is_non_game_window_class(&class_name) {
-            return false;
-        }
-        if GetWindow(h, GW_CHILD).is_ok_and(|child| !child.is_invalid()) {
             return false;
         }
         let mut wrect = RECT::default();
@@ -2085,7 +2322,7 @@ fn is_fullscreen_opaque_game_window(hwnd: isize) -> bool {
             return false;
         }
         let mrect = info.rcMonitor;
-        window_covers_monitor(
+        window_is_interactive_canvas(
             [wrect.left, wrect.top, wrect.right, wrect.bottom],
             [mrect.left, mrect.top, mrect.right, mrect.bottom],
         )
@@ -5382,21 +5619,28 @@ mod tests {
         let mut masked = frame_a.clone();
         masked.redacted = true;
 
-        // 1. Window class & fullscreen monitor heuristics distinguish game surfaces from browsers/shell.
+        // 1. Window class & interactive canvas sizing distinguish game/creative surfaces
+        //    (including windowed Paint, Blender, games) from browsers, shell, and tiny popups.
         assert!(!is_non_game_window_class("POEWindowClass"));
         assert!(!is_non_game_window_class("UnrealWindow"));
+        assert!(!is_non_game_window_class("MSPaintApp"));
+        assert!(!is_non_game_window_class("GHOST_WindowClass"));
         assert!(is_non_game_window_class("Chrome_WidgetWin_1"));
         assert!(is_non_game_window_class("MozillaWindowClass"));
         assert!(is_non_game_window_class("ApplicationFrameWindow"));
         assert!(is_non_game_window_class("CabinetWClass"));
         assert!(is_non_game_window_class("#32770"));
         assert!(is_non_game_window_class("STATIC"));
-        assert!(window_covers_monitor(
+        assert!(window_is_interactive_canvas(
             [0, 0, 2560, 1440],
             [0, 0, 2560, 1440]
         ));
-        assert!(!window_covers_monitor(
+        assert!(window_is_interactive_canvas(
             [100, 100, 1200, 800],
+            [0, 0, 2560, 1440]
+        ));
+        assert!(!window_is_interactive_canvas(
+            [100, 100, 300, 220],
             [0, 0, 2560, 1440]
         ));
 
@@ -5755,5 +5999,135 @@ mod tests {
             assert_eq!(err, "Foreground target changed");
             assert_eq!(batches_dispatched, 1);
         }
+    }
+
+    #[test]
+    fn cursor_tolerance_absorbs_1px_quantization_and_rejects_drift() {
+        assert!(cursor_within_tolerance((100, 200), (100, 200)));
+        assert!(cursor_within_tolerance((101, 199), (100, 200)));
+        assert!(cursor_within_tolerance((99, 201), (100, 200)));
+        assert!(cursor_within_tolerance((-1280, 720), (-1279, 721)));
+        assert!(!cursor_within_tolerance((102, 200), (100, 200)));
+        assert!(!cursor_within_tolerance((100, 198), (100, 200)));
+        assert!(!cursor_within_tolerance((i32::MIN, 0), (i32::MAX, 0)));
+
+        // Trimmed click/probe timing keeps >= 16.7ms 60fps hold while cutting stacked latency.
+        assert_eq!(CLICK_HOVER_SETTLE_MS, 12);
+        assert_eq!(CLICK_HOLD_MS, 20);
+        #[cfg(windows)]
+        assert_eq!(LIVELY_SURFACE_PROBE_MS, 12);
+    }
+
+    #[tokio::test]
+    async fn freehand_canvas_drag_interpolates_10_smooth_steps_and_aborts_immediately() {
+        use std::cell::RefCell;
+
+        // 1. Happy path: 10 smooth steps of 4ms (40ms total), checking safety on every step.
+        let moves = RefCell::new(Vec::new());
+        let checks = RefCell::new(Vec::new());
+        let sleeps = RefCell::new(Vec::new());
+        run_freehand_drag_steps_with(
+            100,
+            200,
+            300,
+            400,
+            FREEHAND_DRAG_STEPS,
+            FREEHAND_DRAG_STEP_MS,
+            |x, y| {
+                checks.borrow_mut().push((x, y));
+                Ok(())
+            },
+            |x, y| {
+                moves.borrow_mut().push((x, y));
+                Ok(())
+            },
+            |ms| {
+                sleeps.borrow_mut().push(ms);
+                async {}
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(moves.borrow().len(), 10);
+        assert_eq!(moves.borrow().first().copied(), Some((120, 220)));
+        assert_eq!(moves.borrow().last().copied(), Some((300, 400)));
+        assert_eq!(checks.borrow().len(), 11); // 10 step checks + final endpoint check
+        assert_eq!(sleeps.borrow().iter().sum::<u64>(), 40);
+        assert!(sleeps.borrow().iter().all(|&ms| ms == 4));
+
+        // 2. Mid-stroke physical takeover / Esc×2 aborts immediately before completing the stroke.
+        let safety = SafetyHookState::new();
+        safety.set_driving(true);
+        let injector = WinInputInjector::new(safety.clone());
+        let mut dispatched = 0usize;
+        let err = run_freehand_drag_steps_with(
+            100,
+            200,
+            300,
+            400,
+            FREEHAND_DRAG_STEPS,
+            FREEHAND_DRAG_STEP_MS,
+            |_, _| injector.ensure_safe(),
+            |_, _| {
+                dispatched += 1;
+                if dispatched == 4 {
+                    safety.record_physical_input();
+                }
+                Ok(())
+            },
+            |_| async {},
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("takeover"), "unexpected error: {err}");
+        assert_eq!(dispatched, 4);
+
+        // 3. Password/masked rectangle hit detection with +4px padding.
+        let masks = [[400, 300, 600, 500]];
+        assert!(point_in_padded_rects(
+            396,
+            300,
+            &masks,
+            crate::capture::PASSWORD_REDACT_PADDING_PX
+        ));
+        assert!(!point_in_padded_rects(
+            395,
+            300,
+            &masks,
+            crate::capture::PASSWORD_REDACT_PADDING_PX
+        ));
+    }
+
+    #[tokio::test]
+    async fn desktop_hover_move_blocks_password_fields_and_background_mode() {
+        let safety = SafetyHookState::new();
+        let canvas_injector =
+            WinInputInjector::new(safety.clone()).with_interactive_canvas_input(true);
+        let pw = UiElement {
+            runtime_id: vec![1, 2],
+            name: "Password".into(),
+            control_type: "Edit".into(),
+            bounds: [100, 100, 260, 140],
+            is_enabled: true,
+            is_password: true,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        let move_pw = ActionCommand::Move { x: 150, y: 120 };
+        assert!(matches!(
+            canvas_injector
+                .execute_checked(&move_pw, std::slice::from_ref(&pw), None, false)
+                .await,
+            Err(WinError::PrivacyBlocked(_))
+        ));
+        // Background mode remains strictly blocked even with interactive_canvas_input(true).
+        assert!(matches!(
+            canvas_injector
+                .execute_checked(&ActionCommand::Move { x: 10, y: 10 }, &[], None, true)
+                .await,
+            Err(WinError::PrivacyBlocked(_))
+        ));
     }
 }

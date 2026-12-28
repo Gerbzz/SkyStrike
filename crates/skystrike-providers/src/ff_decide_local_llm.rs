@@ -202,20 +202,26 @@ fn context_or_empty(state: Option<&Value>) -> Value {
 }
 
 fn image_format(mime: &str) -> &'static str {
-    match mime.trim().to_ascii_lowercase().as_str() {
-        "image/png" => "png",
-        "image/webp" => "webp",
-        _ => "jpg",
+    let trimmed = mime.trim();
+    if trimmed.eq_ignore_ascii_case("image/png") {
+        "png"
+    } else if trimmed.eq_ignore_ascii_case("image/webp") {
+        "webp"
+    } else {
+        "jpg"
     }
 }
 
 fn image_data_url(frame: &StructuredImage) -> String {
     let mime = frame.mime.trim();
     let effective_mime = if mime.is_empty() { "image/jpeg" } else { mime };
-    format!(
-        "data:{effective_mime};base64,{}",
-        BASE64_STANDARD.encode(&frame.data)
-    )
+    let encoded_len = frame.data.len().div_ceil(3) * 4;
+    let mut url = String::with_capacity(5 + effective_mime.len() + 8 + encoded_len);
+    url.push_str("data:");
+    url.push_str(effective_mime);
+    url.push_str(";base64,");
+    BASE64_STANDARD.encode_string(&frame.data, &mut url);
+    url
 }
 
 /// Generates an RFC 4122 version-4 UUID string without external dependencies.
@@ -261,7 +267,11 @@ fn generate_uuid_v4() -> String {
 pub fn systemone_questions(questions: &[Question]) -> Map<String, Value> {
     let mut items = Map::with_capacity(questions.len());
     for q in questions {
-        let mut item = Map::new();
+        let mut item = Map::with_capacity(if matches!(q.kind, DecisionKind::Predicate) {
+            2
+        } else {
+            3
+        });
         item.insert(
             "instructions".to_string(),
             Value::String(q.instructions.clone()),
@@ -272,7 +282,8 @@ pub fn systemone_questions(questions: &[Question]) -> Map<String, Value> {
             }
             DecisionKind::Choice => {
                 item.insert("type".to_string(), Value::String("choice".to_string()));
-                let mut criteria = Map::new();
+                let mut criteria =
+                    Map::with_capacity(q.options.as_deref().map_or(0, <[String]>::len));
                 if let Some(options) = q.options.as_deref() {
                     for option in options {
                         criteria.insert(option.clone(), Value::String(option.clone()));
@@ -367,12 +378,13 @@ pub fn build_jev_request_body(
     state: Option<&Value>,
 ) -> Result<Value, LocalLlmDecisionError> {
     validate(questions)?;
-    let mut evidence = Map::new();
+    let has_direct_images = !openrouter && !images.is_empty();
+    let mut evidence = Map::with_capacity(if has_direct_images { 3 } else { 2 });
     evidence.insert("text".to_string(), Value::String(text.to_owned()));
     evidence.insert("context".to_string(), context_or_empty(state));
 
     let wire_questions = Value::Object(systemone_questions(questions));
-    let mut body = Map::new();
+    let mut body = Map::with_capacity(if has_direct_images { 4 } else { 3 });
     body.insert("model".to_string(), Value::String(model.to_owned()));
 
     if openrouter {
@@ -466,8 +478,7 @@ pub fn extract_host(url: &str) -> String {
 /// Extracts a concise, credential-redacted error message from a non-2xx HTTP response body.
 pub fn safe_error_text(body: &[u8]) -> String {
     let raw = String::from_utf8_lossy(body);
-    let mut message = raw.trim().to_string();
-    if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
+    let message = if let Ok(parsed) = serde_json::from_str::<Value>(&raw) {
         let err_val = parsed
             .as_object()
             .and_then(|obj| obj.get("error"))
@@ -490,16 +501,18 @@ pub fn safe_error_text(body: &[u8]) -> String {
                     .map(ToOwned::to_owned)
                     .or_else(|| v.as_i64().map(|i| i.to_string()))
             });
-            message = match code {
+            match code {
                 Some(c) if !text.contains(&c) => format!("{text} ({c})"),
                 _ => text,
-            };
+            }
         } else if let Some(s) = err_val.as_str() {
-            message = s.to_string();
+            s.to_string()
         } else {
-            message = err_val.to_string();
+            err_val.to_string()
         }
-    }
+    } else {
+        raw.trim().to_string()
+    };
     // Scrub before truncating so a secret is never left partially visible at the boundary.
     redact_provider_text(&message)
         .chars()
@@ -710,7 +723,11 @@ impl JevDecider {
     /// Pre-warms DNS + TCP + TLS for a remote HTTPS origin with an unauthenticated `HEAD`.
     /// Returns `false` for non-HTTPS or loopback targets, or if the probe fails.
     pub async fn warm(&self) -> bool {
-        if !self.base_url.to_ascii_lowercase().starts_with("https://")
+        if !self
+            .base_url
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"https://"))
             || is_loopback_url(&self.base_url)
         {
             return false;
@@ -948,17 +965,20 @@ impl LocalLlmDecider {
         config: &LocalLlmDeciderConfig,
     ) -> Result<Self, LocalLlmDecisionError> {
         let trimmed = spec.trim();
-        let (kind, rest) = match trimmed.split_once(':') {
-            Some((k, r)) => (k.trim().to_ascii_lowercase(), Some(r.trim())),
-            None => (trimmed.to_ascii_lowercase(), None),
+        let (raw_kind, rest) = match trimmed.split_once(':') {
+            Some((k, r)) => (k.trim(), Some(r.trim())),
+            None => (trimmed, None),
         };
         let rest = rest.filter(|r| !r.is_empty());
-        match kind.as_str() {
-            "jev" | "typesafe" => Ok(Self::Jev(JevDecider::create(rest, config)?)),
-            "nemotron" => Ok(Self::Nemotron(NemotronDecider::create(rest, config)?)),
-            other => Err(LocalLlmDecisionError::InvalidInput(format!(
+        if raw_kind.eq_ignore_ascii_case("jev") || raw_kind.eq_ignore_ascii_case("typesafe") {
+            Ok(Self::Jev(JevDecider::create(rest, config)?))
+        } else if raw_kind.eq_ignore_ascii_case("nemotron") {
+            Ok(Self::Nemotron(NemotronDecider::create(rest, config)?))
+        } else {
+            let other = raw_kind.to_ascii_lowercase();
+            Err(LocalLlmDecisionError::InvalidInput(format!(
                 "unknown local LLM decider '{other}'; expected jev, typesafe, or nemotron"
-            ))),
+            )))
         }
     }
 

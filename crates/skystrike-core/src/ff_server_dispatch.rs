@@ -498,12 +498,20 @@ impl DispatchMode {
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "dry-run" | "dry_run" | "dryrun" => Some(Self::DryRun),
-            "background" => Some(Self::Background),
-            "drive" => Some(Self::Drive),
-            "guide" => Some(Self::Guide),
-            _ => None,
+        let s = raw.trim();
+        if s.eq_ignore_ascii_case("dry-run")
+            || s.eq_ignore_ascii_case("dry_run")
+            || s.eq_ignore_ascii_case("dryrun")
+        {
+            Some(Self::DryRun)
+        } else if s.eq_ignore_ascii_case("background") {
+            Some(Self::Background)
+        } else if s.eq_ignore_ascii_case("drive") {
+            Some(Self::Drive)
+        } else if s.eq_ignore_ascii_case("guide") {
+            Some(Self::Guide)
+        } else {
+            None
         }
     }
 
@@ -1083,8 +1091,13 @@ characters in one type line. Nothing was typed. Split the text into type lines o
 }
 
 fn is_windows_platform(platform: Option<&str>) -> bool {
-    match platform.map(|p| p.trim().to_ascii_lowercase()) {
-        Some(p) => p == "windows" || p == "win32" || p == "win",
+    match platform {
+        Some(p) => {
+            let p = p.trim();
+            p.eq_ignore_ascii_case("windows")
+                || p.eq_ignore_ascii_case("win32")
+                || p.eq_ignore_ascii_case("win")
+        }
         None => cfg!(windows),
     }
 }
@@ -1201,16 +1214,41 @@ pub fn unside_key(name: &str) -> &str {
 
 /// Normalize a client-reported held-key name to the safety gate's naming.
 pub fn reported_key_name(name: &str) -> String {
-    let k = name.trim().to_ascii_lowercase();
-    if k.starts_with("mouse") {
+    let k = name.trim();
+    if k.len() >= 5 && k.as_bytes()[..5].eq_ignore_ascii_case(b"mouse") {
         return "mouse".to_string();
     }
-    let normalized = match k.as_str() {
-        "ctrl" | "control" | "ctl" | "⌃" => "control",
-        "alt" | "opt" | "option" | "⌥" => "option",
-        "shift" | "shft" | "⇧" => "shift",
-        "win" | "windows" | "super" | "meta" | "cmd" | "command" | "⌘" => "cmd",
-        other => unside_key(other),
+    let normalized = if k.eq_ignore_ascii_case("ctrl")
+        || k.eq_ignore_ascii_case("control")
+        || k.eq_ignore_ascii_case("ctl")
+        || k == "⌃"
+    {
+        "control"
+    } else if k.eq_ignore_ascii_case("alt")
+        || k.eq_ignore_ascii_case("opt")
+        || k.eq_ignore_ascii_case("option")
+        || k == "⌥"
+    {
+        "option"
+    } else if k.eq_ignore_ascii_case("shift") || k.eq_ignore_ascii_case("shft") || k == "⇧" {
+        "shift"
+    } else if k.eq_ignore_ascii_case("win")
+        || k.eq_ignore_ascii_case("windows")
+        || k.eq_ignore_ascii_case("super")
+        || k.eq_ignore_ascii_case("meta")
+        || k.eq_ignore_ascii_case("cmd")
+        || k.eq_ignore_ascii_case("command")
+        || k == "⌘"
+    {
+        "cmd"
+    } else {
+        let lower = k.to_ascii_lowercase();
+        let un = unside_key(&lower);
+        return if un.len() == lower.len() {
+            lower
+        } else {
+            un.to_string()
+        };
     };
     normalized.to_string()
 }
@@ -1258,11 +1296,19 @@ pub fn format_confirm_summary(
         what = verdict.reason.clone();
     }
     if verdict.force && verdict.reason != target {
-        what.push_str(&format!(" ({})", verdict.reason));
+        what.push_str(" (");
+        what.push_str(&verdict.reason);
+        what.push(')');
     }
     if !held.is_empty() {
-        let joined = held.iter().cloned().collect::<Vec<_>>().join(", ");
-        what.push_str(&format!(" (held: {joined})"));
+        what.push_str(" (held: ");
+        for (i, key) in held.iter().enumerate() {
+            if i > 0 {
+                what.push_str(", ");
+            }
+            what.push_str(key);
+        }
+        what.push(')');
     }
     what
 }
@@ -1312,8 +1358,10 @@ pub fn is_scripted_spec(spec: Option<&str>) -> bool {
     let Some(s) = spec else {
         return false;
     };
-    let vendor = split_provider_spec(s).0.to_ascii_lowercase();
-    SCRIPTED_VENDORS.contains(&vendor.as_str())
+    let vendor = split_provider_spec(s).0;
+    SCRIPTED_VENDORS
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case(vendor))
 }
 
 /// True for the scripted Demo model (`fake:demo`).
@@ -1339,38 +1387,38 @@ pub fn is_question_task(task: &str) -> bool {
     if t.ends_with('?') || t.ends_with('？') {
         return true;
     }
-    let lower = t.to_ascii_lowercase();
-    let first = lower
+    let first = t
         .split_whitespace()
         .next()
         .unwrap_or("")
         .trim_matches(|c: char| !c.is_ascii_alphabetic());
-    matches!(
-        first,
-        "what"
-            | "whats"
-            | "who"
-            | "where"
-            | "when"
-            | "why"
-            | "how"
-            | "which"
-            | "whose"
-            | "whom"
-            | "can"
-            | "could"
-            | "is"
-            | "are"
-            | "was"
-            | "were"
-            | "do"
-            | "does"
-            | "did"
-            | "explain"
-            | "summarize"
-            | "describe"
-            | "tell"
-    )
+    [
+        "what",
+        "whats",
+        "who",
+        "where",
+        "when",
+        "why",
+        "how",
+        "which",
+        "whose",
+        "whom",
+        "can",
+        "could",
+        "is",
+        "are",
+        "was",
+        "were",
+        "do",
+        "does",
+        "did",
+        "explain",
+        "summarize",
+        "describe",
+        "tell",
+    ]
+    .iter()
+    .any(|w| first.eq_ignore_ascii_case(w))
 }
 
 /// Parse a typed or spoken yes/no reply to an open Drive ask.
@@ -1378,13 +1426,28 @@ pub fn drive_answer(text: &str) -> Option<bool> {
     if text.chars().count() > 40 {
         return None;
     }
-    let normalized = text
-        .to_lowercase()
-        .replace('’', "'")
-        .trim_matches(|c: char| matches!(c, ' ' | '.' | '!' | '?' | ','))
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let trimmed = text.trim_matches(|c: char| matches!(c, ' ' | '.' | '!' | '?' | ','));
+    let mut normalized = String::with_capacity(trimmed.len());
+    let mut need_space = false;
+    for c in trimmed.chars() {
+        if c.is_whitespace() {
+            if !normalized.is_empty() {
+                need_space = true;
+            }
+        } else {
+            if need_space {
+                normalized.push(' ');
+                need_space = false;
+            }
+            if c == '’' {
+                normalized.push('\'');
+            } else {
+                for lc in c.to_lowercase() {
+                    normalized.push(lc);
+                }
+            }
+        }
+    }
     if DRIVE_YES.contains(&normalized.as_str()) {
         return Some(true);
     }
@@ -1442,16 +1505,22 @@ pub fn error_code(error: &str) -> &str {
 
 /// Clean untrusted app text into a single printable line.
 pub fn clean_report_text(s: &str) -> Option<String> {
-    let cleaned: String = s
-        .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect();
-    let collapsed = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    if collapsed.is_empty() {
-        None
-    } else {
-        Some(collapsed)
+    let mut out = String::with_capacity(s.len().min(256));
+    let mut need_space = false;
+    for c in s.chars() {
+        if c.is_control() || c.is_whitespace() {
+            if !out.is_empty() {
+                need_space = true;
+            }
+        } else {
+            if need_space {
+                out.push(' ');
+                need_space = false;
+            }
+            out.push(c);
+        }
     }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 /// Extract the client's `did_you_mean=` suggestion from an `open_not_found` error.
@@ -1463,12 +1532,10 @@ pub fn did_you_mean(error: &str) -> Option<String> {
     let cleaned = clean_report_text(guess)?;
     let stripped =
         cleaned.trim_matches(|c: char| matches!(c, '"' | '\'' | '“' | '”' | '‘' | '’' | ' '));
-    let truncated: String = stripped.chars().take(80).collect();
-    if truncated.is_empty() {
-        None
-    } else {
-        Some(truncated)
+    if stripped.is_empty() {
+        return None;
     }
+    Some(stripped.chars().take(80).collect())
 }
 
 /// Planner hint appended when the client supplied a `did_you_mean` guess.
@@ -1484,11 +1551,15 @@ meant, write open \"{g}\"."
 
 /// Stop reason when a Drive `open` finds no app after its recovery turn.
 pub fn not_installed_message(name: &str, guess: Option<&str>) -> String {
-    let trimmed: String = name.trim().chars().take(80).collect();
-    let shown = if trimmed.is_empty() {
+    let trimmed = name.trim();
+    let end = trimmed
+        .char_indices()
+        .nth(80)
+        .map_or(trimmed.len(), |(idx, _)| idx);
+    let shown = if end == 0 {
         "that app"
     } else {
-        trimmed.as_str()
+        &trimmed[..end]
     };
     if let Some(g) = guess.filter(|g| !g.is_empty()) {
         format!(
@@ -1638,12 +1709,14 @@ pub fn same_app_bundle(a: Option<&str>, b: Option<&str>) -> bool {
 /// Convert a raw `ax_focus` report into a gate element `{role, title?, dialog?}`.
 pub fn report_element(focus: &ReportedFocus) -> Option<GateElement> {
     let role_raw = focus.role.as_deref()?;
-    let role = clean_report_text(role_raw)?;
-    let role_trunc: String = role.chars().take(64).collect();
+    let mut role = clean_report_text(role_raw)?;
+    if let Some((idx, _)) = role.char_indices().nth(64) {
+        role.truncate(idx);
+    }
     let title = focus.title.as_deref().and_then(clean_report_text);
     let dialog = focus.context.as_deref().and_then(clean_report_text);
     Some(GateElement {
-        role: role_trunc,
+        role,
         title,
         dialog,
     })
@@ -1674,15 +1747,19 @@ pub fn extract_host(link: &str) -> Option<String> {
     let (_, rest) = link.split_once("://")?;
     let authority = rest.split(['/', '?', '#']).next()?;
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    let host = host_port
-        .split(':')
-        .next()
-        .unwrap_or(host_port)
-        .to_ascii_lowercase();
+    let host = host_port.split(':').next().unwrap_or(host_port);
     if host.is_empty() {
         return None;
     }
-    Some(host.strip_prefix("www.").unwrap_or(&host).to_string())
+    let stripped = if host
+        .get(..4)
+        .is_some_and(|p| p.eq_ignore_ascii_case("www."))
+    {
+        &host[4..]
+    } else {
+        host
+    };
+    Some(stripped.to_ascii_lowercase())
 }
 
 /// Pure-Rust offline equivalent of `open_links.planner_link`.
@@ -1708,11 +1785,11 @@ pub fn planner_link(name: &str, front: Option<&str>) -> Option<String> {
     {
         return None;
     }
-    let lower = domain.to_ascii_lowercase();
-    let dots = lower.matches('.').count();
+    let dots = domain.bytes().filter(|&b| b == b'.').count();
     if dots == 0 {
         return None;
     }
+    let lower = domain.to_ascii_lowercase();
     let local = (lower.starts_with("com.")
         || lower.starts_with("org.")
         || lower.starts_with("net.")
@@ -1748,10 +1825,11 @@ pub fn planner_link(name: &str, front: Option<&str>) -> Option<String> {
         if FILE_LIKE_TLDS.contains(&tld) {
             return None;
         }
-        if let Some(f) = front
-            && FILE_APPS.contains(&f.trim().to_ascii_lowercase().as_str())
-        {
-            return None;
+        if let Some(f) = front {
+            let ft = f.trim();
+            if FILE_APPS.iter().any(|app| ft.eq_ignore_ascii_case(app)) {
+                return None;
+            }
         }
     }
     let url = format!("https://{trimmed}");
@@ -1773,11 +1851,20 @@ pub fn as_sent(cmd: &DispatchCommand, front: Option<&str>) -> DispatchCommand {
     let Some(link) = planner_link(text, front) else {
         return cmd.clone();
     };
-    let escaped = link.replace('\\', "\\\\").replace('"', "\\\"");
+    let mut raw = String::with_capacity(link.len() + 7);
+    raw.push_str("open \"");
+    for c in link.chars() {
+        match c {
+            '\\' => raw.push_str("\\\\"),
+            '"' => raw.push_str("\\\""),
+            other => raw.push(other),
+        }
+    }
+    raw.push('"');
     let mut out = cmd.clone();
     out.source = Some(cmd.canonical_written().to_string());
     out.text = Some(link);
-    out.raw = format!("open \"{escaped}\"");
+    out.raw = raw;
     out
 }
 
@@ -2477,9 +2564,12 @@ impl SessionDispatcher {
         if let Some(app) = opened_app {
             self.key_app = Some(app.to_string());
         } else if opened_kind == Some("app") {
-            self.key_app = arg_text
-                .and_then(clean_report_text)
-                .map(|s| s.chars().take(80).collect());
+            self.key_app = arg_text.and_then(clean_report_text).map(|mut s| {
+                if let Some((idx, _)) = s.char_indices().nth(80) {
+                    s.truncate(idx);
+                }
+                s
+            });
         } else {
             self.key_app = None;
         }
@@ -2648,11 +2738,21 @@ impl SessionDispatcher {
             .frontmost_app
             .as_deref()
             .and_then(clean_report_text)
-            .map(|s| s.chars().take(80).collect())
+            .map(|mut s| {
+                if let Some((idx, _)) = s.char_indices().nth(80) {
+                    s.truncate(idx);
+                }
+                s
+            })
             .unwrap_or_default();
         let exp_clean: String = expected
             .and_then(clean_report_text)
-            .map(|s| s.chars().take(80).collect())
+            .map(|mut s| {
+                if let Some((idx, _)) = s.char_indices().nth(80) {
+                    s.truncate(idx);
+                }
+                s
+            })
             .unwrap_or_default();
         if !exp_clean.is_empty() && !shown.is_empty() && !shown.eq_ignore_ascii_case(&exp_clean) {
             Some(format!(

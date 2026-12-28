@@ -343,6 +343,13 @@ pub fn normalize_base_url(value: &str) -> Result<String, ConnectionError> {
         .chars()
         .any(|c| c.is_whitespace() || matches!(c, '\\' | '?' | '#'));
 
+    if !lower_scheme_ok || has_forbidden {
+        return Err(ConnectionError::InvalidUrl(
+            "Enter a base URL like https://gateway.example.com/v1 without credentials, a query or a fragment."
+                .to_string(),
+        ));
+    }
+
     let parsed = reqwest::Url::parse(input).ok();
     let Some(url) = parsed else {
         return Err(ConnectionError::InvalidUrl(
@@ -351,12 +358,7 @@ pub fn normalize_base_url(value: &str) -> Result<String, ConnectionError> {
         ));
     };
 
-    if !lower_scheme_ok
-        || has_forbidden
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.host_str().is_none()
-    {
+    if !url.username().is_empty() || url.password().is_some() || url.host_str().is_none() {
         return Err(ConnectionError::InvalidUrl(
             "Enter a base URL like https://gateway.example.com/v1 without credentials, a query or a fragment."
                 .to_string(),
@@ -425,32 +427,49 @@ pub fn is_valid_model_id(id: &str) -> bool {
     count >= 1
 }
 
+fn find_ascii_ignore_case_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    if needle.len() > haystack.len() {
+        return None;
+    }
+    haystack
+        .windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+}
+
 /// Heuristic indicating whether a model ID is likely multimodal / vision-capable.
 pub fn likely_sighted(id: &str) -> bool {
-    let lower = id.to_ascii_lowercase();
-    const TOKENS: &[&str] = &[
-        "vl",
-        "vision",
-        "llava",
-        "gemma",
-        "pixtral",
-        "minicpm",
-        "mini-cpm",
-        "gpt-",
-        "claude",
-        "gemini",
-        "moondream",
-        "internvl",
-        "llama4",
-        "llama-4",
-        "qwen3.5",
-        "omni",
+    let bytes = id.as_bytes();
+    const TOKENS: &[&[u8]] = &[
+        b"vl",
+        b"vision",
+        b"llava",
+        b"gemma",
+        b"pixtral",
+        b"minicpm",
+        b"mini-cpm",
+        b"gpt-",
+        b"claude",
+        b"gemini",
+        b"moondream",
+        b"internvl",
+        b"llama4",
+        b"llama-4",
+        b"qwen3.5",
+        b"omni",
     ];
-    if TOKENS.iter().any(|token| lower.contains(token)) {
+    if TOKENS
+        .iter()
+        .any(|token| find_ascii_ignore_case_bytes(bytes, token).is_some())
+    {
         return true;
     }
-    if let Some(pos) = lower.find("glm")
-        && lower[pos + 3..].contains('v')
+    if let Some(pos) = find_ascii_ignore_case_bytes(bytes, b"glm")
+        && bytes[pos + 3..]
+            .iter()
+            .any(|b| b.eq_ignore_ascii_case(&b'v'))
     {
         return true;
     }
@@ -459,33 +478,33 @@ pub fn likely_sighted(id: &str) -> bool {
 
 /// Heuristic indicating whether a model ID is unlikely to be a chat/vision model.
 pub fn unlikely_model(id: &str) -> bool {
-    let lower = id.to_ascii_lowercase();
-    const TOKENS: &[&str] = &[
-        "embed",
-        "whisper",
-        "tts",
-        "rerank",
-        "moderation",
-        "dall-e",
-        "speech",
-        "guard",
+    let bytes = id.as_bytes();
+    const TOKENS: &[&[u8]] = &[
+        b"embed",
+        b"whisper",
+        b"tts",
+        b"rerank",
+        b"moderation",
+        b"dall-e",
+        b"speech",
+        b"guard",
     ];
-    TOKENS.iter().any(|token| lower.contains(token))
+    TOKENS
+        .iter()
+        .any(|token| find_ascii_ignore_case_bytes(bytes, token).is_some())
 }
 
 /// Checks whether a vision probe answer names "red" before "blue" (matching `/red\b[\s\S]*\bblue/i`).
 pub fn saw_red_then_blue(text: &str) -> bool {
     let bytes = text.as_bytes();
-    let lower = text.to_ascii_lowercase();
-    let lbytes = lower.as_bytes();
     let mut search_from = 0usize;
 
-    while let Some(rel) = lower[search_from..].find("red") {
+    while let Some(rel) = find_ascii_ignore_case_bytes(&bytes[search_from..], b"red") {
         let red_end = search_from + rel + 3;
-        let red_boundary = red_end == lbytes.len() || !is_js_word_byte(bytes[red_end]);
+        let red_boundary = red_end == bytes.len() || !is_js_word_byte(bytes[red_end]);
         if red_boundary {
             let mut blue_from = red_end;
-            while let Some(brel) = lower[blue_from..].find("blue") {
+            while let Some(brel) = find_ascii_ignore_case_bytes(&bytes[blue_from..], b"blue") {
                 let blue_start = blue_from + brel;
                 let blue_boundary = blue_start == 0 || !is_js_word_byte(bytes[blue_start - 1]);
                 if blue_boundary {
@@ -493,6 +512,7 @@ pub fn saw_red_then_blue(text: &str) -> bool {
                 }
                 blue_from = blue_start + 1;
             }
+            return false;
         }
         search_from = search_from + rel + 1;
     }
@@ -723,7 +743,10 @@ impl HttpTransport for ReqwestTransport {
                 return Err(TransportError::network("unexpected redirect response"));
             }
 
-            let mut body = Vec::new();
+            let initial_cap = response.content_length().map_or(0, |len| {
+                usize::try_from(len).unwrap_or(64 * 1024).min(64 * 1024)
+            });
+            let mut body = Vec::with_capacity(initial_cap);
             while let Some(chunk) = response.chunk().await.map_err(classify_reqwest_error)? {
                 let remaining = MAX_TRANSPORT_RESPONSE_BYTES.saturating_sub(body.len());
                 if remaining == 0 {
@@ -742,10 +765,14 @@ impl HttpTransport for ReqwestTransport {
 
 fn classify_reqwest_error(err: reqwest::Error) -> TransportError {
     let message = err.to_string();
-    let lower = message.to_ascii_lowercase();
-    let cert_code = if lower.contains("certificate") || lower.contains("unknownissuer") {
+    let msg_bytes = message.as_bytes();
+    let cert_code = if find_ascii_ignore_case_bytes(msg_bytes, b"certificate").is_some()
+        || find_ascii_ignore_case_bytes(msg_bytes, b"unknownissuer").is_some()
+    {
         Some("CERT_UNTRUSTED".to_string())
-    } else if lower.contains("expired") && lower.contains("cert") {
+    } else if find_ascii_ignore_case_bytes(msg_bytes, b"expired").is_some()
+        && find_ascii_ignore_case_bytes(msg_bytes, b"cert").is_some()
+    {
         Some("CERT_HAS_EXPIRED".to_string())
     } else {
         None
@@ -792,20 +819,27 @@ fn hex_upper(nibble: u8) -> char {
 
 /// Builds the zero-cost verification request plan for a provider connection ID and model.
 pub fn build_key_check_plan(connection_id: &str, model: &str) -> KeyCheckPlan {
-    let encoded_model = encode_uri_component(model);
     match connection_id {
-        "openai" | "api" => KeyCheckPlan {
-            url: format!("https://api.openai.com/v1/models/{encoded_model}"),
-            method: HttpMethod::Get,
-            auth_header: None,
-            body: None,
-        },
-        "gemini" | "google" => KeyCheckPlan {
-            url: format!("https://generativelanguage.googleapis.com/v1beta/models/{encoded_model}"),
-            method: HttpMethod::Get,
-            auth_header: Some("x-goog-api-key"),
-            body: None,
-        },
+        "openai" | "api" => {
+            let encoded_model = encode_uri_component(model);
+            KeyCheckPlan {
+                url: format!("https://api.openai.com/v1/models/{encoded_model}"),
+                method: HttpMethod::Get,
+                auth_header: None,
+                body: None,
+            }
+        }
+        "gemini" | "google" => {
+            let encoded_model = encode_uri_component(model);
+            KeyCheckPlan {
+                url: format!(
+                    "https://generativelanguage.googleapis.com/v1beta/models/{encoded_model}"
+                ),
+                method: HttpMethod::Get,
+                auth_header: Some("x-goog-api-key"),
+                body: None,
+            }
+        }
         "openrouter" | "routerlive" => KeyCheckPlan {
             url: "https://openrouter.ai/api/v1/key".to_string(),
             method: HttpMethod::Get,
@@ -1137,8 +1171,8 @@ pub async fn inspect_server<T: HttpTransport>(
     let root = normalize_base_url(address)?;
     let parsed =
         reqwest::Url::parse(&root).map_err(|e| ConnectionError::InvalidUrl(e.to_string()))?;
-    let hostname = parsed.host_str().unwrap_or_default().to_string();
-    let open = root.starts_with("http:") && !is_loopback(&hostname);
+    let hostname = parsed.host_str().unwrap_or_default();
+    let open = root.starts_with("http:") && !is_loopback(hostname);
 
     if let Some(raw_name) = model_name.filter(|s| !s.is_empty()) {
         let id = raw_name.trim();
@@ -1182,7 +1216,7 @@ pub async fn inspect_server<T: HttpTransport>(
             Err(ServerRequestFailure::Transport(err)) => {
                 return Err(ConnectionError::Refused(unanswered_refusal(
                     err.cert_code.as_deref(),
-                    &hostname,
+                    hostname,
                     "No answer from this address.",
                     [("name".to_string(), id.to_string())],
                 )));
@@ -1190,11 +1224,15 @@ pub async fn inspect_server<T: HttpTransport>(
         }
     }
 
-    let list_path = chat_completions_path(&root).replace("/chat/completions", "/models");
+    let list_path = if chat_completions_path(&root) == "/openai/v1/chat/completions" {
+        "/openai/v1/models"
+    } else {
+        "/models"
+    };
     let list = match server_request(
         transport,
         &root,
-        &list_path,
+        list_path,
         key,
         None,
         SERVER_REQUEST_TIMEOUT,
@@ -1214,17 +1252,18 @@ pub async fn inspect_server<T: HttpTransport>(
         Err(ServerRequestFailure::Transport(err)) => {
             return Err(ConnectionError::Refused(unanswered_refusal(
                 err.cert_code.as_deref(),
-                &hostname,
+                hostname,
                 "No answer from this address.",
                 [],
             )));
         }
     };
 
-    let deferred = local_server(&root);
-    let mut seen = HashSet::new();
+    let deferred = is_loopback(hostname) || is_private_host(hostname);
     let mut ids: Vec<String> = Vec::new();
     if let Some(entries) = list.get("data").and_then(Value::as_array) {
+        let mut seen: HashSet<&str> = HashSet::with_capacity(entries.len());
+        ids.reserve(entries.len().min(MAX_LISTED_MODELS));
         for entry in entries {
             let Some(id) = entry.get("id").and_then(Value::as_str) else {
                 continue;
@@ -1238,7 +1277,7 @@ pub async fn inspect_server<T: HttpTransport>(
             if unlikely_model(id) {
                 continue;
             }
-            if seen.insert(id.to_string()) {
+            if seen.insert(id) {
                 ids.push(id.to_string());
             }
         }
@@ -1250,7 +1289,7 @@ pub async fn inspect_server<T: HttpTransport>(
         )));
     }
 
-    ids.sort_by_key(|id| !likely_sighted(id));
+    ids.sort_by_cached_key(|id| !likely_sighted(id));
 
     if deferred {
         let models = ids
@@ -1274,17 +1313,18 @@ pub async fn inspect_server<T: HttpTransport>(
     let probe_count = ids.len().min(MAX_HOSTED_VISION_PROBES);
     let mut models = Vec::with_capacity(ids.len().min(MAX_LISTED_MODELS));
     let mut refused: Vec<ConnectionError> = Vec::new();
+    let mut id_iter = ids.into_iter();
 
-    for id in &ids[..probe_count] {
-        let model = match look(transport, &root, id, key).await {
+    for id in id_iter.by_ref().take(probe_count) {
+        let model = match look(transport, &root, &id, key).await {
             Ok(sees) => InspectedModel {
-                id: id.clone(),
+                id,
                 sees: Some(sees),
                 named: false,
                 busy: false,
             },
             Err(ServerRequestFailure::Connection(ConnectionError::Busy(_))) => InspectedModel {
-                id: id.clone(),
+                id,
                 sees: None,
                 named: false,
                 busy: true,
@@ -1292,14 +1332,14 @@ pub async fn inspect_server<T: HttpTransport>(
             Err(ServerRequestFailure::Connection(err)) if err.is_refused() => {
                 refused.push(err);
                 InspectedModel {
-                    id: id.clone(),
+                    id,
                     sees: Some(false),
                     named: false,
                     busy: false,
                 }
             }
             Err(_) => InspectedModel {
-                id: id.clone(),
+                id,
                 sees: Some(false),
                 named: false,
                 busy: false,
@@ -1312,11 +1352,7 @@ pub async fn inspect_server<T: HttpTransport>(
         return Err(refused.remove(0));
     }
 
-    for id in ids
-        .into_iter()
-        .skip(probe_count)
-        .take(MAX_LISTED_MODELS.saturating_sub(probe_count))
-    {
+    for id in id_iter.take(MAX_LISTED_MODELS.saturating_sub(probe_count)) {
         models.push(InspectedModel {
             id,
             sees: None,
@@ -1393,7 +1429,7 @@ impl LoginPlatform {
 /// Rejects ASCII control characters (`0x00..=0x1f`), escapes `\`, `"`, `` ` ``, and `$`,
 /// and doubles every `%`.
 pub fn quote_desktop_exec_arg(value: &str) -> Result<String, LoginError> {
-    if value.chars().any(|c| (c as u32) <= 0x1f) {
+    if value.bytes().any(|b| b <= 0x1f) {
         return Err(LoginError::msg("Unsupported character in the login path."));
     }
     let mut out = String::with_capacity(value.len() + 2);
@@ -1419,16 +1455,13 @@ pub fn escape_desktop_entry_value(value: &str) -> String {
 
 /// Resolves a POSIX path without prepending Windows drive letters.
 pub fn resolve_posix_path(path: &str, posix_cwd: &str) -> String {
-    let combined = if path.starts_with('/') {
-        path.to_string()
-    } else if posix_cwd.ends_with('/') {
-        format!("{posix_cwd}{path}")
-    } else {
-        format!("{posix_cwd}/{path}")
-    };
-
     let mut stack: Vec<&str> = Vec::new();
-    for segment in combined.split('/') {
+    let segments = if path.starts_with('/') {
+        "".split('/').chain(path.split('/'))
+    } else {
+        posix_cwd.split('/').chain(path.split('/'))
+    };
+    for segment in segments {
         match segment {
             "" | "." => {}
             ".." => {
@@ -1437,7 +1470,17 @@ pub fn resolve_posix_path(path: &str, posix_cwd: &str) -> String {
             other => stack.push(other),
         }
     }
-    format!("/{}", stack.join("/"))
+
+    if stack.is_empty() {
+        return "/".to_string();
+    }
+    let total_len: usize = stack.iter().map(|s| s.len() + 1).sum();
+    let mut out = String::with_capacity(total_len);
+    for seg in stack {
+        out.push('/');
+        out.push_str(seg);
+    }
+    out
 }
 
 /// Builds the unescaped `Exec` command string for a Linux autostart entry.
@@ -1449,20 +1492,25 @@ pub fn build_desktop_command(
     posix_cwd: &str,
 ) -> Result<String, LoginError> {
     let primary = appimage.filter(|s| !s.is_empty()).unwrap_or(exec_path);
-    let mut parts = vec![quote_desktop_exec_arg(primary)?];
+    let mut out = quote_desktop_exec_arg(primary)?;
     if default_app && let Some(arg1) = argv.get(1).filter(|s| !s.is_empty()) {
         let resolved = resolve_posix_path(arg1, posix_cwd);
-        parts.push(quote_desktop_exec_arg(&resolved)?);
+        let quoted_arg = quote_desktop_exec_arg(&resolved)?;
+        out.push(' ');
+        out.push_str(&quoted_arg);
     }
-    Ok(format!("{} {LOGIN_FLAG}", parts.join(" ")))
+    out.push(' ');
+    out.push_str(LOGIN_FLAG);
+    Ok(out)
 }
 
 /// Extracts the target executable path from a managed `Exec=...` line, or `None` if modified.
 pub fn parse_managed_exec_program(line: &str) -> Option<String> {
     let raw = line.strip_prefix("Exec=")?;
     let unescaped_entry = raw.replace("\\\\", "\\");
-    let suffix = format!(" {LOGIN_FLAG}");
-    let quoted = unescaped_entry.strip_suffix(&suffix)?;
+    let quoted = unescaped_entry
+        .strip_suffix(LOGIN_FLAG)?
+        .strip_suffix(' ')?;
     let inner = quoted.strip_prefix('"')?.strip_suffix('"')?;
 
     let mut result = String::with_capacity(inner.len());
@@ -1667,24 +1715,34 @@ impl<B: NativeLoginBackend> LoginManager<B> {
         }
     }
 
-    /// Inspects the Linux autostart `.desktop` file without following symlinks.
-    pub fn entry(&self) -> Result<Option<DesktopEntryState>, LoginError> {
+    fn read_entry_with_text(
+        &self,
+    ) -> Result<Option<(DesktopEntryState, Option<String>)>, LoginError> {
         let meta = match fs::symlink_metadata(&self.file) {
             Ok(meta) => meta,
             Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(err) => return Err(LoginError::Io(err)),
         };
         if !meta.is_file() || meta.file_type().is_symlink() {
-            return Ok(Some(DesktopEntryState {
-                foreign: true,
-                disabled: false,
-            }));
+            return Ok(Some((
+                DesktopEntryState {
+                    foreign: true,
+                    disabled: false,
+                },
+                None,
+            )));
         }
         let text = fs::read_to_string(&self.file)?;
-        Ok(Some(DesktopEntryState {
+        let state = DesktopEntryState {
             foreign: !is_desktop_entry_owned(&text),
             disabled: is_desktop_entry_disabled(&text),
-        }))
+        };
+        Ok(Some((state, Some(text))))
+    }
+
+    /// Inspects the Linux autostart `.desktop` file without following symlinks.
+    pub fn entry(&self) -> Result<Option<DesktopEntryState>, LoginError> {
+        Ok(self.read_entry_with_text()?.map(|(state, _)| state))
     }
 
     /// Renders the `Exec=...` line for the Linux `.desktop` entry.
@@ -1707,15 +1765,12 @@ impl<B: NativeLoginBackend> LoginManager<B> {
         if self.config.platform != LoginPlatform::Linux || !self.backend.is_packaged() {
             return;
         }
-        let Ok(Some(entry)) = self.entry() else {
+        let Ok(Some((entry, Some(text)))) = self.read_entry_with_text() else {
             return;
         };
         if entry.foreign || entry.disabled {
             return;
         }
-        let Ok(text) = fs::read_to_string(&self.file) else {
-            return;
-        };
         let Some(line) = text.split('\n').find(|l| l.starts_with("Exec=")) else {
             return;
         };

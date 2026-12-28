@@ -8,6 +8,7 @@
 //! `agent`, `deny`, and `keys` helpers so this module has zero external crate
 //! dependencies beyond `crates/skystrike-core/Cargo.toml`).
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::OnceLock;
 
@@ -503,6 +504,9 @@ fn rule_regexes() -> &'static RuleRegexes {
 
 /// Remove backslash before CR LF or any character in `LINE_BREAKS`.
 pub fn join_continuations(text: &str) -> Option<String> {
+    if !text.contains('\\') {
+        return Some(text.to_string());
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -590,6 +594,9 @@ fn ansi_c_escape(chars: &[char], slash: usize) -> (Option<u32>, usize) {
 /// True when any `$'...'` anywhere in `text` (also inside quotes) contains a
 /// `\x`, `\u`, `\U`, or octal escape decoding to an ASCII letter or digit.
 pub fn ansi_c_spells_command(text: &str) -> bool {
+    if !text.contains("$'") {
+        return false;
+    }
     let t: Vec<char> = text.chars().collect();
     let n = t.len();
     let find = |from: usize| (from..n.saturating_sub(1)).find(|&k| t[k] == '$' && t[k + 1] == '\'');
@@ -649,6 +656,9 @@ fn decode_ansi_c_body(body: &[char], cut_nul: bool) -> String {
 
 /// Linear non-quote-aware `$'...'` decoding (plus dropping `$` in `$"..."`).
 fn ansi_c_decode_linear(text: &str, cut_nul: bool) -> String {
+    if !text.contains("$'") && !text.contains("$\"") {
+        return text.to_string();
+    }
     let t: Vec<char> = text.chars().collect();
     let n = t.len();
     let mut out = String::with_capacity(text.len());
@@ -680,6 +690,9 @@ fn ansi_c_decode_linear(text: &str, cut_nul: bool) -> String {
 /// Innermost `$'...'` decoding so an earlier unclosed `$'` (e.g. inside `"$'"`)
 /// can never swallow a later `$'\x73'udo` in a substitution or heredoc.
 fn ansi_c_decode_innermost(text: &str, cut_nul: bool) -> String {
+    if !text.contains("$'") {
+        return text.to_string();
+    }
     let t: Vec<char> = text.chars().collect();
     let n = t.len();
     let mut out = String::with_capacity(text.len());
@@ -723,7 +736,10 @@ fn strip_inline_quotes(text: &str) -> String {
 }
 
 /// Replace `$IFS` / `${IFS}` with a single space.
-fn replace_ifs(text: &str) -> String {
+fn replace_ifs(text: &str) -> Cow<'_, str> {
+    if !text.contains("$IFS") && !text.contains("${IFS}") {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -744,11 +760,14 @@ fn replace_ifs(text: &str) -> String {
         out.push(ch);
         i += ch.len_utf8();
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Drop a backslash before an ASCII letter, digit, `.`, `/`, or `-`.
 fn strip_backslash_escapes(text: &str) -> String {
+    if !text.contains('\\') {
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     let bytes = text.as_bytes();
     let mut i = 0;
@@ -771,7 +790,12 @@ fn strip_backslash_escapes(text: &str) -> String {
 /// Undo shell obfuscation for the deny check only; typed text is unchanged.
 pub fn normalize_for_deny(text: &str) -> String {
     let buf = replace_ifs(text);
-    let base = join_continuations(&buf).unwrap_or(buf);
+    let base = join_continuations(&buf).unwrap_or_else(|| buf.into_owned());
+
+    if !base.contains("$'") && !base.contains("$\"") {
+        let r = strip_inline_quotes(&base);
+        return strip_backslash_escapes(&r);
+    }
 
     let mut readings = Vec::with_capacity(4);
     for r in [
@@ -798,6 +822,13 @@ pub fn normalize_for_deny(text: &str) -> String {
 
 /// Detect dangerous `rm` invocations while exempting `git rm`.
 fn has_dangerous_rm(text: &str) -> bool {
+    if !text
+        .as_bytes()
+        .windows(2)
+        .any(|w| w[0].eq_ignore_ascii_case(&b'r') && w[1].eq_ignore_ascii_case(&b'm'))
+    {
+        return false;
+    }
     let lower = text.to_ascii_lowercase();
     let bytes = lower.as_bytes();
     let mut idx = 0;
@@ -830,8 +861,7 @@ fn has_dangerous_rm(text: &str) -> bool {
         let seg_end = rest
             .find([';', '&', '|', ')', '`', '\n', '\r'])
             .unwrap_or(rest.len());
-        let args: Vec<&str> = rest[..seg_end].split_whitespace().collect();
-        for arg in args {
+        for arg in rest[..seg_end].split_whitespace() {
             if arg == "--recursive" {
                 return true;
             } else if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
@@ -857,39 +887,47 @@ pub fn deny_text(text: &str) -> bool {
         || re.interp_subst_fetch.is_match(text)
 }
 
-fn file_name(path: &str) -> String {
+fn file_name_raw(path: &str) -> &str {
     let trimmed = path.trim_matches(['\'', '"']);
-    trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(trimmed)
-        .to_ascii_lowercase()
+    trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed)
+}
+
+fn file_name(path: &str) -> String {
+    file_name_raw(path).to_ascii_lowercase()
 }
 
 fn is_fetch_bin(word: &str) -> bool {
-    matches!(file_name(word).as_str(), "curl" | "wget")
+    let name = file_name_raw(word);
+    name.eq_ignore_ascii_case("curl") || name.eq_ignore_ascii_case("wget")
 }
 
 fn is_exec_bin(word: &str) -> bool {
-    let name = file_name(word);
-    matches!(
-        name.as_str(),
-        "sh" | "bash"
-            | "zsh"
-            | "dash"
-            | "ksh"
-            | "ash"
-            | "source"
-            | "."
-            | "eval"
-            | "chmod"
-            | "ruby"
-            | "node"
-            | "nodejs"
-            | "php"
-            | "osascript"
-    ) || name.starts_with("python")
-        || name.starts_with("perl")
+    let name = file_name_raw(word);
+    [
+        "sh",
+        "bash",
+        "zsh",
+        "dash",
+        "ksh",
+        "ash",
+        "source",
+        ".",
+        "eval",
+        "chmod",
+        "ruby",
+        "node",
+        "nodejs",
+        "php",
+        "osascript",
+    ]
+    .iter()
+    .any(|bin| name.eq_ignore_ascii_case(bin))
+        || name
+            .get(..6)
+            .is_some_and(|p| p.eq_ignore_ascii_case("python"))
+        || name
+            .get(..4)
+            .is_some_and(|p| p.eq_ignore_ascii_case("perl"))
 }
 
 fn saved_names_from_fetch(command: &str) -> Vec<String> {
@@ -941,14 +979,11 @@ pub fn runs_downloaded_file(text: &str) -> bool {
     for line in text.split(['\r', '\n']) {
         let mut saved: HashSet<String> = HashSet::new();
         for command in line.split([';', '&']) {
-            let words: Vec<&str> = command.split_whitespace().collect();
             if !saved.is_empty() {
                 for stage in command.split('|') {
-                    let sw: Vec<&str> = stage.split_whitespace().collect();
-                    if let Some(first) = sw.first() {
-                        if is_exec_bin(first)
-                            && sw[1..].iter().any(|a| saved.contains(&file_name(a)))
-                        {
+                    let mut sw = stage.split_whitespace();
+                    if let Some(first) = sw.next() {
+                        if is_exec_bin(first) && sw.any(|a| saved.contains(&file_name(a))) {
                             return true;
                         }
                         if (first.starts_with("./") || first.starts_with('/'))
@@ -959,7 +994,7 @@ pub fn runs_downloaded_file(text: &str) -> bool {
                     }
                 }
             }
-            if words.iter().any(|w| is_fetch_bin(w)) {
+            if command.split_whitespace().any(is_fetch_bin) {
                 saved.extend(saved_names_from_fetch(command));
             }
         }
@@ -967,35 +1002,42 @@ pub fn runs_downloaded_file(text: &str) -> bool {
     false
 }
 
+fn is_windows_obfuscation(c: char) -> bool {
+    matches!(
+        c,
+        '^' | '\u{00ad}'
+            | '\u{034f}'
+            | '\u{061c}'
+            | '\u{115f}'
+            | '\u{1160}'
+            | '\u{17b4}'
+            | '\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{0300}'..='\u{036f}'
+            | '\u{1ab0}'..='\u{1aff}'
+            | '\u{1dc0}'..='\u{1dff}'
+            | '\u{20d0}'..='\u{20ff}'
+            | '\u{fe20}'..='\u{fe2f}'
+    )
+}
+
 /// Strip cmd.exe `^` escapes and invisible Unicode formatting marks.
-fn strip_windows_obfuscation(text: &str) -> String {
-    text.chars()
-        .filter(|&c| {
-            !matches!(
-                c,
-                '^' | '\u{00ad}'
-                    | '\u{034f}'
-                    | '\u{061c}'
-                    | '\u{115f}'
-                    | '\u{1160}'
-                    | '\u{17b4}'
-                    | '\u{17b5}'
-                    | '\u{180b}'..='\u{180f}'
-                    | '\u{200b}'..='\u{200f}'
-                    | '\u{202a}'..='\u{202e}'
-                    | '\u{2060}'..='\u{206f}'
-                    | '\u{3164}'
-                    | '\u{fe00}'..='\u{fe0f}'
-                    | '\u{feff}'
-                    | '\u{ffa0}'
-                    | '\u{0300}'..='\u{036f}'
-                    | '\u{1ab0}'..='\u{1aff}'
-                    | '\u{1dc0}'..='\u{1dff}'
-                    | '\u{20d0}'..='\u{20ff}'
-                    | '\u{fe20}'..='\u{fe2f}'
-            )
-        })
-        .collect()
+fn strip_windows_obfuscation(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(is_windows_obfuscation) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(
+        text.chars()
+            .filter(|&c| !is_windows_obfuscation(c))
+            .collect(),
+    )
 }
 
 /// Check whether a `Set-MpPreference`/`Add-MpPreference` segment passes an
@@ -1012,20 +1054,30 @@ fn is_mp_pref_deny(text: &str) -> bool {
             let raw = &rest[flag_match.start()..flag_match.end()];
             let flag = raw
                 .trim_start()
-                .trim_start_matches(['-', '\u{2013}', '\u{2014}', '\u{2015}'])
-                .to_ascii_lowercase();
-            if flag.starts_with("exclusion") {
+                .trim_start_matches(['-', '\u{2013}', '\u{2014}', '\u{2015}']);
+            if flag
+                .get(..9)
+                .is_some_and(|p| p.eq_ignore_ascii_case("exclusion"))
+            {
                 return true;
             }
-            if flag.starts_with('d') && !flag.starts_with("deb") && !flag.starts_with("def") {
+            if flag
+                .as_bytes()
+                .first()
+                .is_some_and(|b| b.eq_ignore_ascii_case(&b'd'))
+                && !flag.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("deb"))
+                && !flag.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("def"))
+            {
                 let after = rest[flag_match.end()..].trim_start_matches([' ', '\t', ':']);
                 let val = after
                     .split([' ', '\t', ';', '&', '|', ')', '\r', '\n'])
                     .next()
                     .unwrap_or("")
-                    .trim_matches(['\'', '"'])
-                    .to_ascii_lowercase();
-                if !matches!(val.as_str(), "$false" | "false" | "0") {
+                    .trim_matches(['\'', '"']);
+                if !(val.eq_ignore_ascii_case("$false")
+                    || val.eq_ignore_ascii_case("false")
+                    || val == "0")
+                {
                     return true;
                 }
             }
@@ -1037,27 +1089,37 @@ fn is_mp_pref_deny(text: &str) -> bool {
 /// Windows-specific hard deny rules on raw typed text (and de-obfuscated form).
 pub fn windows_deny_text(text: &str) -> bool {
     let re = rule_regexes();
-    let cleaned = strip_windows_obfuscation(text);
-    for candidate in [text, cleaned.as_str()] {
-        if re.win_deny_core.is_match(candidate)
-            || re.win_encoded_ps.is_match(candidate)
-            || is_mp_pref_deny(candidate)
-        {
-            return true;
+    if re.win_deny_core.is_match(text) || re.win_encoded_ps.is_match(text) || is_mp_pref_deny(text)
+    {
+        return true;
+    }
+    match strip_windows_obfuscation(text) {
+        Cow::Borrowed(_) => false,
+        Cow::Owned(cleaned) => {
+            re.win_deny_core.is_match(&cleaned)
+                || re.win_encoded_ps.is_match(&cleaned)
+                || is_mp_pref_deny(&cleaned)
         }
     }
-    false
 }
 
 /// Windows-specific Microsoft Defender change check (asks rather than denies).
 pub fn windows_asks(text: &str) -> bool {
     let re = rule_regexes();
-    let cleaned = strip_windows_obfuscation(text);
-    re.win_ask.is_match(text) || re.win_ask.is_match(&cleaned)
+    if re.win_ask.is_match(text) {
+        return true;
+    }
+    match strip_windows_obfuscation(text) {
+        Cow::Borrowed(_) => false,
+        Cow::Owned(cleaned) => re.win_ask.is_match(&cleaned),
+    }
 }
 
 /// Replace shell separators (`;`, `&`, `|`, `` ` ``, `)`) inside quoted strings with spaces.
 fn mask_quoted(text: &str) -> String {
+    if !text.contains(['\'', '"']) {
+        return text.to_string();
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -1345,11 +1407,15 @@ impl Rules {
             {
                 // Under a held Cmd, Control or Option each typed character
                 // is a chord: `hold cmd`, `hold shift`, `type "d"` is Cmd+Shift+D.
+                let mut keys = held_now;
                 for ch in text.chars() {
-                    let mut keys = held_now.clone();
-                    keys.insert(typed_key(ch));
+                    let tk = typed_key(ch);
+                    let inserted = keys.insert(tk.clone());
                     if let Some(v) = self.combo(&keys) {
                         return Some(v);
+                    }
+                    if inserted {
+                        keys.remove(&tk);
                     }
                 }
             }
@@ -1396,11 +1462,15 @@ impl Rules {
                 .any(|k| CHORD_MODIFIERS.contains(&k.as_str()))
             {
                 // Under a held modifier each typed character is a chord.
+                let mut chord = held_now;
                 for ch in cmd.text.as_deref().unwrap_or("").chars() {
-                    let mut chord = held_now.clone();
-                    chord.insert(typed_key(ch));
+                    let tk = typed_key(ch);
+                    let inserted = chord.insert(tk.clone());
                     if let Some(reason) = self.closing(&chord) {
                         return Some(reason);
+                    }
+                    if inserted {
+                        chord.remove(&tk);
                     }
                 }
             }
@@ -1445,9 +1515,12 @@ impl Rules {
             return false;
         }
         if verb == "press" {
-            let keys: BTreeSet<String> = cmd.keys.iter().flatten().cloned().collect();
-            let all_safe = keys.iter().all(|k| SAFE_KEYS.contains(&k.as_str()));
-            let safe_combo = self.safe_combos().iter().any(|c| set(c) == keys);
+            let keys: BTreeSet<&str> = cmd.keys.iter().flatten().map(String::as_str).collect();
+            let all_safe = keys.iter().all(|k| SAFE_KEYS.contains(k));
+            let safe_combo = self
+                .safe_combos()
+                .iter()
+                .any(|c| c.len() == keys.len() && c.iter().all(|k| keys.contains(k)));
             return !(all_safe || safe_combo);
         }
         true
@@ -1479,15 +1552,30 @@ pub struct Focused {
     pub describe: String,
 }
 
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle.as_bytes();
+    if n.len() > h.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| w.eq_ignore_ascii_case(n))
+}
+
 impl Focused {
     /// `text_field` or a `TEXT_INPUT_ROLES` role: a password field by role,
     /// subrole or flag (`secure_field`) included.
     pub fn text_input(&self) -> bool {
+        if self.secure || TEXT_INPUT_ROLES.contains(&self.role.as_str()) {
+            return true;
+        }
+        if self.role.is_ascii() && self.subrole.is_ascii() {
+            return contains_ascii_ignore_case(&self.role, "secure")
+                || contains_ascii_ignore_case(&self.role, "password")
+                || contains_ascii_ignore_case(&self.subrole, "secure")
+                || contains_ascii_ignore_case(&self.subrole, "password");
+        }
         let both = format!("{} {}", self.role, self.subrole).to_lowercase();
-        TEXT_INPUT_ROLES.contains(&self.role.as_str())
-            || both.contains("secure")
-            || both.contains("password")
-            || self.secure
+        both.contains("secure") || both.contains("password")
     }
 }
 

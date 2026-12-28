@@ -30,10 +30,11 @@
 //!   and cumulative-to-delta usage tracking).
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt::Write as _;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -462,11 +463,8 @@ pub fn resample_pcm16(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> {
     if src_rate == dst_rate || pcm.len() < 2 || src_rate == 0 || dst_rate == 0 {
         return pcm.to_vec();
     }
-    let n = pcm.len() / 2;
-    let mut samples = Vec::with_capacity(n);
-    for chunk in pcm[..n * 2].as_chunks::<2>().0 {
-        samples.push(i16::from_le_bytes([chunk[0], chunk[1]]));
-    }
+    let pairs = pcm.as_chunks::<2>().0;
+    let n = pairs.len();
     let m = ((n as u64 * dst_rate as u64) / src_rate as u64).max(1) as usize;
     let ratio = src_rate as f64 / dst_rate as f64;
     let mut out = Vec::with_capacity(m * 2);
@@ -474,8 +472,12 @@ pub fn resample_pcm16(pcm: &[u8], src_rate: u32, dst_rate: u32) -> Vec<u8> {
         let x = i as f64 * ratio;
         let j = x as usize;
         let f = x - j as f64;
-        let s0 = if j < n { samples[j] } else { samples[n - 1] } as f64;
-        let s1 = if j + 1 < n { samples[j + 1] as f64 } else { s0 };
+        let s0 = i16::from_le_bytes(if j < n { pairs[j] } else { pairs[n - 1] }) as f64;
+        let s1 = if j + 1 < n {
+            i16::from_le_bytes(pairs[j + 1]) as f64
+        } else {
+            s0
+        };
         let v = (s0 + (s1 - s0) * f).clamp(i16::MIN as f64, i16::MAX as f64) as i16;
         out.extend_from_slice(&v.to_le_bytes());
     }
@@ -504,23 +506,41 @@ pub fn diff_box_rgb(
         return (1.0, Some((0, 0, cur_w, cur_h)));
     }
 
-    let grid_w: u32 = 160;
+    const GRID_W: usize = 160;
+    let grid_w: u32 = GRID_W as u32;
     let grid_h: u32 = ((cur_h as f64 * grid_w as f64 / cur_w as f64).round() as u32).max(1);
+
+    let mut sx_bytes = [0usize; GRID_W];
+    for (gx, slot) in sx_bytes.iter_mut().enumerate() {
+        let sx = ((gx as u64 * cur_w as u64) / grid_w as u64).min(cur_w as u64 - 1) as usize;
+        *slot = sx * 3;
+    }
 
     let mut min_x = grid_w;
     let mut min_y = grid_h;
     let mut max_x = 0_u32;
     let mut max_y = 0_u32;
     let mut found = false;
+    let row_stride = cur_w as usize * 3;
 
     for gy in 0..grid_h {
         let sy = ((gy as u64 * cur_h as u64) / grid_h as u64).min(cur_h as u64 - 1) as usize;
-        for gx in 0..grid_w {
-            let sx = ((gx as u64 * cur_w as u64) / grid_w as u64).min(cur_w as u64 - 1) as usize;
-            let idx = (sy * cur_w as usize + sx) * 3;
-            let la = rgb_luma(prev_rgb[idx], prev_rgb[idx + 1], prev_rgb[idx + 2]);
-            let lb = rgb_luma(cur_rgb[idx], cur_rgb[idx + 1], cur_rgb[idx + 2]);
+        let row_base = sy * row_stride;
+        for (gx_usize, &sx_off) in sx_bytes.iter().enumerate() {
+            let idx = row_base + sx_off;
+            let pr = prev_rgb[idx];
+            let pg = prev_rgb[idx + 1];
+            let pb = prev_rgb[idx + 2];
+            let cr = cur_rgb[idx];
+            let cg = cur_rgb[idx + 1];
+            let cb = cur_rgb[idx + 2];
+            if pr == cr && pg == cg && pb == cb {
+                continue;
+            }
+            let la = rgb_luma(pr, pg, pb);
+            let lb = rgb_luma(cr, cg, cb);
             if la.abs_diff(lb) > threshold {
+                let gx = gx_usize as u32;
                 found = true;
                 min_x = min_x.min(gx);
                 min_y = min_y.min(gy);
@@ -563,7 +583,7 @@ pub fn crop_note(x0: u32, y0: u32, x1: u32, y1: u32, full_w: u32, full_h: u32) -
 pub fn redact_secret(text: &str, secrets: &[&str]) -> String {
     let mut out = text.to_string();
     for secret in secrets {
-        if !secret.is_empty() {
+        if !secret.is_empty() && out.contains(secret) {
             out = out.replace(secret, "[REDACTED]");
         }
     }
@@ -836,19 +856,26 @@ pub fn extract_pointer_coords(
     line: &str,
     after_verb: usize,
 ) -> Result<Vec<(i32, i32)>, String> {
-    let rest = line[after_verb..].replace([',', '(', ')'], " ");
-    let nums: Vec<i32> = rest
-        .split_whitespace()
-        .take(if verb == "drag" { 4 } else { 2 })
-        .filter_map(|tok| tok.parse::<i32>().ok())
-        .collect();
+    let need = if verb == "drag" { 4 } else { 2 };
+    let mut nums = [0i32; 4];
+    let mut count = 0usize;
+    for tok in line[after_verb..]
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | '(' | ')'))
+        .filter(|t| !t.is_empty())
+        .take(need)
+    {
+        if let Ok(v) = tok.parse::<i32>() {
+            nums[count] = v;
+            count += 1;
+        }
+    }
     if verb == "drag" {
-        if nums.len() < 4 {
+        if count < 4 {
             return Err(format!("bad line '{line}': drag requires 4 coordinates"));
         }
         Ok(vec![(nums[0], nums[1]), (nums[2], nums[3])])
     } else {
-        if nums.len() < 2 {
+        if count < 2 {
             return Err(format!(
                 "bad line '{line}': {verb} requires x y coordinates"
             ));
@@ -996,6 +1023,27 @@ const ANSWER_STARTERS: &[&str] = &[
     "نعم",
 ];
 
+fn tag_words_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| TAG_WORDS.iter().copied().collect())
+}
+
+fn normalized_stop_words() -> &'static HashSet<String> {
+    static SET: OnceLock<HashSet<String>> = OnceLock::new();
+    SET.get_or_init(|| STOP_WORDS.iter().map(|&w| norm_text(w)).collect())
+}
+
+fn cjk_stop_words() -> &'static Vec<&'static str> {
+    static LIST: OnceLock<Vec<&'static str>> = OnceLock::new();
+    LIST.get_or_init(|| {
+        STOP_WORDS
+            .iter()
+            .copied()
+            .filter(|&sw| sw.chars().count() > 1 && sw.chars().all(is_cjk_no_space))
+            .collect()
+    })
+}
+
 fn is_cjk_no_space(ch: char) -> bool {
     matches!(
         ch as u32,
@@ -1004,14 +1052,15 @@ fn is_cjk_no_space(ch: char) -> bool {
 }
 
 fn strip_bracketed_groups(text: &str, fullwidth: bool, drop_only_tag_words: bool) -> String {
-    let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    while i < chars.len() {
-        let ch = chars[i];
+    let mut i = 0usize;
+    let mut lower_buf = String::new();
+    while i < text.len() {
+        let ch = text[i..].chars().next().unwrap();
+        let ch_len = ch.len_utf8();
         if matches!(ch, '♪' | '♫') {
             out.push(' ');
-            i += 1;
+            i += ch_len;
             continue;
         }
         let close = match ch {
@@ -1024,32 +1073,48 @@ fn strip_bracketed_groups(text: &str, fullwidth: bool, drop_only_tag_words: bool
             _ => None,
         };
         if let Some(close_ch) = close
-            && let Some(rel) = chars[i + 1..].iter().position(|&c| c == close_ch)
+            && let Some(rel_bytes) = text[i + ch_len..].find(close_ch)
         {
-            let group: String = chars[i..=i + 1 + rel].iter().collect();
+            let inner_start = i + ch_len;
+            let inner_end = inner_start + rel_bytes;
+            let group_end = inner_end + close_ch.len_utf8();
             if drop_only_tag_words {
-                let inner: String = chars[i + 1..i + 1 + rel].iter().collect();
-                let words: Vec<String> = inner
+                let inner = &text[inner_start..inner_end];
+                let has_digit = inner.bytes().any(|b| b.is_ascii_digit());
+                let tag_set = tag_words_set();
+                let mut any_word = false;
+                let mut has_tag_word = false;
+                for w in inner
                     .split(|c: char| !c.is_alphanumeric())
                     .filter(|w| !w.is_empty())
-                    .map(|w| w.to_lowercase())
-                    .collect();
-                let has_digit = group.chars().any(|c| c.is_ascii_digit());
-                let is_tag = words.is_empty()
-                    || (!has_digit && words.iter().any(|w| TAG_WORDS.contains(&w.as_str())));
+                {
+                    any_word = true;
+                    if !has_digit && !has_tag_word {
+                        lower_buf.clear();
+                        for c in w.chars() {
+                            for lc in c.to_lowercase() {
+                                lower_buf.push(lc);
+                            }
+                        }
+                        if tag_set.contains(lower_buf.as_str()) {
+                            has_tag_word = true;
+                        }
+                    }
+                }
+                let is_tag = !any_word || (!has_digit && has_tag_word);
                 if is_tag {
                     out.push(' ');
                 } else {
-                    out.push_str(&group);
+                    out.push_str(&text[i..group_end]);
                 }
             } else {
                 out.push(' ');
             }
-            i = i + 2 + rel;
+            i = group_end;
             continue;
         }
         out.push(ch);
-        i += 1;
+        i += ch_len;
     }
     out
 }
@@ -1061,23 +1126,46 @@ pub fn clean_transcript(text: &str) -> String {
         return String::new();
     }
     let filtered = strip_bracketed_groups(text, true, true);
-    filtered.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut out = String::with_capacity(filtered.len());
+    for word in filtered.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
 }
 
 fn norm_text(text: &str) -> String {
-    let replaced = text.replace('’', "'").to_lowercase();
-    let mut cleaned = String::with_capacity(replaced.len());
-    for ch in replaced.chars() {
-        if ch.is_alphanumeric() || ch.is_whitespace() || ch == '\'' || ch == '-' {
-            cleaned.push(ch);
+    let mut out = String::with_capacity(text.len());
+    let mut need_space = false;
+    for ch in text.chars() {
+        if ch == '’' {
+            if need_space && !out.is_empty() {
+                out.push(' ');
+            }
+            need_space = false;
+            out.push('\'');
         } else {
-            cleaned.push(' ');
+            for lc in ch.to_lowercase() {
+                if lc.is_alphanumeric() || lc == '\'' || lc == '-' {
+                    if need_space && !out.is_empty() {
+                        out.push(' ');
+                    }
+                    need_space = false;
+                    out.push(lc);
+                } else {
+                    need_space = true;
+                }
+            }
         }
     }
-    let joined = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
-    joined
-        .trim_matches(|c| c == ' ' || c == '\'' || c == '-')
-        .to_string()
+    let trimmed = out.trim_matches(|c| c == ' ' || c == '\'' || c == '-');
+    if trimmed.len() == out.len() {
+        out
+    } else {
+        trimmed.to_string()
+    }
 }
 
 fn tokenize_words(text: &str) -> Vec<String> {
@@ -1118,18 +1206,20 @@ pub fn word_count(text: &str) -> usize {
     tokenize_words(text).len()
 }
 
-fn strip_polite(mut s: String) -> String {
+fn strip_polite(mut s: &str) -> &str {
     loop {
         let mut changed = false;
         for &p in POLITE_WORDS {
-            let lead = format!("{p} ");
-            if let Some(rest) = s.strip_prefix(&lead) {
-                s = rest.trim().to_string();
+            if let Some(after) = s.strip_prefix(p)
+                && let Some(rest) = after.strip_prefix(' ')
+            {
+                s = rest.trim();
                 changed = true;
             }
-            let trail = format!(" {p}");
-            if let Some(rest) = s.strip_suffix(&trail) {
-                s = rest.trim().to_string();
+            if let Some(before) = s.strip_suffix(p)
+                && let Some(rest) = before.strip_suffix(' ')
+            {
+                s = rest.trim();
                 changed = true;
             }
         }
@@ -1141,16 +1231,27 @@ fn strip_polite(mut s: String) -> String {
 }
 
 fn is_stop_words(cleaned: &str) -> bool {
-    let s = strip_polite(norm_text(cleaned));
+    let norm = norm_text(cleaned);
+    let s = strip_polite(&norm);
     if s.is_empty() {
         return false;
     }
-    if STOP_WORDS.iter().any(|&w| norm_text(w) == s) {
+    let stop_set = normalized_stop_words();
+    if stop_set.contains(s) {
         return true;
     }
-    let parts: Vec<&str> = s.split_whitespace().collect();
-    if matches!(parts.len(), 2 | 3) && parts.iter().all(|&p| p == parts[0]) {
-        return STOP_WORDS.iter().any(|&w| norm_text(w) == parts[0]);
+    let mut parts = s.split_whitespace();
+    if let Some(first) = parts.next()
+        && let Some(second) = parts.next()
+        && second == first
+    {
+        match parts.next() {
+            None => return stop_set.contains(first),
+            Some(third) if third == first && parts.next().is_none() => {
+                return stop_set.contains(first);
+            }
+            _ => {}
+        }
     }
     false
 }
@@ -1210,21 +1311,30 @@ fn stem_word(w: &str) -> String {
 }
 
 fn says_stop_in_words(words: &[String]) -> bool {
+    let stop_set = normalized_stop_words();
     for w in words {
-        if STOP_WORDS.iter().any(|&sw| norm_text(sw) == *w) {
+        if stop_set.contains(w.as_str()) {
             return true;
         }
     }
-    for pair in words.windows(2) {
-        let bigram = format!("{} {}", pair[0], pair[1]);
-        if STOP_WORDS.iter().any(|&sw| norm_text(sw) == bigram) {
-            return true;
+    if words.len() >= 2 {
+        let mut bigram = String::new();
+        for pair in words.windows(2) {
+            bigram.clear();
+            bigram.push_str(&pair[0]);
+            bigram.push(' ');
+            bigram.push_str(&pair[1]);
+            if stop_set.contains(bigram.as_str()) {
+                return true;
+            }
         }
     }
-    let joined: String = words.concat();
-    for &sw in STOP_WORDS {
-        if sw.chars().count() > 1 && sw.chars().all(is_cjk_no_space) && joined.contains(sw) {
-            return true;
+    if words.iter().any(|w| w.chars().any(is_cjk_no_space)) {
+        let joined: String = words.concat();
+        for &sw in cjk_stop_words() {
+            if joined.contains(sw) {
+                return true;
+            }
         }
     }
     false
@@ -1234,25 +1344,28 @@ fn says_stop_in_words(words: &[String]) -> bool {
 fn lcs_positions(a: &[String], b: &[String]) -> Vec<usize> {
     let m = a.len();
     let n = b.len();
-    let mut dp = vec![vec![0usize; n + 1]; m + 1];
-    for i in 0..m {
-        for j in 0..n {
-            dp[i + 1][j + 1] = if a[i] == b[j] {
-                dp[i][j] + 1
+    let cols = n + 1;
+    let mut dp = vec![0usize; (m + 1) * cols];
+    for (i, ai) in a.iter().enumerate() {
+        let row = i * cols;
+        let next_row = row + cols;
+        for (j, bj) in b.iter().enumerate() {
+            dp[next_row + j + 1] = if ai == bj {
+                dp[row + j] + 1
             } else {
-                dp[i][j + 1].max(dp[i + 1][j])
+                dp[row + j + 1].max(dp[next_row + j])
             };
         }
     }
     let mut i = m;
     let mut j = n;
-    let mut hits = Vec::new();
+    let mut hits = Vec::with_capacity(dp[m * cols + n]);
     while i > 0 && j > 0 {
         if a[i - 1] == b[j - 1] {
             hits.push(j - 1);
             i -= 1;
             j -= 1;
-        } else if dp[i - 1][j] >= dp[i][j - 1] {
+        } else if dp[(i - 1) * cols + j] >= dp[i * cols + j - 1] {
             i -= 1;
         } else {
             j -= 1;
@@ -1363,36 +1476,23 @@ impl SaidReply {
     }
 
     fn leads(&self, hits: &[usize]) -> bool {
-        let taken: HashSet<usize> = hits.iter().copied().collect();
-        let mut starts = HashSet::new();
-        for &h in hits {
-            starts.insert(self.sentence_for(h).0);
-        }
-        starts
-            .into_iter()
-            .any(|s| taken.contains(&s) || taken.contains(&(s + 1)))
+        hits.iter().any(|&h| {
+            let s = self.sentence_for(h).0;
+            h == s || h == s + 1
+        })
     }
 
-    fn skips_option(&self, idx: usize, taken: &HashSet<usize>) -> bool {
-        if self.stems.get(idx).map(String::as_str) != Some("or") || taken.contains(&idx) {
+    fn skips_option(&self, idx: usize, hits: &[usize]) -> bool {
+        if self.stems.get(idx).map(String::as_str) != Some("or") || hits.binary_search(&idx).is_ok()
+        {
             return false;
         }
-        let mut lo = idx;
-        let mut hi = idx;
-        while lo > 0 && !taken.contains(&(lo - 1)) {
-            lo -= 1;
-        }
-        while hi + 1 < self.stems.len() && !taken.contains(&(hi + 1)) {
-            hi += 1;
-        }
-        hi > lo
+        (idx > 0 && hits.binary_search(&(idx - 1)).is_err())
+            || (idx + 1 < self.stems.len() && hits.binary_search(&(idx + 1)).is_err())
     }
 
-    fn answered(&self, hits: &[usize]) -> Option<&'static str> {
-        if hits.is_empty() || !self.sentences.iter().any(|&(_, _, asks)| asks) {
-            return None;
-        }
-        if self.leads(hits) {
+    fn answered(&self, hits: &[usize], leads: bool) -> Option<&'static str> {
+        if hits.is_empty() || leads || !self.sentences.iter().any(|&(_, _, asks)| asks) {
             return None;
         }
         if let Some(ht) = self.heard_to
@@ -1400,10 +1500,9 @@ impl SaidReply {
         {
             return None;
         }
-        let taken: HashSet<usize> = hits.iter().copied().collect();
         let first = hits[0];
         let last = *hits.last().unwrap();
-        if (first..last).any(|i| self.skips_option(i, &taken)) {
+        if (first..last).any(|i| self.skips_option(i, hits)) {
             return Some("or");
         }
         if hits.iter().all(|&h| self.sentence_for(h).2) {
@@ -1413,8 +1512,9 @@ impl SaidReply {
     }
 
     fn hear(&mut self, hits: &[usize]) -> Option<&'static str> {
-        let ans = self.answered(hits);
-        if !hits.is_empty() && self.leads(hits) {
+        let leads = !hits.is_empty() && self.leads(hits);
+        let ans = self.answered(hits, leads);
+        if leads {
             self.heard_to = hits.last().copied();
         }
         ans
@@ -1740,13 +1840,10 @@ impl InteractionsEventMapper {
             }
             "output.transcript.start" => {
                 let tid = ev.get("transcript_id").map(value_to_id).unwrap_or_default();
-                let src = ev
-                    .get("source")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_string();
-                self.sources.insert(tid, src.clone());
-                if src == "user" {
+                let src = ev.get("source").and_then(Value::as_str).unwrap_or_default();
+                let is_user = src == "user";
+                self.sources.insert(tid, src.to_string());
+                if is_user {
                     (
                         vec![LiveEvent::Activity {
                             active: true,
@@ -1763,12 +1860,11 @@ impl InteractionsEventMapper {
                     return (Vec::new(), false);
                 }
                 let tid = ev.get("transcript_id").map(value_to_id).unwrap_or_default();
-                let src = ev
+                let is_user = ev
                     .get("source")
                     .and_then(Value::as_str)
-                    .map(ToString::to_string)
-                    .or_else(|| self.sources.get(&tid).cloned())
-                    .unwrap_or_default();
+                    .or_else(|| self.sources.get(&tid).map(String::as_str))
+                    == Some("user");
                 let text = ev
                     .get("text")
                     .and_then(Value::as_str)
@@ -1777,7 +1873,7 @@ impl InteractionsEventMapper {
                 if text.is_empty() {
                     return (Vec::new(), false);
                 }
-                if src == "user" {
+                if is_user {
                     self.said.entry(tid).or_default().push_str(&text);
                     (
                         vec![LiveEvent::TranscriptIn {
@@ -2169,10 +2265,13 @@ impl LiveBackend for GeminiInteractionsBackend {
             let inner_arc = Arc::clone(&self.inner);
             let closed_arc = Arc::clone(&self.closed);
             let send_lock = Arc::clone(&self.send_lock);
-            let api_key = self.api_key.clone();
             let silence_bytes =
                 vec![0u8; (INTERACTIONS_IN_RATE as f64 * INTERACTIONS_KEEPALIVE_S) as usize * 2];
             let silence_b64 = BASE64.encode(&silence_bytes);
+            let silence_json = serde_json::to_string(
+                &json!({"event_type": "input.audio.append", "data": silence_b64}),
+            )
+            .unwrap_or_default();
             let keepalive = tokio::spawn(async move {
                 let mut ticker =
                     tokio::time::interval(Duration::from_secs_f64(INTERACTIONS_KEEPALIVE_S));
@@ -2192,9 +2291,7 @@ impl LiveBackend for GeminiInteractionsBackend {
                         let _guard = send_lock.lock().await;
                         let mut inner = inner_arc.lock().await;
                         if let Some(ws) = inner.ws.as_mut() {
-                            let payload =
-                                json!({"event_type": "input.audio.append", "data": silence_b64});
-                            let _ = Self::send_json_locked(ws, &payload, &api_key).await;
+                            let _ = ws.send(WsMessage::Text(silence_json.clone().into())).await;
                         }
                     }
                 }
@@ -2224,8 +2321,12 @@ impl LiveBackend for GeminiInteractionsBackend {
                 let mut inner = self.inner.lock().await;
                 inner.last_audio_at = Some(Instant::now());
             }
-            let resampled = resample_pcm16(pcm, rate, INTERACTIONS_IN_RATE);
-            let data = BASE64.encode(resampled);
+            let data = if rate == INTERACTIONS_IN_RATE {
+                BASE64.encode(pcm)
+            } else {
+                let resampled = resample_pcm16(pcm, rate, INTERACTIONS_IN_RATE);
+                BASE64.encode(&resampled)
+            };
             self.send_payload(json!({
                 "event_type": "input.audio.append",
                 "data": data,
@@ -2892,18 +2993,21 @@ impl LiveAgent {
                     let outcome = if st.echo_turn {
                         st.echo_t = now;
                         "echo"
-                    } else if word_count(&text) == 0 {
-                        "empty"
                     } else {
-                        let recent = now - st.echo_t <= st.echo.window();
-                        let short = word_count(&text) < VERDICT_MIN_WORDS;
-                        let out = if st.after_echo && recent && short {
-                            "short"
+                        let wc = word_count(&text);
+                        if wc == 0 {
+                            "empty"
                         } else {
-                            "judged"
-                        };
-                        st.after_echo = false;
-                        out
+                            let recent = now - st.echo_t <= st.echo.window();
+                            let short = wc < VERDICT_MIN_WORDS;
+                            let out = if st.after_echo && recent && short {
+                                "short"
+                            } else {
+                                "judged"
+                            };
+                            st.after_echo = false;
+                            out
+                        }
                     };
                     st.settle_speech(item_id.as_deref(), outcome, now);
                 }
@@ -2918,16 +3022,8 @@ impl LiveAgent {
         let st = self.state.lock().await;
         let m = &st.metrics;
         let mins = ((now - m.started_t) / 60.0).max(1e-6);
-        let mut errors: Vec<String> = m
-            .errors
-            .iter()
-            .rev()
-            .take(5)
-            .cloned()
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
+        let start = m.errors.len().saturating_sub(5);
+        let mut errors: Vec<String> = m.errors[start..].to_vec();
         if m.dropped_audio_chunks > 0 {
             let unit = if m.dropped_audio_chunks == 1 {
                 "chunk"
@@ -3177,12 +3273,10 @@ impl LiveAgent {
                 let (cancel_tx, cancel_rx) = oneshot::channel();
                 let agent = Arc::clone(self);
                 let cid_clone = call_id.clone();
-                let name_clone = name.clone();
-                let args_clone = args.clone();
 
                 tokio::spawn(async move {
                     agent
-                        .run_tool_task(task_uid, cid_clone, name_clone, args_clone, due, cancel_rx)
+                        .run_tool_task(task_uid, cid_clone, name, args, due, cancel_rx)
                         .await;
                 });
 
@@ -3745,7 +3839,7 @@ impl LiveAgent {
                     } else {
                         continue;
                     };
-                    rebuilt.push_str(&format!("{} {}", found.x, found.y));
+                    let _ = write!(rebuilt, "{} {}", found.x, found.y);
                     pos = m.end;
                 }
                 rebuilt.push_str(&resolved[pos..]);
@@ -4033,11 +4127,12 @@ fn round3(v: f64) -> f64 {
 }
 
 fn tail_chars(s: &str, max_chars: usize) -> String {
-    let total = s.chars().count();
-    if total <= max_chars {
-        s.to_string()
-    } else {
-        s.chars().skip(total - max_chars).collect()
+    if max_chars == 0 {
+        return String::new();
+    }
+    match s.char_indices().rev().nth(max_chars - 1) {
+        Some((idx, _)) => s[idx..].to_string(),
+        None => s.to_string(),
     }
 }
 

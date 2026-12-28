@@ -31,6 +31,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
@@ -637,8 +638,10 @@ impl Config {
         env_lookup: impl Fn(&str) -> Option<String>,
     ) -> String {
         let key = crate::ff_safety_egress::base_url_env_key(vendor);
-        if let Some(val) = env_lookup(&key).filter(|s| !s.is_empty()) {
-            return val.trim_end_matches('/').to_string();
+        if let Some(mut val) = env_lookup(&key).filter(|s| !s.is_empty()) {
+            let trimmed_len = val.trim_end_matches('/').len();
+            val.truncate(trimmed_len);
+            return val;
         }
         self.base_urls
             .get(vendor)
@@ -669,9 +672,13 @@ impl Config {
         mut remember_env: impl FnMut(&str),
     ) {
         remember_env(env_name);
-        let envs = self.key_envs.entry(vendor.to_string()).or_default();
-        envs.retain(|existing| existing != env_name);
-        envs.insert(0, env_name.to_string());
+        if let Some(envs) = self.key_envs.get_mut(vendor) {
+            envs.retain(|existing| existing != env_name);
+            envs.insert(0, env_name.to_string());
+        } else {
+            self.key_envs
+                .insert(vendor.to_string(), vec![env_name.to_string()]);
+        }
     }
 
     /// Turn limit for a run in `mode` (`"dry-run"`, `"background"`, `"drive"`, `"guide"`).
@@ -772,8 +779,15 @@ impl Config {
             return true;
         }
         let url = self.base_url_unchecked_with_env(&vendor, env_lookup);
-        let host = extract_url_host(&url).unwrap_or_default();
-        host == "openai.com" || host.ends_with(".openai.com")
+        let Some(host) = extract_url_host(&url) else {
+            return false;
+        };
+        const SUFFIX: &[u8] = b".openai.com";
+        host.eq_ignore_ascii_case("openai.com")
+            || host
+                .as_bytes()
+                .get(host.len().saturating_sub(SUFFIX.len())..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(SUFFIX))
     }
 }
 
@@ -800,16 +814,15 @@ pub fn default_base_urls() -> BTreeMap<String, String> {
 /// Returns the set of config keys forbidden in `./freefall.toml` (`config.py:CWD_CONFIG_UNTRUSTED`).
 #[must_use]
 pub fn cwd_config_untrusted() -> BTreeSet<String> {
-    let allowed: BTreeSet<&str> = CWD_CONFIG_ALLOWED.iter().copied().collect();
     let mut set = BTreeSet::new();
     for &k in CONFIG_FIELD_NAMES {
-        if !allowed.contains(k) {
+        if !CWD_CONFIG_ALLOWED.contains(&k) {
             set.insert(k.to_string());
         }
     }
     set.insert("keys".to_string());
     for &k in CWD_CONFIG_REFUSED {
-        if !allowed.contains(k) {
+        if !CWD_CONFIG_ALLOWED.contains(&k) {
             set.insert(k.to_string());
         }
     }
@@ -877,20 +890,17 @@ fn expand_user_path(path: &Path, env_lookup: &dyn Fn(&str) -> Option<String>) ->
     path.to_path_buf()
 }
 
-fn extract_url_host(url: &str) -> Option<String> {
-    let rest = match url.split_once("://") {
-        Some((_, after)) => after,
-        None => return None,
-    };
+fn extract_url_host(url: &str) -> Option<&str> {
+    let (_, rest) = url.split_once("://")?;
     let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..auth_end];
     let hostport = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
     if let Some(after_open) = hostport.strip_prefix('[') {
         let close = after_open.find(']')?;
-        return Some(after_open[..close].to_ascii_lowercase());
+        return Some(&after_open[..close]);
     }
     let host = hostport.split_once(':').map_or(hostport, |(h, _)| h);
-    (!host.is_empty()).then(|| host.to_ascii_lowercase())
+    (!host.is_empty()).then_some(host)
 }
 
 // ---------------------------------------------------------------------------
@@ -1095,13 +1105,21 @@ fn filter_untrusted_cwd_entries(
     kept
 }
 
+fn eq_key_normalized(key: &str, target: &str) -> bool {
+    key.len() == target.len()
+        && key
+            .bytes()
+            .zip(target.bytes())
+            .all(|(a, b)| (if a == b'-' { b'_' } else { a }) == b)
+}
+
 fn only_adds_exclusions(
     cfg: &Config,
     entries: Vec<(String, toml_lite::Value)>,
 ) -> Result<Vec<(String, toml_lite::Value)>, String> {
     let mut out = Vec::with_capacity(entries.len());
     for (key, value) in entries {
-        if key.replace('-', "_") == "exclude_bundle_ids" {
+        if eq_key_normalized(&key, "exclude_bundle_ids") {
             let more = checked_string_list("exclude_bundle_ids", &value)?;
             let mut merged = cfg.exclude_bundle_ids.clone();
             for b in more {
@@ -1269,20 +1287,19 @@ fn apply_toml_entries(
         let key = raw_key.replace('-', "_");
         match key.as_str() {
             "keys" => {
-                applied.insert(key.clone());
                 for (vendor, env_name) in checked_string_table("keys", value)? {
                     cfg.set_key_env(&vendor, &env_name);
                 }
+                applied.insert(key);
             }
             "base_urls" => {
-                applied.insert(key.clone());
                 for (vendor, url) in checked_string_table("base_urls", value)? {
                     cfg.base_urls.insert(vendor, url);
                 }
+                applied.insert(key);
             }
             "key_envs" => {
                 // In config.py, _apply treats keys/base_urls specially; key_envs checks table.
-                applied.insert(key.clone());
                 let toml_lite::Value::Table(map) = value else {
                     return Err(format!("config {key:?} must be a table, got {value:?}"));
                 };
@@ -1290,10 +1307,11 @@ fn apply_toml_entries(
                     cfg.key_envs
                         .insert(vendor.clone(), checked_string_list("key_envs", v)?);
                 }
+                applied.insert(key);
             }
             "ollama" => {
-                applied.insert(key.clone());
                 cfg.ollama = checked_ollama(value)?;
+                applied.insert(key);
             }
             "provider" => {
                 cfg.provider = checked_string(&key, value)?;
@@ -1483,10 +1501,10 @@ fn apply_toml_entries(
 }
 
 fn parse_env_bool(raw: &str) -> bool {
-    matches!(
-        raw.to_ascii_lowercase().as_str(),
-        "1" | "true" | "yes" | "on"
-    )
+    raw == "1"
+        || raw.eq_ignore_ascii_case("true")
+        || raw.eq_ignore_ascii_case("yes")
+        || raw.eq_ignore_ascii_case("on")
 }
 
 fn parse_env_int(raw: &str, env: &str) -> Result<i64, ConfigError> {
@@ -1516,19 +1534,27 @@ fn parse_env_list(raw: &str) -> Vec<String> {
         .collect()
 }
 
+fn field_env_names() -> &'static [(&'static str, String)] {
+    static ENV_NAMES: OnceLock<Vec<(&'static str, String)>> = OnceLock::new();
+    ENV_NAMES.get_or_init(|| {
+        CONFIG_FIELD_NAMES
+            .iter()
+            .copied()
+            .filter(|field| !matches!(*field, "ollama" | "key_envs" | "base_urls"))
+            .map(|field| (field, format!("FREEFALL_{}", field.to_ascii_uppercase())))
+            .collect()
+    })
+}
+
 fn apply_field_env_vars(
     cfg: &mut Config,
     named: &mut BTreeSet<String>,
     env_lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<(), ConfigError> {
-    for &field in CONFIG_FIELD_NAMES {
-        if matches!(field, "ollama" | "key_envs" | "base_urls") {
-            continue;
-        }
-        let env = format!("FREEFALL_{}", field.to_ascii_uppercase());
-        if let Some(raw) = env_lookup(&env) {
-            apply_env_value(cfg, field, &raw, &env)?;
-            named.insert(field.to_string());
+    for (field, env) in field_env_names() {
+        if let Some(raw) = env_lookup(env) {
+            apply_env_value(cfg, field, &raw, env)?;
+            named.insert((*field).to_string());
         }
     }
     Ok(())
@@ -1761,18 +1787,24 @@ fn validate_and_finalize(
         )));
     }
 
-    let early = if cfg.stt_early.is_empty() {
-        "auto".to_string()
+    let trimmed_early = cfg.stt_early.trim();
+    let normalized_early = if cfg.stt_early.is_empty() || trimmed_early.eq_ignore_ascii_case("auto")
+    {
+        "auto"
+    } else if trimmed_early.eq_ignore_ascii_case("on") {
+        "on"
+    } else if trimmed_early.eq_ignore_ascii_case("off") {
+        "off"
     } else {
-        cfg.stt_early.trim().to_ascii_lowercase()
-    };
-    if !matches!(early.as_str(), "auto" | "on" | "off") {
         return Err(ConfigError::new(format!(
             "stt_early must be auto, on or off, not {:?} (check FREEFALL_STT_EARLY or the config file)",
             cfg.stt_early
         )));
+    };
+    if cfg.stt_early != normalized_early {
+        cfg.stt_early.clear();
+        cfg.stt_early.push_str(normalized_early);
     }
-    cfg.stt_early = early;
 
     // public #1220: a planner on this computer keeps the safety check and
     // speech-to-text on it too, unless the user named a hosted one.
@@ -2549,9 +2581,14 @@ mod toml_lite {
                 p.skip_inline_ws();
                 let val = p.parse_value(0)?;
                 p.expect_line_end()?;
-                let mut full_path = current_table.clone();
-                full_path.extend(path);
-                insert_path(&mut root, &full_path, val)?;
+                if current_table.is_empty() {
+                    insert_path(&mut root, &path, val)?;
+                } else {
+                    let mut full_path = Vec::with_capacity(current_table.len() + path.len());
+                    full_path.extend_from_slice(&current_table);
+                    full_path.extend(path);
+                    insert_path(&mut root, &full_path, val)?;
+                }
             }
         }
         Ok(root)
@@ -2804,14 +2841,17 @@ mod toml_lite {
                         }
                     }
                 } else {
-                    let s = std::str::from_utf8(&self.src[self.pos..])
+                    let start = self.pos;
+                    self.pos += 1;
+                    while let Some(&c) = self.src.get(self.pos) {
+                        if c == b'"' || c == b'\\' || (!multiline && matches!(c, b'\n' | b'\r')) {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    let chunk = std::str::from_utf8(&self.src[start..self.pos])
                         .map_err(|_| "invalid UTF-8 in string".to_string())?;
-                    let ch = s
-                        .chars()
-                        .next()
-                        .ok_or_else(|| "unterminated string".to_string())?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
+                    out.push_str(chunk);
                 }
             }
             Err("unterminated string".to_string())
@@ -2948,7 +2988,11 @@ mod toml_lite {
             if token.contains("__") || token.starts_with('_') || token.ends_with('_') {
                 return Err(format!("invalid numeric literal {token:?}"));
             }
-            let cleaned = token.replace('_', "");
+            let cleaned: std::borrow::Cow<'_, str> = if token.contains('_') {
+                std::borrow::Cow::Owned(token.replace('_', ""))
+            } else {
+                std::borrow::Cow::Borrowed(token)
+            };
             if let Some(hex) = cleaned.strip_prefix("0x") {
                 return i64::from_str_radix(hex, 16)
                     .map(Value::Int)
@@ -3130,14 +3174,17 @@ mod mini_json {
                         _ => return Err("invalid JSON escape".to_string()),
                     }
                 } else {
-                    let s = std::str::from_utf8(&self.src[self.pos..])
+                    let start = self.pos;
+                    self.pos += 1;
+                    while let Some(&c) = self.src.get(self.pos) {
+                        if c == b'"' || c == b'\\' || c < 0x20 {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
+                    let chunk = std::str::from_utf8(&self.src[start..self.pos])
                         .map_err(|_| "invalid UTF-8 in JSON string".to_string())?;
-                    let ch = s
-                        .chars()
-                        .next()
-                        .ok_or_else(|| "unterminated JSON string".to_string())?;
-                    out.push(ch);
-                    self.pos += ch.len_utf8();
+                    out.push_str(chunk);
                 }
             }
             Err("unterminated JSON string".to_string())

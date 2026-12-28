@@ -193,22 +193,37 @@ impl SafetyDecision {
             .get("decision")
             .and_then(Value::as_str)
             .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        let explanation = obj
-            .get("explanation")
-            .and_then(|v| match v {
-                Value::String(s) => Some(s.trim().to_string()),
-                Value::Null => None,
-                other => Some(other.to_string()),
-            })
-            .filter(|s| !s.is_empty());
+            .trim();
 
-        match decision.as_str() {
-            "blocked" => Some(Self::Blocked { explanation }),
-            "require_confirmation" => Some(Self::RequireConfirmation { explanation }),
-            "allowed" | "allow" | "regular" => Some(Self::Allowed),
-            _ => None,
+        let extract_explanation = || {
+            obj.get("explanation").and_then(|v| match v {
+                Value::String(s) => {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                }
+                Value::Null => None,
+                other => {
+                    let s = other.to_string();
+                    (!s.is_empty()).then_some(s)
+                }
+            })
+        };
+
+        if decision.eq_ignore_ascii_case("blocked") {
+            Some(Self::Blocked {
+                explanation: extract_explanation(),
+            })
+        } else if decision.eq_ignore_ascii_case("require_confirmation") {
+            Some(Self::RequireConfirmation {
+                explanation: extract_explanation(),
+            })
+        } else if decision.eq_ignore_ascii_case("allowed")
+            || decision.eq_ignore_ascii_case("allow")
+            || decision.eq_ignore_ascii_case("regular")
+        {
+            Some(Self::Allowed)
+        } else {
+            None
         }
     }
 }
@@ -302,13 +317,19 @@ impl Default for PayloadOptions {
 
 /// Encode text as a double-quoted single-line argument for Freefall's line command grammar.
 pub fn quote_arg(text: &str) -> String {
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut out = String::with_capacity(normalized.len() + 2);
+    let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
-    for ch in normalized.chars() {
+    let mut chars = text.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push_str("\\n");
+            }
             '\n' => out.push_str("\\n"),
             '\t' => out.push_str("\\t"),
             other => out.push(other),
@@ -320,13 +341,29 @@ pub fn quote_arg(text: &str) -> String {
 
 /// Format a status/error/prose message as a single-line `say "..."` command.
 pub fn format_say(text: &str) -> String {
-    let cleaned: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let body = if cleaned.is_empty() {
-        "action noted"
-    } else {
-        cleaned.as_str()
-    };
-    format!("say {}", quote_arg(body))
+    let mut out = String::with_capacity(text.len() + 6);
+    out.push_str("say \"");
+    let mut any_word = false;
+    for word in text.split_whitespace() {
+        if any_word {
+            out.push(' ');
+        }
+        any_word = true;
+        for ch in word.chars() {
+            match ch {
+                '\\' => out.push_str("\\\\"),
+                '"' => out.push_str("\\\""),
+                '\n' | '\r' => out.push_str("\\n"),
+                '\t' => out.push_str("\\t"),
+                other => out.push(other),
+            }
+        }
+    }
+    if !any_word {
+        out.push_str("action noted");
+    }
+    out.push('"');
+    out
 }
 
 /// Map a normalized `0..=999` coordinate to `[0, size - 1]` screenshot pixels.
@@ -486,20 +523,19 @@ fn is_canonical_key(token: &str) -> bool {
     )
 }
 
-fn normalize_base_key_for_platform(name: &str, is_windows: bool) -> Option<String> {
-    let k = name.trim().to_lowercase();
+fn normalize_base_key_for_platform(k: &str, is_windows: bool) -> Option<&str> {
     if k.is_empty() {
         return None;
     }
-    if k.len() == 1 && is_canonical_key(&k) {
+    if k.len() == 1 && is_canonical_key(k) {
         return Some(k);
     }
     if is_windows && k == "delete" {
-        return Some("forwarddelete".to_string());
+        return Some("forwarddelete");
     }
-    let mapped = base_key_alias(&k).unwrap_or(k.as_str());
+    let mapped = base_key_alias(k).unwrap_or(k);
     if is_canonical_key(mapped) {
-        Some(mapped.to_string())
+        Some(mapped)
     } else {
         None
     }
@@ -529,7 +565,7 @@ pub fn normalize_gemini_key_for_platform(raw: &str, is_windows: bool) -> Option<
     if is_windows && key == "delete" {
         Some("backspace".to_string())
     } else {
-        Some(key)
+        Some(key.to_string())
     }
 }
 
@@ -689,8 +725,7 @@ pub fn action_to_lines_for_platform(
                 .get("direction")
                 .and_then(Value::as_str)
                 .unwrap_or("down")
-                .trim()
-                .to_ascii_lowercase();
+                .trim();
             let raw_mag = match data
                 .get("magnitude_in_pixels")
                 .or_else(|| data.get("magnitude"))
@@ -708,18 +743,21 @@ pub fn action_to_lines_for_platform(
                 None => DEFAULT_SCROLL_MAGNITUDE,
             };
 
-            let delta: Result<(i64, i64), CuaError> = match direction.as_str() {
-                "down" => denormalize_magnitude(raw_mag, height).map(|m| (0, m as i64)),
-                "up" => denormalize_magnitude(raw_mag, height).map(|m| (0, -(m as i64))),
-                "right" => denormalize_magnitude(raw_mag, width).map(|m| (m as i64, 0)),
-                "left" => denormalize_magnitude(raw_mag, width).map(|m| (-(m as i64), 0)),
-                _ => {
-                    return vec![unsupported_say(
-                        &action,
-                        data,
-                        &format!("unknown scroll direction '{direction}'"),
-                    )];
-                }
+            let delta: Result<(i64, i64), CuaError> = if direction.eq_ignore_ascii_case("down") {
+                denormalize_magnitude(raw_mag, height).map(|m| (0, m as i64))
+            } else if direction.eq_ignore_ascii_case("up") {
+                denormalize_magnitude(raw_mag, height).map(|m| (0, -(m as i64)))
+            } else if direction.eq_ignore_ascii_case("right") {
+                denormalize_magnitude(raw_mag, width).map(|m| (m as i64, 0))
+            } else if direction.eq_ignore_ascii_case("left") {
+                denormalize_magnitude(raw_mag, width).map(|m| (-(m as i64), 0))
+            } else {
+                let lower_dir = direction.to_ascii_lowercase();
+                return vec![unsupported_say(
+                    &action,
+                    data,
+                    &format!("unknown scroll direction '{lower_dir}'"),
+                )];
             };
 
             match delta {
@@ -748,13 +786,18 @@ pub fn action_to_lines_for_platform(
             if let Some(text) = data.get("text").and_then(Value::as_str)
                 && !text.is_empty()
             {
-                let mut chars = text.chars();
-                loop {
-                    let chunk: String = chars.by_ref().take(MAX_TYPE_CHARS).collect();
-                    if chunk.is_empty() {
-                        break;
-                    }
-                    lines.push(format!("type {}", quote_arg(&chunk)));
+                let mut rest = text;
+                while !rest.is_empty() {
+                    let split_at = if rest.len() <= MAX_TYPE_CHARS {
+                        rest.len()
+                    } else {
+                        rest.char_indices()
+                            .nth(MAX_TYPE_CHARS)
+                            .map_or(rest.len(), |(idx, _)| idx)
+                    };
+                    let chunk = &rest[..split_at];
+                    rest = &rest[split_at..];
+                    lines.push(format!("type {}", quote_arg(chunk)));
                 }
             }
             if json_truthy(data.get("press_enter")) {
@@ -867,11 +910,13 @@ pub fn action_to_lines_for_platform(
                 .get("button")
                 .and_then(Value::as_str)
                 .unwrap_or("left")
-                .trim()
-                .to_ascii_lowercase();
-            let button = match raw_button.as_str() {
-                "left" | "right" | "middle" => raw_button.as_str(),
-                _ => "left",
+                .trim();
+            let button = if raw_button.eq_ignore_ascii_case("right") {
+                "right"
+            } else if raw_button.eq_ignore_ascii_case("middle") {
+                "middle"
+            } else {
+                "left"
             };
             let mut lines = Vec::new();
             if data.contains_key("x") || data.contains_key("y") {
@@ -1031,17 +1076,17 @@ pub fn is_thinking_rejection_text(text: &str) -> bool {
     if !text.contains("HTTP 400") {
         return false;
     }
-    let mut lower = text.trim_end().to_ascii_lowercase();
+    let mut slice = text.trim_end();
     // Strip trailing "(code)" suffix if present.
-    if lower.ends_with(')')
-        && let Some(open) = lower.rfind('(')
+    if slice.ends_with(')')
+        && let Some(open) = slice.rfind('(')
     {
-        let inside = &lower[open + 1..lower.len() - 1];
+        let inside = &slice[open + 1..slice.len() - 1];
         if !inside.contains('(') && !inside.contains(')') {
-            lower.truncate(open);
-            lower = lower.trim_end().to_string();
+            slice = slice[..open].trim_end();
         }
     }
+    let lower = slice.to_ascii_lowercase();
     lower.contains("think")
         || lower
             .trim_end_matches('.')
@@ -1140,7 +1185,7 @@ pub fn build_payload(messages: &[CuaMessage], images: &[CuaFrame], opts: &Payloa
         .map(|m| m.content.as_str())
         .collect();
 
-    let mut contents: Vec<Value> = Vec::new();
+    let mut contents: Vec<Value> = Vec::with_capacity(messages.len());
     for m in messages {
         if m.role == "system" {
             continue;
@@ -1165,17 +1210,15 @@ pub fn build_payload(messages: &[CuaMessage], images: &[CuaFrame], opts: &Payloa
         if need_user_turn {
             contents.push(json!({ "role": "user", "parts": [] }));
         }
-        let mut image_parts: Vec<Value> = images
-            .iter()
-            .map(|f| {
-                json!({
-                    "inlineData": {
-                        "mimeType": f.mime,
-                        "data": f.to_base64(),
-                    }
-                })
-            })
-            .collect();
+        let mut image_parts: Vec<Value> = Vec::with_capacity(images.len() + 1);
+        for f in images {
+            image_parts.push(json!({
+                "inlineData": {
+                    "mimeType": f.mime,
+                    "data": f.to_base64(),
+                }
+            }));
+        }
         if let Some(last) = contents.last_mut()
             && let Some(parts) = last.get_mut("parts").and_then(Value::as_array_mut)
         {
@@ -1267,7 +1310,7 @@ pub fn build_payload(messages: &[CuaMessage], images: &[CuaFrame], opts: &Payloa
 #[derive(Debug, Default)]
 pub struct SseFrameParser {
     line_buf: Vec<u8>,
-    pending_data: Vec<String>,
+    pending_data: String,
     saw_data: bool,
     done: bool,
 }
@@ -1294,18 +1337,30 @@ impl SseFrameParser {
         }
         self.line_buf.extend_from_slice(chunk);
         let mut events = Vec::new();
-        while let Some(pos) = self.line_buf.iter().position(|&b| b == b'\n') {
-            let mut raw_line = self.line_buf.drain(..=pos).collect::<Vec<u8>>();
-            if raw_line.last() == Some(&b'\n') {
-                raw_line.pop();
+        let mut start = 0;
+        while let Some(rel) = self.line_buf[start..].iter().position(|&b| b == b'\n') {
+            let mut end = start + rel;
+            if end > start && self.line_buf[end - 1] == b'\r' {
+                end -= 1;
             }
-            if raw_line.last() == Some(&b'\r') {
-                raw_line.pop();
-            }
-            let line = String::from_utf8_lossy(&raw_line);
-            self.process_line(&line, &mut events);
+            let line = String::from_utf8_lossy(&self.line_buf[start..end]);
+            process_sse_line(
+                &mut self.pending_data,
+                &mut self.saw_data,
+                &mut self.done,
+                &line,
+                &mut events,
+            );
+            start += rel + 1;
             if self.done {
                 break;
+            }
+        }
+        if start > 0 {
+            if start >= self.line_buf.len() {
+                self.line_buf.clear();
+            } else {
+                self.line_buf.drain(..start);
             }
         }
         events
@@ -1315,61 +1370,76 @@ impl SseFrameParser {
     pub fn finish(&mut self) -> Vec<Value> {
         let mut events = Vec::new();
         if !self.done && !self.line_buf.is_empty() {
-            let mut raw_line = std::mem::take(&mut self.line_buf);
-            if raw_line.last() == Some(&b'\r') {
-                raw_line.pop();
-            }
-            let line = String::from_utf8_lossy(&raw_line);
-            self.process_line(&line, &mut events);
+            let end = if self.line_buf.last() == Some(&b'\r') {
+                self.line_buf.len() - 1
+            } else {
+                self.line_buf.len()
+            };
+            let line = String::from_utf8_lossy(&self.line_buf[..end]);
+            process_sse_line(
+                &mut self.pending_data,
+                &mut self.saw_data,
+                &mut self.done,
+                &line,
+                &mut events,
+            );
+            self.line_buf.clear();
         }
         if !self.done {
-            self.flush_pending(&mut events);
+            flush_sse_pending(&mut self.pending_data, &mut events);
         }
         events
     }
+}
 
-    fn process_line(&mut self, line: &str, out: &mut Vec<Value>) {
-        if line.is_empty() {
-            self.flush_pending(out);
-            return;
-        }
-        let Some(rest) = line.strip_prefix("data:") else {
-            return;
-        };
-        let data = rest.trim();
-        if data.is_empty() {
-            return;
-        }
-        self.saw_data = true;
-        if data == "[DONE]" {
-            self.flush_pending(out);
-            self.done = true;
-            return;
-        }
-        if !self.pending_data.is_empty() {
-            self.pending_data.push(data.to_string());
-            return;
-        }
-        match serde_json::from_str::<Value>(data) {
-            Ok(Value::Object(map)) => out.push(Value::Object(map)),
-            Ok(_) => {}
-            Err(err) if err.is_eof() => {
-                // Incomplete JSON object on first `data:` line: wait for continuation lines.
-                self.pending_data.push(data.to_string());
-            }
-            Err(_) => {}
-        }
+fn process_sse_line(
+    pending_data: &mut String,
+    saw_data: &mut bool,
+    done: &mut bool,
+    line: &str,
+    out: &mut Vec<Value>,
+) {
+    if line.is_empty() {
+        flush_sse_pending(pending_data, out);
+        return;
     }
+    let Some(rest) = line.strip_prefix("data:") else {
+        return;
+    };
+    let data = rest.trim();
+    if data.is_empty() {
+        return;
+    }
+    *saw_data = true;
+    if data == "[DONE]" {
+        flush_sse_pending(pending_data, out);
+        *done = true;
+        return;
+    }
+    if !pending_data.is_empty() {
+        pending_data.push('\n');
+        pending_data.push_str(data);
+        return;
+    }
+    match serde_json::from_str::<Value>(data) {
+        Ok(Value::Object(map)) => out.push(Value::Object(map)),
+        Ok(_) => {}
+        Err(err) if err.is_eof() => {
+            // Incomplete JSON object on first `data:` line: wait for continuation lines.
+            pending_data.push_str(data);
+        }
+        Err(_) => {}
+    }
+}
 
-    fn flush_pending(&mut self, out: &mut Vec<Value>) {
-        if self.pending_data.is_empty() {
-            return;
-        }
-        let joined = self.pending_data.join("\n");
-        self.pending_data.clear();
-        if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&joined) {
-            out.push(Value::Object(map));
-        }
+fn flush_sse_pending(pending_data: &mut String, out: &mut Vec<Value>) {
+    if pending_data.is_empty() {
+        return;
+    }
+    let parsed = serde_json::from_str::<Value>(pending_data.as_str());
+    pending_data.clear();
+    if let Ok(Value::Object(map)) = parsed {
+        out.push(Value::Object(map));
     }
 }
 
@@ -1404,12 +1474,15 @@ impl CuaEventDecoder {
         if self.text_buffer.is_empty() {
             return None;
         }
-        let combined = self.text_buffer.trim().to_string();
-        self.text_buffer.clear();
-        if combined.is_empty() {
+        let trimmed = self.text_buffer.trim();
+        if trimmed.is_empty() {
+            self.text_buffer.clear();
             return None;
         }
-        Some(format!("{}\n", format_say(&combined)))
+        let mut line = format_say(trimmed);
+        line.push('\n');
+        self.text_buffer.clear();
+        Some(line)
     }
 
     /// Process a single parsed SSE JSON event and return zero or more newline-terminated lines.
@@ -1472,10 +1545,11 @@ impl CuaEventDecoder {
                         self.height,
                         self.require_confirmation_blocks,
                     );
-                    for line in lines {
+                    for mut line in lines {
                         timing.mark_token();
                         self.yielded = true;
-                        emitted.push(format!("{line}\n"));
+                        line.push('\n');
+                        emitted.push(line);
                     }
                     continue;
                 }
@@ -1936,7 +2010,13 @@ fn extract_host(url: &str) -> String {
 }
 
 fn truncate_chars(s: &str, max_chars: usize) -> String {
-    s.chars().take(max_chars).collect()
+    if s.len() <= max_chars {
+        return s.to_string();
+    }
+    match s.char_indices().nth(max_chars) {
+        Some((idx, _)) => s[..idx].to_string(),
+        None => s.to_string(),
+    }
 }
 
 #[cfg(test)]

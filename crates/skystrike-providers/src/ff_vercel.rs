@@ -178,7 +178,13 @@ impl Frame {
 
     /// Returns a `data:<mime>;base64,...` URI for OpenAI `image_url` parts.
     pub fn data_url(&self) -> String {
-        format!("data:{};base64,{}", self.mime, self.base64_data())
+        let b64_len = self.bytes.len().div_ceil(3) * 4;
+        let mut out = String::with_capacity(13 + self.mime.len() + b64_len);
+        out.push_str("data:");
+        out.push_str(&self.mime);
+        out.push_str(";base64,");
+        BASE64_STANDARD.encode_string(&self.bytes, &mut out);
+        out
     }
 }
 
@@ -571,26 +577,25 @@ pub fn tool_call_line(name: &str, arguments: &str, tools: &[ToolSpec]) -> String
         }
     }
 
-    let mut parts = Vec::with_capacity(order.len() + 1);
-    parts.push(verb.to_string());
+    let mut out = String::with_capacity(verb.len() + order.len() * 8);
+    out.push_str(verb);
     for key in &order {
         if let Some(val) = args.get(key)
             && !val.is_null()
         {
-            parts.push(format_arg(val));
+            out.push(' ');
+            out.push_str(&format_arg(val));
         }
     }
-    parts.join(" ")
+    out
 }
 
 /// Returns `true` for Moonshot Kimi models that reject any temperature other than `1`.
 pub fn requires_unit_temperature(model: &str) -> bool {
-    let leaf = model
-        .rsplit('/')
-        .next()
-        .unwrap_or(model)
-        .to_ascii_lowercase();
-    leaf.starts_with("kimi-")
+    let leaf = model.rsplit('/').next().unwrap_or(model);
+    leaf.as_bytes()
+        .get(..5)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"kimi-"))
 }
 
 /// Infers the coordinate grid convention for a multi-vendor model identifier.
@@ -634,17 +639,15 @@ pub fn build_openai_payload(
             out.push(json!({ "role": "user", "content": "" }));
         }
         if let Some(Value::Object(last)) = out.last_mut() {
-            let existing_text = last
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let mut parts: Vec<Value> = images
-                .iter()
-                .map(|f| json!({ "type": "image_url", "image_url": { "url": f.data_url() } }))
-                .collect();
-            if !existing_text.is_empty() {
-                parts.push(json!({ "type": "text", "text": existing_text }));
+            let existing_text = last.remove("content");
+            let mut parts: Vec<Value> = Vec::with_capacity(images.len() + 1);
+            for f in images {
+                parts.push(json!({ "type": "image_url", "image_url": { "url": f.data_url() } }));
+            }
+            if let Some(Value::String(text)) = existing_text
+                && !text.is_empty()
+            {
+                parts.push(json!({ "type": "text", "text": text }));
             }
             last.insert("content".to_string(), Value::Array(parts));
         }
@@ -758,35 +761,40 @@ impl SseJsonParser {
             return Ok(events);
         }
 
-        for &byte in chunk {
-            if self.done {
-                break;
-            }
+        let mut rest = chunk;
+        while !rest.is_empty() && !self.done {
             if self.last_was_cr {
                 self.last_was_cr = false;
-                if byte == b'\n' {
+                if rest[0] == b'\n' {
+                    rest = &rest[1..];
                     continue;
                 }
             }
-            match byte {
-                b'\r' => {
-                    self.last_was_cr = true;
-                    if let Some(ev) = self.flush_line() {
-                        events.push(ev);
-                    }
-                }
-                b'\n' => {
-                    if let Some(ev) = self.flush_line() {
-                        events.push(ev);
-                    }
-                }
-                other => {
-                    if self.line_buf.len() >= MAX_SSE_LINE_BYTES {
+            match rest.iter().position(|&b| b == b'\r' || b == b'\n') {
+                Some(pos) => {
+                    if self.line_buf.len().saturating_add(pos) > MAX_SSE_LINE_BYTES {
                         return Err(VercelError::Transport(format!(
                             "SSE line exceeded {MAX_SSE_LINE_BYTES} bytes"
                         )));
                     }
-                    self.line_buf.push(other);
+                    self.line_buf.extend_from_slice(&rest[..pos]);
+                    let delim = rest[pos];
+                    rest = &rest[pos + 1..];
+                    if delim == b'\r' {
+                        self.last_was_cr = true;
+                    }
+                    if let Some(ev) = self.flush_line() {
+                        events.push(ev);
+                    }
+                }
+                None => {
+                    if self.line_buf.len().saturating_add(rest.len()) > MAX_SSE_LINE_BYTES {
+                        return Err(VercelError::Transport(format!(
+                            "SSE line exceeded {MAX_SSE_LINE_BYTES} bytes"
+                        )));
+                    }
+                    self.line_buf.extend_from_slice(rest);
+                    break;
                 }
             }
         }
@@ -812,9 +820,17 @@ impl SseJsonParser {
     }
 
     fn flush_line(&mut self) -> Option<Value> {
-        let raw = String::from_utf8_lossy(&self.line_buf).into_owned();
-        self.line_buf.clear();
-        self.process_line(&raw)
+        let mut buf = std::mem::take(&mut self.line_buf);
+        let result = match std::str::from_utf8(&buf) {
+            Ok(s) => self.process_line(s),
+            Err(_) => {
+                let raw = String::from_utf8_lossy(&buf);
+                self.process_line(&raw)
+            }
+        };
+        buf.clear();
+        self.line_buf = buf;
+        result
     }
 
     fn process_line(&mut self, line: &str) -> Option<Value> {

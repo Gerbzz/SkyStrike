@@ -63,11 +63,15 @@ impl Platform {
 
     /// Parses Node/Electron `process.platform` identifiers (`"win32"`, `"darwin"`, `"linux"`).
     pub fn from_id(id: &str) -> Self {
-        match id.trim().to_ascii_lowercase().as_str() {
-            "win32" | "windows" => Self::Windows,
-            "darwin" | "macos" => Self::MacOs,
-            "linux" => Self::Linux,
-            _ => Self::Other,
+        let s = id.trim();
+        if s.eq_ignore_ascii_case("win32") || s.eq_ignore_ascii_case("windows") {
+            Self::Windows
+        } else if s.eq_ignore_ascii_case("darwin") || s.eq_ignore_ascii_case("macos") {
+            Self::MacOs
+        } else if s.eq_ignore_ascii_case("linux") {
+            Self::Linux
+        } else {
+            Self::Other
         }
     }
 }
@@ -461,9 +465,9 @@ fn platform_launcher(platform: Platform) -> &'static str {
 /// the configured path for `name` (e.g. `"downloads"` -> `XDG_DOWNLOAD_DIR`).
 pub fn linux_folder(text: &str, name: &str, home: &str) -> Option<String> {
     let target_key = if name == "downloads" {
-        "DOWNLOAD".to_string()
+        "DOWNLOAD"
     } else {
-        name.to_ascii_uppercase()
+        name
     };
 
     for raw_line in text.split('\n') {
@@ -529,7 +533,7 @@ pub fn linux_folder(text: &str, name: &str, home: &str) -> Option<String> {
             continue;
         }
 
-        if key != target_key {
+        if !key.eq_ignore_ascii_case(target_key) {
             continue;
         }
 
@@ -702,8 +706,7 @@ impl<L: ProcessLauncher> HeadlessOpener<L> {
 // remote.js — Remote SSH terminal & PTY detection
 // ---------------------------------------------------------------------------
 
-/// Strips IPv4-mapped IPv6 prefix (`::ffff:`) and zone suffix (`%...`) from an IP string.
-pub fn plain_ip(address: &str) -> String {
+fn plain_ip_str(address: &str) -> &str {
     let without_zone = address.split('%').next().unwrap_or("");
     if without_zone.len() > 7
         && without_zone[..7].eq_ignore_ascii_case("::ffff:")
@@ -713,10 +716,15 @@ pub fn plain_ip(address: &str) -> String {
             .is_some_and(|first| !first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()))
         && without_zone[7..].contains('.')
     {
-        without_zone[7..].to_string()
+        &without_zone[7..]
     } else {
-        without_zone.to_string()
+        without_zone
     }
+}
+
+/// Strips IPv4-mapped IPv6 prefix (`::ffff:`) and zone suffix (`%...`) from an IP string.
+pub fn plain_ip(address: &str) -> String {
+    plain_ip_str(address).to_string()
 }
 
 /// Parsed fields from Linux `/proc/<pid>/stat`.
@@ -849,9 +857,10 @@ pub fn answers_elsewhere(opts: &RemoteCheckOptions, proc: &dyn ProcReader) -> bo
         .get("SSH_CONNECTION")
         .map(String::as_str)
         .unwrap_or("");
-    let parts: Vec<String> = ssh_conn.split(' ').map(plain_ip).collect();
-    let client = parts.first().map(String::as_str).unwrap_or("");
-    let server = parts.get(2).map(String::as_str).unwrap_or("");
+    let mut parts = ssh_conn.split(' ');
+    let client = plain_ip_str(parts.next().unwrap_or(""));
+    let _client_port = parts.next();
+    let server = plain_ip_str(parts.next().unwrap_or(""));
 
     if client.parse::<IpAddr>().is_err()
         || client == server
@@ -860,7 +869,7 @@ pub fn answers_elsewhere(opts: &RemoteCheckOptions, proc: &dyn ProcReader) -> bo
         || opts
             .own_addresses
             .iter()
-            .any(|addr| plain_ip(addr) == client)
+            .any(|addr| plain_ip_str(addr) == client)
     {
         return false;
     }
@@ -1346,39 +1355,56 @@ pub fn supported(steps: &[Step]) -> Result<(), HeadlessError> {
 
 /// Splits text into macOS key-event batches of at most 60 code points (`input-guard.js::macText`).
 pub fn mac_text_chunks(text: &str) -> Vec<Vec<String>> {
-    let pieces: Vec<String> = text.chars().map(|c| c.to_string()).collect();
-    let has_control = text.chars().any(|c| c.is_control());
-    let has_letter = text.chars().any(|c| c.is_alphabetic());
-    let alone = !has_control && (pieces.len() <= 60 || !has_letter);
+    let mut char_count: usize = 0;
+    let mut has_control = false;
+    let mut has_letter = false;
+    for c in text.chars() {
+        char_count += 1;
+        if c.is_control() {
+            has_control = true;
+        }
+        if c.is_alphabetic() {
+            has_letter = true;
+        }
+    }
+    let alone = !has_control && (char_count <= 60 || !has_letter);
 
     let mut batches: Vec<Vec<String>> = Vec::new();
     let mut part: Vec<String> = Vec::new();
     let mut total: usize = 0;
+    let mut last_utf16: usize = 0;
+    let mut last_chars: usize = 0;
 
-    for piece in pieces {
-        let len = piece.chars().count();
-        let control = piece.chars().all(|c| c.is_control());
-        if total + len > 60 && !control {
+    for c in text.chars() {
+        let control = c.is_control();
+        if total + 1 > 60 && !control {
             if !part.is_empty() {
                 batches.push(std::mem::take(&mut part));
             }
             total = 0;
+            last_utf16 = 0;
+            last_chars = 0;
         }
-        total += len;
-        let last_utf16 = part.last().map(|s| s.encode_utf16().count()).unwrap_or(0);
-        let piece_utf16 = piece.encode_utf16().count();
+        total += 1;
+        let piece_utf16 = c.len_utf16();
         let joined_utf16 = last_utf16 + piece_utf16;
-        let joined_chars = part.last().map(|s| s.chars().count()).unwrap_or(0) + len;
+        let joined_chars = last_chars + 1;
         let max_utf16 = if control { 20 } else { 18 };
 
-        if (alone && piece != " ")
+        if (alone && c != ' ')
             || part.is_empty()
             || joined_utf16 > max_utf16
             || (joined_chars > 12 && !control)
         {
-            part.push(piece);
+            let mut s = String::with_capacity(c.len_utf8());
+            s.push(c);
+            part.push(s);
+            last_utf16 = piece_utf16;
+            last_chars = 1;
         } else if let Some(last) = part.last_mut() {
-            last.push_str(&piece);
+            last.push(c);
+            last_utf16 = joined_utf16;
+            last_chars = joined_chars;
         }
     }
     if !part.is_empty() {
@@ -1846,17 +1872,15 @@ pub fn take_provider_environment(env: &mut BTreeMap<String, String>) -> BTreeMap
             settings.insert(name.to_string(), val.clone());
         }
     }
-    let to_remove: Vec<String> = env
-        .keys()
-        .filter(|name| {
-            let upper = name.to_ascii_uppercase();
-            PROVIDER_ENV_KEYS.contains(&upper.as_str()) || upper.ends_with("_API_KEY")
-        })
-        .cloned()
-        .collect();
-    for key in to_remove {
-        env.remove(&key);
-    }
+    env.retain(|name, _| {
+        let bytes = name.as_bytes();
+        let is_api_key =
+            bytes.len() >= 8 && bytes[bytes.len() - 8..].eq_ignore_ascii_case(b"_API_KEY");
+        !is_api_key
+            && !PROVIDER_ENV_KEYS
+                .iter()
+                .any(|key| name.eq_ignore_ascii_case(key))
+    });
     settings
 }
 
@@ -2094,6 +2118,15 @@ fn needs_terminal_escape(c: char) -> bool {
     )
 }
 
+fn push_u16_escape(out: &mut String, unit: u16) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push_str("\\u");
+    out.push(HEX[((unit >> 12) & 0xf) as usize] as char);
+    out.push(HEX[((unit >> 8) & 0xf) as usize] as char);
+    out.push(HEX[((unit >> 4) & 0xf) as usize] as char);
+    out.push(HEX[(unit & 0xf) as usize] as char);
+}
+
 /// Escapes control and format characters as `\uXXXX` (or UTF-16 surrogate pairs) so
 /// model output cannot inject ANSI escapes or bidi overrides (`approve.js::printable`).
 pub fn printable(text: &str) -> String {
@@ -2101,8 +2134,8 @@ pub fn printable(text: &str) -> String {
     let mut utf16 = [0u16; 2];
     for c in text.chars() {
         if needs_terminal_escape(c) {
-            for unit in c.encode_utf16(&mut utf16) {
-                out.push_str(&format!("\\u{:04x}", unit));
+            for &unit in c.encode_utf16(&mut utf16).iter() {
+                push_u16_escape(&mut out, unit);
             }
         } else {
             out.push(c);
@@ -2173,6 +2206,15 @@ fn format_coord(v: f64) -> String {
     }
 }
 
+fn push_coord(out: &mut String, v: f64) {
+    use std::fmt::Write as _;
+    if v.fract() == 0.0 {
+        let _ = write!(out, "{}", v as i64);
+    } else {
+        let _ = write!(out, "{v}");
+    }
+}
+
 fn push_json_str(out: &mut String, s: &str) {
     out.push('"');
     for c in s.chars() {
@@ -2185,7 +2227,7 @@ fn push_json_str(out: &mut String, s: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+                push_u16_escape(out, c as u16);
             }
             c => out.push(c),
         }
@@ -2194,22 +2236,27 @@ fn push_json_str(out: &mut String, s: &str) {
 }
 
 fn push_step_json(out: &mut String, step: &Step) {
+    use std::fmt::Write as _;
     out.push_str("{\"action\":");
     push_json_str(out, &step.action);
     if let Some(x) = step.x {
-        out.push_str(&format!(",\"x\":{}", format_coord(x)));
+        out.push_str(",\"x\":");
+        push_coord(out, x);
     }
     if let Some(y) = step.y {
-        out.push_str(&format!(",\"y\":{}", format_coord(y)));
+        out.push_str(",\"y\":");
+        push_coord(out, y);
     }
     if let Some(w) = step.w {
-        out.push_str(&format!(",\"w\":{}", format_coord(w)));
+        out.push_str(",\"w\":");
+        push_coord(out, w);
     }
     if let Some(h) = step.h {
-        out.push_str(&format!(",\"h\":{}", format_coord(h)));
+        out.push_str(",\"h\":");
+        push_coord(out, h);
     }
     if let Some(dy) = step.dy {
-        out.push_str(&format!(",\"dy\":{dy}"));
+        let _ = write!(out, ",\"dy\":{dy}");
     }
     if let Some(ref text) = step.text {
         out.push_str(",\"text\":");
@@ -2248,16 +2295,20 @@ pub fn cli_event_to_json(event: &CliEvent) -> String {
             out.push_str("{\"type\":\"mark\",\"action\":");
             push_json_str(&mut out, action);
             if let Some(x) = x {
-                out.push_str(&format!(",\"x\":{}", format_coord(*x)));
+                out.push_str(",\"x\":");
+                push_coord(&mut out, *x);
             }
             if let Some(y) = y {
-                out.push_str(&format!(",\"y\":{}", format_coord(*y)));
+                out.push_str(",\"y\":");
+                push_coord(&mut out, *y);
             }
             if let Some(w) = w {
-                out.push_str(&format!(",\"w\":{}", format_coord(*w)));
+                out.push_str(",\"w\":");
+                push_coord(&mut out, *w);
             }
             if let Some(h) = h {
-                out.push_str(&format!(",\"h\":{}", format_coord(*h)));
+                out.push_str(",\"h\":");
+                push_coord(&mut out, *h);
             }
             if let Some(text) = text {
                 out.push_str(",\"text\":");
@@ -2315,15 +2366,15 @@ impl<O: Write, E: Write> Reporter<O, E> {
             _ => {
                 let text = describe_event(event);
                 let is_status = matches!(event, CliEvent::Status { .. });
-                let skip = is_status
-                    && !self.previous_status.is_empty()
-                    && text.starts_with(&self.previous_status);
                 if is_status {
-                    self.previous_status = text.clone();
+                    let skip =
+                        !self.previous_status.is_empty() && text.starts_with(&self.previous_status);
+                    if !skip {
+                        let _ = writeln!(self.stderr, "{}", printable(&text));
+                    }
+                    self.previous_status = text;
                 } else {
                     self.previous_status.clear();
-                }
-                if !skip {
                     let _ = writeln!(self.stderr, "{}", printable(&text));
                 }
             }
@@ -2457,26 +2508,31 @@ fn number_command_regex() -> &'static Regex {
     })
 }
 
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+}
+
 impl CommandClassifier for DefaultClassifier {
     fn classify(&mut self, input: &str) -> CommandClassification {
         let trimmed = input.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower == "use this window"
-            || lower.starts_with("use this window ")
-            || lower == "check my computer"
-            || lower.starts_with("check my computer ")
+        if trimmed.eq_ignore_ascii_case("use this window")
+            || starts_with_ignore_ascii_case(trimmed, "use this window ")
+            || trimmed.eq_ignore_ascii_case("check my computer")
+            || starts_with_ignore_ascii_case(trimmed, "check my computer ")
         {
             return CommandClassification::DesktopCommand;
         }
-        if lower == "use chrome"
-            || lower == "use browser"
-            || lower.starts_with("browser ")
-            || lower == "connect browser"
+        if trimmed.eq_ignore_ascii_case("use chrome")
+            || trimmed.eq_ignore_ascii_case("use browser")
+            || starts_with_ignore_ascii_case(trimmed, "browser ")
+            || trimmed.eq_ignore_ascii_case("connect browser")
         {
             return CommandClassification::BrowserCommand;
         }
-        if lower.starts_with('/')
-            || lower.starts_with("run workflow")
+        if trimmed.starts_with('/')
+            || starts_with_ignore_ascii_case(trimmed, "run workflow")
             || number_command_regex().is_match(trimmed)
         {
             return CommandClassification::WorkflowOrNumber;
@@ -2777,7 +2833,7 @@ where
                         SessionResult::err(err.to_string(), false, err.exit_code())
                     }
                     ProviderConfig::Ready(prov) => {
-                        let provider_id = prov.id.clone();
+                        let is_chatgpt = prov.id == "chatgpt";
                         let mut bridge = SessionBridge {
                             session: self,
                             emit,
@@ -2789,8 +2845,7 @@ where
                             Ok(reply) => SessionResult::ok(reply),
                             Err(e) => {
                                 let mut msg = e.to_string();
-                                if provider_id == "chatgpt" && msg.contains("Sign in with ChatGPT")
-                                {
+                                if is_chatgpt && msg.contains("Sign in with ChatGPT") {
                                     msg.push_str(" Run codex login first.");
                                 }
                                 SessionResult::err(msg, e.is_cancelled(), e.exit_code())

@@ -46,11 +46,15 @@ impl Platform {
     /// Parses a Node/Electron `process.platform` string.
     #[must_use]
     pub fn from_id(id: &str) -> Self {
-        match id.trim().to_ascii_lowercase().as_str() {
-            "darwin" | "macos" => Self::Darwin,
-            "win32" | "windows" => Self::Win32,
-            "linux" => Self::Linux,
-            _ => Self::Other,
+        let id = id.trim();
+        if id.eq_ignore_ascii_case("darwin") || id.eq_ignore_ascii_case("macos") {
+            Self::Darwin
+        } else if id.eq_ignore_ascii_case("win32") || id.eq_ignore_ascii_case("windows") {
+            Self::Win32
+        } else if id.eq_ignore_ascii_case("linux") {
+            Self::Linux
+        } else {
+            Self::Other
         }
     }
 
@@ -601,122 +605,139 @@ pub struct DefaultProviderCatalog;
 
 const TERRA_DETAIL: &str = "Sees your screen well, and answers quickly.";
 
-fn builtin_services() -> Vec<Vec<ModelOption>> {
-    vec![
-        vec![
-            ModelOption {
-                connection: "openai".to_owned(),
-                id: "gpt-6.1-terra".to_owned(),
-                name: "GPT-6.1 Terra".to_owned(),
-                detail: "Sees your screen well. Billed separately from ChatGPT.".to_owned(),
-                live: false,
-            },
-            ModelOption {
-                connection: "openai".to_owned(),
-                id: "gpt-6.2-sol".to_owned(),
-                name: "GPT-6.2 Sol".to_owned(),
-                detail: "Better at long tasks. Costs more.".to_owned(),
-                live: false,
-            },
-            ModelOption {
-                connection: "api".to_owned(),
-                id: "gpt-realtime-2.1".to_owned(),
-                name: "GPT Realtime 2.1".to_owned(),
-                detail: "Hears you directly, so your voice goes to OpenAI.".to_owned(),
-                live: true,
-            },
-        ],
-        vec![
-            ModelOption {
-                connection: "gemini".to_owned(),
-                id: "gemini-4-live".to_owned(),
-                name: "Gemini 4 Live".to_owned(),
-                detail: "Follows along live. Your voice and screen go to Google.".to_owned(),
-                live: true,
-            },
-            ModelOption {
-                connection: "gemini".to_owned(),
-                id: "gemini-3.8-live".to_owned(),
-                name: "Gemini 3.8 Live".to_owned(),
-                detail: "The earlier version. Also hears you directly.".to_owned(),
-                live: true,
-            },
-            ModelOption {
-                connection: "google".to_owned(),
-                id: "gemini-4-neon".to_owned(),
-                name: "Gemini 4 Neon".to_owned(),
-                detail: "Your voice stays on this computer.".to_owned(),
-                live: false,
-            },
-        ],
-        vec![
-            ModelOption {
-                connection: "openrouter".to_owned(),
-                id: "openai/gpt-6.1-terra".to_owned(),
-                name: "GPT-6.1 Terra".to_owned(),
-                detail: TERRA_DETAIL.to_owned(),
-                live: false,
-            },
-            ModelOption {
-                connection: "openrouter".to_owned(),
-                id: "anthropic/claude-haiku-5.5".to_owned(),
-                name: "Claude Haiku 5.5".to_owned(),
-                detail: "Anthropic’s small, quick model.".to_owned(),
-                live: false,
-            },
-            ModelOption {
-                connection: "openrouter".to_owned(),
-                id: "google/gemini-4-neon".to_owned(),
-                name: "Gemini 4 Neon".to_owned(),
-                detail: "Google’s quick model.".to_owned(),
-                live: false,
-            },
-            ModelOption {
-                connection: "routerlive".to_owned(),
-                id: "google/gemini-3.8-live".to_owned(),
-                name: "Gemini 3.8 Live".to_owned(),
-                detail: "Your voice and screen go to OpenRouter and Google.".to_owned(),
-                live: true,
-            },
-        ],
-        vec![
-            ModelOption {
-                connection: "vercel".to_owned(),
-                id: "openai/gpt-6.1-terra".to_owned(),
-                name: "GPT-6.1 Terra".to_owned(),
-                detail: TERRA_DETAIL.to_owned(),
-                live: false,
-            },
-            ModelOption {
-                connection: "vercel".to_owned(),
-                id: "anthropic/claude-haiku-5.5".to_owned(),
-                name: "Claude Haiku 5.5".to_owned(),
-                detail: "Anthropic’s small, quick model.".to_owned(),
-                live: false,
-            },
-            ModelOption {
-                connection: "vercel".to_owned(),
-                id: "google/gemini-4-neon".to_owned(),
-                name: "Gemini 4 Neon".to_owned(),
-                detail: "Google’s quick model.".to_owned(),
-                live: false,
-            },
-        ],
-        vec![ModelOption {
-            connection: "deepseek".to_owned(),
-            id: "deepseek-flash".to_owned(),
-            name: "DeepSeek Flash".to_owned(),
-            detail: TERRA_DETAIL.to_owned(),
-            live: false,
-        }],
-        vec![ModelOption {
-            connection: "trustedrouter".to_owned(),
-            id: "anthropic/claude-haiku-5.5".to_owned(),
-            name: "Claude Haiku 5.5".to_owned(),
-            detail: TERRA_DETAIL.to_owned(),
-            live: false,
-        }],
-    ]
+type RawModel = (&'static str, &'static str, &'static str, &'static str, bool);
+
+const BUILTIN_SERVICES: &[&[RawModel]] = &[
+    &[
+        (
+            "openai",
+            "gpt-6.1-terra",
+            "GPT-6.1 Terra",
+            "Sees your screen well. Billed separately from ChatGPT.",
+            false,
+        ),
+        (
+            "openai",
+            "gpt-6.2-sol",
+            "GPT-6.2 Sol",
+            "Better at long tasks. Costs more.",
+            false,
+        ),
+        (
+            "api",
+            "gpt-realtime-2.1",
+            "GPT Realtime 2.1",
+            "Hears you directly, so your voice goes to OpenAI.",
+            true,
+        ),
+    ],
+    &[
+        (
+            "gemini",
+            "gemini-4-live",
+            "Gemini 4 Live",
+            "Follows along live. Your voice and screen go to Google.",
+            true,
+        ),
+        (
+            "gemini",
+            "gemini-3.8-live",
+            "Gemini 3.8 Live",
+            "The earlier version. Also hears you directly.",
+            true,
+        ),
+        (
+            "google",
+            "gemini-4-neon",
+            "Gemini 4 Neon",
+            "Your voice stays on this computer.",
+            false,
+        ),
+    ],
+    &[
+        (
+            "openrouter",
+            "openai/gpt-6.1-terra",
+            "GPT-6.1 Terra",
+            TERRA_DETAIL,
+            false,
+        ),
+        (
+            "openrouter",
+            "anthropic/claude-haiku-5.5",
+            "Claude Haiku 5.5",
+            "Anthropic’s small, quick model.",
+            false,
+        ),
+        (
+            "openrouter",
+            "google/gemini-4-neon",
+            "Gemini 4 Neon",
+            "Google’s quick model.",
+            false,
+        ),
+        (
+            "routerlive",
+            "google/gemini-3.8-live",
+            "Gemini 3.8 Live",
+            "Your voice and screen go to OpenRouter and Google.",
+            true,
+        ),
+    ],
+    &[
+        (
+            "vercel",
+            "openai/gpt-6.1-terra",
+            "GPT-6.1 Terra",
+            TERRA_DETAIL,
+            false,
+        ),
+        (
+            "vercel",
+            "anthropic/claude-haiku-5.5",
+            "Claude Haiku 5.5",
+            "Anthropic’s small, quick model.",
+            false,
+        ),
+        (
+            "vercel",
+            "google/gemini-4-neon",
+            "Gemini 4 Neon",
+            "Google’s quick model.",
+            false,
+        ),
+    ],
+    &[(
+        "deepseek",
+        "deepseek-flash",
+        "DeepSeek Flash",
+        TERRA_DETAIL,
+        false,
+    )],
+    &[(
+        "trustedrouter",
+        "anthropic/claude-haiku-5.5",
+        "Claude Haiku 5.5",
+        TERRA_DETAIL,
+        false,
+    )],
+];
+
+fn raw_model_to_option(raw: &RawModel) -> ModelOption {
+    ModelOption {
+        connection: raw.0.to_owned(),
+        id: raw.1.to_owned(),
+        name: raw.2.to_owned(),
+        detail: raw.3.to_owned(),
+        live: raw.4,
+    }
+}
+
+fn find_builtin_service_group(connection: &str) -> Option<&'static [RawModel]> {
+    BUILTIN_SERVICES
+        .iter()
+        .copied()
+        .find(|models| models.iter().any(|m| m.0 == connection))
 }
 
 impl ProviderCatalog for DefaultProviderCatalog {
@@ -755,9 +776,8 @@ impl ProviderCatalog for DefaultProviderCatalog {
     }
 
     fn service_models(&self, connection: &str) -> Vec<ModelOption> {
-        builtin_services()
-            .into_iter()
-            .find(|models| models.iter().any(|m| m.connection == connection))
+        find_builtin_service_group(connection)
+            .map(|models| models.iter().map(raw_model_to_option).collect())
             .unwrap_or_default()
     }
 
@@ -799,10 +819,13 @@ impl ProviderCatalog for DefaultProviderCatalog {
     }
 
     fn live_pair(&self, connection: &str) -> Option<LivePair> {
-        let models = self.service_models(connection);
-        let live = models.iter().find(|m| m.live)?.clone();
-        let quiet = models.iter().find(|m| !m.live)?.clone();
-        Some(LivePair { live, quiet })
+        let models = find_builtin_service_group(connection)?;
+        let live = models.iter().find(|m| m.4)?;
+        let quiet = models.iter().find(|m| !m.4)?;
+        Some(LivePair {
+            live: raw_model_to_option(live),
+            quiet: raw_model_to_option(quiet),
+        })
     }
 }
 
@@ -1130,10 +1153,22 @@ pub struct SettingsPageView {
     pub problem: Option<String>,
 }
 
+fn has_off_access_row(prefs: &SettingsPrefs) -> bool {
+    (prefs.voice && prefs.permissions.mic.is_off())
+        || (prefs.platform != Platform::Win32
+            && (prefs.permissions.input.is_off() || prefs.permissions.screen.is_off()))
+}
+
 /// Builds the permission rows shown on the Access page and summarized on Main.
 #[must_use]
 pub fn build_access_rows(prefs: &SettingsPrefs) -> Vec<AccessRow> {
-    let mut rows = Vec::new();
+    let cap = usize::from(prefs.voice)
+        + if prefs.platform == Platform::Win32 {
+            0
+        } else {
+            2
+        };
+    let mut rows = Vec::with_capacity(cap);
     let push_row = |rows: &mut Vec<AccessRow>,
                     title: &str,
                     detail: &str,
@@ -1288,6 +1323,16 @@ pub struct ModelSearchResult {
     pub empty_tip: Option<String>,
 }
 
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower.as_bytes()))
+}
+
 /// Filters browsable models by case-insensitive substring match against `model.id`.
 #[must_use]
 pub fn filter_models(
@@ -1299,7 +1344,7 @@ pub fn filter_models(
     let q = query.trim().to_ascii_lowercase();
     let items: Vec<ChoiceItem> = models
         .iter()
-        .filter(|m| m.id.to_ascii_lowercase().contains(&q))
+        .filter(|m| contains_ascii_ignore_case(&m.id, &q))
         .take(MAX_MODEL_RESULTS)
         .map(|m| {
             let name = catalog.model_name(&m.id);
@@ -1338,46 +1383,56 @@ pub struct LanguageSearchResult {
 #[must_use]
 pub fn filter_languages(prefs: &SettingsPrefs, query: &str) -> LanguageSearchResult {
     let q = query.trim().to_lowercase();
-    let mut all = Vec::with_capacity(prefs.languages.len() + 1);
-    all.push(ChoiceItem {
-        value: "auto".to_owned(),
-        title: "Automatic".to_owned(),
-        detail: "Switches as you do".to_owned(),
-        badge: Some("Suggested".to_owned()),
-    });
-    for lang in &prefs.languages {
-        let title = if !lang.native.is_empty() {
-            lang.native.clone()
-        } else {
-            lang.label.clone()
-        };
-        let detail = if !lang.whisper && prefs.hears == HearingMode::Here {
-            "Typing only".to_owned()
-        } else if !lang.native.is_empty() && lang.native != lang.label {
-            lang.label.clone()
-        } else {
-            String::new()
-        };
-        all.push(ChoiceItem {
-            value: lang.id.clone(),
-            title,
-            detail,
-            badge: None,
+    let has_query = !q.is_empty();
+    let mut items = Vec::with_capacity(prefs.languages.len() + 1);
+    let mut haystack = String::new();
+    let mut matches_entry = |value: &str, title: &str, detail: &str| -> bool {
+        // Hide code-only entries unless the user explicitly searches for them.
+        if !has_query && title == value {
+            return false;
+        }
+        if !has_query {
+            return true;
+        }
+        haystack.clear();
+        haystack.extend(value.chars().flat_map(char::to_lowercase));
+        haystack.push(' ');
+        haystack.extend(title.chars().flat_map(char::to_lowercase));
+        haystack.push(' ');
+        haystack.extend(detail.chars().flat_map(char::to_lowercase));
+        haystack.contains(&q)
+    };
+    if matches_entry("auto", "Automatic", "Switches as you do") {
+        items.push(ChoiceItem {
+            value: "auto".to_owned(),
+            title: "Automatic".to_owned(),
+            detail: "Switches as you do".to_owned(),
+            badge: Some("Suggested".to_owned()),
         });
     }
-    let items: Vec<ChoiceItem> = all
-        .into_iter()
-        .filter(|entry| {
-            // Hide code-only entries unless the user explicitly searches for them.
-            let visible_without_query = !q.is_empty() || entry.title != entry.value;
-            if !visible_without_query {
-                return false;
-            }
-            let haystack =
-                format!("{} {} {}", entry.value, entry.title, entry.detail).to_lowercase();
-            haystack.contains(&q)
-        })
-        .collect();
+    for lang in &prefs.languages {
+        let value = lang.id.as_str();
+        let title = if !lang.native.is_empty() {
+            lang.native.as_str()
+        } else {
+            lang.label.as_str()
+        };
+        let detail = if !lang.whisper && prefs.hears == HearingMode::Here {
+            "Typing only"
+        } else if !lang.native.is_empty() && lang.native != lang.label {
+            lang.label.as_str()
+        } else {
+            ""
+        };
+        if matches_entry(value, title, detail) {
+            items.push(ChoiceItem {
+                value: value.to_owned(),
+                title: title.to_owned(),
+                detail: detail.to_owned(),
+                badge: None,
+            });
+        }
+    }
     let empty_tip = items
         .is_empty()
         .then(|| "No language with that name.".to_owned());
@@ -1451,25 +1506,31 @@ pub fn format_accelerator(platform: Platform, input: &KeyInput) -> Option<String
         return None;
     }
     let key = electron_key_name(&input.code)?;
-    let mut parts = Vec::with_capacity(5);
+    let mut out = String::with_capacity(32);
+    let mut push_part = |part: &str| {
+        if !out.is_empty() {
+            out.push('+');
+        }
+        out.push_str(part);
+    };
     if input.meta_key {
-        parts.push(if platform == Platform::Darwin {
+        push_part(if platform == Platform::Darwin {
             "Command"
         } else {
             "Super"
         });
     }
     if input.ctrl_key {
-        parts.push("Control");
+        push_part("Control");
     }
     if input.alt_key {
-        parts.push("Alt");
+        push_part("Alt");
     }
     if input.shift_key {
-        parts.push("Shift");
+        push_part("Shift");
     }
-    parts.push(key);
-    Some(parts.join("+"))
+    push_part(key);
+    Some(out)
 }
 
 /// Error category returned when attempting to register a new shortcut.
@@ -1792,7 +1853,7 @@ impl SettingsController {
         {
             return (LeaveOutcome::KeptOpen, Vec::new());
         }
-        if page == PageId::Access && build_access_rows(&self.prefs).iter().any(|r| r.off) {
+        if page == PageId::Access && has_off_access_row(&self.prefs) {
             return (LeaveOutcome::KeptOpen, Vec::new());
         }
         (LeaveOutcome::Closed, self.close())
@@ -2010,7 +2071,7 @@ impl SettingsController {
 
     fn render_main(&self, catalog: &dyn ProviderCatalog) -> Vec<SettingsItem> {
         let prefs = &self.prefs;
-        let off = build_access_rows(prefs).iter().any(|r| r.off);
+        let off = has_off_access_row(prefs);
         let (first_place, second_place) = prefs.platform.presence_places();
         let voice_detail = if !prefs.voice {
             "Off".to_owned()
@@ -2124,7 +2185,11 @@ impl SettingsController {
         };
         let key = |m: &ModelOption| format!("{} {}", m.connection, m.id);
         let current = format!("{} {}", prefs.provider, prefs.model);
-        if !prefs.model.is_empty() && !list.iter().any(|m| key(m) == current) {
+        if !prefs.model.is_empty()
+            && !list
+                .iter()
+                .any(|m| m.connection == prefs.provider && m.id == prefs.model)
+        {
             list.push(ModelOption {
                 connection: prefs.provider.clone(),
                 id: prefs.model.clone(),
@@ -2631,21 +2696,6 @@ impl SettingsController {
     }
 
     fn render_commands(&self) -> Vec<SettingsItem> {
-        let mut items = Vec::new();
-        if self.prefs.language != "en"
-            && let Some(own) = self
-                .prefs
-                .languages
-                .iter()
-                .find(|l| l.id == self.prefs.language)
-        {
-            for text in &own.examples {
-                items.push(CommandExample {
-                    say: format!("“{text}”"),
-                    description: String::new(),
-                });
-            }
-        }
         const BUILTIN: &[(&str, &str)] = &[
             ("“Scroll down”", "Any page"),
             ("“Open Calculator”", "Any app"),
@@ -2656,6 +2706,23 @@ impl SettingsController {
             ("“Take a screenshot”", "To the clipboard"),
             ("“Record 10”", "Seconds of video"),
         ];
+        let own = (self.prefs.language != "en")
+            .then(|| {
+                self.prefs
+                    .languages
+                    .iter()
+                    .find(|l| l.id == self.prefs.language)
+            })
+            .flatten();
+        let mut items = Vec::with_capacity(BUILTIN.len() + own.map_or(0, |l| l.examples.len()));
+        if let Some(own) = own {
+            for text in &own.examples {
+                items.push(CommandExample {
+                    say: format!("“{text}”"),
+                    description: String::new(),
+                });
+            }
+        }
         for (say, desc) in BUILTIN {
             items.push(CommandExample {
                 say: (*say).to_owned(),

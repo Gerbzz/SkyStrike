@@ -6,7 +6,7 @@
 
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::time::Instant;
 
@@ -14,8 +14,47 @@ use parking_lot::Mutex;
 use skystrike_core::numbers::{BadgeTarget, NumberBadge};
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
-use crate::buddy::{BuddyMode, BuddyState, render_buddy};
-use crate::draw_layer::{TimedAnnotation, render_timed_annotations};
+use crate::buddy::{BuddyMode, BuddyState, CursorStyle, render_buddy};
+use crate::draw_layer::{
+    TimedAnnotation, draw_vector_text, measure_vector_text, paint_scaled, render_timed_annotations,
+    scale_alpha,
+};
+use crate::theme::companion;
+
+/// Hold duration before an inactive top-of-monitor caption banner starts fading out (`6.5 s`).
+pub const CAPTION_BANNER_HOLD_S: f64 = 6.5;
+/// Soft fade-out duration at the end of an inactive caption banner's lifetime (`0.5 s`).
+pub const CAPTION_BANNER_FADE_S: f64 = 0.5;
+/// Total lifetime of an inactive caption banner before it fades cleanly away (`7.0 s`).
+pub const CAPTION_BANNER_LIFETIME_S: f64 = CAPTION_BANNER_HOLD_S + CAPTION_BANNER_FADE_S;
+
+/// Always-on-top translucent dark-glass live caption & reply pill rendered near the top center of
+/// the primary monitor. Strictly click-through (`HTTRANSPARENT`), `WS_EX_TOPMOST | WS_EX_NOACTIVATE`,
+/// and `WDA_EXCLUDEFROMCAPTURE`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OverlayCaptionBanner {
+    pub header: String,
+    pub text: String,
+    pub queue_count: usize,
+    pub active: bool,
+}
+
+/// Computes the display opacity `0.0..=1.0` for `banner` at `age_s` seconds after its last update:
+/// stays crisp (`1.0`) while `active == true`, holds for [`CAPTION_BANNER_HOLD_S`] (`6.5 s`) once
+/// `active == false`, then smoothly fades to `0.0` by [`CAPTION_BANNER_LIFETIME_S`] (`7.0 s`).
+pub fn caption_banner_opacity(banner: &OverlayCaptionBanner, age_s: f64) -> f32 {
+    if banner.header.trim().is_empty() && banner.text.trim().is_empty() && banner.queue_count == 0 {
+        return 0.0;
+    }
+    if banner.active || age_s <= CAPTION_BANNER_HOLD_S {
+        return 1.0;
+    }
+    if age_s >= CAPTION_BANNER_LIFETIME_S {
+        return 0.0;
+    }
+    let remaining = CAPTION_BANNER_LIFETIME_S - age_s;
+    (remaining / CAPTION_BANNER_FADE_S).clamp(0.0, 1.0) as f32
+}
 
 /// Visual shape rendered onto the layered ink overlay.
 #[derive(Debug, Clone, PartialEq)]
@@ -200,6 +239,52 @@ impl HitRect {
                     && self.top.max(other.top) < self.bottom.min(other.bottom)
             })
     }
+}
+
+/// Queries the primary monitor origin `(0, 0)` and dimensions (`SM_CXSCREEN`, `SM_CYSCREEN`).
+pub fn primary_monitor_bounds() -> (i32, i32, u32, u32) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
+        unsafe {
+            let w = GetSystemMetrics(SM_CXSCREEN);
+            let h = GetSystemMetrics(SM_CYSCREEN);
+            if w > 0 && h > 0 {
+                return (0, 0, w as u32, h as u32);
+            }
+        }
+    }
+    (0, 0, 1920, 1080)
+}
+
+/// Resolves the primary monitor rect `(x, y, width, height)` in overlay-local coordinates.
+/// When the overlay spans the Windows virtual desktop (including multi-monitor negative origins),
+/// anchors cleanly to the primary monitor; in headless custom-sized render tests, falls back to
+/// the overlay canvas bounds `(0, 0, frame_width, frame_height)`.
+pub fn primary_monitor_rect_in_frame(
+    origin_x: i32,
+    origin_y: i32,
+    frame_width: u32,
+    frame_height: u32,
+) -> (f32, f32, f32, f32) {
+    let (px, py, pw, ph) = primary_monitor_bounds();
+    let fx_end = i64::from(origin_x) + i64::from(frame_width);
+    let fy_end = i64::from(origin_y) + i64::from(frame_height);
+    if pw > 0
+        && ph > 0
+        && i64::from(origin_x) <= i64::from(px)
+        && i64::from(origin_y) <= i64::from(py)
+        && fx_end >= i64::from(px) + i64::from(pw)
+        && fy_end >= i64::from(py) + i64::from(ph)
+    {
+        return (
+            (px - origin_x) as f32,
+            (py - origin_y) as f32,
+            pw as f32,
+            ph as f32,
+        );
+    }
+    (0.0, 0.0, frame_width as f32, frame_height as f32)
 }
 
 /// Queries the Windows virtual-desktop origin and dimensions
@@ -569,6 +654,64 @@ pub fn render_scene_pixmap(
     Some(pixmap)
 }
 
+/// Clears and renders the complete live overlay frame into an existing reusable `Pixmap`,
+/// eliminating per-frame full-desktop heap allocation & zero-page churn on the 60 Hz animation loop.
+#[allow(clippy::too_many_arguments)]
+pub fn render_full_scene_into(
+    pixmap: &mut Pixmap,
+    origin_x: i32,
+    origin_y: i32,
+    annotations: &[OverlayAnnotation],
+    timed_annotations: &[TimedAnnotation],
+    badges: &[NumberBadge],
+    buddy: &BuddyState,
+    caption_banner: Option<(&OverlayCaptionBanner, f64)>,
+    show_pill: bool,
+    show_confirm: bool,
+    confirmation_context: Option<&str>,
+    active_status: &str,
+    now_s: f64,
+) {
+    let width = pixmap.width();
+    let height = pixmap.height();
+    pixmap.data_mut().fill(0);
+
+    for ann in annotations {
+        draw_annotation(pixmap, ann, origin_x, origin_y);
+    }
+
+    render_timed_annotations(pixmap, timed_annotations, (origin_x, origin_y), now_s);
+
+    for badge in badges {
+        draw_number_badge(pixmap, badge, origin_x, origin_y, width, height);
+    }
+
+    render_buddy(pixmap, buddy, (origin_x, origin_y), now_s);
+
+    let active_pill = if show_pill {
+        PillLayout::compute_with_context(width, show_confirm, confirmation_context)
+    } else {
+        None
+    };
+    if let Some(pill) = active_pill {
+        draw_control_pill(pixmap, pill, confirmation_context, active_status);
+    }
+
+    if let Some((banner, age_s)) = caption_banner {
+        let opacity = caption_banner_opacity(banner, age_s);
+        if opacity > 0.002 {
+            let monitor_rect = primary_monitor_rect_in_frame(origin_x, origin_y, width, height);
+            draw_caption_banner_in_monitor(
+                pixmap,
+                monitor_rect,
+                banner,
+                opacity,
+                active_pill.map(|p| p.container),
+            );
+        }
+    }
+}
+
 /// Renders the complete live overlay frame including static annotations, animated timed
 /// screen-drawing annotations, UIA number badges, the living Drop companion cursor, and the
 /// floating Stop / physical-F8 control pill.
@@ -592,26 +735,62 @@ pub fn render_full_scene_pixmap(
         return None;
     }
     let mut pixmap = Pixmap::new(width, height)?;
+    render_full_scene_into(
+        &mut pixmap,
+        origin_x,
+        origin_y,
+        annotations,
+        timed_annotations,
+        badges,
+        buddy,
+        None,
+        show_pill,
+        show_confirm,
+        confirmation_context,
+        active_status,
+        now_s,
+    );
+    Some(pixmap)
+}
 
-    for ann in annotations {
-        draw_annotation(&mut pixmap, ann, origin_x, origin_y);
+/// Renders the complete live overlay frame including an optional always-on-top live caption &
+/// reply banner at `age_s` seconds after its last update.
+#[allow(clippy::too_many_arguments)]
+pub fn render_full_scene_with_caption_pixmap(
+    width: u32,
+    height: u32,
+    origin_x: i32,
+    origin_y: i32,
+    annotations: &[OverlayAnnotation],
+    timed_annotations: &[TimedAnnotation],
+    badges: &[NumberBadge],
+    buddy: &BuddyState,
+    caption_banner: Option<(&OverlayCaptionBanner, f64)>,
+    show_pill: bool,
+    show_confirm: bool,
+    confirmation_context: Option<&str>,
+    active_status: &str,
+    now_s: f64,
+) -> Option<Pixmap> {
+    if width == 0 || height == 0 {
+        return None;
     }
-
-    render_timed_annotations(&mut pixmap, timed_annotations, (origin_x, origin_y), now_s);
-
-    for badge in badges {
-        draw_number_badge(&mut pixmap, badge, origin_x, origin_y, width, height);
-    }
-
-    render_buddy(&mut pixmap, buddy, (origin_x, origin_y), now_s);
-
-    if show_pill
-        && let Some(pill) =
-            PillLayout::compute_with_context(width, show_confirm, confirmation_context)
-    {
-        draw_control_pill(&mut pixmap, pill, confirmation_context, active_status);
-    }
-
+    let mut pixmap = Pixmap::new(width, height)?;
+    render_full_scene_into(
+        &mut pixmap,
+        origin_x,
+        origin_y,
+        annotations,
+        timed_annotations,
+        badges,
+        buddy,
+        caption_banner,
+        show_pill,
+        show_confirm,
+        confirmation_context,
+        active_status,
+        now_s,
+    );
     Some(pixmap)
 }
 
@@ -1017,6 +1196,322 @@ fn draw_control_pill(
     }
 }
 
+fn normalize_single_line(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut prev_space = true;
+    for ch in input.chars() {
+        if ch.is_control() || ch.is_whitespace() {
+            if !prev_space {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+    if out.ends_with(' ') {
+        out.pop();
+    }
+    out
+}
+
+fn truncate_vector_text(text: &str, font_size: f32, max_width: f32) -> String {
+    if text.is_empty() || max_width <= 8.0 {
+        return String::new();
+    }
+    if measure_vector_text(text, font_size) <= max_width {
+        return text.to_owned();
+    }
+    let ellipsis = "...";
+    let ellipsis_w = measure_vector_text(ellipsis, font_size);
+    if ellipsis_w >= max_width {
+        return String::new();
+    }
+    let budget = max_width - ellipsis_w;
+    let mut best_byte_end = 0usize;
+    for (idx, ch) in text.char_indices() {
+        let next_end = idx + ch.len_utf8();
+        let candidate = text[..next_end].trim_end();
+        if measure_vector_text(candidate, font_size) <= budget {
+            best_byte_end = candidate.len();
+        } else {
+            break;
+        }
+    }
+    if best_byte_end == 0 {
+        return String::new();
+    }
+    let mut out = String::with_capacity(best_byte_end + ellipsis.len());
+    out.push_str(&text[..best_byte_end]);
+    out.push_str(ellipsis);
+    out
+}
+
+struct CaptionBannerLayout {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    header_text: String,
+    header_x: f32,
+    queue_pill: Option<(f32, f32, String)>,
+    divider_x: Option<f32>,
+    body_text: String,
+    body_x: f32,
+}
+
+fn layout_caption_banner(
+    monitor_rect: (f32, f32, f32, f32),
+    banner: &OverlayCaptionBanner,
+    avoid_control_pill: Option<HitRect>,
+) -> Option<CaptionBannerLayout> {
+    let (mon_x, mon_y, mon_w, mon_h) = monitor_rect;
+    if mon_w < 120.0 || mon_h < 60.0 {
+        return None;
+    }
+
+    let header_raw = normalize_single_line(&banner.header);
+    let header_base = if header_raw.is_empty() {
+        String::from("SkyStrike")
+    } else {
+        header_raw
+    };
+    let body_raw = normalize_single_line(&banner.text);
+
+    let header_fs = 13.0_f32;
+    let queue_fs = 11.2_f32;
+    let body_fs = 12.8_f32;
+    let pill_h = 36.0_f32;
+    let max_pill_w = (mon_w - 40.0).clamp(160.0, 920.0);
+
+    let pad_left = 14.0_f32;
+    let dot_span = 14.0_f32;
+    let pad_right = 16.0_f32;
+
+    let queue_label = (banner.queue_count > 0).then(|| format!("Queue · {}", banner.queue_count));
+    let queue_pill_w = queue_label
+        .as_deref()
+        .map(|lbl| measure_vector_text(lbl, queue_fs) + 16.0);
+
+    let max_header_w = (max_pill_w * 0.34).clamp(64.0, 200.0);
+    let header_text = truncate_vector_text(&header_base, header_fs, max_header_w);
+    let header_w = measure_vector_text(&header_text, header_fs);
+
+    let mut cursor = pad_left + dot_span;
+    let header_x_rel = cursor;
+    cursor += header_w;
+
+    let queue_rel = if let (Some(lbl), Some(qw)) = (queue_label, queue_pill_w) {
+        cursor += 10.0;
+        let qx = cursor;
+        cursor += qw;
+        Some((qx, qw, lbl))
+    } else {
+        None
+    };
+
+    let mut divider_rel = None;
+    let mut body_x_rel = cursor;
+    let mut body_text = String::new();
+    if !body_raw.is_empty() {
+        let divider_gap = 12.0_f32;
+        let remaining_for_body = max_pill_w - (cursor + divider_gap * 2.0 + 1.5 + pad_right);
+        if remaining_for_body >= 36.0 {
+            let fitted = truncate_vector_text(&body_raw, body_fs, remaining_for_body);
+            if !fitted.is_empty() {
+                cursor += divider_gap;
+                divider_rel = Some(cursor);
+                cursor += 1.5 + divider_gap;
+                body_x_rel = cursor;
+                cursor += measure_vector_text(&fitted, body_fs);
+                body_text = fitted;
+            }
+        }
+    }
+
+    let pill_w = (cursor + pad_right).clamp(112.0, max_pill_w);
+    let x = (mon_x + (mon_w - pill_w) * 0.5).clamp(
+        mon_x + 12.0,
+        (mon_x + mon_w - pill_w - 12.0).max(mon_x + 12.0),
+    );
+    let mut y = mon_y + 18.0;
+
+    // Never visually collide with the top-center Stop / physical-F8 control pill when active.
+    if let Some(ctrl) = avoid_control_pill {
+        let horiz_overlap = x < ctrl.right as f32 + 6.0 && (x + pill_w) > ctrl.left as f32 - 6.0;
+        let vert_overlap = y < ctrl.bottom as f32 + 4.0 && (y + pill_h) > ctrl.top as f32 - 4.0;
+        if horiz_overlap && vert_overlap {
+            let stacked_y = ctrl.bottom as f32 + 8.0;
+            let max_y = (mon_y + mon_h - pill_h - 8.0).max(mon_y + 8.0);
+            y = stacked_y.min(max_y);
+        }
+    }
+
+    Some(CaptionBannerLayout {
+        x,
+        y,
+        w: pill_w,
+        h: pill_h,
+        header_text,
+        header_x: x + header_x_rel,
+        queue_pill: queue_rel.map(|(qx, qw, lbl)| (x + qx, qw, lbl)),
+        divider_x: divider_rel.map(|dx| x + dx),
+        body_text,
+        body_x: x + body_x_rel,
+    })
+}
+
+/// Computes the top-of-monitor live caption banner rectangle `(x, y, width, height)` in
+/// overlay-local coordinates, centered at `y = primary_monitor_top + 18 px` (or stacked cleanly
+/// below the Stop/F8 pill when `avoid_control_pill` overlaps).
+pub fn compute_caption_banner_rect(
+    origin_x: i32,
+    origin_y: i32,
+    frame_width: u32,
+    frame_height: u32,
+    banner: &OverlayCaptionBanner,
+    avoid_control_pill: Option<HitRect>,
+) -> Option<(f32, f32, f32, f32)> {
+    let monitor_rect = primary_monitor_rect_in_frame(origin_x, origin_y, frame_width, frame_height);
+    let layout = layout_caption_banner(monitor_rect, banner, avoid_control_pill)?;
+    Some((layout.x, layout.y, layout.w, layout.h))
+}
+
+fn draw_caption_banner_in_monitor(
+    pixmap: &mut Pixmap,
+    monitor_rect: (f32, f32, f32, f32),
+    banner: &OverlayCaptionBanner,
+    alpha: f32,
+    avoid_control_pill: Option<HitRect>,
+) {
+    let Some(layout) = layout_caption_banner(monitor_rect, banner, avoid_control_pill) else {
+        return;
+    };
+    let x = layout.x;
+    let y = layout.y;
+    let w = layout.w;
+    let h = layout.h;
+    let radius = h * 0.5;
+
+    // 1. Soft dark drop shadow for clean legibility over bright apps & dark games alike
+    if let Some(shadow) = rounded_rect_path(x - 1.5, y + 3.0, w + 3.0, h + 1.5, radius + 1.5) {
+        let sp = paint_scaled([0x04, 0x06, 0x0A, 0x7A], alpha);
+        pixmap.fill_path(&shadow, &sp, FillRule::Winding, Transform::identity(), None);
+    }
+
+    // 2. Translucent obsidian-glass pill body + subtle upper specular sheen + crisp accent border
+    if let Some(pill) = rounded_rect_path(x, y, w, h, radius) {
+        let bg = paint_scaled([0x0D, 0x10, 0x17, 0xEC], alpha);
+        pixmap.fill_path(&pill, &bg, FillRule::Winding, Transform::identity(), None);
+
+        if let Some(sheen) = rounded_rect_path(x + 2.0, y + 1.5, w - 4.0, h * 0.44, radius * 0.55) {
+            let sheen_paint = paint_scaled([0xFF, 0xFF, 0xFF, 0x10], alpha);
+            pixmap.fill_path(
+                &sheen,
+                &sheen_paint,
+                FillRule::Winding,
+                Transform::identity(),
+                None,
+            );
+        }
+
+        let border_color = if banner.active {
+            [0xF9, 0x73, 0x16, 0xB8]
+        } else {
+            [0x64, 0x74, 0x8B, 0x99]
+        };
+        let border = paint_scaled(border_color, alpha);
+        let stroke = Stroke {
+            width: 1.35,
+            ..Default::default()
+        };
+        pixmap.stroke_path(&pill, &border, &stroke, Transform::identity(), None);
+    }
+
+    // 3. Glowing Strike Orange status dot
+    let dot_cx = x + 16.5;
+    let dot_cy = y + h * 0.5;
+    let dot_col = if banner.active {
+        companion::STRIKE_ORANGE
+    } else {
+        [0xF9, 0x73, 0x16, 0xCC]
+    };
+    if let Some(glow) = PathBuilder::from_circle(dot_cx, dot_cy, 6.4) {
+        let gp = paint_scaled([dot_col[0], dot_col[1], dot_col[2], 0x48], alpha);
+        pixmap.fill_path(&glow, &gp, FillRule::Winding, Transform::identity(), None);
+    }
+    if let Some(dot) = PathBuilder::from_circle(dot_cx, dot_cy, 3.6) {
+        let dp = paint_scaled(dot_col, alpha);
+        pixmap.fill_path(&dot, &dp, FillRule::Winding, Transform::identity(), None);
+    }
+
+    // 4. Crisp header text ("SkyStrike" or active phase header)
+    let header_fs = 13.0_f32;
+    let header_y = y + (h - header_fs) * 0.5 + 0.5;
+    draw_vector_text(
+        pixmap,
+        &layout.header_text,
+        layout.header_x,
+        header_y,
+        header_fs,
+        scale_alpha([0xF8, 0xFA, 0xFC, 0xFF], alpha),
+    );
+
+    // 5. Optional compact `Queue · N` pill when tasks are queued
+    if let Some((qx, qw, q_label)) = &layout.queue_pill {
+        let qh = 22.0_f32;
+        let qy = y + (h - qh) * 0.5;
+        if let Some(qpath) = rounded_rect_path(*qx, qy, *qw, qh, qh * 0.5) {
+            let qbg = paint_scaled([0xF9, 0x73, 0x16, 0x38], alpha);
+            pixmap.fill_path(&qpath, &qbg, FillRule::Winding, Transform::identity(), None);
+            let qborder = paint_scaled([0xF9, 0x73, 0x16, 0xCC], alpha);
+            let qstroke = Stroke {
+                width: 1.0,
+                ..Default::default()
+            };
+            pixmap.stroke_path(&qpath, &qborder, &qstroke, Transform::identity(), None);
+        }
+        let qfs = 11.2_f32;
+        draw_vector_text(
+            pixmap,
+            q_label,
+            *qx + 8.0,
+            qy + (qh - qfs) * 0.5 + 0.5,
+            qfs,
+            scale_alpha([0xFF, 0xED, 0xD5, 0xFF], alpha),
+        );
+    }
+
+    // 6. Hairline divider + live transcript / thinking / reply caption text
+    if let Some(dx) = layout.divider_x {
+        let mut pb = PathBuilder::new();
+        pb.move_to(dx, y + 9.0);
+        pb.line_to(dx, y + h - 9.0);
+        if let Some(line) = pb.finish() {
+            let div_paint = paint_scaled([0xFF, 0xFF, 0xFF, 0x34], alpha);
+            let div_stroke = Stroke {
+                width: 1.2,
+                line_cap: LineCap::Round,
+                ..Default::default()
+            };
+            pixmap.stroke_path(&line, &div_paint, &div_stroke, Transform::identity(), None);
+        }
+    }
+    if !layout.body_text.is_empty() {
+        let body_fs = 12.8_f32;
+        let body_y = y + (h - body_fs) * 0.5 + 0.5;
+        draw_vector_text(
+            pixmap,
+            &layout.body_text,
+            layout.body_x,
+            body_y,
+            body_fs,
+            scale_alpha([0xE5, 0xE9, 0xF0, 0xFF], alpha),
+        );
+    }
+}
+
 const QUESTION_MARK: [u8; 7] = [0x0e, 0x11, 0x02, 0x04, 0x04, 0x00, 0x04];
 
 // Drag labels are checked before UIA whitespace is normalized to spaces.
@@ -1152,6 +1647,7 @@ pub struct OverlaySceneState {
     pub badges: Vec<NumberBadge>,
     pub badge_targets: Vec<BadgeTarget>,
     pub buddy: BuddyState,
+    pub caption_banner: Option<(OverlayCaptionBanner, Instant)>,
     pub show_pill: bool,
     pub show_confirm: bool,
     pub prompt_id: Option<u64>,
@@ -1172,6 +1668,7 @@ impl Default for OverlaySceneState {
             badges: Vec::new(),
             badge_targets: Vec::new(),
             buddy: BuddyState::default(),
+            caption_banner: None,
             show_pill: false,
             show_confirm: false,
             prompt_id: None,
@@ -1217,26 +1714,59 @@ impl OverlaySceneState {
 
     /// Computes the next animation timer interval (ms), or `None` when completely idle/hidden
     /// so the overlay thread blocks at 0% CPU in `GetMessageW`.
+    #[cfg(test)]
     pub(crate) fn desired_animation_timer_ms(&self, now_s: f64) -> Option<u32> {
-        if self.buddy.is_animating(now_s)
-            || self
-                .timed_annotations
-                .iter()
-                .any(|item| item.needs_fast_tick(now_s))
+        self.desired_animation_timer_ms_at(now_s, Instant::now())
+    }
+
+    pub(crate) fn desired_animation_timer_ms_at(
+        &self,
+        now_s: f64,
+        now_instant: Instant,
+    ) -> Option<u32> {
+        let mut best_ms: Option<u32> = self.buddy.desired_tick_ms(now_s);
+        let mut fold_ms = |ms: u32| {
+            best_ms = Some(match best_ms {
+                Some(cur) => cur.min(ms),
+                None => ms,
+            });
+        };
+
+        if self
+            .timed_annotations
+            .iter()
+            .any(|item| item.needs_fast_tick(now_s))
         {
-            return Some(16);
-        }
-        let mut earliest_wake_s: Option<f64> = None;
-        for item in &self.timed_annotations {
-            if !item.is_expired(now_s) {
-                let wait = item.seconds_until_fade_start(now_s);
-                earliest_wake_s = Some(match earliest_wake_s {
-                    Some(cur) => cur.min(wait),
-                    None => wait,
-                });
+            fold_ms(16);
+        } else {
+            for item in &self.timed_annotations {
+                if !item.is_expired(now_s) {
+                    let wait = item.seconds_until_fade_start(now_s);
+                    fold_ms(((wait * 1000.0).ceil() as u32).clamp(16, 60_000));
+                }
             }
         }
-        earliest_wake_s.map(|secs| ((secs * 1000.0).ceil() as u32).clamp(16, 60_000))
+
+        if let Some((banner, updated_at)) = &self.caption_banner
+            && !banner.active
+            && !(banner.header.trim().is_empty()
+                && banner.text.trim().is_empty()
+                && banner.queue_count == 0)
+        {
+            let age_s = now_instant
+                .saturating_duration_since(*updated_at)
+                .as_secs_f64();
+            if age_s < CAPTION_BANNER_LIFETIME_S {
+                if age_s >= CAPTION_BANNER_HOLD_S - 0.04 {
+                    fold_ms(16);
+                } else {
+                    let wait = (CAPTION_BANNER_HOLD_S - age_s).max(0.0);
+                    fold_ms(((wait * 1000.0).ceil() as u32).clamp(16, 60_000));
+                }
+            }
+        }
+
+        best_ms
     }
 }
 
@@ -1246,6 +1776,7 @@ pub struct OverlaySession {
     displayed: Arc<Mutex<OverlaySceneState>>,
     actions: Arc<Mutex<Vec<OverlayAction>>>,
     shutdown: Arc<AtomicBool>,
+    redraw_count: Arc<AtomicU64>,
     started_at: Instant,
     #[cfg(windows)]
     worker_done: Arc<AtomicBool>,
@@ -1269,6 +1800,7 @@ impl OverlaySession {
         let actions = Arc::new(Mutex::new(Vec::new()));
         let displayed = Arc::new(Mutex::new(OverlaySceneState::default()));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let redraw_count = Arc::new(AtomicU64::new(0));
 
         #[cfg(windows)]
         {
@@ -1293,6 +1825,7 @@ impl OverlaySession {
                 displayed,
                 actions,
                 shutdown,
+                redraw_count,
                 started_at,
                 worker_done,
                 redraw_hwnd,
@@ -1308,6 +1841,7 @@ impl OverlaySession {
                 displayed,
                 actions,
                 shutdown,
+                redraw_count,
                 started_at,
             }
         }
@@ -1468,6 +2002,9 @@ impl OverlaySession {
 
     pub fn set_confirmation_context(&self, confirmation_context: Option<String>) {
         let mut state = self.state.lock();
+        if state.prompt_id.is_none() && state.confirmation_context == confirmation_context {
+            return;
+        }
         state.prompt_id = None;
         state.confirmation_context = confirmation_context;
         drop(state);
@@ -1475,12 +2012,20 @@ impl OverlaySession {
     }
 
     pub fn set_annotations(&self, annotations: Vec<OverlayAnnotation>) {
-        self.state.lock().annotations = annotations;
+        let mut state = self.state.lock();
+        if state.annotations == annotations {
+            return;
+        }
+        state.annotations = annotations;
+        drop(state);
         self.notify_redraw();
     }
 
     pub fn set_badges(&self, badges: Vec<NumberBadge>) {
         let mut state = self.state.lock();
+        if state.badges == badges && state.badge_targets.is_empty() {
+            return;
+        }
         state.badges = badges;
         state.badge_targets.clear();
         drop(state);
@@ -1488,7 +2033,12 @@ impl OverlaySession {
     }
 
     pub fn set_confirm_visible(&self, visible: bool) {
-        self.state.lock().show_confirm = visible;
+        let mut state = self.state.lock();
+        if state.show_confirm == visible {
+            return;
+        }
+        state.show_confirm = visible;
+        drop(state);
         self.notify_redraw();
     }
 
@@ -1497,12 +2047,55 @@ impl OverlaySession {
     pub fn set_buddy_mode(&self, mode: BuddyMode, caption: Option<String>) {
         let now_s = self.now_s();
         let mut state = self.state.lock();
+        let mode_unchanged = match (state.buddy.mode, mode) {
+            (BuddyMode::Listening { mic_level: a }, BuddyMode::Listening { mic_level: b }) => {
+                (a - b).abs() < 0.005
+            }
+            (a, b) => a == b,
+        };
+        if mode_unchanged && state.buddy.caption == caption {
+            return;
+        }
         if state.buddy.born_s == 0.0 && mode.is_visible() {
             state.buddy.born_s = now_s;
         }
         state.buddy.set_mode(mode, caption, now_s);
         drop(state);
         self.notify_redraw();
+    }
+
+    /// Selects the visual cursor silhouette style rendered by the companion cursor.
+    pub fn set_cursor_style(&self, style: CursorStyle) {
+        let mut state = self.state.lock();
+        if state.buddy.style == style {
+            return;
+        }
+        state.buddy.style = style;
+        drop(state);
+        self.notify_redraw();
+    }
+
+    /// Updates the always-on-top top-of-monitor live caption & reply banner.
+    /// Skips redundant redraws when the banner contents are unchanged so faded banners never
+    /// reset their auto-fade timer when callers resync identical state.
+    pub fn set_caption_banner(&self, banner: Option<OverlayCaptionBanner>) {
+        let mut state = self.state.lock();
+        let current = state.caption_banner.as_ref().map(|(b, _)| b);
+        if current == banner.as_ref() {
+            return;
+        }
+        state.caption_banner = banner.map(|b| (b, Instant::now()));
+        drop(state);
+        self.notify_redraw();
+    }
+
+    /// Returns a snapshot of the currently configured top-of-monitor caption banner.
+    pub fn caption_banner(&self) -> Option<OverlayCaptionBanner> {
+        self.state
+            .lock()
+            .caption_banner
+            .as_ref()
+            .map(|(b, _)| b.clone())
     }
 
     /// Launches a smooth upward-arcing quadratic Bezier flight for the companion cursor to `(x, y)`.
@@ -1588,8 +2181,17 @@ impl OverlaySession {
     /// Renders a local snapshot pixmap for previewing or offline verification.
     pub fn render_snapshot(&self) -> Option<Pixmap> {
         let now_s = self.now_s();
+        let now_instant = Instant::now();
         let st = self.state.lock();
-        render_full_scene_pixmap(
+        let banner = st.caption_banner.as_ref().map(|(b, updated_at)| {
+            (
+                b,
+                now_instant
+                    .saturating_duration_since(*updated_at)
+                    .as_secs_f64(),
+            )
+        });
+        render_full_scene_with_caption_pixmap(
             st.width,
             st.height,
             st.origin_x,
@@ -1598,6 +2200,7 @@ impl OverlaySession {
             &st.timed_annotations,
             &st.badges,
             &st.buddy,
+            banner,
             st.show_pill,
             st.show_confirm,
             st.confirmation_context.as_deref(),
@@ -1606,7 +2209,13 @@ impl OverlaySession {
         )
     }
 
+    #[cfg(test)]
+    fn redraw_count(&self) -> u64 {
+        self.redraw_count.load(Ordering::Relaxed)
+    }
+
     fn notify_redraw(&self) {
+        self.redraw_count.fetch_add(1, Ordering::Relaxed);
         #[cfg(windows)]
         if let Some(raw_hwnd) = *self.redraw_hwnd.lock() {
             use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
@@ -1950,7 +2559,8 @@ mod win_layered {
             }
             WM_DISPLAYCHANGE | WM_DPICHANGED => {
                 unsafe {
-                    let _ = PostMessageW(Some(hwnd), WM_SKY_REDRAW, WPARAM(0), LPARAM(0));
+                    // WPARAM(1) signals the loop to re-query virtual_desktop_bounds().
+                    let _ = PostMessageW(Some(hwnd), WM_SKY_REDRAW, WPARAM(1), LPARAM(0));
                 }
                 LRESULT(0)
             }
@@ -2061,7 +2671,15 @@ mod win_layered {
                 return;
             }
         };
-        let mut prev_rgba: Option<Vec<u8>> = None;
+        let Some(mut frame_pixmap) = Pixmap::new(vw, vh) else {
+            unsafe {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let _ = DestroyWindow(hwnd);
+            }
+            return;
+        };
+        let mut prev_rgba: Vec<u8> = Vec::new();
+        let mut has_prev_rgba = false;
         let mut active_timer_ms: Option<u32> = None;
         let sync_timer = |hwnd: HWND, desired: Option<u32>, active: &mut Option<u32>| {
             if *active == desired {
@@ -2085,7 +2703,9 @@ mod win_layered {
             &state,
             &host,
             &mut dib,
+            &mut frame_pixmap,
             &mut prev_rgba,
+            &mut has_prev_rgba,
             vx,
             vy,
             started_at.elapsed().as_secs_f64(),
@@ -2100,19 +2720,21 @@ mod win_layered {
             }
             let is_anim_tick = msg.message == WM_TIMER && msg.wParam.0 == ANIM_TIMER_ID;
             if msg.message == WM_SKY_REDRAW || is_anim_tick {
-                if msg.message == WM_SKY_REDRAW {
+                if msg.message == WM_SKY_REDRAW && msg.wParam.0 != 0 {
                     let (nx, ny, nw_raw, nh_raw) = virtual_desktop_bounds();
                     let nw = nw_raw.max(640);
                     let nh = nh_raw.max(480);
                     if (nx, ny, nw, nh) != (vx, vy, vw, vh)
-                        && let Ok(new_dib) = DibSurface::new(nw, nh)
+                        && let (Ok(new_dib), Some(new_pix)) =
+                            (DibSurface::new(nw, nh), Pixmap::new(nw, nh))
                     {
                         vx = nx;
                         vy = ny;
                         vw = nw;
                         vh = nh;
                         dib = new_dib;
-                        prev_rgba = None;
+                        frame_pixmap = new_pix;
+                        has_prev_rgba = false;
                         {
                             let mut st = state.lock();
                             st.origin_x = vx;
@@ -2138,7 +2760,9 @@ mod win_layered {
                     &state,
                     &host,
                     &mut dib,
+                    &mut frame_pixmap,
                     &mut prev_rgba,
+                    &mut has_prev_rgba,
                     vx,
                     vy,
                     started_at.elapsed().as_secs_f64(),
@@ -2165,39 +2789,55 @@ mod win_layered {
         state: &Arc<Mutex<OverlaySceneState>>,
         host: &HostContext,
         dib: &mut DibSurface,
-        prev_rgba: &mut Option<Vec<u8>>,
+        frame_pixmap: &mut Pixmap,
+        prev_rgba: &mut Vec<u8>,
+        has_prev_rgba: &mut bool,
         offset_x: i32,
         offset_y: i32,
         now_s: f64,
     ) -> Option<u32> {
+        let now_instant = Instant::now();
         let (st, next_timer_ms) = {
             let mut guard = state.lock();
             guard.buddy.advance(now_s);
             guard
                 .timed_annotations
                 .retain(|item| !item.is_expired(now_s));
-            let next_ms = guard.desired_animation_timer_ms(now_s);
+            let next_ms = guard.desired_animation_timer_ms_at(now_s, now_instant);
             (guard.clone(), next_ms)
         };
-        let Some(pixmap) = render_full_scene_pixmap(
-            dib.width,
-            dib.height,
+        if frame_pixmap.width() != dib.width || frame_pixmap.height() != dib.height {
+            let Some(resized) = Pixmap::new(dib.width, dib.height) else {
+                return next_timer_ms;
+            };
+            *frame_pixmap = resized;
+            *has_prev_rgba = false;
+        }
+        let banner_with_age = st.caption_banner.as_ref().map(|(b, updated_at)| {
+            (
+                b,
+                now_instant
+                    .saturating_duration_since(*updated_at)
+                    .as_secs_f64(),
+            )
+        });
+        render_full_scene_into(
+            frame_pixmap,
             offset_x,
             offset_y,
             &st.annotations,
             &st.timed_annotations,
             &st.badges,
             &st.buddy,
+            banner_with_age,
             st.show_pill,
             st.show_confirm,
             st.confirmation_context.as_deref(),
             &st.status_label,
             now_s,
-        ) else {
-            return next_timer_ms;
-        };
+        );
 
-        let rgba = pixmap.data();
+        let rgba = frame_pixmap.data();
         // A control can change even if the rendered badge pixels do not.
         // Never revive a cancelled press when an old scene reappears.
         let presented = |scene: OverlaySceneState| {
@@ -2214,10 +2854,11 @@ mod win_layered {
         };
         // A repeated action can have identical pixels but a different prompt
         // ID. Require a successful presentation for the new ID as well.
+        let prev_slice = (*has_prev_rgba).then_some(prev_rgba.as_slice());
         let band = if st.prompt_id.is_some() && st.prompt_id != host.state.lock().prompt_id {
             DirtyBand::Full
         } else {
-            compute_dirty_band(prev_rgba.as_deref(), rgba, dib.width, dib.height)
+            compute_dirty_band(prev_slice, rgba, dib.width, dib.height)
         };
         let (top_row, bottom_row, dirty_rect) = match band {
             DirtyBand::Identical => {
@@ -2239,6 +2880,21 @@ mod win_layered {
 
         let dib_width = dib.width;
         rgba_to_bgra_band(rgba, dib.as_bytes_mut(), dib_width, top_row, bottom_row);
+
+        let sync_prev_band = |prev: &mut Vec<u8>, has_prev: &mut bool| {
+            if !*has_prev || prev.len() != rgba.len() {
+                prev.resize(rgba.len(), 0);
+                prev.copy_from_slice(rgba);
+                *has_prev = true;
+            } else {
+                let stride = dib_width as usize * 4;
+                let start = top_row as usize * stride;
+                let end = (bottom_row as usize * stride)
+                    .min(rgba.len())
+                    .min(prev.len());
+                prev[start..end].copy_from_slice(&rgba[start..end]);
+            }
+        };
 
         let pt_dst = POINT {
             x: offset_x,
@@ -2271,7 +2927,7 @@ mod win_layered {
                     prcDirty: &dirty,
                 };
                 if UpdateLayeredWindowIndirect(hwnd, &info).as_bool() {
-                    *prev_rgba = Some(rgba.to_vec());
+                    sync_prev_band(prev_rgba, has_prev_rgba);
                     presented(st);
                     return next_timer_ms;
                 }
@@ -2289,10 +2945,10 @@ mod win_layered {
             )
             .is_ok()
             {
-                *prev_rgba = Some(rgba.to_vec());
+                sync_prev_band(prev_rgba, has_prev_rgba);
                 presented(st);
             } else {
-                *prev_rgba = None;
+                *has_prev_rgba = false;
             }
         }
         next_timer_ms
@@ -2855,6 +3511,361 @@ mod tests {
             session.state.lock().desired_animation_timer_ms(10.0),
             None,
             "returning to Hidden + cleared annotations must stop animation timer"
+        );
+    }
+
+    #[test]
+    fn caption_banner_renders_top_center_stays_click_through_and_auto_fades() {
+        let active_banner = OverlayCaptionBanner {
+            header: "SkyStrike".into(),
+            text: "Drawing a smiling sun in MS Paint with smooth strokes...".into(),
+            queue_count: 2,
+            active: true,
+        };
+        let settled_banner = OverlayCaptionBanner {
+            header: "SkyStrike".into(),
+            text: "Done! I painted the sun on your canvas.".into(),
+            queue_count: 0,
+            active: false,
+        };
+
+        // Active banner stays full opacity regardless of age.
+        assert_eq!(caption_banner_opacity(&active_banner, 0.0), 1.0);
+        assert_eq!(caption_banner_opacity(&active_banner, 30.0), 1.0);
+
+        // Inactive banner holds full opacity until ~6.5 s, fades smoothly to 0 by 7.0 s.
+        assert_eq!(caption_banner_opacity(&settled_banner, 0.0), 1.0);
+        assert_eq!(caption_banner_opacity(&settled_banner, 6.0), 1.0);
+        let mid_fade = caption_banner_opacity(&settled_banner, 6.75);
+        assert!(
+            (0.4..=0.6).contains(&mid_fade),
+            "expected ~0.5 mid-fade opacity at 6.75 s, got {mid_fade}"
+        );
+        assert_eq!(caption_banner_opacity(&settled_banner, 7.0), 0.0);
+        assert_eq!(caption_banner_opacity(&settled_banner, 12.0), 0.0);
+
+        // Default scene has no caption banner and renders zero pixels.
+        assert!(OverlaySceneState::default().caption_banner.is_none());
+        let empty = render_full_scene_with_caption_pixmap(
+            960,
+            540,
+            0,
+            0,
+            &[],
+            &[],
+            &[],
+            &BuddyState::default(),
+            None,
+            false,
+            false,
+            None,
+            "READY",
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(
+            empty
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] > 0)
+                .count(),
+            0
+        );
+
+        // Top-of-monitor placement centers horizontally at y = 18 px on headless canvas.
+        let (bx, by, bw, bh) =
+            compute_caption_banner_rect(0, 0, 960, 540, &active_banner, None).unwrap();
+        assert!((by - 18.0).abs() < 0.01, "expected y=18, got {by}");
+        assert!(
+            ((bx + bw * 0.5) - 480.0).abs() < 1.0,
+            "banner must be centered horizontally: x={bx}, w={bw}"
+        );
+        assert!(bh >= 32.0 && bw >= 200.0);
+
+        // Strictly click-through (HTTRANSPARENT -> OverlayAction::None) across the banner rect!
+        assert_eq!(
+            hit_test_scene(
+                960,
+                540,
+                0,
+                0,
+                false,
+                false,
+                None,
+                &[],
+                (bx + bw * 0.5) as i32,
+                (by + bh * 0.5) as i32,
+            ),
+            OverlayAction::None
+        );
+
+        // Render active banner (with Queue · 2 pill) and confirm crisp pixels in top band.
+        let pix_active = render_full_scene_with_caption_pixmap(
+            960,
+            540,
+            0,
+            0,
+            &[],
+            &[],
+            &[],
+            &BuddyState::default(),
+            Some((&active_banner, 0.0)),
+            false,
+            false,
+            None,
+            "WORKING",
+            0.0,
+        )
+        .unwrap();
+        let top_lit: usize = (10..70)
+            .flat_map(|y| (0..960).map(move |x| (y * 960 + x) * 4))
+            .filter(|&idx| pix_active.data()[idx + 3] > 0)
+            .count();
+        assert!(
+            top_lit > 1200,
+            "expected rich caption pill pixels in top band, got {top_lit}"
+        );
+
+        // Render expired inactive banner (age = 7.5 s) -> zero pixels drawn!
+        let pix_expired = render_full_scene_with_caption_pixmap(
+            960,
+            540,
+            0,
+            0,
+            &[],
+            &[],
+            &[],
+            &BuddyState::default(),
+            Some((&settled_banner, 7.5)),
+            false,
+            false,
+            None,
+            "READY",
+            0.0,
+        )
+        .unwrap();
+        assert_eq!(
+            pix_expired
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .filter(|px| px[3] > 0)
+                .count(),
+            0,
+            "expired inactive caption banner must render zero pixels"
+        );
+
+        // Verify animation timer schedules a low-CPU wake during hold, 16 ms during fade, None after expiry.
+        let base = Instant::now();
+        let mut scene = OverlaySceneState {
+            caption_banner: Some((settled_banner.clone(), base)),
+            ..Default::default()
+        };
+        let hold_wake = scene
+            .desired_animation_timer_ms_at(0.0, base + std::time::Duration::from_secs(1))
+            .expect("should schedule wake before fade starts");
+        assert!(
+            hold_wake >= 5000,
+            "expected long low-CPU wake during hold, got {hold_wake} ms"
+        );
+        assert_eq!(
+            scene.desired_animation_timer_ms_at(0.0, base + std::time::Duration::from_millis(6700)),
+            Some(16),
+            "expected 16 ms fade-out ticks near 6.7 s"
+        );
+        assert_eq!(
+            scene.desired_animation_timer_ms_at(0.0, base + std::time::Duration::from_secs(8)),
+            None,
+            "expected None timer once banner has fully faded"
+        );
+        scene.caption_banner = Some((active_banner, base));
+        assert_eq!(
+            scene.desired_animation_timer_ms_at(0.0, base + std::time::Duration::from_secs(10)),
+            None,
+            "active static caption banner alone should not spin CPU timer"
+        );
+    }
+
+    #[test]
+    fn caption_banner_truncates_very_long_text_and_stacks_cleanly_below_control_pill() {
+        let long_banner = OverlayCaptionBanner {
+            header: "SkyStrike".into(),
+            text: "A very long spoken reply that keeps going ".repeat(12),
+            queue_count: 3,
+            active: true,
+        };
+        let pill = PillLayout::compute_with_context(800, false, None).unwrap();
+        let (bx, by, bw, bh) =
+            compute_caption_banner_rect(0, 0, 800, 480, &long_banner, Some(pill.container))
+                .unwrap();
+        assert!(
+            bx >= 12.0 && bx + bw <= 788.1,
+            "banner escaped canvas width"
+        );
+        assert!(
+            by >= pill.container.bottom as f32 + 7.5,
+            "banner should stack cleanly below active Stop pill: by={by}, pill_bottom={}",
+            pill.container.bottom
+        );
+        assert!(by + bh <= 472.0);
+    }
+
+    #[test]
+    fn overlay_session_equality_guards_dedup_redundant_redraws_and_reuse_pixmap() {
+        let session = OverlaySession::start(640, 360, false);
+        assert_eq!(session.redraw_count(), 0);
+
+        // 1. set_annotations equality guard
+        let anns = vec![OverlayAnnotation::strike_box("b1", 10.0, 20.0, 80.0, 40.0)];
+        session.set_annotations(anns.clone());
+        assert_eq!(session.redraw_count(), 1);
+        session.set_annotations(anns);
+        assert_eq!(
+            session.redraw_count(),
+            1,
+            "identical set_annotations must skip redundant redraw"
+        );
+
+        // 2. set_badges equality guard
+        let badges = vec![NumberBadge {
+            index: 1,
+            element_id: 1,
+            badge_x: 100,
+            badge_y: 100,
+            target_x: 100,
+            target_y: 100,
+            label: "Save".into(),
+        }];
+        session.set_badges(badges.clone());
+        assert_eq!(session.redraw_count(), 2);
+        session.set_badges(badges);
+        assert_eq!(
+            session.redraw_count(),
+            2,
+            "identical set_badges must skip redundant redraw"
+        );
+
+        // 3. set_confirm_visible equality guard
+        session.set_confirm_visible(false);
+        assert_eq!(session.redraw_count(), 2);
+        session.set_confirm_visible(true);
+        assert_eq!(session.redraw_count(), 3);
+        session.set_confirm_visible(true);
+        assert_eq!(
+            session.redraw_count(),
+            3,
+            "identical set_confirm_visible must skip redundant redraw"
+        );
+
+        // 4. set_buddy_mode equality guard (including Listening float tolerance)
+        session.set_buddy_mode(BuddyMode::Thinking, Some("Thinking...".into()));
+        assert_eq!(session.redraw_count(), 4);
+        session.set_buddy_mode(BuddyMode::Thinking, Some("Thinking...".into()));
+        assert_eq!(
+            session.redraw_count(),
+            4,
+            "identical set_buddy_mode must skip redundant redraw"
+        );
+        session.set_buddy_mode(BuddyMode::Listening { mic_level: 0.500 }, None);
+        assert_eq!(session.redraw_count(), 5);
+        session.set_buddy_mode(BuddyMode::Listening { mic_level: 0.501 }, None);
+        assert_eq!(
+            session.redraw_count(),
+            5,
+            "sub-0.005 mic_level jitter must skip redundant redraw"
+        );
+
+        // 5. set_cursor_style equality guard
+        session.set_cursor_style(CursorStyle::default());
+        assert_eq!(session.redraw_count(), 5);
+        session.set_cursor_style(CursorStyle::CometCore);
+        assert_eq!(session.redraw_count(), 6);
+        assert_eq!(session.buddy_state().style, CursorStyle::CometCore);
+        session.set_cursor_style(CursorStyle::CometCore);
+        assert_eq!(
+            session.redraw_count(),
+            6,
+            "identical set_cursor_style must skip redundant redraw"
+        );
+
+        // 6. set_caption_banner equality guard + render_snapshot integration
+        let banner = OverlayCaptionBanner {
+            header: "SkyStrike".into(),
+            text: "Heard: open Blender".into(),
+            queue_count: 1,
+            active: true,
+        };
+        session.set_caption_banner(Some(banner.clone()));
+        assert_eq!(session.redraw_count(), 7);
+        assert_eq!(session.caption_banner(), Some(banner.clone()));
+        session.set_caption_banner(Some(banner.clone()));
+        assert_eq!(
+            session.redraw_count(),
+            7,
+            "identical set_caption_banner must skip redundant redraw"
+        );
+
+        let snap = session.render_snapshot().expect("snapshot with caption");
+        let lit = snap
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] > 0)
+            .count();
+        assert!(lit > 1000);
+
+        // 7. Reusing a persistent Pixmap via render_full_scene_into clears prior frame cleanly
+        let mut reusable = Pixmap::new(320, 180).unwrap();
+        render_full_scene_into(
+            &mut reusable,
+            0,
+            0,
+            &[],
+            &[],
+            &[],
+            &BuddyState::default(),
+            Some((&banner, 0.0)),
+            false,
+            false,
+            None,
+            "READY",
+            0.0,
+        );
+        assert!(
+            reusable
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 0)
+        );
+        render_full_scene_into(
+            &mut reusable,
+            0,
+            0,
+            &[],
+            &[],
+            &[],
+            &BuddyState::default(),
+            None,
+            false,
+            false,
+            None,
+            "READY",
+            0.0,
+        );
+        assert!(
+            reusable
+                .data()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|px| px[3] == 0),
+            "reusable pixmap must clear cleanly to transparent when scene empties"
         );
     }
 }

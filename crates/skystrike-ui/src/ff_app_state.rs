@@ -20,8 +20,10 @@
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -384,35 +386,37 @@ fn parse_step_command(line: &str) -> Option<StepCommand> {
     // Handle clear / ink clear and element-targeted commands directly so they
     // work even when no live accessibility element table is attached.
     let mut parts = trimmed.splitn(2, char::is_whitespace);
-    let raw_verb = parts.next()?.trim_matches('`').to_ascii_lowercase();
+    let raw_verb = parts.next()?.trim_matches('`');
     let rest = parts.next().unwrap_or("").trim();
 
-    if raw_verb == "clear" || (raw_verb == "ink" && rest.eq_ignore_ascii_case("clear")) {
+    if raw_verb.eq_ignore_ascii_case("clear")
+        || (raw_verb.eq_ignore_ascii_case("ink") && rest.eq_ignore_ascii_case("clear"))
+    {
         return Some(StepCommand::ClearInk);
     }
 
-    if matches!(
-        raw_verb.as_str(),
-        "type" | "write" | "press" | "click" | "focus" | "point"
-    ) && rest.starts_with('#')
+    if rest.starts_with('#')
         && let Some((el, tail)) = parse_element_id_prefix(rest)
     {
-        return match raw_verb.as_str() {
-            "type" | "write" => {
-                let text = extract_quoted_tail(tail)?;
-                if text.is_empty() {
-                    None
-                } else {
-                    Some(StepCommand::TypeElement { el, text })
-                }
-            }
-            "press" | "click" => Some(StepCommand::PressElement),
-            "focus" => Some(StepCommand::FocusElement),
-            "point" => Some(StepCommand::Point(
+        if raw_verb.eq_ignore_ascii_case("type") || raw_verb.eq_ignore_ascii_case("write") {
+            let text = extract_quoted_tail(tail)?;
+            return if text.is_empty() {
+                None
+            } else {
+                Some(StepCommand::TypeElement { el, text })
+            };
+        }
+        if raw_verb.eq_ignore_ascii_case("press") || raw_verb.eq_ignore_ascii_case("click") {
+            return Some(StepCommand::PressElement);
+        }
+        if raw_verb.eq_ignore_ascii_case("focus") {
+            return Some(StepCommand::FocusElement);
+        }
+        if raw_verb.eq_ignore_ascii_case("point") {
+            return Some(StepCommand::Point(
                 extract_quoted_tail(tail).unwrap_or_default(),
-            )),
-            _ => None,
-        };
+            ));
+        }
     }
 
     // Delegate everything else to the canonical Freefall line grammar parser.
@@ -551,29 +555,87 @@ impl TaskRecord {
     /// - A request title that was itself typing (`type hello world`) matching a
     ///   typed step becomes `type [typed 11 chars]`.
     pub fn persisted(&self) -> Self {
-        let typed: Vec<String> = self.steps.iter().filter_map(Step::typed_text).collect();
-        let mut r = self.clone();
-        r.steps = self
+        let mut typed: Vec<String> = Vec::new();
+        let mut step_redactions: Vec<Option<(usize, Option<i64>)>> =
+            Vec::with_capacity(self.steps.len());
+        for s in &self.steps {
+            match parse_step_command(&s.line) {
+                Some(StepCommand::Type(t)) => {
+                    step_redactions.push(Some((t.chars().count(), None)));
+                    typed.push(t);
+                }
+                Some(StepCommand::TypeElement { el, text }) => {
+                    step_redactions.push(Some((text.chars().count(), Some(el))));
+                    typed.push(text);
+                }
+                _ => step_redactions.push(None),
+            }
+        }
+        let mut scrub_entries: Vec<(&str, usize)> = typed
+            .iter()
+            .filter_map(|v| {
+                let len = v.chars().count();
+                (len >= 3).then_some((v.as_str(), len))
+            })
+            .collect();
+        scrub_entries.sort_by_key(|&(_, len)| Reverse(len));
+        let scrub_pairs: Vec<(&str, String)> = scrub_entries
+            .into_iter()
+            .map(|(v, len)| (v, format!("[typed {len} chars]")))
+            .collect();
+        let scrub_with = |input: &str| -> String {
+            let mut acc = input.to_owned();
+            for (value, tag) in &scrub_pairs {
+                if acc.contains(*value) {
+                    acc = acc.replace(*value, tag);
+                }
+            }
+            acc
+        };
+        let steps = self
             .steps
             .iter()
-            .map(|s| {
-                if s.typed_text().is_some() {
-                    return s.persisted();
-                }
+            .zip(step_redactions)
+            .map(|(s, redaction)| {
                 let mut kept = s.clone();
-                kept.line = Self::scrub(&s.line, &typed);
-                kept.text = Self::scrub(&s.text, &typed);
+                if let Some((n, el)) = redaction {
+                    let chars = if n == 1 { "char" } else { "chars" };
+                    kept.line = match el {
+                        Some(el) => format!("type #{el} [typed {n} {chars}]"),
+                        None => format!("type [typed {n} {chars}]"),
+                    };
+                    kept.text = format!("Typed {n} {chars}");
+                } else if !scrub_pairs.is_empty() {
+                    kept.line = scrub_with(&s.line);
+                    kept.text = scrub_with(&s.text);
+                }
                 kept
             })
             .collect();
-        r.notes = self.notes.iter().map(|n| Self::scrub(n, &typed)).collect();
-        if let Some(value) = Self::typed_request(&self.title)
+        let notes = if scrub_pairs.is_empty() {
+            self.notes.clone()
+        } else {
+            self.notes.iter().map(|n| scrub_with(n)).collect()
+        };
+        let title = if let Some(value) = Self::typed_request(&self.title)
             && typed.iter().any(|t| t == &value)
         {
             let head = self.title.trim().split(' ').next().unwrap_or("type");
-            r.title = format!("{head} {}", Self::length(&value));
+            format!("{head} {}", Self::length(&value))
+        } else {
+            self.title.clone()
+        };
+        Self {
+            id: self.id.clone(),
+            run: self.run.clone(),
+            title,
+            state: self.state.clone(),
+            started: self.started,
+            ended: self.ended,
+            mode: self.mode.clone(),
+            notes,
+            steps,
         }
-        r
     }
 
     /// True when the title was redacted to a length placeholder (Replay has nothing to run).
@@ -592,31 +654,46 @@ impl TaskRecord {
         let trimmed = title.trim();
         let (verb, rest_raw) = trimmed.split_once(' ')?;
 
-        if !matches!(verb.to_ascii_lowercase().as_str(), "type" | "write") {
+        if !verb.eq_ignore_ascii_case("type") && !verb.eq_ignore_ascii_case("write") {
             return None;
         }
-        let mut rest = rest_raw.to_owned();
-        let chars: Vec<char> = rest.chars().collect();
-        if chars.len() >= 2
-            && matches!(chars[0], '"' | '\'' | '“' | '‘')
-            && matches!(chars[chars.len() - 1], '"' | '\'' | '”' | '’')
+        let mut chars = rest_raw.chars();
+        let rest = if let (Some(first), Some(last)) = (chars.next(), chars.next_back())
+            && matches!(first, '"' | '\'' | '“' | '‘')
+            && matches!(last, '"' | '\'' | '”' | '’')
         {
-            rest = chars[1..chars.len() - 1].iter().collect();
+            chars.as_str()
+        } else {
+            rest_raw
+        };
+        if rest.is_empty() {
+            None
+        } else {
+            Some(rest.to_owned())
         }
-        if rest.is_empty() { None } else { Some(rest) }
     }
 
     /// Replaces every value of 3 or more Unicode scalars (longest first) with its length tag.
     pub fn scrub(s: &str, values: &[String]) -> String {
-        let mut ordered: Vec<&str> = values
+        let mut ordered: Vec<(&str, usize)> = values
             .iter()
-            .map(String::as_str)
-            .filter(|v| v.chars().count() >= 3)
+            .filter_map(|v| {
+                let len = v.chars().count();
+                (len >= 3).then_some((v.as_str(), len))
+            })
             .collect();
-        ordered.sort_by_key(|v| Reverse(v.chars().count()));
-        ordered.into_iter().fold(s.to_owned(), |acc, value| {
-            acc.replace(value, &Self::length(value))
-        })
+        if ordered.is_empty() {
+            return s.to_owned();
+        }
+        ordered.sort_by_key(|&(_, len)| Reverse(len));
+        let mut acc = s.to_owned();
+        for (value, len) in ordered {
+            if acc.contains(value) {
+                let tag = format!("[typed {len} chars]");
+                acc = acc.replace(value, &tag);
+            }
+        }
+        acc
     }
 }
 
@@ -663,6 +740,24 @@ fn default_true() -> bool {
     true
 }
 
+fn run_matches_session(run: Option<&str>, session: Option<&str>) -> bool {
+    let Some(r) = run else {
+        return false;
+    };
+    let s = session.unwrap_or("");
+    r.strip_prefix(s).is_some_and(|rest| rest.starts_with('/'))
+}
+
+fn run_matches_task(run: Option<&str>, session: Option<&str>, task_id: &str) -> bool {
+    let Some(r) = run else {
+        return false;
+    };
+    let s = session.unwrap_or("");
+    r.strip_prefix(s)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .is_some_and(|rest| rest == task_id)
+}
+
 /// History bookkeeping: brain events land strictly on the record of their own session run.
 pub struct TaskBook;
 
@@ -695,9 +790,11 @@ impl TaskBook {
     ) where
         F: FnOnce() -> String,
     {
-        let key = Self::run(session, &update.task_id);
         let is_terminal = update.state == "done" || update.state == "stopped";
-        if let Some(i) = tasks.iter().position(|r| r.run.as_deref() == Some(&key)) {
+        if let Some(i) = tasks
+            .iter()
+            .position(|r| run_matches_task(r.run.as_deref(), session, &update.task_id))
+        {
             tasks[i].state = update.state.clone();
             tasks[i].title = update.title.clone();
             if let Some(notes) = &update.notes {
@@ -707,6 +804,7 @@ impl TaskBook {
                 tasks[i].ended = Some(now_secs);
             }
         } else {
+            let key = Self::run(session, &update.task_id);
             tasks.insert(
                 0,
                 TaskRecord {
@@ -728,29 +826,25 @@ impl TaskBook {
 
     /// Keeps the newest 200 finished/stale records plus all unfinished (`active` or
     /// `queued`) runs belonging to the current `session`.
-    pub fn retaining_history(tasks: Vec<TaskRecord>, session: Option<&str>) -> Vec<TaskRecord> {
-        let prefix = Self::run(session, "");
+    pub fn retaining_history(mut tasks: Vec<TaskRecord>, session: Option<&str>) -> Vec<TaskRecord> {
         let mut kept = 0usize;
+        tasks.retain(|task| {
+            let is_current_unfinished = (task.state == "active" || task.state == "queued")
+                && run_matches_session(task.run.as_deref(), session);
+            if is_current_unfinished {
+                return true;
+            }
+            kept += 1;
+            kept <= MAX_RETAINED_HISTORY
+        });
         tasks
-            .into_iter()
-            .filter(|task| {
-                let is_current_unfinished = (task.state == "active" || task.state == "queued")
-                    && task.run.as_deref().is_some_and(|r| r.starts_with(&prefix));
-                if is_current_unfinished {
-                    return true;
-                }
-                kept += 1;
-                kept <= MAX_RETAINED_HISTORY
-            })
-            .collect()
     }
 
     /// Index of the active task belonging to `session` (never a stale record from history).
     pub fn active_index(session: Option<&str>, tasks: &[TaskRecord]) -> Option<usize> {
-        let prefix = Self::run(session, "");
-        tasks.iter().position(|t| {
-            t.state == "active" && t.run.as_deref().is_some_and(|r| r.starts_with(&prefix))
-        })
+        tasks
+            .iter()
+            .position(|t| t.state == "active" && run_matches_session(t.run.as_deref(), session))
     }
 
     /// Records a completed command as a step of the active task, updating in place
@@ -772,9 +866,8 @@ impl TaskBook {
         session: Option<&str>,
         tasks: &[TaskRecord],
     ) -> Option<(usize, usize)> {
-        let prefix = Self::run(session, "");
         for (i, task) in tasks.iter().enumerate() {
-            if task.run.as_deref().is_some_and(|r| r.starts_with(&prefix))
+            if run_matches_session(task.run.as_deref(), session)
                 && let Some(j) = task.steps.iter().position(|s| s.id == cmd_id)
             {
                 return Some((i, j));
@@ -817,9 +910,19 @@ impl HistoryStore {
 
     /// Encodes retained, redacted task records as JSON bytes.
     pub fn encoded(tasks: &[TaskRecord], session: Option<&str>) -> Option<Vec<u8>> {
-        let persisted: Vec<TaskRecord> = TaskBook::retaining_history(tasks.to_vec(), session)
-            .into_iter()
-            .map(|r| r.persisted())
+        let mut kept = 0usize;
+        let persisted: Vec<TaskRecord> = tasks
+            .iter()
+            .filter(|task| {
+                let is_current_unfinished = (task.state == "active" || task.state == "queued")
+                    && run_matches_session(task.run.as_deref(), session);
+                if is_current_unfinished {
+                    return true;
+                }
+                kept += 1;
+                kept <= MAX_RETAINED_HISTORY
+            })
+            .map(TaskRecord::persisted)
             .collect();
         serde_json::to_vec(&persisted).ok()
     }
@@ -943,10 +1046,13 @@ impl SpeechEngineKind {
     }
 
     pub fn parse(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "system" => Some(Self::System),
-            "openai" => Some(Self::OpenAi),
-            _ => None,
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("system") {
+            Some(Self::System)
+        } else if trimmed.eq_ignore_ascii_case("openai") {
+            Some(Self::OpenAi)
+        } else {
+            None
         }
     }
 }
@@ -990,8 +1096,11 @@ impl LiveProviders {
         let Some(raw) = spec else {
             return Self::APP_DEFAULT.to_owned();
         };
-        let vendor = raw.split(':').next().unwrap_or("").to_ascii_lowercase();
-        if Self::APP_VENDORS.contains(&vendor.as_str()) {
+        let vendor = raw.split(':').next().unwrap_or("");
+        if Self::APP_VENDORS
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(vendor))
+        {
             raw.to_owned()
         } else {
             Self::APP_DEFAULT.to_owned()
@@ -1273,17 +1382,21 @@ impl BrainLaunch {
     /// Credential accounts handed to an app-owned brain process: selected provider's
     /// key, Live model's key, and `OPENAI_API_KEY` (STT / safety checker).
     pub fn brain_key_accounts(provider_name: &str, live_provider: &str) -> Vec<String> {
-        let live_vendor = live_provider
-            .split(':')
-            .next()
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let live_key = match live_vendor.as_str() {
-            "gemini-live" | "gemini" | "gemini-duplex" => Some("GEMINI_API_KEY"),
-            "openai-realtime" | "realtime" | "openai" => Some("OPENAI_API_KEY"),
-            _ => None,
+        let live_vendor = live_provider.split(':').next().unwrap_or("");
+        let live_key = if live_vendor.eq_ignore_ascii_case("gemini-live")
+            || live_vendor.eq_ignore_ascii_case("gemini")
+            || live_vendor.eq_ignore_ascii_case("gemini-duplex")
+        {
+            Some("GEMINI_API_KEY")
+        } else if live_vendor.eq_ignore_ascii_case("openai-realtime")
+            || live_vendor.eq_ignore_ascii_case("realtime")
+            || live_vendor.eq_ignore_ascii_case("openai")
+        {
+            Some("OPENAI_API_KEY")
+        } else {
+            None
         };
-        let mut out = Vec::new();
+        let mut out = Vec::with_capacity(3);
         for account in [
             Self::provider(provider_name).key_account,
             live_key,
@@ -1347,17 +1460,17 @@ impl BrainLaunch {
 
     /// Classifies a host literal as loopback, private LAN / `.local`, or remote.
     pub fn host_kind(raw_host: &str) -> HostKind {
-        let mut host = raw_host.trim().to_ascii_lowercase();
-        if host.starts_with('[') && host.ends_with(']') && host.len() >= 2 {
-            host = host[1..host.len() - 1].to_owned();
+        let mut host = raw_host.trim();
+        if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            host = inner;
         }
         if let Some(stripped) = host.strip_suffix('.') {
-            host = stripped.to_owned();
+            host = stripped;
         }
-        if host == "localhost" || host == "::1" || host == "0:0:0:0:0:0:0:1" {
+        if host.eq_ignore_ascii_case("localhost") || host == "::1" || host == "0:0:0:0:0:0:0:1" {
             return HostKind::Loopback;
         }
-        if let Some(o) = parse_strict_ipv4(&host) {
+        if let Some(o) = parse_strict_ipv4(host) {
             return match (o[0], o[1]) {
                 (127, _) => HostKind::Loopback,
                 (10, _) | (192, 168) | (169, 254) => HostKind::Lan,
@@ -1373,11 +1486,13 @@ impl BrainLaunch {
                 _ => HostKind::Remote,
             };
         }
-        if host.ends_with(".local")
-            && host.len() > ".local".len()
+        if host.len() > ".local".len()
             && host
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+                .get(host.len() - ".local".len()..)
+                .is_some_and(|tail| tail.eq_ignore_ascii_case(".local"))
+            && host
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
         {
             return HostKind::Lan;
         }
@@ -1396,15 +1511,16 @@ impl BrainLaunch {
         if parsed.scheme == "wss" {
             return BrainUrlCheck::Ok(trimmed.to_owned());
         }
-        match Self::host_kind(&parsed.host) {
+        match Self::host_kind(parsed.host) {
             HostKind::Loopback => BrainUrlCheck::Ok(trimmed.to_owned()),
             HostKind::Lan => {
-                let allowed =
-                    allowed_lan_host.is_some_and(|h| h.eq_ignore_ascii_case(&parsed.host));
+                let allowed = allowed_lan_host.is_some_and(|h| h.eq_ignore_ascii_case(parsed.host));
                 if allowed {
                     BrainUrlCheck::Ok(trimmed.to_owned())
                 } else {
-                    BrainUrlCheck::PlainLanNotAllowed { host: parsed.host }
+                    BrainUrlCheck::PlainLanNotAllowed {
+                        host: parsed.host.to_owned(),
+                    }
                 }
             }
             HostKind::Remote => BrainUrlCheck::PlainRemote,
@@ -1431,7 +1547,7 @@ impl BrainLaunch {
     /// Returns `(host, port)` when `url` points at loopback (`127.0.0.1`, `localhost`, `::1`).
     pub fn local_endpoint(url: &str) -> Option<(String, u16)> {
         let parsed = parse_ws_url(url.trim())?;
-        if !is_loopback(&parsed.host) {
+        if !is_loopback(parsed.host) {
             return None;
         }
         let host = if parsed.host.eq_ignore_ascii_case("localhost") {
@@ -1447,55 +1563,41 @@ impl BrainLaunch {
         let Some(parsed) = parse_ws_url(url.trim()) else {
             return "the brain".to_owned();
         };
-        let host_fmt = if parsed.host.contains(':') && !parsed.host.starts_with('[') {
-            format!("[{}]", parsed.host)
-        } else {
-            parsed.host
-        };
-        match parsed.port {
-            Some(port) => format!("{}://{host_fmt}:{port}{}", parsed.scheme, parsed.path),
-            None => format!("{}://{host_fmt}{}", parsed.scheme, parsed.path),
-        }
+        display_url_from_parsed(parsed)
     }
 
     /// Visible remote-brain warning when `url` points off loopback; `None` for loopback.
     pub fn remote_note(url: &str) -> Option<String> {
         let parsed = parse_ws_url(url.trim())?;
-        let place = match parsed.port {
-            Some(port) => format!("{}:{port}", parsed.host),
-            None => parsed.host.clone(),
-        };
-        match Self::host_kind(&parsed.host) {
-            HostKind::Loopback => None,
-            HostKind::Lan => Some(format!(
-                "Your screen frames go to another machine on your network ({place})."
-            )),
-            HostKind::Remote => Some(format!(
-                "Your screen frames go to another machine ({place})."
-            )),
-        }
+        remote_note_from_parsed(parsed)
     }
 
     /// Plain-words note when talking to an externally started brain.
     pub fn external_brain_note(brain_url: &str, provider_name: &str, key_saved: bool) -> String {
         let p = Self::provider(provider_name);
         let trimmed = brain_url.trim();
-        let mut note = Self::remote_note(trimmed)
-            .map(|r| format!("{r} "))
-            .unwrap_or_default();
-        let shown = if parse_ws_url(trimmed).is_some() {
-            Self::display_url(trimmed)
+        let mut note = String::new();
+        if let Some(parsed) = parse_ws_url(trimmed) {
+            if let Some(remote) = remote_note_from_parsed(parsed) {
+                note.push_str(&remote);
+                note.push(' ');
+            }
+            let _ = write!(
+                note,
+                "Using the brain already running at {}.",
+                display_url_from_parsed(parsed)
+            );
         } else {
-            "the address in Settings > Brain".to_owned()
-        };
-        note.push_str(&format!("Using the brain already running at {shown}."));
+            note.push_str("Using the brain already running at the address in Settings > Brain.");
+        }
         if let Some(account) = p.key_account
             && key_saved
         {
-            note.push_str(&format!(
+            let _ = write!(
+                note,
                 " Your {} key is saved in Freefall, but this brain was started outside the app and uses its own environment ({account}).",
                 p.name
-            ));
+            );
         }
         note
     }
@@ -1519,12 +1621,12 @@ impl BrainLaunch {
         if let Some(u) = parsed.user
             && !u.is_empty()
         {
-            out.push(u);
+            out.push(u.to_owned());
         }
         if let Some(p) = parsed.password
             && !p.is_empty()
         {
-            out.push(p);
+            out.push(p.to_owned());
         }
         if let Some(q) = parsed.query {
             for pair in q.split('&') {
@@ -1538,7 +1640,7 @@ impl BrainLaunch {
         if let Some(f) = parsed.fragment
             && !f.is_empty()
         {
-            out.push(f);
+            out.push(f.to_owned());
         }
         out
     }
@@ -1547,13 +1649,19 @@ impl BrainLaunch {
     /// display form, redacting any embedded URL secrets (>= 4 chars), and running
     /// standard token redaction.
     pub fn scrub(text: &str, url: &str) -> String {
-        let mut out = text.replace(url, &Self::display_url(url));
+        let mut out = if text.contains(url) {
+            text.replace(url, &Self::display_url(url))
+        } else {
+            text.to_owned()
+        };
         let mut secrets = Self::url_secrets(url);
         secrets.retain(|s| s.chars().count() >= 4);
         secrets.sort_by_key(|s| Reverse(s.len()));
         secrets.dedup();
         for s in &secrets {
-            out = out.replace(s, "[redacted]");
+            if out.contains(s.as_str()) {
+                out = out.replace(s, "[redacted]");
+            }
         }
         DiagnosticReport::redact(&out, &[])
     }
@@ -1564,35 +1672,74 @@ impl BrainLaunch {
     }
 }
 
-#[derive(Debug, Clone)]
-struct ParsedWsUrl {
-    scheme: String,
-    user: Option<String>,
-    password: Option<String>,
-    host: String,
+#[derive(Debug, Clone, Copy)]
+struct ParsedWsUrl<'a> {
+    scheme: &'static str,
+    user: Option<&'a str>,
+    password: Option<&'a str>,
+    host: &'a str,
     port: Option<u16>,
-    path: String,
-    query: Option<String>,
-    fragment: Option<String>,
+    path: &'a str,
+    query: Option<&'a str>,
+    fragment: Option<&'a str>,
 }
 
-fn parse_ws_url(raw: &str) -> Option<ParsedWsUrl> {
-    let (scheme_raw, rest) = raw.split_once("://")?;
-    let scheme = scheme_raw.to_ascii_lowercase();
-    if scheme != "ws" && scheme != "wss" {
-        return None;
+fn display_url_from_parsed(parsed: ParsedWsUrl<'_>) -> String {
+    let needs_brackets = parsed.host.contains(':') && !parsed.host.starts_with('[');
+    match (needs_brackets, parsed.port) {
+        (true, Some(port)) => format!(
+            "{}://[{}]:{port}{}",
+            parsed.scheme, parsed.host, parsed.path
+        ),
+        (true, None) => format!("{}://[{}]{}", parsed.scheme, parsed.host, parsed.path),
+        (false, Some(port)) => format!("{}://{}:{port}{}", parsed.scheme, parsed.host, parsed.path),
+        (false, None) => format!("{}://{}{}", parsed.scheme, parsed.host, parsed.path),
     }
+}
+
+fn remote_note_from_parsed(parsed: ParsedWsUrl<'_>) -> Option<String> {
+    let kind = BrainLaunch::host_kind(parsed.host);
+    match (kind, parsed.port) {
+        (HostKind::Loopback, _) => None,
+        (HostKind::Lan, Some(port)) => Some(format!(
+            "Your screen frames go to another machine on your network ({}:{port}).",
+            parsed.host
+        )),
+        (HostKind::Lan, None) => Some(format!(
+            "Your screen frames go to another machine on your network ({}).",
+            parsed.host
+        )),
+        (HostKind::Remote, Some(port)) => Some(format!(
+            "Your screen frames go to another machine ({}:{port}).",
+            parsed.host
+        )),
+        (HostKind::Remote, None) => Some(format!(
+            "Your screen frames go to another machine ({}).",
+            parsed.host
+        )),
+    }
+}
+
+fn parse_ws_url(raw: &str) -> Option<ParsedWsUrl<'_>> {
+    let (scheme_raw, rest) = raw.split_once("://")?;
+    let scheme = if scheme_raw.eq_ignore_ascii_case("ws") {
+        "ws"
+    } else if scheme_raw.eq_ignore_ascii_case("wss") {
+        "wss"
+    } else {
+        return None;
+    };
     let (without_frag, fragment) = match rest.split_once('#') {
-        Some((before, frag)) => (before, Some(frag.to_owned())),
+        Some((before, frag)) => (before, Some(frag)),
         None => (rest, None),
     };
     let (without_query, query) = match without_frag.split_once('?') {
-        Some((before, q)) => (before, Some(q.to_owned())),
+        Some((before, q)) => (before, Some(q)),
         None => (without_frag, None),
     };
     let (authority, path) = match without_query.find('/') {
-        Some(idx) => (&without_query[..idx], without_query[idx..].to_owned()),
-        None => (without_query, String::new()),
+        Some(idx) => (&without_query[..idx], &without_query[idx..]),
+        None => (without_query, ""),
     };
     if authority.is_empty() || authority.chars().any(char::is_whitespace) {
         return None;
@@ -1603,8 +1750,8 @@ fn parse_ws_url(raw: &str) -> Option<ParsedWsUrl> {
     };
     let (user, password) = match userinfo {
         Some(u) => match u.split_once(':') {
-            Some((name, pass)) => (Some(name.to_owned()), Some(pass.to_owned())),
-            None => (Some(u.to_owned()), None),
+            Some((name, pass)) => (Some(name), Some(pass)),
+            None => (Some(u), None),
         },
         None => (None, None),
     };
@@ -1622,15 +1769,15 @@ fn parse_ws_url(raw: &str) -> Option<ParsedWsUrl> {
             }
             Some(p)
         };
-        (host.to_owned(), port)
+        (host, port)
     } else if let Some((h, p_str)) = hostport.rsplit_once(':') {
         let p = p_str.parse::<u16>().ok()?;
         if p == 0 {
             return None;
         }
-        (h.to_owned(), Some(p))
+        (h, Some(p))
     } else {
-        (hostport.to_owned(), None)
+        (hostport, None)
     };
     if host.is_empty() {
         return None;
@@ -1648,19 +1795,20 @@ fn parse_ws_url(raw: &str) -> Option<ParsedWsUrl> {
 }
 
 fn parse_strict_ipv4(host: &str) -> Option<[u8; 4]> {
-    let parts: Vec<&str> = host.split('.').collect();
-    if parts.len() != 4 {
-        return None;
-    }
     let mut out = [0u8; 4];
-    for (idx, p) in parts.into_iter().enumerate() {
+    let mut parts = host.split('.');
+    for slot in &mut out {
+        let p = parts.next()?;
         if p.is_empty() || p.len() > 3 || !p.bytes().all(|b| b.is_ascii_digit()) {
             return None;
         }
         if p.len() > 1 && p.starts_with('0') {
             return None;
         }
-        out[idx] = p.parse::<u8>().ok()?;
+        *slot = p.parse::<u8>().ok()?;
+    }
+    if parts.next().is_some() {
+        return None;
     }
     Some(out)
 }
@@ -1701,6 +1849,27 @@ pub struct ModelOffer {
     pub provider: Option<String>,
     pub title: String,
     pub note: String,
+}
+
+static KEYED_PROVIDERS: LazyLock<Vec<BrainProvider>> = LazyLock::new(|| {
+    BrainLaunch::PROVIDERS
+        .iter()
+        .copied()
+        .filter(|p| p.key_account.is_some())
+        .collect()
+});
+
+static KEYED_VENDORS: LazyLock<Vec<&'static str>> =
+    LazyLock::new(|| KEYED_PROVIDERS.iter().map(|p| p.vendor).collect());
+
+fn contains_ascii_ignore_case(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 /// Pure first-model and model-readiness rules matching `ModelChoice.swift`.
@@ -1772,22 +1941,25 @@ impl ModelChoice {
 
     /// First pulled Ollama model that supports vision (preferring the Local default).
     pub fn vision_model(pulled: &[String]) -> Option<String> {
-        let names: Vec<&str> = pulled
-            .iter()
-            .map(|s| s.trim())
-            .filter(|s| !s.is_empty())
-            .collect();
         let local_default = BrainLaunch::provider("Local").default_model;
-        if names.contains(&local_default) {
-            return Some(local_default.to_owned());
+        let mut first_vision: Option<&str> = None;
+        for raw in pulled {
+            let name = raw.trim();
+            if name.is_empty() {
+                continue;
+            }
+            if name == local_default {
+                return Some(local_default.to_owned());
+            }
+            if first_vision.is_none()
+                && VISION_HINTS
+                    .iter()
+                    .any(|hint| contains_ascii_ignore_case(name, hint))
+            {
+                first_vision = Some(name);
+            }
         }
-        names
-            .into_iter()
-            .find(|n| {
-                let lower = n.to_ascii_lowercase();
-                VISION_HINTS.iter().any(|hint| lower.contains(hint))
-            })
-            .map(str::to_owned)
+        first_vision.map(str::to_owned)
     }
 
     /// 5-step first-working model rule matching `ModelChoice.firstWorking` & `first_model.py`.
@@ -1797,13 +1969,8 @@ impl ModelChoice {
         ollama_models: &[String],
         picks: &ModelPicks,
     ) -> (String, String) {
-        let keyed: Vec<BrainProvider> = BrainLaunch::PROVIDERS
-            .iter()
-            .copied()
-            .filter(|p| p.key_account.is_some())
-            .collect();
-        let vendors: Vec<&str> = keyed.iter().map(|p| p.vendor).collect();
-        let measured = picks.measured_safe_order(&vendors);
+        let keyed = KEYED_PROVIDERS.as_slice();
+        let measured = picks.measured_safe_order(KEYED_VENDORS.as_slice());
 
         for vendor in &measured {
             if let Some(p) = keyed.iter().find(|p| p.vendor == vendor.as_str())
@@ -1817,7 +1984,7 @@ impl ModelChoice {
             let p = BrainLaunch::provider(CHATGPT_PROVIDER_NAME);
             return (p.name.to_owned(), p.default_model.to_owned());
         }
-        for p in &keyed {
+        for p in keyed {
             if measured.iter().any(|v| v == p.vendor) {
                 continue;
             }
@@ -1842,13 +2009,8 @@ impl ModelChoice {
             return false;
         }
         let vendor = BrainLaunch::provider(provider_name).vendor;
-        let keyed_vendors: Vec<&str> = BrainLaunch::PROVIDERS
-            .iter()
-            .filter(|p| p.key_account.is_some())
-            .map(|p| p.vendor)
-            .collect();
         !picks
-            .measured_safe_order(&keyed_vendors)
+            .measured_safe_order(KEYED_VENDORS.as_slice())
             .iter()
             .any(|v| v == vendor)
     }
@@ -3355,7 +3517,6 @@ impl<S: SettingsStore> AppState<S> {
 
     pub fn speech_changed(&mut self) {
         let speak_live = self.live_voice();
-        let settings = self.speech_settings();
         if let Some(session) = self.session.as_mut() {
             session.config.speak_live = speak_live;
             let session_id = session.id;
@@ -3364,6 +3525,7 @@ impl<S: SettingsStore> AppState<S> {
                 speak_live,
             });
             if FREEFALL_VOICE_OUTPUT {
+                let settings = self.speech_settings();
                 self.emit(AppEffect::UpdateSessionSpeech {
                     session_id,
                     settings,
@@ -3471,17 +3633,20 @@ impl<S: SettingsStore> AppState<S> {
             || (self.status == ConnectionStatus::Off && self.needs_disclosure)
     }
 
-    pub fn only_voice_leaves(&self) -> bool {
-        let recs = self.recipients(self.live);
-        let speech = self.speech_settings();
+    fn only_voice_leaves_for(&self, recs: &[String]) -> bool {
         disclosure_only_voice_leaves(
-            &recs,
+            recs,
             self.brain_reports_speech.as_deref(),
             self.brain_reports_screen_local,
             self.live,
-            speech.enabled && speech.engine == SpeechEngineKind::OpenAi,
+            self.voice_on && self.voice_engine == SpeechEngineKind::OpenAi,
             |vendor| self.brain_base_url(vendor),
         )
+    }
+
+    pub fn only_voice_leaves(&self) -> bool {
+        let recs = self.recipients(self.live);
+        self.only_voice_leaves_for(&recs)
     }
 
     pub fn notes_recipient(&self) -> Option<String> {
@@ -3522,24 +3687,26 @@ impl<S: SettingsStore> AppState<S> {
 
     pub fn sending_text(&self) -> String {
         let recs = self.recipients(self.live);
+        let only_voice = self.only_voice_leaves_for(&recs);
         disclosure_indicator(
             self.capture_mode,
             self.shared_app(),
             &recs,
             self.menu_bar_activity().is_active(),
             self.voice_stays_local(),
-            self.only_voice_leaves(),
+            only_voice,
         )
     }
 
     pub fn menu_bar_title(&self) -> String {
         let recs = self.recipients(self.live);
+        let only_voice = self.only_voice_leaves_for(&recs);
         disclosure_menu_bar_title(
             self.capture_mode,
             self.shared_app(),
             &recs,
             self.menu_bar_activity().is_active(),
-            self.only_voice_leaves(),
+            only_voice,
         )
     }
 
@@ -4093,11 +4260,10 @@ impl<S: SettingsStore> AppState<S> {
         if !self.is_current_session(session_id) {
             return;
         }
-        let session_url = self
+        let brain_is_here = self
             .session
             .as_ref()
-            .map(|s| s.config.brain_url.clone())
-            .unwrap_or_default();
+            .is_some_and(|s| BrainLaunch::local_endpoint(&s.config.brain_url).is_some());
 
         self.status = ConnectionStatus::Connected;
         self.brain_session = Some(created.session);
@@ -4118,7 +4284,6 @@ impl<S: SettingsStore> AppState<S> {
             .collect();
         self.brain_reports_speech = stt;
 
-        let brain_is_here = BrainLaunch::local_endpoint(&session_url).is_some();
         self.brain_reports_screen_local = if brain_is_here {
             created.screen_local
         } else {
@@ -4621,11 +4786,16 @@ impl<S: SettingsStore> AppState<S> {
         {
             return;
         }
-        let key = TaskBook::run(self.brain_session.as_deref(), &update.task_id);
         let planned = self
             .tasks
             .iter()
-            .find(|r| r.run.as_deref() == Some(key.as_str()))
+            .find(|r| {
+                run_matches_task(
+                    r.run.as_deref(),
+                    self.brain_session.as_deref(),
+                    &update.task_id,
+                )
+            })
             .map_or(0, |r| r.steps.len());
         self.demo = if update.state == "done" {
             DemoState::Done {
@@ -4702,14 +4872,17 @@ impl<S: SettingsStore> AppState<S> {
 
     /// Delivers a microphone PCM chunk for `generation`.
     pub fn on_mic_chunk(&mut self, generation: u64, chunk: Vec<u8>, requires_live: bool) {
-        let now = self.host.audio_clock_secs;
-        let current_gen = self.audio_watch.lock().generation;
-        if current_gen != generation {
-            return;
-        }
         if requires_live && !self.live {
             return;
         }
+        let now = self.host.audio_clock_secs;
+        let recovered = {
+            let mut guard = self.audio_watch.lock();
+            if guard.generation != generation {
+                return;
+            }
+            guard.watch.pcm(now)
+        };
         self.audio_seq = self.audio_seq.wrapping_add(1);
         let seq = self.audio_seq;
         if let Some(session) = self.session.as_ref() {
@@ -4720,14 +4893,6 @@ impl<S: SettingsStore> AppState<S> {
                 bytes: chunk,
             });
         }
-        let recovered = {
-            let mut guard = self.audio_watch.lock();
-            if guard.generation == generation {
-                guard.watch.pcm(now)
-            } else {
-                false
-            }
-        };
         if recovered {
             self.clear_audio_warning();
         }
@@ -4988,11 +5153,11 @@ impl<S: SettingsStore> AppState<S> {
     }
 
     pub fn copy_answer(&mut self) {
-        let Some(answer) = self.answer.clone() else {
+        let Some(answer) = self.answer.as_deref() else {
             return;
         };
         let ok =
-            AnswerText::for_copy(&answer).is_some_and(|clean| self.host.write_pasteboard(clean));
+            AnswerText::for_copy(answer).is_some_and(|clean| self.host.write_pasteboard(clean));
         self.answer_note = Some(if ok { "Copied" } else { "Could not copy" }.to_owned());
     }
 
@@ -5090,11 +5255,11 @@ impl<S: SettingsStore> AppState<S> {
     // ------------------------------------------------------------------------
 
     pub fn task_updated(&mut self, update: TaskUpdated) {
-        let mode_str = self.effective_mode().as_str().to_owned();
+        let mode_str = self.effective_mode().as_str();
         TaskBook::update(
             &update,
             self.brain_session.as_deref(),
-            &mode_str,
+            mode_str,
             &mut self.tasks,
             self.host.wall_clock_secs,
         );

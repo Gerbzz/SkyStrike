@@ -202,7 +202,17 @@ fn utf16_len(s: &str) -> usize {
 }
 
 fn collapse_ascii_whitespace(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+    let mut words = s.split_whitespace();
+    let Some(first) = words.next() else {
+        return String::new();
+    };
+    let mut out = String::with_capacity(s.len());
+    out.push_str(first);
+    for word in words {
+        out.push(' ');
+        out.push_str(word);
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -317,16 +327,23 @@ impl<'a> JsonParser<'a> {
         }
         self.pos += 1;
         let mut out = String::new();
+        let mut chunk_start = self.pos;
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
+                let chunk = &self.src[chunk_start..self.pos];
                 self.pos += 1;
+                if out.is_empty() {
+                    return Ok(chunk.to_string());
+                }
+                out.push_str(chunk);
                 return Ok(out);
             }
             if b < 0x20 {
                 return Err(OsWorkflowError::InvalidJson);
             }
             if b == b'\\' {
+                out.push_str(&self.src[chunk_start..self.pos]);
                 self.pos += 1;
                 let esc = self.peek().ok_or(OsWorkflowError::InvalidJson)?;
                 self.pos += 1;
@@ -366,13 +383,9 @@ impl<'a> JsonParser<'a> {
                     }
                     _ => return Err(OsWorkflowError::InvalidJson),
                 }
+                chunk_start = self.pos;
             } else {
-                let ch = self.src[self.pos..]
-                    .chars()
-                    .next()
-                    .ok_or(OsWorkflowError::InvalidJson)?;
-                out.push(ch);
-                self.pos += ch.len_utf8();
+                self.pos += 1;
             }
         }
         Err(OsWorkflowError::InvalidJson)
@@ -523,14 +536,29 @@ fn push_escaped_json_str(out: &mut String, s: &str) {
     out.push('"');
 }
 
+fn encode_json_object_into(out: &mut String, entries: &[(String, JsonValue)]) {
+    out.push('{');
+    for (idx, (k, v)) in entries.iter().enumerate() {
+        if idx > 0 {
+            out.push(',');
+        }
+        push_escaped_json_str(out, k);
+        out.push(':');
+        encode_json_into(out, v);
+    }
+    out.push('}');
+}
+
 fn encode_json_into(out: &mut String, val: &JsonValue) {
     match val {
         JsonValue::Null => out.push_str("null"),
         JsonValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        JsonValue::Int(i) => out.push_str(&i.to_string()),
+        JsonValue::Int(i) => {
+            let _ = std::fmt::Write::write_fmt(out, format_args!("{i}"));
+        }
         JsonValue::Float(f) => {
             if f.is_finite() {
-                out.push_str(&f.to_string());
+                let _ = std::fmt::Write::write_fmt(out, format_args!("{f}"));
             } else {
                 out.push_str("null");
             }
@@ -546,29 +574,14 @@ fn encode_json_into(out: &mut String, val: &JsonValue) {
             }
             out.push(']');
         }
-        JsonValue::Object(entries) => {
-            out.push('{');
-            for (idx, (k, v)) in entries.iter().enumerate() {
-                if idx > 0 {
-                    out.push(',');
-                }
-                push_escaped_json_str(out, k);
-                out.push(':');
-                encode_json_into(out, v);
-            }
-            out.push('}');
-        }
+        JsonValue::Object(entries) => encode_json_object_into(out, entries),
     }
 }
 
-fn encode_json(val: &JsonValue) -> String {
-    let mut out = String::new();
-    encode_json_into(&mut out, val);
-    out
-}
-
 fn encode_json_string_array(lines: &[String]) -> String {
-    let mut out = String::from("[");
+    let cap = 2 + lines.iter().map(|s| s.len() + 3).sum::<usize>();
+    let mut out = String::with_capacity(cap);
+    out.push('[');
     for (i, line) in lines.iter().enumerate() {
         if i > 0 {
             out.push(',');
@@ -583,10 +596,7 @@ fn encode_json_string_array(lines: &[String]) -> String {
 // Command prefix & transcript cleaning (`commands.js` + `languages.js`)
 // ---------------------------------------------------------------------------
 
-/// Strips polite assistant wake-words (`"Hey OpenSky, "`, `"Hey SkyStrike, "`,
-/// `"can you "`, `"could you "`, `"please "`) while preserving original case
-/// and internal whitespace in workflow arguments.
-pub fn without_command_prefix(input: &str) -> String {
+fn strip_command_prefix(input: &str) -> &str {
     let pats = patterns();
     let mut s = input;
     if let Some(m) = pats.prefix_greeting.find(s) {
@@ -598,7 +608,14 @@ pub fn without_command_prefix(input: &str) -> String {
     if let Some(m) = pats.prefix_please.find(s) {
         s = &s[m.end()..];
     }
-    s.to_string()
+    s
+}
+
+/// Strips polite assistant wake-words (`"Hey OpenSky, "`, `"Hey SkyStrike, "`,
+/// `"can you "`, `"could you "`, `"please "`) while preserving original case
+/// and internal whitespace in workflow arguments.
+pub fn without_command_prefix(input: &str) -> String {
+    strip_command_prefix(input).to_string()
 }
 
 /// Strips sentence-ending punctuation across Latin, CJK, Arabic, Devanagari, and Ethiopic scripts.
@@ -610,13 +627,15 @@ fn spoken_form(input: &str) -> String {
     let lowered = input.trim().to_lowercase();
     let depunct = without_trailing_punctuation(&lowered).trim();
     let collapsed = collapse_ascii_whitespace(depunct);
-    let unprefixed = without_command_prefix(&collapsed);
-    if let Some(stripped) = unprefixed.strip_suffix(", please") {
-        stripped.to_string()
-    } else if let Some(stripped) = unprefixed.strip_suffix(" please") {
-        stripped.to_string()
+    let unprefixed = strip_command_prefix(&collapsed);
+    let trimmed = unprefixed
+        .strip_suffix(", please")
+        .or_else(|| unprefixed.strip_suffix(" please"))
+        .unwrap_or(unprefixed);
+    if trimmed.len() == collapsed.len() {
+        collapsed
     } else {
-        unprefixed
+        trimmed.to_string()
     }
 }
 
@@ -635,24 +654,23 @@ pub fn clean_transcript(input: &str) -> String {
             return line.to_string();
         }
     }
-    let cleaned = line
-        .trim_end_matches(['.', '!', '?', '。'])
-        .trim_end()
-        .to_string();
-    let pats = patterns();
-    if (cleaned.to_ascii_lowercase().ends_with(" with")
-        || cleaned.to_ascii_lowercase().ends_with("\twith"))
-        && pats
+    let cleaned = line.trim_end_matches(['.', '!', '?', '。']).trim_end();
+    let ends_with_with = cleaned.len() >= 5 && {
+        let tail = &cleaned.as_bytes()[cleaned.len() - 5..];
+        (tail[0] == b' ' || tail[0] == b'\t') && tail[1..].eq_ignore_ascii_case(b"with")
+    };
+    if ends_with_with
+        && patterns()
             .run_wf_prefix
-            .is_match(&without_command_prefix(&cleaned))
+            .is_match(strip_command_prefix(cleaned))
     {
         return line.to_string();
     }
-    cleaned
+    cleaned.to_string()
 }
 
-fn request_body(text: &str) -> String {
-    without_command_prefix(text.trim())
+fn request_body(text: &str) -> &str {
+    strip_command_prefix(text.trim())
 }
 
 /// Workflow learning bar command (`learn workflow <name>`, `review workflow`, `cancel workflow`).
@@ -671,24 +689,24 @@ pub enum LearningCommand {
 pub fn learning_command(text: &str) -> Option<LearningCommand> {
     let pats = patterns();
     let line = request_body(text);
-    if !pats.learning_prefix.is_match(&line) {
+    if !pats.learning_prefix.is_match(line) {
         return None;
     }
-    if pats.cancel_wf.is_match(&line) {
+    if pats.cancel_wf.is_match(line) {
         return Some(LearningCommand::Cancel);
     }
-    if pats.review_wf.is_match(&line) {
+    if pats.review_wf.is_match(line) {
         return Some(LearningCommand::Review);
     }
     let mut caps = pats.learn_wf.create_captures();
-    pats.learn_wf.captures(&line, &mut caps);
+    pats.learn_wf.captures(line, &mut caps);
     if !caps.is_match() {
         return Some(LearningCommand::Invalid);
     }
     let Some(sp) = caps.get_group(1) else {
         return Some(LearningCommand::Invalid);
     };
-    let raw_name = line[sp.range()].to_ascii_lowercase();
+    let raw_name = &line[sp.range()];
     let mut slug = String::with_capacity(raw_name.len());
     let mut prev_space = false;
     for ch in raw_name.chars() {
@@ -698,7 +716,7 @@ pub fn learning_command(text: &str) -> Option<LearningCommand> {
                 prev_space = true;
             }
         } else {
-            slug.push(ch);
+            slug.push(ch.to_ascii_lowercase());
             prev_space = false;
         }
     }
@@ -711,14 +729,20 @@ pub fn learning_command(text: &str) -> Option<LearningCommand> {
 /// Returns `true` if `text` manages workflows (`learn`/`review`/`cancel`/`save`/`delete`/`list`),
 /// reserving the prefix even when arguments are malformed.
 pub fn manages_workflows(text: &str) -> bool {
-    learning_command(text).is_some() || patterns().manages_wf.is_match(&request_body(text))
+    let pats = patterns();
+    let line = request_body(text);
+    pats.learning_prefix.is_match(line) || pats.manages_wf.is_match(line)
 }
 
 /// Returns `true` if `text` is any workflow management or `run workflow` command.
 ///
 /// Reserved prefixes never fall through to an LLM provider even on typos or missing workflows.
 pub fn is_workflow(text: &str) -> bool {
-    manages_workflows(text) || patterns().run_wf_prefix.is_match(&request_body(text))
+    let pats = patterns();
+    let line = request_body(text);
+    pats.learning_prefix.is_match(line)
+        || pats.manages_wf.is_match(line)
+        || pats.run_wf_prefix.is_match(line)
 }
 
 // ---------------------------------------------------------------------------
@@ -861,17 +885,19 @@ impl OsWorkflowAction {
                 })
             }
             Self::Press { text } => {
-                let win_combo = text
-                    .split('+')
-                    .map(|part| match part {
+                let mut win_combo = String::with_capacity(text.len());
+                for (idx, part) in text.split('+').enumerate() {
+                    if idx > 0 {
+                        win_combo.push('+');
+                    }
+                    win_combo.push_str(match part {
                         "primary" => "ctrl",
                         "meta" => "win",
                         "escape" => "esc",
                         "delete" => "del",
                         other => other,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("+");
+                    });
+                }
                 Some(ActionCommand::Press { combo: win_combo })
             }
             Self::Type { text } => Some(ActionCommand::Type { text: text.clone() }),
@@ -1022,18 +1048,14 @@ fn alias_key(part: &str) -> &str {
 /// stay invalid and get rejected by chord validation.
 pub fn normalize_os_shortcut(value: &str) -> String {
     let collapsed = collapse_ascii_whitespace(&value.to_lowercase());
-    let mut compact = String::with_capacity(collapsed.len());
+    let mut out = String::with_capacity(collapsed.len());
     for (idx, seg) in collapsed.split('+').enumerate() {
         if idx > 0 {
-            compact.push('+');
+            out.push('+');
         }
-        compact.push_str(seg.trim());
+        out.push_str(alias_key(seg.trim()));
     }
-    compact
-        .split('+')
-        .map(alias_key)
-        .collect::<Vec<_>>()
-        .join("+")
+    out
 }
 
 fn split_word_hyphens(s: &str) -> String {
@@ -1272,8 +1294,8 @@ pub fn parse_local_command(input: &str) -> Option<OsWorkflowAction> {
     }
 
     let spaced = collapse_ascii_whitespace(trimmed);
-    let unprefixed = without_command_prefix(&spaced);
-    for candidate in [trimmed, unprefixed.as_str(), text.as_str()] {
+    let unprefixed = strip_command_prefix(&spaced);
+    for candidate in [trimmed, unprefixed, text.as_str()] {
         if candidate.len() > 6
             && candidate
                 .get(..6)
@@ -1283,17 +1305,18 @@ pub fn parse_local_command(input: &str) -> Option<OsWorkflowAction> {
             let dehyphenated = split_word_hyphens(chord_body);
             let mut press = normalize_os_shortcut(&dehyphenated);
             if !press.contains('+') && press.contains(' ') {
-                let mut words: Vec<&str> = press.split(' ').collect();
+                let words: Vec<&str> = press.split(' ').collect();
                 let mut modifiers: Vec<String> = Vec::new();
-                while modifiers.len() < 4 && words.len() > 1 {
-                    let key = normalize_os_shortcut(words[0]);
+                let mut word_idx = 0;
+                while modifiers.len() < 4 && words.len() - word_idx > 1 {
+                    let key = normalize_os_shortcut(words[word_idx]);
                     if !pats.modifier_only.is_match(&key) {
                         break;
                     }
                     modifiers.push(key);
-                    words.remove(0);
+                    word_idx += 1;
                 }
-                let tail = normalize_os_shortcut(&words.join(" "));
+                let tail = normalize_os_shortcut(&words[word_idx..].join(" "));
                 modifiers.push(tail);
                 press = modifiers.join("+");
             }
@@ -1775,55 +1798,71 @@ pub fn compile_os_workflow(
         let mut caps = pats.step_target.create_captures();
         pats.step_target.captures(command, &mut caps);
         if caps.is_match() {
-            let action_verb =
-                command[caps.get_group(1).expect("verb group").range()].to_ascii_lowercase();
-            let mut target_text = command[caps.get_group(2).expect("target group").range()]
-                .trim()
-                .to_string();
+            let verb_raw = &command[caps.get_group(1).expect("verb group").range()];
+            let mut target_slice = command[caps.get_group(2).expect("target group").range()].trim();
             let mut condition = None;
 
-            if allow_states && action_verb != "click" {
-                let first_word_end = target_text
+            if allow_states && !verb_raw.eq_ignore_ascii_case("click") {
+                let first_word_end = target_slice
                     .find(char::is_whitespace)
-                    .unwrap_or(target_text.len());
-                let word_lower = target_text[..first_word_end].to_ascii_lowercase();
-                if let Some(cond) = OsUiCondition::from_keyword(&word_lower) {
+                    .unwrap_or(target_slice.len());
+                let first_word = &target_slice[..first_word_end];
+                let parsed_cond = if first_word.eq_ignore_ascii_case("selected") {
+                    Some(OsUiCondition::Selected)
+                } else if first_word.eq_ignore_ascii_case("unselected") {
+                    Some(OsUiCondition::Unselected)
+                } else if first_word.eq_ignore_ascii_case("checked") {
+                    Some(OsUiCondition::Checked)
+                } else if first_word.eq_ignore_ascii_case("unchecked") {
+                    Some(OsUiCondition::Unchecked)
+                } else if first_word.eq_ignore_ascii_case("expanded") {
+                    Some(OsUiCondition::Expanded)
+                } else if first_word.eq_ignore_ascii_case("collapsed") {
+                    Some(OsUiCondition::Collapsed)
+                } else {
+                    None
+                };
+                if let Some(cond) = parsed_cond {
                     uses_states = true;
-                    target_text = target_text[first_word_end..].trim().to_string();
+                    target_slice = target_slice[first_word_end..].trim();
                     condition = Some(cond);
-                } else if word_lower == "named" {
+                } else if first_word.eq_ignore_ascii_case("named") {
                     uses_states = true;
-                    target_text = target_text[first_word_end..].trim().to_string();
+                    target_slice = target_slice[first_word_end..].trim();
                 }
             }
 
-            if target_text.is_empty() || utf16_len(&target_text) > MAX_CONTROL_NAME_UTF16 {
+            if target_slice.is_empty() || utf16_len(target_slice) > MAX_CONTROL_NAME_UTF16 {
                 return Err(OsWorkflowError::InvalidControlNameLength);
             }
 
-            let field = extract_field_name(&target_text);
+            let field = extract_field_name(target_slice);
             if let Some(ref f) = field {
                 push_unique_field(&mut fields, f);
             } else if line.contains('{') || line.contains('}') {
                 return Err(OsWorkflowError::RequiresSeparateInput);
             }
 
-            match action_verb.as_str() {
-                "click" => steps.push(CompiledOsStep::ClickLabel {
+            let target_text = target_slice.to_string();
+            if verb_raw.eq_ignore_ascii_case("click") {
+                steps.push(CompiledOsStep::ClickLabel {
                     text: target_text,
                     field,
-                }),
-                "wait for" => steps.push(CompiledOsStep::WaitFor {
-                    text: target_text,
-                    field,
-                    condition,
-                }),
-                "expect" => steps.push(CompiledOsStep::Expect {
+                });
+            } else if verb_raw.eq_ignore_ascii_case("wait for") {
+                steps.push(CompiledOsStep::WaitFor {
                     text: target_text,
                     field,
                     condition,
-                }),
-                _ => unreachable!("step_target regex only matches click | wait for | expect"),
+                });
+            } else if verb_raw.eq_ignore_ascii_case("expect") {
+                steps.push(CompiledOsStep::Expect {
+                    text: target_text,
+                    field,
+                    condition,
+                });
+            } else {
+                unreachable!("step_target regex only matches click | wait for | expect");
             }
             continue;
         }
@@ -1871,7 +1910,7 @@ pub fn bind_os_workflow(
     argument: Option<&str>,
     single: Option<&str>,
 ) -> Result<Vec<BoundOsStep>, OsWorkflowError> {
-    let mut inputs: HashMap<String, String> = HashMap::new();
+    let mut inputs: HashMap<String, String> = HashMap::with_capacity(template.fields.len());
     if let Some(single_val) = single {
         if template.fields.len() != 1 {
             return Err(input_mismatch_error(&template.fields));
@@ -1967,16 +2006,26 @@ const ALLOWED_CONTROL_ROLES: &[&str] = &[
 /// Maps a native Windows UIA `ControlType` or OpenSky role name onto one of OpenSky's 8 canonical
 /// interactive control roles.
 pub fn canonical_control_role(raw_role: &str) -> Option<&'static str> {
-    match raw_role.trim().to_ascii_lowercase().as_str() {
-        "button" | "splitbutton" => Some("button"),
-        "link" | "hyperlink" => Some("link"),
-        "tab" | "tabitem" => Some("tab"),
-        "radio" | "radiobutton" => Some("radio"),
-        "checkbox" => Some("checkbox"),
-        "menuitem" => Some("menuitem"),
-        "switch" | "toggleswitch" => Some("switch"),
-        "listitem" => Some("listitem"),
-        _ => None,
+    let trimmed = raw_role.trim();
+    if trimmed.eq_ignore_ascii_case("button") || trimmed.eq_ignore_ascii_case("splitbutton") {
+        Some("button")
+    } else if trimmed.eq_ignore_ascii_case("link") || trimmed.eq_ignore_ascii_case("hyperlink") {
+        Some("link")
+    } else if trimmed.eq_ignore_ascii_case("tab") || trimmed.eq_ignore_ascii_case("tabitem") {
+        Some("tab")
+    } else if trimmed.eq_ignore_ascii_case("radio") || trimmed.eq_ignore_ascii_case("radiobutton") {
+        Some("radio")
+    } else if trimmed.eq_ignore_ascii_case("checkbox") {
+        Some("checkbox")
+    } else if trimmed.eq_ignore_ascii_case("menuitem") {
+        Some("menuitem")
+    } else if trimmed.eq_ignore_ascii_case("switch") || trimmed.eq_ignore_ascii_case("toggleswitch")
+    {
+        Some("switch")
+    } else if trimmed.eq_ignore_ascii_case("listitem") {
+        Some("listitem")
+    } else {
+        None
     }
 }
 
@@ -2023,7 +2072,7 @@ pub fn clean_control_name(name: &str) -> String {
     {
         return String::new();
     }
-    name.split_whitespace().collect::<Vec<_>>().join(" ")
+    collapse_ascii_whitespace(name)
 }
 
 /// Bounding rectangle of the captured desktop/window view.
@@ -2105,13 +2154,11 @@ pub fn build_control_map(
     } else {
         snapshot.controls.len().min(MAX_UNNAMED_SNAPSHOT_CONTROLS)
     };
+    items.reserve(limit);
 
     for control in &snapshot.controls[..limit] {
-        if !ALLOWED_CONTROL_ROLES.contains(&control.role.as_str()) || control.id.is_empty() {
-            continue;
-        }
-        let name = clean_control_name(&control.name);
-        if name.is_empty()
+        if !ALLOWED_CONTROL_ROLES.contains(&control.role.as_str())
+            || control.id.is_empty()
             || !control.x.is_finite()
             || !control.y.is_finite()
             || !control.width.is_finite()
@@ -2123,6 +2170,10 @@ pub fn build_control_map(
             || control.x + control.width > bounds.x + bounds.width
             || control.y + control.height > bounds.y + bounds.height
         {
+            continue;
+        }
+        let name = clean_control_name(&control.name);
+        if name.is_empty() {
             continue;
         }
         let left = ((control.x - bounds.x) * 1000.0) / bounds.width;
@@ -2164,12 +2215,13 @@ pub fn control_snapshot_from_uia(
         let Some(role) = canonical_control_role(&el.control_type) else {
             continue;
         };
-        let id = el
-            .runtime_id
-            .iter()
-            .map(i32::to_string)
-            .collect::<Vec<_>>()
-            .join(".");
+        let mut id = String::with_capacity(el.runtime_id.len() * 6);
+        for (idx, part) in el.runtime_id.iter().enumerate() {
+            if idx > 0 {
+                id.push('.');
+            }
+            let _ = std::fmt::Write::write_fmt(&mut id, format_args!("{part}"));
+        }
         let state = match role {
             "tab" | "radio" => el.is_selected,
             "checkbox" | "switch" => el.is_checked,
@@ -2195,21 +2247,33 @@ pub fn control_snapshot_from_uia(
     }
 }
 
-fn only_index(items: &[MappedControl], mut indices: Vec<usize>) -> Option<usize> {
-    if indices.len() > 1 {
-        indices.retain(|&idx| items[idx].role != "listitem");
+fn select_unique_index(
+    items: &[MappedControl],
+    mut matches: impl Iterator<Item = usize>,
+) -> Option<usize> {
+    let first = matches.next()?;
+    let Some(second) = matches.next() else {
+        return Some(first);
+    };
+    let mut non_listitem: Option<usize> = None;
+    for idx in [first, second].into_iter().chain(matches) {
+        if items[idx].role != "listitem" {
+            if non_listitem.is_some() {
+                return None;
+            }
+            non_listitem = Some(idx);
+        }
     }
-    (indices.len() == 1).then(|| indices[0])
+    non_listitem
 }
 
 fn hit_index(items: &[MappedControl], x: f64, y: f64) -> Option<usize> {
-    let matches: Vec<usize> = items
+    let matches = items
         .iter()
         .enumerate()
         .filter(|(_, c)| x >= c.left && y >= c.top && x < c.left + c.w && y < c.top + c.h)
-        .map(|(i, _)| i)
-        .collect();
-    only_index(items, matches)
+        .map(|(i, _)| i);
+    select_unique_index(items, matches)
 }
 
 /// Returns the unique interactive control covering `(x, y)` (preferring concrete controls over
@@ -2218,24 +2282,36 @@ pub fn hit_control(items: &[MappedControl], x: f64, y: f64) -> Option<&MappedCon
     hit_index(items, x, y).map(|idx| &items[idx])
 }
 
+#[inline]
+fn eq_lowercase(raw: &str, lowered_target: &str) -> bool {
+    if raw.is_ascii() {
+        raw.eq_ignore_ascii_case(lowered_target)
+    } else {
+        raw.to_lowercase() == lowered_target
+    }
+}
+
 fn find_label_index(items: &[MappedControl], label: &str, button: Option<&str>) -> Option<usize> {
     let query = label.to_lowercase();
     let query = query.trim();
     let short_name = button.map(str::to_lowercase);
-    let matches: Vec<usize> = items
+    let matches = items
         .iter()
         .enumerate()
         .filter(|(_, item)| {
-            let full_name = item.name.to_lowercase();
             if let Some(ref short) = short_name {
-                item.role == "button" && (full_name == *short || full_name == query)
+                item.role == "button"
+                    && (eq_lowercase(&item.name, short) || eq_lowercase(&item.name, query))
             } else {
-                full_name == query || format!("{full_name} {}", item.role) == query
+                eq_lowercase(&item.name, query)
+                    || query
+                        .strip_suffix(item.role.as_str())
+                        .and_then(|rest| rest.strip_suffix(' '))
+                        .is_some_and(|prefix| eq_lowercase(&item.name, prefix))
             }
         })
-        .map(|(i, _)| i)
-        .collect();
-    only_index(items, matches)
+        .map(|(i, _)| i);
+    select_unique_index(items, matches)
 }
 
 /// Finds the single unique interactive control matching `label` (or `"<label> <role>"`).
@@ -2722,7 +2798,9 @@ impl OsWorkflowStore {
     }
 
     pub fn to_json_string(&self) -> String {
-        encode_json(&JsonValue::Object(self.entries.clone()))
+        let mut out = String::new();
+        encode_json_object_into(&mut out, &self.entries);
+        out
     }
 
     pub fn save_to_dir(&self, directory: &Path) -> Result<(), OsWorkflowError> {
@@ -2879,20 +2957,22 @@ where
 
     let pats = patterns();
     let raw = request_body(text);
-    let line = if options.voice {
-        clean_transcript(&raw)
+    let line_owned;
+    let line: &str = if options.voice {
+        line_owned = clean_transcript(raw);
+        &line_owned
     } else {
         raw
     };
-    let command = without_trailing_punctuation(&line).trim_end().to_string();
+    let command = without_trailing_punctuation(line).trim_end();
 
-    if options.draft && !pats.save_wf_draft.is_match(&line) {
+    if options.draft && !pats.save_wf_draft.is_match(line) {
         return Err(OsWorkflowError::InvalidNameOrArgs);
     }
 
     let mut store = OsWorkflowStore::load_from_dir(&options.directory)?;
 
-    if pats.list_wf.is_match(&command) {
+    if pats.list_wf.is_match(command) {
         let names = store.sorted_names();
         return Ok(if names.is_empty() {
             "No saved workflows".to_string()
@@ -2902,62 +2982,62 @@ where
     }
 
     let mut primary_caps = pats.wf_command_primary.create_captures();
-    pats.wf_command_primary.captures(&line, &mut primary_caps);
+    pats.wf_command_primary.captures(line, &mut primary_caps);
 
-    let (operation, words, single, argument): (String, String, Option<String>, Option<String>) =
+    let (operation, words, single, argument): (&str, &str, Option<&str>, Option<&str>) =
         if primary_caps.is_match() {
-            let op = line[primary_caps.get_group(1).expect("op").range()].to_string();
-            let w = line[primary_caps.get_group(2).expect("words").range()].to_string();
-            let s = primary_caps
-                .get_group(3)
-                .map(|sp| line[sp.range()].to_string());
-            let a = primary_caps
-                .get_group(4)
-                .map(|sp| line[sp.range()].to_string());
+            let op = &line[primary_caps.get_group(1).expect("op").range()];
+            let w = &line[primary_caps.get_group(2).expect("words").range()];
+            let s = primary_caps.get_group(3).map(|sp| &line[sp.range()]);
+            let a = primary_caps.get_group(4).map(|sp| &line[sp.range()]);
             (op, w, s, a)
-        } else if !pats.wf_trailing_with.is_match(&command) {
+        } else if !pats.wf_trailing_with.is_match(command) {
             let mut bare_caps = pats.wf_command_bare.create_captures();
-            pats.wf_command_bare.captures(&command, &mut bare_caps);
+            pats.wf_command_bare.captures(command, &mut bare_caps);
             if !bare_caps.is_match() {
                 return Err(OsWorkflowError::InvalidNameOrArgs);
             }
-            let op = command[bare_caps.get_group(1).expect("op").range()].to_string();
-            let w = command[bare_caps.get_group(2).expect("words").range()].to_string();
+            let op = &command[bare_caps.get_group(1).expect("op").range()];
+            let w = &command[bare_caps.get_group(2).expect("words").range()];
             (op, w, None, None)
         } else {
             return Err(OsWorkflowError::InvalidNameOrArgs);
         };
 
-    let verb = operation.to_ascii_lowercase();
-    if options.voice && verb != "run" {
+    if options.voice && !operation.eq_ignore_ascii_case("run") {
         return Err(OsWorkflowError::ChangesRequireBar);
     }
 
-    let name = words
-        .trim()
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join("-");
+    let trimmed_words = words.trim();
+    let mut name = String::with_capacity(trimmed_words.len());
+    for (idx, part) in trimmed_words.split_whitespace().enumerate() {
+        if idx > 0 {
+            name.push('-');
+        }
+        for ch in part.chars() {
+            name.push(ch.to_ascii_lowercase());
+        }
+    }
     if !pats.wf_valid_name.is_match(&name) {
         return Err(OsWorkflowError::InvalidWorkflowName);
     }
 
     let exists = store.contains(&name);
-    if verb == "save" {
+    if operation.eq_ignore_ascii_case("save") {
         if exists {
             return Err(OsWorkflowError::AlreadyExists);
         }
-        let raw_arg = argument.as_deref().ok_or(OsWorkflowError::InvalidJson)?;
+        let raw_arg = argument.ok_or(OsWorkflowError::InvalidJson)?;
         let parsed_json = parse_json(raw_arg)?;
         let lines = decode_step_lines(&parsed_json)?;
         let compiled = compile_os_workflow(&lines, true)?;
         store.insert_compiled(name.clone(), lines, compiled.uses_states)?;
         store.save_to_dir(&options.directory)?;
-        let mut parts = Vec::with_capacity(1 + compiled.fields.len());
-        parts.push(name);
-        parts.extend(compiled.fields);
-        let title = parts.join(" \u{00b7} ");
+        let mut title = name;
+        for field in &compiled.fields {
+            title.push_str(" \u{00b7} ");
+            title.push_str(field);
+        }
         return Ok(tr_saved(&title));
     }
 
@@ -2965,7 +3045,7 @@ where
         return Err(OsWorkflowError::NotFound);
     }
 
-    if verb == "delete" {
+    if operation.eq_ignore_ascii_case("delete") {
         if single.is_some() || argument.is_some() {
             return Err(OsWorkflowError::DeleteTakesOnlyName);
         }
@@ -2975,7 +3055,7 @@ where
     }
 
     let template = store.compile_entry(&name)?;
-    let bound = bind_os_workflow(&template, argument.as_deref(), single.as_deref())?;
+    let bound = bind_os_workflow(&template, argument, single)?;
     replay_os_workflow(&bound, guard, dispatch)
 }
 

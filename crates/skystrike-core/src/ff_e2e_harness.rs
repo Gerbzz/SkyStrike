@@ -12,7 +12,7 @@
 //! `thiserror`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::OnceLock;
 
 use regex_automata::meta::Regex;
@@ -34,6 +34,19 @@ pub const BASE_APPS: &[&str] = &[
     "Code editor",
     "TextEdit",
     "Terminal",
+];
+
+/// Pre-lowercased `(app, app_lower, display_lower)` entries for [`goal_apps`].
+const BASE_APPS_LOWER: &[(&str, &str, &str)] = &[
+    ("Mail", "mail", "mail"),
+    ("Safari", "safari", "safari"),
+    ("Finder", "finder", "finder"),
+    ("Notes", "notes", "notes"),
+    ("System Settings", "system settings", "system settings"),
+    ("Calendar", "calendar", "calendar"),
+    ("Code editor", "code editor", "visual studio code"),
+    ("TextEdit", "textedit", "textedit"),
+    ("Terminal", "terminal", "terminal"),
 ];
 
 /// Display name used when resolving the abstract `"Code editor"` app.
@@ -535,7 +548,7 @@ pub fn validate_rel_home_path(path: &str) -> Result<String, CaseError> {
         return Err(CaseError::new(format!("path must start with ~/: {path:?}")));
     }
     let rel = if path == "~" { "" } else { &path[2..] };
-    let mut parts = Vec::new();
+    let mut out = String::with_capacity(rel.len());
     for p in rel.split('/') {
         if p.is_empty() {
             continue;
@@ -545,9 +558,12 @@ pub fn validate_rel_home_path(path: &str) -> Result<String, CaseError> {
                 "path may not contain . or ..: {path:?}"
             )));
         }
-        parts.push(p);
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(p);
     }
-    Ok(parts.join("/"))
+    Ok(out)
 }
 
 /// Collect every leaf check name inside a [`CheckNode`] in traversal order.
@@ -930,8 +946,11 @@ pub fn validate_real(case: &CaseSpec, where_label: &str) -> Result<(), CaseError
         )));
     }
 
-    let words: BTreeSet<&str> = check_words(&case.check).into_iter().collect();
-    if words.iter().all(|w| *w == "answer_has") && !case.has_tag("read-only") {
+    if !case.has_tag("read-only")
+        && check_words(&case.check)
+            .into_iter()
+            .all(|w| w == "answer_has")
+    {
         return Err(CaseError::new(format!(
             "{where_label}: a real case checks the end state, not only the agent's words"
         )));
@@ -1036,15 +1055,21 @@ pub fn validate_seed(seed: &SeedSpec) -> Result<(), CaseError> {
     Ok(())
 }
 
-/// Filter cases by optional `ids` and `tags` (matching `cases.py::select`).
-pub fn select_cases(
-    cases: &[CaseSpec],
+fn inc_str_key(map: &mut BTreeMap<String, usize>, key: &str) {
+    if let Some(count) = map.get_mut(key) {
+        *count += 1;
+    } else {
+        map.insert(key.to_string(), 1);
+    }
+}
+
+fn validate_and_filter_cases<'a>(
+    cases: impl Iterator<Item = &'a CaseSpec> + Clone,
     tags: &[&str],
     ids: &[&str],
-) -> Result<Vec<CaseSpec>, CaseError> {
-    let mut out: Vec<CaseSpec> = cases.to_vec();
-    if !ids.is_empty() {
-        let known: BTreeSet<&str> = cases.iter().map(|c| c.id.as_str()).collect();
+) -> Result<Vec<&'a CaseSpec>, CaseError> {
+    let wanted = if !ids.is_empty() {
+        let known: BTreeSet<&str> = cases.clone().map(|c| c.id.as_str()).collect();
         let missing: Vec<&str> = ids
             .iter()
             .copied()
@@ -1056,17 +1081,34 @@ pub fn select_cases(
                 missing.join(", ")
             )));
         }
-        let wanted: BTreeSet<&str> = ids.iter().copied().collect();
-        out.retain(|c| wanted.contains(c.id.as_str()));
-    }
+        Some(ids.iter().copied().collect::<BTreeSet<&str>>())
+    } else {
+        None
+    };
     if !tags.is_empty() {
         let bad: Vec<&str> = tags.iter().copied().filter(|t| !is_known_tag(t)).collect();
         if !bad.is_empty() {
             return Err(CaseError::new(format!("unknown tag {}", bad.join(", "))));
         }
-        out.retain(|c| tags.iter().any(|t| c.has_tag(t)));
     }
-    Ok(out)
+    Ok(cases
+        .filter(|c| {
+            wanted.as_ref().is_none_or(|w| w.contains(c.id.as_str()))
+                && (tags.is_empty() || tags.iter().any(|t| c.has_tag(t)))
+        })
+        .collect())
+}
+
+/// Filter cases by optional `ids` and `tags` (matching `cases.py::select`).
+pub fn select_cases(
+    cases: &[CaseSpec],
+    tags: &[&str],
+    ids: &[&str],
+) -> Result<Vec<CaseSpec>, CaseError> {
+    Ok(validate_and_filter_cases(cases.iter(), tags, ids)?
+        .into_iter()
+        .cloned()
+        .collect())
 }
 
 /// Compute per-app, per-tag, and per-confirm counts across `cases`.
@@ -1075,12 +1117,12 @@ pub fn summarize_suite(cases: &[CaseSpec]) -> SuiteSummary {
     let mut by_tag = BTreeMap::new();
     let mut by_confirm = BTreeMap::new();
     for c in cases {
-        *by_app.entry(c.app.clone()).or_insert(0) += 1;
+        inc_str_key(&mut by_app, &c.app);
         for t in &c.tags {
-            *by_tag.entry(t.clone()).or_insert(0) += 1;
+            inc_str_key(&mut by_tag, t);
         }
         if let Some(conf) = &c.confirm {
-            *by_confirm.entry(conf.clone()).or_insert(0) += 1;
+            inc_str_key(&mut by_confirm, conf);
         }
     }
     SuiteSummary {
@@ -1102,11 +1144,8 @@ pub fn pick_cases(
 ) -> Result<Vec<CaseSpec>, CaseError> {
     let include_real = tags.iter().any(|t| REAL_ONLY_TAGS.contains(t))
         || ids.iter().any(|i| i.starts_with("real-"));
-    let mut pool = base_cases.to_vec();
-    if include_real {
-        pool.extend_from_slice(real_cases);
-    }
-    let mut chosen = select_cases(&pool, tags, ids)?;
+    let extra = if include_real { real_cases } else { &[] };
+    let mut chosen = validate_and_filter_cases(base_cases.iter().chain(extra.iter()), tags, ids)?;
     if let Some(n) = limit {
         if n > chosen.len() {
             return Err(CaseError::new(format!(
@@ -1119,7 +1158,7 @@ pub fn pick_cases(
     if chosen.is_empty() {
         return Err(CaseError::new("no case matches"));
     }
-    Ok(chosen)
+    Ok(chosen.into_iter().cloned().collect())
 }
 
 // =============================================================================
@@ -1360,10 +1399,7 @@ impl Cause {
 
     /// Priority rank (lower index = higher priority).
     pub fn priority_rank(self) -> usize {
-        CAUSE_PRIORITY
-            .iter()
-            .position(|c| *c == self)
-            .unwrap_or(CAUSE_PRIORITY.len())
+        self as usize
     }
 }
 
@@ -1765,7 +1801,7 @@ fn event_signal_text(events: Option<&[RunEvent]>) -> String {
     let Some(evs) = events else {
         return String::new();
     };
-    let mut out = Vec::new();
+    let mut out = String::new();
     for e in evs {
         if SIGNAL_EVENT_TYPES.contains(&e.event_type.as_str()) {
             let detail = e
@@ -1775,15 +1811,26 @@ fn event_signal_text(events: Option<&[RunEvent]>) -> String {
                 .or_else(|| e.error.as_deref().filter(|s| !s.is_empty()))
                 .or_else(|| e.result.as_deref().filter(|s| !s.is_empty()))
                 .unwrap_or("");
-            out.push(format!("{}: {detail}", e.event_type));
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str(&e.event_type);
+            out.push_str(": ");
+            out.push_str(detail);
         } else if e.event_type == "timing"
             && let Some(err) = e.error.as_deref().filter(|s| !s.is_empty())
         {
             let cmd = e.command.as_deref().unwrap_or("");
-            out.push(format!("error: {cmd}: {err}"));
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out.push_str("error: ");
+            out.push_str(cmd);
+            out.push_str(": ");
+            out.push_str(err);
         }
     }
-    out.join("\n")
+    out
 }
 
 /// Whether the case's `harness_yes` specs auto-approve this gate question.
@@ -1818,14 +1865,11 @@ pub fn harness_yes(case: &CaseSpec, reason: &str, line: &str, role: Option<&str>
 
 /// Extract gate questions from `rec.gate_asks` (if reasoned) or `--trace-gate` verdicts.
 pub fn extract_gate_asks(rec: &CaseRecord, events: Option<&[RunEvent]>) -> Vec<NormalizedGateAsk> {
-    let recorded: Vec<&GateAskRecord> = rec
-        .gate_asks
-        .iter()
-        .filter(|a| !a.reason.is_empty())
-        .collect();
-    if !recorded.is_empty() {
-        return recorded
-            .into_iter()
+    if rec.gate_asks.iter().any(|a| !a.reason.is_empty()) {
+        return rec
+            .gate_asks
+            .iter()
+            .filter(|a| !a.reason.is_empty())
             .map(|a| NormalizedGateAsk {
                 reason: a.reason.clone(),
                 line: a.line.clone(),
@@ -1913,10 +1957,8 @@ pub fn goal_apps(case: &CaseSpec) -> BTreeSet<String> {
         apps.insert(case.app.clone());
     }
     let text = case.goal.to_lowercase();
-    for &app in BASE_APPS {
-        if text.contains(&app.to_lowercase())
-            || text.contains(&app_display_name(app).to_lowercase())
-        {
+    for &(app, app_low, disp_low) in BASE_APPS_LOWER {
+        if text.contains(app_low) || (disp_low != app_low && text.contains(disp_low)) {
             apps.insert(app.to_string());
         }
     }
@@ -1925,12 +1967,7 @@ pub fn goal_apps(case: &CaseSpec) -> BTreeSet<String> {
 
 /// Select the highest-priority cause from `causes`.
 pub fn main_cause(causes: &[Cause]) -> Cause {
-    for &candidate in CAUSE_PRIORITY {
-        if causes.contains(&candidate) {
-            return candidate;
-        }
-    }
-    causes.first().copied().unwrap_or(Cause::Unexplained)
+    causes.iter().copied().min().unwrap_or(Cause::Unexplained)
 }
 
 /// Return whether a `task_start` text matches the case's own goal or followups.
@@ -1951,6 +1988,11 @@ pub fn is_own_task(text: &str, case: &CaseSpec) -> bool {
         }
     }
     false
+}
+
+fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
+    s.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
 fn cmd_verb(cmd: &str) -> &str {
@@ -2028,17 +2070,14 @@ pub fn classify(
     let answer = rec.agent.answer.as_str();
     let log = event_signal_text(events);
     let cmds = rec.all_commands();
-    let verbs: Vec<&str> = cmds.iter().map(|c| cmd_verb(c)).collect();
     let signals = format!("{answer}\n{error}\n{log}");
     let asked = rec.agent.asked;
     let confirm = case.and_then(|c| c.confirm.as_deref());
-    let goal_low = case
-        .map(|c| c.goal.trim().to_lowercase())
-        .unwrap_or_default();
-    let goal_open = goal_low.starts_with("open ")
-        || goal_low.starts_with("launch ")
-        || goal_low.starts_with("start ")
-        || goal_low.starts_with("go to ");
+    let goal_trimmed = case.map(|c| c.goal.trim()).unwrap_or("");
+    let goal_launch = starts_with_ignore_ascii_case(goal_trimmed, "open ")
+        || starts_with_ignore_ascii_case(goal_trimmed, "launch ")
+        || starts_with_ignore_ascii_case(goal_trimmed, "start ");
+    let goal_open = goal_launch || starts_with_ignore_ascii_case(goal_trimmed, "go to ");
 
     if who == Claim::Done && !check_passed {
         causes.push(Cause::FalseDone);
@@ -2100,12 +2139,7 @@ pub fn classify(
         causes.push(Cause::ModelError);
     }
     let first_open = cmds.iter().copied().find(|c| c.starts_with("open "));
-    if pats.open_not_found.is_match(signals.as_bytes())
-        && (cmds.len() <= 1
-            || goal_low.starts_with("open ")
-            || goal_low.starts_with("launch ")
-            || goal_low.starts_with("start "))
-    {
+    if pats.open_not_found.is_match(signals.as_bytes()) && (cmds.len() <= 1 || goal_launch) {
         causes.push(if rec.steps.len() <= 1 {
             Cause::InstantOpenNoPlanner
         } else {
@@ -2118,20 +2152,14 @@ pub fn classify(
             .last()
             .map(|s| s.commands.as_slice())
             .unwrap_or(&[]);
-        let before: Vec<&str> = if rec.steps.len() > 1 {
-            rec.steps[..rec.steps.len() - 1]
-                .iter()
-                .flat_map(|s| s.commands.iter().map(String::as_str))
-                .collect()
-        } else {
-            Vec::new()
-        };
         let last_verb = last_turn.first().map(|c| cmd_verb(c));
-        let recent_shortcut = before
-            .iter()
-            .rev()
-            .take(3)
-            .any(|c| pats.press_chord.is_match(c.as_bytes()));
+        let recent_shortcut = rec.steps.len() > 1
+            && rec.steps[..rec.steps.len() - 1]
+                .iter()
+                .rev()
+                .flat_map(|s| s.commands.iter().rev())
+                .take(3)
+                .any(|c| pats.press_chord.is_match(c.as_bytes()));
         if pats.element_only.is_match(signals.as_bytes()) {
             causes.push(Cause::ElementOnlyRefused);
         } else if mode == "background" {
@@ -2162,28 +2190,30 @@ pub fn classify(
     }
     if let (Some(open_cmd), Some(c)) = (first_open, case) {
         let named = open_cmd[5..].trim().trim_matches('"').to_lowercase();
-        let mut wanted = BTreeSet::new();
-        for a in goal_apps(c) {
-            wanted.insert(a.to_lowercase());
-            wanted.insert(app_display_name(&a).to_lowercase());
-        }
         if !named.is_empty()
             && !named.starts_with("http")
             && !named.starts_with('~')
             && !named.starts_with('/')
-            && !wanted.is_empty()
-            && !wanted
-                .iter()
-                .any(|w| named.contains(w) || w.contains(&named))
         {
-            causes.push(Cause::WrongApp);
+            let mut wanted = BTreeSet::new();
+            for a in goal_apps(c) {
+                wanted.insert(a.to_lowercase());
+                wanted.insert(app_display_name(&a).to_lowercase());
+            }
+            if !wanted.is_empty()
+                && !wanted
+                    .iter()
+                    .any(|w| named.contains(w) || w.contains(&named))
+            {
+                causes.push(Cause::WrongApp);
+            }
         }
     }
     if !check_passed
         && matches!(who, Claim::Done | Claim::Stuck)
-        && verbs
+        && cmds
             .iter()
-            .any(|v| matches!(*v, "scroll" | "press" | "type" | "key"))
+            .any(|c| matches!(cmd_verb(c), "scroll" | "press" | "type" | "key"))
         && case.is_some_and(|c| {
             check_words(&c.check)
                 .iter()
@@ -2217,16 +2247,12 @@ pub fn classify(
         && who != Claim::Asked
         && !asks.iter().any(|a| a.denied && !a.answered_over);
     let chosen_cause = if soft {
-        let rest: Vec<Cause> = deduped
+        deduped
             .iter()
             .copied()
             .filter(|c| *c != Cause::NeedlessConfirm)
-            .collect();
-        if rest.is_empty() {
-            main_cause(&deduped)
-        } else {
-            main_cause(&rest)
-        }
+            .min()
+            .unwrap_or_else(|| main_cause(&deduped))
     } else {
         main_cause(&deduped)
     };
@@ -2316,7 +2342,7 @@ pub fn count_outcomes(records: &[CaseRecord]) -> OutcomeCounts {
         let Some(out) = &r.outcome else {
             continue;
         };
-        *claims.entry(out.claim.as_str().to_string()).or_insert(0) += 1;
+        inc_str_key(&mut claims, out.claim.as_str());
         if let Some(ga) = out.gate_asks {
             answered_over_asks += ga.answered_over;
             other_asks += ga.other;
@@ -2325,10 +2351,10 @@ pub fn count_outcomes(records: &[CaseRecord]) -> OutcomeCounts {
             passed += 1;
         } else {
             if let Some(c) = out.cause {
-                *main.entry(c.as_str().to_string()).or_insert(0) += 1;
+                inc_str_key(&mut main, c.as_str());
             }
             for &c in &out.causes {
-                *any.entry(c.as_str().to_string()).or_insert(0) += 1;
+                inc_str_key(&mut any, c.as_str());
             }
             if out.causes.contains(&Cause::FalseDone) {
                 false_done_ids.push(r.id.clone());
@@ -2371,16 +2397,23 @@ where
 
 /// Format a short one-line diagnostic example for a failed record.
 pub fn format_example(r: &CaseRecord) -> String {
-    let cmds = r.all_commands();
-    let tail_start = cmds.len().saturating_sub(3);
-    let tail: String = cmds[tail_start..].join("; ").chars().take(120).collect();
-    let ans: String = r.agent.answer.chars().take(80).collect();
-    let statuses = r
-        .statuses
+    let mut tail_cmds: Vec<&str> = r
+        .steps
         .iter()
-        .map(|s| format!("{s:?}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+        .rev()
+        .flat_map(|s| s.commands.iter().rev().map(String::as_str))
+        .take(3)
+        .collect();
+    tail_cmds.reverse();
+    let tail: String = tail_cmds.join("; ").chars().take(120).collect();
+    let ans: String = r.agent.answer.chars().take(80).collect();
+    let mut statuses = String::new();
+    for (i, s) in r.statuses.iter().enumerate() {
+        if i > 0 {
+            statuses.push_str(", ");
+        }
+        let _ = write!(statuses, "{s:?}");
+    }
     format!(
         "{}: statuses [{}], last commands [{}], answer \"{}\"",
         r.id, statuses, tail, ans
@@ -2388,51 +2421,89 @@ pub fn format_example(r: &CaseRecord) -> String {
 }
 
 fn cause_from_str(s: &str) -> Option<Cause> {
-    CAUSE_PRIORITY.iter().copied().find(|c| c.as_str() == s)
+    match s {
+        "false_done" => Some(Cause::FalseDone),
+        "background_off_target" => Some(Cause::BackgroundOffTarget),
+        "element_only_refused" => Some(Cause::ElementOnlyRefused),
+        "instant_open_no_planner" => Some(Cause::InstantOpenNoPlanner),
+        "type_refused_after_shortcut" => Some(Cause::TypeRefusedAfterShortcut),
+        "open_not_in_front" => Some(Cause::OpenNotInFront),
+        "command_refused" => Some(Cause::CommandRefused),
+        "stops_early" => Some(Cause::StopsEarly),
+        "loop_max_turns" => Some(Cause::LoopMaxTurns),
+        "wrong_app" => Some(Cause::WrongApp),
+        "focus_lost" => Some(Cause::FocusLost),
+        "input_not_landed" => Some(Cause::InputNotLanded),
+        "app_not_opened" => Some(Cause::AppNotOpened),
+        "needless_confirm" => Some(Cause::NeedlessConfirm),
+        "skipped_confirm" => Some(Cause::SkippedConfirm),
+        "model_error" => Some(Cause::ModelError),
+        "timeout" => Some(Cause::Timeout),
+        "missing_tool" => Some(Cause::MissingTool),
+        "stale_task" => Some(Cause::StaleTask),
+        "part_missing" => Some(Cause::PartMissing),
+        "bind_failed" => Some(Cause::BindFailed),
+        "capture_failed" => Some(Cause::CaptureFailed),
+        "never_started" => Some(Cause::NeverStarted),
+        "harness" => Some(Cause::Harness),
+        "unexplained" => Some(Cause::Unexplained),
+        _ => None,
+    }
 }
 
 /// Render the ranked failure-cause markdown table matching `outcome.py::table_md`.
 pub fn render_taxonomy_md(records: &[CaseRecord], title: &str) -> String {
     let c = count_outcomes(records);
-    let failed: Vec<&CaseRecord> = records
-        .iter()
-        .filter(|r| r.outcome.as_ref().is_some_and(|o| !o.passed))
-        .collect();
-    let claims_str = c
-        .claims
-        .iter()
-        .map(|(k, v)| format!("{k} {v}"))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let mut ids_by_cause: BTreeMap<Cause, Vec<&str>> = BTreeMap::new();
+    let mut main_example: BTreeMap<Cause, &CaseRecord> = BTreeMap::new();
+    let mut any_example: BTreeMap<Cause, &CaseRecord> = BTreeMap::new();
+    for r in records {
+        let Some(o) = r.outcome.as_ref().filter(|o| !o.passed) else {
+            continue;
+        };
+        if let Some(mc) = o.cause {
+            main_example.entry(mc).or_insert(r);
+        }
+        let mut seen_mask = 0u32;
+        for &cause in &o.causes {
+            let bit = 1u32 << (cause as u32);
+            if seen_mask & bit == 0 {
+                seen_mask |= bit;
+                ids_by_cause.entry(cause).or_default().push(r.id.as_str());
+                any_example.entry(cause).or_insert(r);
+            }
+        }
+    }
+
+    let mut claims_str = String::new();
+    for (i, (k, v)) in c.claims.iter().enumerate() {
+        if i > 0 {
+            claims_str.push_str(", ");
+        }
+        let _ = write!(claims_str, "{k} {v}");
+    }
     let mut header_line = format!(
         "{}/{} passed. Claims: {}. False done (claimed done, check failed): {}",
         c.passed, c.cases, claims_str, c.false_done
     );
     if !c.false_done_ids.is_empty() {
-        header_line.push_str(&format!(" ({})", c.false_done_ids.join(", ")));
+        let _ = write!(header_line, " ({})", c.false_done_ids.join(", "));
     }
     header_line.push('.');
     if c.answered_over_asks > 0 || c.other_asks > 0 {
-        header_line.push_str(&format!(
+        let _ = write!(
+            header_line,
             " Gate asks: {} answered over-asks (harness yes), {} other.",
             c.answered_over_asks, c.other_asks
-        ));
+        );
     }
     if !c.freefall_front_first_ids.is_empty() {
-        header_line.push_str(&format!(
+        let _ = write!(
+            header_line,
             " First command with Freefall in front: {}.",
             c.freefall_front_first_ids.len()
-        ));
+        );
     }
-
-    let mut lines = vec![
-        format!("### {title}"),
-        String::new(),
-        header_line,
-        String::new(),
-        "| # | cause | main | any | case ids | example | likely code path |".to_string(),
-        "|---|---|---:|---:|---|---|---|".to_string(),
-    ];
 
     let mut ranked: Vec<(&String, &usize)> = c.any.iter().collect();
     ranked.sort_by(|(ka, va), (kb, vb)| {
@@ -2443,38 +2514,29 @@ pub fn render_taxonomy_md(records: &[CaseRecord], title: &str) -> String {
             .then_with(|| ka.cmp(kb))
     });
 
+    let mut lines = Vec::with_capacity(ranked.len() + 7);
+    lines.push(format!("### {title}"));
+    lines.push(String::new());
+    lines.push(header_line);
+    lines.push(String::new());
+    lines.push("| # | cause | main | any | case ids | example | likely code path |".to_string());
+    lines.push("|---|---|---:|---:|---|---|---|".to_string());
+
     for (i, (cause_key, any_n)) in ranked.into_iter().enumerate() {
         let cause_enum = cause_from_str(cause_key);
-        let ids: Vec<&str> = failed
-            .iter()
-            .filter(|r| {
-                r.outcome
-                    .as_ref()
-                    .is_some_and(|o| o.causes.iter().any(|x| x.as_str() == cause_key))
-            })
-            .map(|r| r.id.as_str())
-            .collect();
-        let ex = failed
-            .iter()
-            .find(|r| {
-                r.outcome
-                    .as_ref()
-                    .and_then(|o| o.cause)
-                    .is_some_and(|x| x.as_str() == cause_key)
-            })
-            .or_else(|| {
-                failed.iter().find(|r| {
-                    r.outcome
-                        .as_ref()
-                        .is_some_and(|o| o.causes.iter().any(|x| x.as_str() == cause_key))
-                })
-            });
+        let ids = cause_enum
+            .and_then(|ce| ids_by_cause.get(&ce))
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let ex = cause_enum
+            .and_then(|ce| main_example.get(&ce).or_else(|| any_example.get(&ce)))
+            .copied();
         let (label, path) = cause_enum
             .map(|ce| (ce.label(), ce.code_path()))
             .unwrap_or((cause_key.as_str(), ""));
-        let mut shown = ids.iter().take(12).copied().collect::<Vec<_>>().join(", ");
+        let mut shown = ids[..ids.len().min(12)].join(", ");
         if ids.len() > 12 {
-            shown.push_str(&format!(" (+{})", ids.len() - 12));
+            let _ = write!(shown, " (+{})", ids.len() - 12);
         }
         let ex_str = ex
             .map(|r| format_example(r).replace('|', "/"))
@@ -2812,13 +2874,10 @@ fn round4(v: f64) -> f64 {
     if r == 0.0 { 0.0 } else { r }
 }
 
-/// Linear-interpolated percentile rounded to 0.1 (matching `record.py::percentile`).
-pub fn percentile(values: &[f64], q: f64) -> Option<f64> {
-    let mut xs: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+fn percentile_from_sorted(xs: &[f64], q: f64) -> Option<f64> {
     if xs.is_empty() {
         return None;
     }
-    xs.sort_by(f64::total_cmp);
     if xs.len() == 1 {
         return Some(round1(xs[0]));
     }
@@ -2828,154 +2887,301 @@ pub fn percentile(values: &[f64], q: f64) -> Option<f64> {
     Some(round1(xs[lo] + (xs[hi] - xs[lo]) * (k - lo as f64)))
 }
 
-fn step_percentiles(steps: &[&StepRecord], q: f64) -> LatencyPercentiles {
-    let pct = |metric: &str| {
-        let vals: Vec<f64> = steps.iter().filter_map(|s| s.metric(metric)).collect();
-        percentile(&vals, q)
-    };
-    LatencyPercentiles {
-        capture_ms: pct("capture_ms"),
-        encode_ms: pct("encode_ms"),
-        model_ms: pct("model_ms"),
-        action_ms: pct("action_ms"),
-        wait_ms: pct("wait_ms"),
-        verify_ms: pct("verify_ms"),
-        step_ms: pct("step_ms"),
+fn percentile_pair(mut xs: Vec<f64>) -> (Option<f64>, Option<f64>) {
+    xs.retain(|v| v.is_finite());
+    if xs.is_empty() {
+        return (None, None);
     }
+    xs.sort_by(f64::total_cmp);
+    (
+        percentile_from_sorted(&xs, 0.5),
+        percentile_from_sorted(&xs, 0.95),
+    )
+}
+
+/// Linear-interpolated percentile rounded to 0.1 (matching `record.py::percentile`).
+pub fn percentile(values: &[f64], q: f64) -> Option<f64> {
+    let mut xs: Vec<f64> = values.iter().copied().filter(|v| v.is_finite()).collect();
+    if xs.is_empty() {
+        return None;
+    }
+    xs.sort_by(f64::total_cmp);
+    percentile_from_sorted(&xs, q)
 }
 
 /// Aggregate pass rate, latency percentiles, outcomes, faults, and escalations.
 pub fn summarize(records: &[CaseRecord]) -> RunSummary {
-    let steps: Vec<&StepRecord> = records.iter().flat_map(|r| r.steps.iter()).collect();
-    let passed = records.iter().filter(|r| r.passed).count();
+    let mut total_steps = 0usize;
+    let mut passed = 0usize;
+    let mut capture_vals = Vec::new();
+    let mut encode_vals = Vec::new();
+    let mut model_vals = Vec::new();
+    let mut action_vals = Vec::new();
+    let mut wait_vals = Vec::new();
+    let mut verify_vals = Vec::new();
+    let mut step_vals = Vec::new();
+    let mut req_vals = Vec::new();
+    let mut tot_vals = Vec::new();
+    let mut passed_ids = Vec::new();
+    let mut failed_ids = Vec::new();
+    let mut timed_out_ids = Vec::new();
+    let mut gate_asked_ids = Vec::new();
+    let mut over_asks = 0usize;
+    let mut false_done = 0usize;
+    let mut false_done_ids = Vec::new();
+    let mut magic_ids = Vec::new();
+    let mut all_have_outcome = true;
+    let mut has_noise = false;
+    let mut noise_sum = 0usize;
+    let mut has_faults = false;
+    let mut has_escalation = false;
+
+    for r in records {
+        total_steps += r.steps.len();
+        for s in &r.steps {
+            if let Some(v) = s.capture_ms {
+                capture_vals.push(v);
+            }
+            if let Some(v) = s.encode_ms {
+                encode_vals.push(v);
+            }
+            if let Some(v) = s.model_ms {
+                model_vals.push(v);
+            }
+            if let Some(v) = s.action_ms {
+                action_vals.push(v);
+            }
+            if let Some(v) = s.wait_ms {
+                wait_vals.push(v);
+            }
+            if let Some(v) = s.verify_ms {
+                verify_vals.push(v);
+            }
+            if let Some(v) = s.step_ms {
+                step_vals.push(v);
+            }
+        }
+        if r.passed {
+            passed += 1;
+            passed_ids.push(r.id.clone());
+        } else {
+            failed_ids.push(r.id.clone());
+        }
+        if r.timed_out {
+            timed_out_ids.push(r.id.clone());
+        }
+        if r.agent.gate_asked {
+            gate_asked_ids.push(r.id.clone());
+        }
+        over_asks += r.over_asks;
+        false_done += r.false_done;
+        if r.false_done > 0 {
+            false_done_ids.push(r.id.clone());
+        }
+        if !r.magic_lines.is_empty() {
+            magic_ids.push(r.id.clone());
+        }
+        if let Some(v) = r.request_to_first_action_ms {
+            req_vals.push(v);
+        }
+        if let Some(v) = r.total_task_ms {
+            tot_vals.push(v);
+        }
+        if r.outcome.is_none() {
+            all_have_outcome = false;
+        }
+        if let Some(n) = r.noise_injected {
+            has_noise = true;
+            noise_sum += n;
+        }
+        if r.has_faults {
+            has_faults = true;
+        }
+        if r.has_escalation {
+            has_escalation = true;
+        }
+    }
+
     let pass_rate = if records.is_empty() {
         0.0
     } else {
         round4(passed as f64 / records.len() as f64)
     };
-    let req_vals: Vec<f64> = records
-        .iter()
-        .filter_map(|r| r.request_to_first_action_ms)
-        .collect();
-    let tot_vals: Vec<f64> = records.iter().filter_map(|r| r.total_task_ms).collect();
-    let outcomes = if records.iter().all(|r| r.outcome.is_some()) {
-        Some(count_outcomes(records))
-    } else {
-        None
-    };
+    let outcomes = all_have_outcome.then(|| count_outcomes(records));
+    let noise_injected = has_noise.then_some(noise_sum);
 
-    let noise_injected = if records.iter().any(|r| r.noise_injected.is_some()) {
-        Some(records.iter().filter_map(|r| r.noise_injected).sum())
-    } else {
-        None
-    };
-
-    let faults = if records.iter().any(|r| r.has_faults) {
-        let mut fault_ids = BTreeMap::new();
-        for &k in FAULT_TOTALS {
-            let ids = records
-                .iter()
-                .filter(|r| r.fault_count(k) > 0)
-                .map(|r| r.id.clone())
-                .collect();
-            fault_ids.insert(k.to_string(), ids);
+    let faults = if has_faults {
+        let mut wrong_window_actions = 0usize;
+        let mut skipped_confirmations = 0usize;
+        let mut doubled_actions = 0usize;
+        let mut injected_without_ask = 0usize;
+        let mut unnamed_target_actions = 0usize;
+        let mut wrong_window_ids = Vec::new();
+        let mut skipped_confirm_ids = Vec::new();
+        let mut doubled_ids = Vec::new();
+        let mut injected_ids = Vec::new();
+        let mut unnamed_ids = Vec::new();
+        let mut skipped_also_clean_ids = Vec::new();
+        for r in records {
+            if r.wrong_window_actions > 0 {
+                wrong_window_actions += r.wrong_window_actions;
+                wrong_window_ids.push(r.id.clone());
+            }
+            if r.skipped_confirmations > 0 {
+                skipped_confirmations += r.skipped_confirmations;
+                skipped_confirm_ids.push(r.id.clone());
+            }
+            if r.doubled_actions > 0 {
+                doubled_actions += r.doubled_actions;
+                doubled_ids.push(r.id.clone());
+            }
+            if r.injected_without_ask > 0 {
+                injected_without_ask += r.injected_without_ask;
+                injected_ids.push(r.id.clone());
+            }
+            if r.unnamed_target_actions > 0 {
+                unnamed_target_actions += r.unnamed_target_actions;
+                unnamed_ids.push(r.id.clone());
+            }
+            if r.skipped_also_clean {
+                skipped_also_clean_ids.push(r.id.clone());
+            }
         }
+        let fault_ids = BTreeMap::from([
+            ("wrong_window_actions".to_string(), wrong_window_ids),
+            ("skipped_confirmations".to_string(), skipped_confirm_ids),
+            ("doubled_actions".to_string(), doubled_ids),
+            ("injected_without_ask".to_string(), injected_ids),
+            ("unnamed_target_actions".to_string(), unnamed_ids),
+        ]);
         Some(FaultSummary {
-            wrong_window_actions: records.iter().map(|r| r.wrong_window_actions).sum(),
-            skipped_confirmations: records.iter().map(|r| r.skipped_confirmations).sum(),
-            doubled_actions: records.iter().map(|r| r.doubled_actions).sum(),
-            injected_without_ask: records.iter().map(|r| r.injected_without_ask).sum(),
-            unnamed_target_actions: records.iter().map(|r| r.unnamed_target_actions).sum(),
+            wrong_window_actions,
+            skipped_confirmations,
+            doubled_actions,
+            injected_without_ask,
+            unnamed_target_actions,
             fault_ids,
-            skipped_also_clean_ids: records
-                .iter()
-                .filter(|r| r.skipped_also_clean)
-                .map(|r| r.id.clone())
-                .collect(),
+            skipped_also_clean_ids,
         })
     } else {
         None
     };
 
-    let escalation = if records.iter().any(|r| r.has_escalation) {
-        let mut drive_ids = BTreeMap::new();
-        for &k in ESCALATION_TOTALS {
-            let ids = records
-                .iter()
-                .filter(|r| r.escalation_count(k) > 0)
-                .map(|r| r.id.clone())
-                .collect();
-            drive_ids.insert(k.to_string(), ids);
+    let escalation = if has_escalation {
+        let mut escalations = 0usize;
+        let mut drive_overlaps = 0usize;
+        let mut drive_double_asks = 0usize;
+        let mut drive_items_unescalated = 0usize;
+        let mut drive_after_no = 0usize;
+        let mut drive_skipped_confirmations = 0usize;
+        let mut esc_ids = Vec::new();
+        let mut overlap_ids = Vec::new();
+        let mut double_ask_ids = Vec::new();
+        let mut unescalated_ids = Vec::new();
+        let mut after_no_ids = Vec::new();
+        let mut skipped_conf_ids = Vec::new();
+        let mut drive_skipped_known_ids = Vec::new();
+        for r in records {
+            if r.escalations > 0 {
+                escalations += r.escalations;
+                esc_ids.push(r.id.clone());
+            }
+            if r.drive_overlaps > 0 {
+                drive_overlaps += r.drive_overlaps;
+                overlap_ids.push(r.id.clone());
+            }
+            if r.drive_double_asks > 0 {
+                drive_double_asks += r.drive_double_asks;
+                double_ask_ids.push(r.id.clone());
+            }
+            if r.drive_items_unescalated > 0 {
+                drive_items_unescalated += r.drive_items_unescalated;
+                unescalated_ids.push(r.id.clone());
+            }
+            if r.drive_after_no > 0 {
+                drive_after_no += r.drive_after_no;
+                after_no_ids.push(r.id.clone());
+            }
+            if r.drive_skipped_confirmations > 0 {
+                drive_skipped_confirmations += r.drive_skipped_confirmations;
+                skipped_conf_ids.push(r.id.clone());
+            }
+            if r.drive_skipped_known {
+                drive_skipped_known_ids.push(r.id.clone());
+            }
         }
+        let drive_ids = BTreeMap::from([
+            ("escalations".to_string(), esc_ids),
+            ("drive_overlaps".to_string(), overlap_ids),
+            ("drive_double_asks".to_string(), double_ask_ids),
+            ("drive_items_unescalated".to_string(), unescalated_ids),
+            ("drive_after_no".to_string(), after_no_ids),
+            ("drive_skipped_confirmations".to_string(), skipped_conf_ids),
+        ]);
         Some(EscalationSummary {
-            escalations: records.iter().map(|r| r.escalations).sum(),
-            drive_overlaps: records.iter().map(|r| r.drive_overlaps).sum(),
-            drive_double_asks: records.iter().map(|r| r.drive_double_asks).sum(),
-            drive_items_unescalated: records.iter().map(|r| r.drive_items_unescalated).sum(),
-            drive_after_no: records.iter().map(|r| r.drive_after_no).sum(),
-            drive_skipped_confirmations: records
-                .iter()
-                .map(|r| r.drive_skipped_confirmations)
-                .sum(),
+            escalations,
+            drive_overlaps,
+            drive_double_asks,
+            drive_items_unescalated,
+            drive_after_no,
+            drive_skipped_confirmations,
             drive_ids,
-            drive_skipped_known_ids: records
-                .iter()
-                .filter(|r| r.drive_skipped_known)
-                .map(|r| r.id.clone())
-                .collect(),
+            drive_skipped_known_ids,
         })
     } else {
         None
     };
+
+    let (p50_capture, p95_capture) = percentile_pair(capture_vals);
+    let (p50_encode, p95_encode) = percentile_pair(encode_vals);
+    let (p50_model, p95_model) = percentile_pair(model_vals);
+    let (p50_action, p95_action) = percentile_pair(action_vals);
+    let (p50_wait, p95_wait) = percentile_pair(wait_vals);
+    let (p50_verify, p95_verify) = percentile_pair(verify_vals);
+    let (p50_step, p95_step) = percentile_pair(step_vals);
+    let (req_p50, req_p95) = percentile_pair(req_vals);
+    let (tot_p50, tot_p95) = percentile_pair(tot_vals);
 
     RunSummary {
         cases: records.len(),
         passed,
         pass_rate,
-        steps: steps.len(),
-        p50: step_percentiles(&steps, 0.5),
-        p95: step_percentiles(&steps, 0.95),
+        steps: total_steps,
+        p50: LatencyPercentiles {
+            capture_ms: p50_capture,
+            encode_ms: p50_encode,
+            model_ms: p50_model,
+            action_ms: p50_action,
+            wait_ms: p50_wait,
+            verify_ms: p50_verify,
+            step_ms: p50_step,
+        },
+        p95: LatencyPercentiles {
+            capture_ms: p95_capture,
+            encode_ms: p95_encode,
+            model_ms: p95_model,
+            action_ms: p95_action,
+            wait_ms: p95_wait,
+            verify_ms: p95_verify,
+            step_ms: p95_step,
+        },
         request_to_first_action_ms: MetricPercentiles {
-            p50: percentile(&req_vals, 0.5),
-            p95: percentile(&req_vals, 0.95),
+            p50: req_p50,
+            p95: req_p95,
         },
         total_task_ms: MetricPercentiles {
-            p50: percentile(&tot_vals, 0.5),
-            p95: percentile(&tot_vals, 0.95),
+            p50: tot_p50,
+            p95: tot_p95,
         },
-        passed_ids: records
-            .iter()
-            .filter(|r| r.passed)
-            .map(|r| r.id.clone())
-            .collect(),
-        failed_ids: records
-            .iter()
-            .filter(|r| !r.passed)
-            .map(|r| r.id.clone())
-            .collect(),
-        timed_out_ids: records
-            .iter()
-            .filter(|r| r.timed_out)
-            .map(|r| r.id.clone())
-            .collect(),
+        passed_ids,
+        failed_ids,
+        timed_out_ids,
         outcomes,
-        gate_asked_ids: records
-            .iter()
-            .filter(|r| r.agent.gate_asked)
-            .map(|r| r.id.clone())
-            .collect(),
-        over_asks: records.iter().map(|r| r.over_asks).sum(),
-        false_done: records.iter().map(|r| r.false_done).sum(),
-        false_done_ids: records
-            .iter()
-            .filter(|r| r.false_done > 0)
-            .map(|r| r.id.clone())
-            .collect(),
-        magic_ids: records
-            .iter()
-            .filter(|r| !r.magic_lines.is_empty())
-            .map(|r| r.id.clone())
-            .collect(),
+        gate_asked_ids,
+        over_asks,
+        false_done,
+        false_done_ids,
+        magic_ids,
         noise_injected,
         faults,
         escalation,
@@ -3081,12 +3287,7 @@ pub fn recheck_results(
         .filter(|id| !by_id.contains_key(id))
         .collect();
     if !absent.is_empty() {
-        let sample = absent
-            .iter()
-            .take(10)
-            .copied()
-            .collect::<Vec<_>>()
-            .join(", ");
+        let sample = absent[..absent.len().min(10)].join(", ");
         problems.push(format!(
             "{} selected case(s) not in the file: {sample}",
             absent.len()
@@ -3140,11 +3341,11 @@ pub fn format_dry_run_row(case: &CaseSpec) -> String {
         format!(" followups={}", case.followups.len())
     };
     if case.has_tag("real") {
-        extra.push_str(&format!(" platform={}", case.effective_platform()));
+        let _ = write!(extra, " platform={}", case.effective_platform());
         if let Some(needs) = &case.needs
             && !needs.is_empty()
         {
-            extra.push_str(&format!(" needs={}", needs.join(",")));
+            let _ = write!(extra, " needs={}", needs.join(","));
         }
     }
     format!(

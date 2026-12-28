@@ -673,42 +673,51 @@ impl OsEvent {
 
     /// Human-readable one-line summary mirroring `OSEvent.describe`.
     pub fn describe(&self) -> String {
-        let fl = if self.flags != 0 {
-            format!(" flags={:#x}", self.flags)
-        } else {
-            String::new()
-        };
         match self.kind {
             OsEventKind::MouseMove
             | OsEventKind::MouseDown
             | OsEventKind::MouseUp
             | OsEventKind::MouseDrag => {
-                let at = match (self.x, self.y) {
-                    (Some(x), Some(y)) => format!("{x:.1},{y:.1}"),
-                    _ => "cursor".to_string(),
-                };
-                let btn = if self.kind == OsEventKind::MouseMove {
-                    ""
-                } else {
-                    match self.button {
+                use std::fmt::Write as _;
+                let mut out = String::with_capacity(48);
+                out.push_str(self.kind.as_str());
+                out.push('(');
+                match (self.x, self.y) {
+                    (Some(x), Some(y)) => {
+                        let _ = write!(out, "{x:.1},{y:.1}");
+                    }
+                    _ => out.push_str("cursor"),
+                }
+                out.push(')');
+                if self.kind != OsEventKind::MouseMove {
+                    out.push_str(match self.button {
                         MouseButton::Left => " left",
                         MouseButton::Right => " right",
                         MouseButton::Middle => " middle",
-                    }
-                };
-                let n = if matches!(self.kind, OsEventKind::MouseDown | OsEventKind::MouseUp)
+                    });
+                }
+                if matches!(self.kind, OsEventKind::MouseDown | OsEventKind::MouseUp)
                     && self.click_state > 1
                 {
-                    format!(" n={}", self.click_state)
-                } else {
-                    String::new()
-                };
-                format!("{}({at}){btn}{n}{fl}", self.kind.as_str())
+                    let _ = write!(out, " n={}", self.click_state);
+                }
+                if self.flags != 0 {
+                    let _ = write!(out, " flags={:#x}", self.flags);
+                }
+                out
             }
             OsEventKind::KeyDown | OsEventKind::KeyUp => {
                 let k = self.key.as_deref().unwrap_or("?");
                 let code = self.key_code.unwrap_or(0);
-                format!("{}({k}=0x{code:02x}){fl}", self.kind.as_str())
+                if self.flags != 0 {
+                    format!(
+                        "{}({k}=0x{code:02x}) flags={:#x}",
+                        self.kind.as_str(),
+                        self.flags
+                    )
+                } else {
+                    format!("{}({k}=0x{code:02x})", self.kind.as_str())
+                }
             }
             OsEventKind::Scroll => {
                 format!(
@@ -721,11 +730,10 @@ impl OsEvent {
             }
             OsEventKind::Unicode => {
                 let t = self.text.as_deref().unwrap_or("");
-                let mut preview: String = t.chars().take(40).collect();
-                if t.chars().count() > 40 {
-                    preview.push_str("...");
+                match t.char_indices().nth(40) {
+                    Some((idx, _)) => format!("unicode(\"{}...\")", &t[..idx]),
+                    None => format!("unicode(\"{t}\")"),
                 }
-                format!("unicode(\"{preview}\")")
             }
             OsEventKind::Sleep => format!("sleep({}ms)", self.ms),
         }
@@ -801,11 +809,16 @@ impl KeyStroke {
 /// Resolves a normalized Freefall or SkyStrike key name to a Windows
 /// Virtual-Key (`VK_*`) [`KeyStroke`].
 pub fn resolve_win32_key(name: &str) -> Option<KeyStroke> {
-    let k = name.trim().to_ascii_lowercase();
-    if k.is_empty() {
+    let trimmed = name.trim();
+    if trimmed.is_empty() || trimmed.len() > 24 || !trimmed.is_ascii() {
         return None;
     }
-    let (vk, extended) = match k.as_str() {
+    let mut buf = [0u8; 24];
+    for (dst, &src) in buf.iter_mut().zip(trimmed.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+    }
+    let k = std::str::from_utf8(&buf[..trimmed.len()]).ok()?;
+    let (vk, extended) = match k {
         // Letters (ASCII uppercase equals Win32 VK_A..=VK_Z)
         s if s.len() == 1 && s.as_bytes()[0].is_ascii_lowercase() => {
             (s.as_bytes()[0].to_ascii_uppercase() as u16, false)
@@ -1204,6 +1217,13 @@ impl Win32EventPoster {
         self.sink.cursor_pos()
     }
 
+    fn event_point(&self, event: &OsEvent, target: PostTarget) -> (f64, f64) {
+        match (event.x, event.y) {
+            (Some(x), Some(y)) => (x, y),
+            _ => self.current_point(target),
+        }
+    }
+
     fn resolve_target_hwnd(
         &self,
         target: PostTarget,
@@ -1226,43 +1246,44 @@ impl Win32EventPoster {
         }
     }
 
-    fn post_mouse(
-        &self,
-        event: &OsEvent,
-        target: PostTarget,
-        point: (f64, f64),
-    ) -> Result<(), PostError> {
+    fn post_mouse(&self, event: &OsEvent, target: PostTarget) -> Result<(), PostError> {
+        let point = self.event_point(event, target);
         let explicit_coords = event.x.is_some() && event.y.is_some();
         match target {
             PostTarget::System => {
-                let bounds = self.sink.desktop_bounds();
-                let mut packets = Vec::with_capacity(2);
                 let needs_move =
                     matches!(event.kind, OsEventKind::MouseMove | OsEventKind::MouseDrag)
                         || explicit_coords;
-                if needs_move {
-                    let (dx, dy) = bounds.normalize_abs(point.0, point.1);
-                    packets.push(PlannedWinInput::MouseMoveAbs {
+                let move_pkt = if needs_move {
+                    let (dx, dy) = self.sink.desktop_bounds().normalize_abs(point.0, point.1);
+                    Some(PlannedWinInput::MouseMoveAbs {
                         dx,
                         dy,
                         extra_info: self.tag,
-                    });
-                }
-                match event.kind {
-                    OsEventKind::MouseDown => packets.push(PlannedWinInput::MouseButton {
+                    })
+                } else {
+                    None
+                };
+                let btn_pkt = match event.kind {
+                    OsEventKind::MouseDown => Some(PlannedWinInput::MouseButton {
                         button: event.button,
                         down: true,
                         extra_info: self.tag,
                     }),
-                    OsEventKind::MouseUp => packets.push(PlannedWinInput::MouseButton {
+                    OsEventKind::MouseUp => Some(PlannedWinInput::MouseButton {
                         button: event.button,
                         down: false,
                         extra_info: self.tag,
                     }),
-                    OsEventKind::MouseMove | OsEventKind::MouseDrag => {}
+                    OsEventKind::MouseMove | OsEventKind::MouseDrag => None,
                     _ => unreachable!(),
+                };
+                match (move_pkt, btn_pkt) {
+                    (Some(m), Some(b)) => self.sink.send_inputs(&[m, b])?,
+                    (Some(m), None) => self.sink.send_inputs(&[m])?,
+                    (None, Some(b)) => self.sink.send_inputs(&[b])?,
+                    (None, None) => self.sink.send_inputs(&[])?,
                 }
-                self.sink.send_inputs(&packets)?;
             }
             PostTarget::Process(_) | PostTarget::Window(_) => {
                 let hwnd = self.resolve_target_hwnd(target, point)?.unwrap_or(0);
@@ -1293,12 +1314,7 @@ impl Win32EventPoster {
         Ok(())
     }
 
-    fn post_key(
-        &self,
-        event: &OsEvent,
-        target: PostTarget,
-        point: (f64, f64),
-    ) -> Result<(), PostError> {
+    fn post_key(&self, event: &OsEvent, target: PostTarget) -> Result<(), PostError> {
         let Some(key_name) = event.key.as_deref() else {
             return Err(PostError::CreateFailed(event.kind.as_str().to_string()));
         };
@@ -1326,6 +1342,11 @@ impl Win32EventPoster {
                 self.sink.send_inputs(&[packet])?;
             }
             PostTarget::Process(_) | PostTarget::Window(_) => {
+                let point = if matches!(target, PostTarget::Process(_)) {
+                    self.event_point(event, target)
+                } else {
+                    (0.0, 0.0)
+                };
                 let hwnd = self.resolve_target_hwnd(target, point)?.unwrap_or(0);
                 let msg = if down { WM_KEYDOWN } else { WM_KEYUP };
                 let lparam = key_message_lparam(down, stroke.extended);
@@ -1348,28 +1369,26 @@ impl Win32EventPoster {
 
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if down {
-            state.down_strokes.insert(key_name.to_string(), stroke);
+            if let Some(existing) = state.down_strokes.get_mut(key_name) {
+                *existing = stroke;
+            } else {
+                state.down_strokes.insert(key_name.to_string(), stroke);
+            }
         } else {
             state.down_strokes.remove(key_name);
         }
         Ok(())
     }
 
-    fn post_unicode(
-        &self,
-        event: &OsEvent,
-        target: PostTarget,
-        point: (f64, f64),
-    ) -> Result<(), PostError> {
+    fn post_unicode(&self, event: &OsEvent, target: PostTarget) -> Result<(), PostError> {
         let text = event.text.as_deref().unwrap_or("");
-        let units: Vec<u16> = text.encode_utf16().collect();
-        if units.is_empty() {
+        if text.is_empty() {
             return Ok(());
         }
         match target {
             PostTarget::System => {
-                let mut packets = Vec::with_capacity(units.len() * 2);
-                for unit in units {
+                let mut packets = Vec::with_capacity(text.len() * 2);
+                for unit in text.encode_utf16() {
                     packets.push(PlannedWinInput::KeyUnicode {
                         utf16_unit: unit,
                         down: true,
@@ -1384,9 +1403,14 @@ impl Win32EventPoster {
                 self.sink.send_inputs(&packets)?;
             }
             PostTarget::Process(_) | PostTarget::Window(_) => {
+                let point = if matches!(target, PostTarget::Process(_)) {
+                    self.event_point(event, target)
+                } else {
+                    (0.0, 0.0)
+                };
                 let hwnd = self.resolve_target_hwnd(target, point)?.unwrap_or(0);
                 let lparam = key_message_lparam(true, false);
-                for unit in units {
+                for unit in text.encode_utf16() {
                     self.sink.post_window_message(
                         hwnd,
                         WM_CHAR,
@@ -1400,46 +1424,49 @@ impl Win32EventPoster {
         Ok(())
     }
 
-    fn post_scroll(
-        &self,
-        event: &OsEvent,
-        target: PostTarget,
-        point: (f64, f64),
-    ) -> Result<(), PostError> {
+    fn post_scroll(&self, event: &OsEvent, target: PostTarget) -> Result<(), PostError> {
         if event.dx == 0 && event.dy == 0 {
             return Ok(());
         }
-        let explicit_coords = event.x.is_some() && event.y.is_some();
+        let explicit_point = match (event.x, event.y) {
+            (Some(x), Some(y)) => Some((x, y)),
+            _ => None,
+        };
         let dy_delta = event.dy.saturating_mul(WHEEL_DELTA);
         let dx_delta = event.dx.saturating_mul(WHEEL_DELTA);
         match target {
             PostTarget::System => {
-                let mut packets = Vec::with_capacity(3);
-                if explicit_coords {
+                let move_pkt = explicit_point.map(|point| {
                     let (dx, dy) = self.sink.desktop_bounds().normalize_abs(point.0, point.1);
-                    packets.push(PlannedWinInput::MouseMoveAbs {
+                    PlannedWinInput::MouseMoveAbs {
                         dx,
                         dy,
                         extra_info: self.tag,
-                    });
+                    }
+                });
+                let dy_pkt = (dy_delta != 0).then_some(PlannedWinInput::MouseWheel {
+                    delta: dy_delta,
+                    horizontal: false,
+                    extra_info: self.tag,
+                });
+                let dx_pkt = (dx_delta != 0).then_some(PlannedWinInput::MouseWheel {
+                    delta: dx_delta,
+                    horizontal: true,
+                    extra_info: self.tag,
+                });
+                match (move_pkt, dy_pkt, dx_pkt) {
+                    (Some(m), Some(y), Some(x)) => self.sink.send_inputs(&[m, y, x])?,
+                    (Some(m), Some(y), None) => self.sink.send_inputs(&[m, y])?,
+                    (Some(m), None, Some(x)) => self.sink.send_inputs(&[m, x])?,
+                    (None, Some(y), Some(x)) => self.sink.send_inputs(&[y, x])?,
+                    (None, Some(y), None) => self.sink.send_inputs(&[y])?,
+                    (None, None, Some(x)) => self.sink.send_inputs(&[x])?,
+                    (Some(m), None, None) => self.sink.send_inputs(&[m])?,
+                    (None, None, None) => self.sink.send_inputs(&[])?,
                 }
-                if dy_delta != 0 {
-                    packets.push(PlannedWinInput::MouseWheel {
-                        delta: dy_delta,
-                        horizontal: false,
-                        extra_info: self.tag,
-                    });
-                }
-                if dx_delta != 0 {
-                    packets.push(PlannedWinInput::MouseWheel {
-                        delta: dx_delta,
-                        horizontal: true,
-                        extra_info: self.tag,
-                    });
-                }
-                self.sink.send_inputs(&packets)?;
             }
             PostTarget::Process(_) | PostTarget::Window(_) => {
+                let point = explicit_point.unwrap_or_else(|| self.current_point(target));
                 let hwnd = self.resolve_target_hwnd(target, point)?.unwrap_or(0);
                 // Windows wheel messages expect screen coordinates in lParam.
                 let lparam = pack_point_lparam(point.0.round() as i32, point.1.round() as i32);
@@ -1460,7 +1487,7 @@ impl Win32EventPoster {
                 }
             }
         }
-        if explicit_coords {
+        if let Some(point) = explicit_point {
             self.state
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
@@ -1474,10 +1501,6 @@ impl Win32EventPoster {
 impl EventPoster for Win32EventPoster {
     fn post(&self, event: &OsEvent, target: PostTarget) -> Result<(), PostError> {
         let _scope = self.injected.scope();
-        let point = match (event.x, event.y) {
-            (Some(x), Some(y)) => (x, y),
-            _ => self.current_point(target),
-        };
         match event.kind {
             OsEventKind::Sleep => {
                 if event.ms > 0 {
@@ -1488,10 +1511,10 @@ impl EventPoster for Win32EventPoster {
             OsEventKind::MouseMove
             | OsEventKind::MouseDown
             | OsEventKind::MouseUp
-            | OsEventKind::MouseDrag => self.post_mouse(event, target, point),
-            OsEventKind::KeyDown | OsEventKind::KeyUp => self.post_key(event, target, point),
-            OsEventKind::Unicode => self.post_unicode(event, target, point),
-            OsEventKind::Scroll => self.post_scroll(event, target, point),
+            | OsEventKind::MouseDrag => self.post_mouse(event, target),
+            OsEventKind::KeyDown | OsEventKind::KeyUp => self.post_key(event, target),
+            OsEventKind::Unicode => self.post_unicode(event, target),
+            OsEventKind::Scroll => self.post_scroll(event, target),
         }
     }
 }
@@ -1583,10 +1606,7 @@ pub mod win_impl {
     };
     use windows::core::BOOL;
 
-    use super::{
-        DesktopBounds, PlannedWinInput, PostError, TargetWindowRect, WinInputSink,
-        select_window_for_pid,
-    };
+    use super::{DesktopBounds, PlannedWinInput, PostError, TargetWindowRect, WinInputSink};
 
     /// Converts a [`PlannedWinInput`] into a tagged Win32 `INPUT` struct ready
     /// for `SendInput`. Returns `None` for `WindowMessage` and `Sleep` packets.
@@ -1725,9 +1745,7 @@ pub mod win_impl {
                 return BOOL(1);
             }
             // SAFETY: Win32 window state queries are read-only.
-            let visible = unsafe { IsWindowVisible(hwnd).as_bool() };
-            let iconic = unsafe { IsIconic(hwnd).as_bool() };
-            if !visible || iconic {
+            if !unsafe { IsWindowVisible(hwnd).as_bool() } || unsafe { IsIconic(hwnd).as_bool() } {
                 return BOOL(1);
             }
             let mut rect = RECT::default();
@@ -1762,6 +1780,25 @@ pub mod win_impl {
         collector.rects
     }
 
+    fn dispatch_win32_inputs(inputs: &[INPUT]) -> Result<(), PostError> {
+        if inputs.is_empty() {
+            return Ok(());
+        }
+        // SAFETY: `inputs` is a valid contiguous slice of Win32 `INPUT` structs.
+        let sent = unsafe { SendInput(inputs, size_of::<INPUT>() as i32) } as usize;
+        if sent == inputs.len() {
+            Ok(())
+        } else if sent == 0 {
+            Err(PostError::NoPostAccess)
+        } else {
+            Err(PostError::SendFailed {
+                expected: inputs.len(),
+                sent,
+                detail: "partial SendInput delivery (possible UIPI boundary)".into(),
+            })
+        }
+    }
+
     /// Live Windows `SendInput` + `PostMessageW` delivery sink.
     #[derive(Debug, Default, Clone, Copy)]
     pub struct LiveWin32Sink;
@@ -1790,8 +1827,73 @@ pub mod win_impl {
         }
 
         fn find_window_for_pid(&self, pid: u32, point: (f64, f64)) -> Option<isize> {
-            let rects = enumerate_on_screen_windows_for_pid(pid);
-            select_window_for_pid(&rects, pid, point)
+            struct SearchState {
+                pid: u32,
+                point: (f64, f64),
+                hit: Option<isize>,
+                fallback: Option<isize>,
+            }
+
+            unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+                // SAFETY: `lparam` points to a live `SearchState` for the duration of `EnumWindows`.
+                let state = unsafe { &mut *(lparam.0 as *mut SearchState) };
+                let raw_hwnd = hwnd.0 as isize;
+                if raw_hwnd == 0 {
+                    return BOOL(1);
+                }
+                let mut win_pid = 0u32;
+                // SAFETY: `GetWindowThreadProcessId` accepts any HWND and writes into `win_pid`.
+                unsafe {
+                    GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+                }
+                if win_pid != state.pid {
+                    return BOOL(1);
+                }
+                // SAFETY: Win32 window state queries are read-only.
+                if !unsafe { IsWindowVisible(hwnd).as_bool() }
+                    || unsafe { IsIconic(hwnd).as_bool() }
+                {
+                    return BOOL(1);
+                }
+                let mut rect = RECT::default();
+                // SAFETY: `GetWindowRect` populates `rect` when it returns `Ok`.
+                if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok()
+                    && rect.right > rect.left
+                    && rect.bottom > rect.top
+                {
+                    let candidate = TargetWindowRect {
+                        hwnd: raw_hwnd,
+                        pid: win_pid,
+                        left: rect.left,
+                        top: rect.top,
+                        right: rect.right,
+                        bottom: rect.bottom,
+                    };
+                    if candidate.contains(state.point.0, state.point.1) {
+                        state.hit = Some(raw_hwnd);
+                        return BOOL(0);
+                    }
+                    if state.fallback.is_none() {
+                        state.fallback = Some(raw_hwnd);
+                    }
+                }
+                BOOL(1)
+            }
+
+            let mut state = SearchState {
+                pid,
+                point,
+                hit: None,
+                fallback: None,
+            };
+            // SAFETY: `enum_proc` does not unwind and `state` outlives the call.
+            let _ = unsafe {
+                EnumWindows(
+                    Some(enum_proc),
+                    LPARAM(&mut state as *mut SearchState as isize),
+                )
+            };
+            state.hit.or(state.fallback)
         }
 
         fn screen_to_client(&self, hwnd: isize, x: i32, y: i32) -> (i32, i32) {
@@ -1803,22 +1905,23 @@ pub mod win_impl {
         }
 
         fn send_inputs(&self, packets: &[PlannedWinInput]) -> Result<(), PostError> {
-            let inputs: Vec<INPUT> = packets.iter().filter_map(to_win32_input).collect();
-            if inputs.is_empty() {
-                return Ok(());
-            }
-            // SAFETY: `inputs` is a valid contiguous slice of Win32 `INPUT` structs.
-            let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) } as usize;
-            if sent == inputs.len() {
-                Ok(())
-            } else if sent == 0 {
-                Err(PostError::NoPostAccess)
-            } else {
-                Err(PostError::SendFailed {
-                    expected: inputs.len(),
-                    sent,
-                    detail: "partial SendInput delivery (possible UIPI boundary)".into(),
-                })
+            match packets {
+                [] => Ok(()),
+                [p0] => match to_win32_input(p0) {
+                    Some(i0) => dispatch_win32_inputs(&[i0]),
+                    None => Ok(()),
+                },
+                [p0, p1] => match (to_win32_input(p0), to_win32_input(p1)) {
+                    (Some(i0), Some(i1)) => dispatch_win32_inputs(&[i0, i1]),
+                    (Some(i0), None) => dispatch_win32_inputs(&[i0]),
+                    (None, Some(i1)) => dispatch_win32_inputs(&[i1]),
+                    (None, None) => Ok(()),
+                },
+                _ => {
+                    let mut inputs = Vec::with_capacity(packets.len());
+                    inputs.extend(packets.iter().filter_map(to_win32_input));
+                    dispatch_win32_inputs(&inputs)
+                }
             }
         }
 

@@ -658,7 +658,31 @@ pub fn prewarm_background(models_root: PathBuf) {
             {
                 return;
             }
-            if let Ok(engine) = KittenTtsEngine::load_from_root(&models_root) {
+            if let Ok(mut engine) = KittenTtsEngine::load_from_root(&models_root) {
+                // Run a tiny 1-token warmup inference so the very first spoken reply
+                // avoids a cold ORT JIT / arena allocation stall.
+                let voice_key = if engine.voices.contains_key("danny") {
+                    Some("danny".to_owned())
+                } else {
+                    engine.voices.keys().next().cloned()
+                };
+                if let Some(voice_key) = voice_key {
+                    let warmup_token = engine
+                        .vocab
+                        .get(&'.')
+                        .or_else(|| engine.vocab.get(&'a'))
+                        .or_else(|| engine.vocab.get(&' '))
+                        .copied()
+                        .unwrap_or(16);
+                    let mut scratch = Vec::new();
+                    let _ = engine.run_chunk_into_pcm16(
+                        &voice_key,
+                        &[warmup_token],
+                        1.0,
+                        true,
+                        &mut scratch,
+                    );
+                }
                 *guard = Some(engine);
             }
         });
@@ -1470,9 +1494,16 @@ fn fallback_g2p_en(word: &str) -> String {
             out.push_str("ɔɹ");
             i += 2;
         } else {
-            let c = bytes[i] as char;
-            // Skip duplicate adjacent consonants (e.g. "tt" -> "t").
-            if i + 1 < n && bytes[i + 1] == bytes[i] && !"aeiou".contains(c) {
+            let Some(c) = rem.chars().next() else {
+                break;
+            };
+            let step = c.len_utf8();
+            // Skip duplicate adjacent ASCII consonants (e.g. "tt" -> "t").
+            if c.is_ascii_alphabetic()
+                && !matches!(c, 'a' | 'e' | 'i' | 'o' | 'u')
+                && i + 1 < n
+                && bytes[i + 1] == bytes[i]
+            {
                 i += 1;
                 continue;
             }
@@ -1515,7 +1546,7 @@ fn fallback_g2p_en(word: &str) -> String {
                 'z' => out.push('z'),
                 _ => {}
             }
-            i += 1;
+            i += step;
         }
     }
     out
@@ -1600,6 +1631,24 @@ mod tests {
                 .iter()
                 .all(|&s| s == 0)
         );
+    }
+
+    #[test]
+    fn fallback_g2p_handles_utf8_accented_words_without_panicking() {
+        let cmu = HashMap::new();
+        let mut vocab = HashMap::new();
+        for (idx, ch) in " ,.!?;:kæfɛpɑmɪn".chars().enumerate() {
+            vocab.insert(ch, idx as i64 + 1);
+        }
+
+        let cafe = fallback_g2p_en("café");
+        let pokemon = fallback_g2p_en("pokémon");
+        assert!(!cafe.is_empty());
+        assert!(!pokemon.is_empty());
+
+        let chunks = phonemize_and_chunk("café Pokémon", &cmu, &vocab);
+        assert_eq!(chunks.len(), 1);
+        assert!(!chunks[0].is_empty());
     }
 
     #[test]

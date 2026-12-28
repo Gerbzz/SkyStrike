@@ -58,7 +58,12 @@ impl VisionAttachment {
     }
 
     pub fn data_url(&self) -> String {
-        format!("data:image/jpeg;base64,{}", self.base64_jpeg())
+        const PREFIX: &str = "data:image/jpeg;base64,";
+        let base64_len = base64::encoded_len(self.jpeg_bytes.len(), true).unwrap_or(0);
+        let mut out = String::with_capacity(PREFIX.len().saturating_add(base64_len));
+        out.push_str(PREFIX);
+        base64::engine::general_purpose::STANDARD.encode_string(&self.jpeg_bytes, &mut out);
+        out
     }
 }
 
@@ -189,6 +194,9 @@ impl StreamingProviderClient {
                 .connect_timeout(PROBE_TIMEOUT)
                 .read_timeout(Duration::from_secs(if local { 300 } else { 60 }))
                 .pool_idle_timeout(Duration::from_secs(120))
+                .tcp_nodelay(true)
+                .tcp_keepalive(Duration::from_secs(30))
+                .tcp_keepalive_interval(Duration::from_secs(20))
                 .redirect(reqwest::redirect::Policy::none());
             if local {
                 builder = builder.no_proxy();
@@ -373,8 +381,14 @@ impl StreamingProviderClient {
         if route == ProviderRoute::Google
             && let Some(frame) = image
         {
-            let body =
-                google_generate_content_body(model, system_prompt, history, user_prompt, frame)?;
+            let body = google_generate_content_body(
+                model,
+                system_prompt,
+                history,
+                user_prompt,
+                frame,
+                self.effort,
+            )?;
             let resp = self
                 .google_generate_request(base_url, api_key, model, &body)?
                 .send()
@@ -736,9 +750,13 @@ impl StreamingProviderClient {
     > {
         skyproto::transport::ensure_crypto_provider();
         let request = realtime_request(ws_url, bearer_token)?;
-        let (mut ws, _) = tokio_tungstenite::connect_async(request)
-            .await
-            .map_err(|e| ProviderError::Transport(redact_provider_text(&e.to_string())))?;
+        let (mut ws, _) = tokio::time::timeout(
+            Duration::from_secs(15),
+            tokio_tungstenite::connect_async_with_config(request, None, true),
+        )
+        .await
+        .map_err(|_| ProviderError::Transport("Realtime WebSocket handshake timed out".into()))?
+        .map_err(|e| ProviderError::Transport(redact_provider_text(&e.to_string())))?;
         let text = serde_json::to_string(setup_message)
             .map_err(|e| ProviderError::Transport(e.to_string()))?;
         ws.send(Message::Text(text.into()))
@@ -1625,6 +1643,7 @@ fn google_generate_content_body(
     history: &[ChatMessage],
     user: &str,
     image: &VisionAttachment,
+    effort: Option<crate::ReasoningEffort>,
 ) -> Result<Value, ProviderError> {
     if model.trim().is_empty() {
         return Err(ProviderError::Config("Choose a model".into()));
@@ -1663,6 +1682,11 @@ fn google_generate_content_body(
     if !system.is_empty() {
         body["system_instruction"] = json!({
             "parts": [{ "text": system }]
+        });
+    }
+    if effort == Some(crate::ReasoningEffort::Low) {
+        body["generationConfig"] = json!({
+            "thinkingConfig": { "thinkingBudget": 0 }
         });
     }
     Ok(body)
@@ -1704,6 +1728,9 @@ fn parse_google_candidate_chunk(
     if let Some(cand) = candidates.first() {
         if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
             for part in parts {
+                if part.get("thought").and_then(Value::as_bool) == Some(true) {
+                    continue;
+                }
                 if !part["functionCall"].is_null() || !part["function_call"].is_null() {
                     *finished = Some(false);
                     return Ok(());
@@ -2984,5 +3011,56 @@ mod tests {
         assert_eq!(sent["contents"][0]["parts"][0]["inline_data"]["data"], b64);
         assert_eq!(sent["contents"][0]["parts"][1]["text"], "Where is it?");
         assert_eq!(sent["system_instruction"]["parts"][0]["text"], "sys");
+    }
+
+    #[test]
+    fn google_low_effort_disables_thinking_budget_and_skips_thought_parts() {
+        let frame = VisionAttachment::new(vec![0xff, 0xd8, 0xff, 0xd9], 320, 240);
+        let low = google_generate_content_body(
+            "gemini-helium",
+            "sys",
+            &[],
+            "Click it",
+            &frame,
+            Some(crate::ReasoningEffort::Low),
+        )
+        .unwrap();
+        assert_eq!(
+            low["generationConfig"]["thinkingConfig"]["thinkingBudget"],
+            0
+        );
+
+        let med = google_generate_content_body(
+            "gemini-helium",
+            "sys",
+            &[],
+            "Click it",
+            &frame,
+            Some(crate::ReasoningEffort::Medium),
+        )
+        .unwrap();
+        assert!(med.get("generationConfig").is_none());
+
+        let chunk = json!({
+            "modelVersion": "gemini-helium",
+            "candidates": [{
+                "content": {
+                    "parts": [
+                        { "thought": true, "text": "internal chain of thought" },
+                        { "text": "arrow 100 200" }
+                    ]
+                },
+                "finishReason": "STOP"
+            }]
+        });
+        let (text, clean, model) = parse_google_generate_json(&chunk).unwrap();
+        assert!(clean);
+        assert_eq!(text, "arrow 100 200");
+        assert_eq!(model.as_deref(), Some("gemini-helium"));
+
+        assert_eq!(
+            frame.data_url(),
+            format!("data:image/jpeg;base64,{}", frame.base64_jpeg())
+        );
     }
 }

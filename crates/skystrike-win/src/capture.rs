@@ -215,10 +215,39 @@ struct GdiCaptureScratch {
     width: u32,
     height: u32,
     bgr_buf: Vec<u8>,
+    tight_buf: Vec<u8>,
 }
 
 #[cfg(windows)]
 unsafe impl Send for GdiCaptureScratch {}
+
+#[cfg(any(windows, test))]
+fn pack_strided_bgra_rows(
+    src: &[u8],
+    src_stride: usize,
+    width: u32,
+    height: u32,
+    set_opaque_alpha: bool,
+    dst: &mut Vec<u8>,
+) {
+    let dst_stride = (width as usize) * 4;
+    let total_len = dst_stride * (height as usize);
+    dst.clear();
+    dst.reserve(total_len);
+    if src_stride == dst_stride {
+        dst.extend_from_slice(&src[..total_len]);
+    } else {
+        for row in 0..(height as usize) {
+            let start = row * src_stride;
+            dst.extend_from_slice(&src[start..start + dst_stride]);
+        }
+    }
+    if set_opaque_alpha {
+        for px in dst.as_chunks_mut::<4>().0 {
+            px[3] = 0xFF;
+        }
+    }
+}
 
 #[cfg(windows)]
 impl GdiCaptureScratch {
@@ -231,6 +260,7 @@ impl GdiCaptureScratch {
             width: 0,
             height: 0,
             bgr_buf: Vec::new(),
+            tight_buf: Vec::new(),
         }
     }
 
@@ -251,11 +281,14 @@ impl GdiCaptureScratch {
         }
     }
 
-    fn capture_with<T>(
+    /// Captures `rect` into the persistent grow-only top-down 32-bit DIB without destroying a
+    /// larger cached DIB (e.g. a full-monitor surface reused across `240×108` click patches and
+    /// close-up zoom crops), passing `(dib_pixels, dib_stride_bytes, bgr_buf, tight_buf)` to `f`.
+    fn capture_strided_with<T>(
         &mut self,
         rect: CaptureRect,
         include_layered: bool,
-        f: impl FnOnce(&mut [u8], &mut Vec<u8>) -> Result<T, WinError>,
+        f: impl FnOnce(&mut [u8], usize, &mut Vec<u8>, &mut Vec<u8>) -> Result<T, WinError>,
     ) -> Result<T, WinError> {
         use windows::Win32::Graphics::Gdi::{
             BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BitBlt, CAPTUREBLT, CreateCompatibleDC,
@@ -288,9 +321,6 @@ impl GdiCaptureScratch {
 
         let w = rect.width as i32;
         let h = rect.height as i32;
-        let byte_len = (rect.width as usize)
-            .saturating_mul(rect.height as usize)
-            .saturating_mul(4);
         let rop = if include_layered {
             ROP_CODE(SRCCOPY.0 | CAPTUREBLT.0)
         } else {
@@ -310,15 +340,17 @@ impl GdiCaptureScratch {
             }
             if self.dib.is_invalid()
                 || self.bits.is_null()
-                || self.width != rect.width
-                || self.height != rect.height
+                || self.width < rect.width
+                || self.height < rect.height
             {
+                let dib_w = self.width.max(rect.width);
+                let dib_h = self.height.max(rect.height);
                 self.release_dib();
                 let bmi = BITMAPINFO {
                     bmiHeader: BITMAPINFOHEADER {
                         biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w,
-                        biHeight: -h, // top-down DIB
+                        biWidth: dib_w as i32,
+                        biHeight: -(dib_h as i32), // top-down DIB
                         biPlanes: 1,
                         biBitCount: 32,
                         biCompression: BI_RGB.0,
@@ -343,8 +375,8 @@ impl GdiCaptureScratch {
                 self.dib = dib;
                 self.old_obj = old_obj;
                 self.bits = bits.cast::<u8>();
-                self.width = rect.width;
-                self.height = rect.height;
+                self.width = dib_w;
+                self.height = dib_h;
             }
 
             let blit_res = BitBlt(
@@ -367,9 +399,40 @@ impl GdiCaptureScratch {
                 )));
             }
 
-            let bgra = std::slice::from_raw_parts_mut(self.bits, byte_len);
-            f(bgra, &mut self.bgr_buf)
+            let dib_stride = (self.width as usize) * 4;
+            let dib_bytes = dib_stride * (self.height as usize);
+            let bgra = std::slice::from_raw_parts_mut(self.bits, dib_bytes);
+            f(bgra, dib_stride, &mut self.bgr_buf, &mut self.tight_buf)
         }
+    }
+
+    fn capture_with<T>(
+        &mut self,
+        rect: CaptureRect,
+        include_layered: bool,
+        f: impl FnOnce(&mut [u8], &mut Vec<u8>) -> Result<T, WinError>,
+    ) -> Result<T, WinError> {
+        let dst_stride = (rect.width as usize) * 4;
+        let byte_len = dst_stride * (rect.height as usize);
+        self.capture_strided_with(
+            rect,
+            include_layered,
+            |raw, dib_stride, bgr_buf, tight_buf| {
+                if dib_stride == dst_stride {
+                    f(&mut raw[..byte_len], bgr_buf)
+                } else {
+                    pack_strided_bgra_rows(
+                        raw,
+                        dib_stride,
+                        rect.width,
+                        rect.height,
+                        false,
+                        tight_buf,
+                    );
+                    f(&mut tight_buf[..byte_len], bgr_buf)
+                }
+            },
+        )
     }
 }
 
@@ -392,29 +455,18 @@ fn shared_gdi_scratch() -> &'static Mutex<GdiCaptureScratch> {
     SHARED.get_or_init(|| Mutex::new(GdiCaptureScratch::new()))
 }
 
-/// Captures a raw `BGRA8888` screen rectangle via Win32 GDI `BitBlt` into a top-down 32-bit DIB,
-/// invoking `f` directly on the writable DIB pixels with zero intermediate copy.
-#[cfg(windows)]
-fn with_gdi_capture_once<T>(
-    rect: CaptureRect,
-    include_layered: bool,
-    f: impl FnOnce(&mut [u8]) -> Result<T, WinError>,
-) -> Result<T, WinError> {
-    let mut scratch = GdiCaptureScratch::new();
-    scratch.capture_with(rect, include_layered, |bgra, _| f(bgra))
-}
-
-/// Captures a raw `BGRA8888` screen rectangle via Win32 GDI `BitBlt` into a top-down 32-bit DIB.
+/// Captures a raw `BGRA8888` screen rectangle via Win32 GDI `BitBlt` into the persistent shared
+/// top-down 32-bit DIB scratch buffer (eliminating per-click `CreateCompatibleDC`/`CreateDIBSection`).
 /// When `include_layered` is `true`, uses `SRCCOPY | CAPTUREBLT` so layered Win11 windows/popups
 /// are captured cleanly while still honoring `WDA_EXCLUDEFROMCAPTURE` on excluded overlays.
 #[cfg(windows)]
 fn capture_bgra_gdi(rect: CaptureRect, include_layered: bool) -> Result<Vec<u8>, WinError> {
-    with_gdi_capture_once(rect, include_layered, |bits| {
-        let mut buf = Vec::with_capacity(bits.len());
-        buf.extend_from_slice(bits);
-        for px in buf.as_chunks_mut::<4>().0 {
-            px[3] = 0xFF;
-        }
+    let mut gdi = shared_gdi_scratch()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    gdi.capture_strided_with(rect, include_layered, |bits, stride, _, _| {
+        let mut buf = Vec::new();
+        pack_strided_bgra_rows(bits, stride, rect.width, rect.height, true, &mut buf);
         Ok(buf)
     })
 }
@@ -1361,13 +1413,13 @@ pub fn capture_zoom_crop(
     };
     #[cfg(windows)]
     {
-        let (out_w, out_h, jpeg_bytes) = with_gdi_capture_once(crop, true, |bgra| {
+        let mut gdi = shared_gdi_scratch()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (out_w, out_h, jpeg_bytes) = gdi.capture_with(crop, true, |bgra, bgr_buf| {
             let masks = visible_password_manager_rects_win().map_err(WinError::PrivacyBlocked)?;
             let _ = redact_region(bgra, crop, &masks);
-            let (est_w, est_h) =
-                compute_scaled_dimensions(crop.width, crop.height, MAX_CAPTURE_WIDTH_PX);
             let mut unused_scaled = Vec::new();
-            let mut bgr_buf = Vec::with_capacity((est_w as usize) * (est_h as usize) * 3);
             encode_bgra_jpeg_wic_with_options(
                 bgra,
                 crop.width,
@@ -1375,7 +1427,7 @@ pub fn capture_zoom_crop(
                 Some(MAX_CAPTURE_WIDTH_PX),
                 effective_quality,
                 &mut unused_scaled,
-                &mut bgr_buf,
+                bgr_buf,
             )
             .map_err(WinError::Os)
         })?;
@@ -2624,6 +2676,76 @@ pub(crate) fn encode_bgra_jpeg_wic(
 }
 
 #[cfg(windows)]
+fn with_cached_wic_factory<T>(
+    f: impl FnOnce(&windows::Win32::Graphics::Imaging::IWICImagingFactory) -> Result<T, String>,
+) -> Result<T, String> {
+    use std::cell::RefCell;
+    use windows::Win32::Foundation::{RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+    use windows::Win32::Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory};
+    use windows::Win32::System::Com::{
+        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+        CoUninitialize,
+    };
+
+    struct CachedWicFactory {
+        factory: Option<IWICImagingFactory>,
+        com_initialized: bool,
+    }
+
+    impl Drop for CachedWicFactory {
+        fn drop(&mut self) {
+            // Release the COM interface before balancing CoUninitialize on thread exit.
+            self.factory = None;
+            if self.com_initialized {
+                unsafe {
+                    CoUninitialize();
+                }
+            }
+        }
+    }
+
+    thread_local! {
+        static WIC_FACTORY: RefCell<Option<CachedWicFactory>> = const { RefCell::new(None) };
+    }
+
+    WIC_FACTORY.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            unsafe {
+                let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let com_initialized = hr == S_OK || hr == S_FALSE;
+                if hr.is_err() && hr != RPC_E_CHANGED_MODE {
+                    return Err(format!("CoInitializeEx failed: {hr:?}"));
+                }
+                match CoCreateInstance::<_, IWICImagingFactory>(
+                    &CLSID_WICImagingFactory,
+                    None,
+                    CLSCTX_INPROC_SERVER,
+                ) {
+                    Ok(factory) => {
+                        *slot = Some(CachedWicFactory {
+                            factory: Some(factory),
+                            com_initialized,
+                        });
+                    }
+                    Err(e) => {
+                        if com_initialized {
+                            CoUninitialize();
+                        }
+                        return Err(format!("WIC factory failed: {e}"));
+                    }
+                }
+            }
+        }
+        let factory = slot
+            .as_ref()
+            .and_then(|cached| cached.factory.as_ref())
+            .ok_or_else(|| "WIC factory unavailable".to_string())?;
+        f(factory)
+    })
+}
+
+#[cfg(windows)]
 pub(crate) fn encode_bgra_jpeg_wic_with_options(
     bgra: &[u8],
     width: u32,
@@ -2635,16 +2757,13 @@ pub(crate) fn encode_bgra_jpeg_wic_with_options(
 ) -> Result<(u32, u32, Vec<u8>), String> {
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::Graphics::Imaging::{
-        CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
-        IWICBitmapEncoder, IWICImagingFactory, WICBitmapEncoderNoCache,
+        GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR, IWICBitmapEncoder,
+        WICBitmapEncoderNoCache,
     };
     use windows::Win32::System::Com::StructuredStorage::{
         CreateStreamOnHGlobal, GetHGlobalFromStream, PROPBAG2,
     };
-    use windows::Win32::System::Com::{
-        CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, IStream,
-        STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET,
-    };
+    use windows::Win32::System::Com::{IStream, STATFLAG_NONAME, STATSTG, STREAM_SEEK_SET};
     use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
     use windows::Win32::System::Variant::VARIANT;
     use windows::core::{GUID, PWSTR, w};
@@ -2652,11 +2771,7 @@ pub(crate) fn encode_bgra_jpeg_wic_with_options(
     let (out_w, out_h) = prepare_bgr_for_jpeg(bgra, width, height, max_width, bgr_buf)?;
     let quality_f32 = f32::from(jpeg_quality.clamp(1, 100)) / 100.0;
 
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("WIC factory failed: {e}"))?;
+    with_cached_wic_factory(|factory| unsafe {
         let stream: IStream = CreateStreamOnHGlobal(HGLOBAL::default(), true)
             .map_err(|e| format!("CreateStreamOnHGlobal failed: {e}"))?;
         let encoder: IWICBitmapEncoder = factory
@@ -2737,7 +2852,7 @@ pub(crate) fn encode_bgra_jpeg_wic_with_options(
             out.truncate(read as usize);
         }
         Ok((out_w, out_h, out))
-    }
+    })
 }
 
 #[cfg(test)]
@@ -3387,5 +3502,41 @@ mod tests {
                 "missing JPEG EOI marker"
             );
         }
+    }
+
+    #[test]
+    fn pack_strided_bgra_rows_handles_tight_and_larger_dib_subrects() {
+        // 4x2 DIB (stride = 16 bytes), extracting a 2x2 top-left sub-rect.
+        let mut src = Vec::new();
+        for row in 0u8..2 {
+            for col in 0u8..4 {
+                src.extend_from_slice(&[row * 10 + col, 1, 2, 0]);
+            }
+        }
+        let mut dst = Vec::new();
+        pack_strided_bgra_rows(&src, 16, 2, 2, true, &mut dst);
+        assert_eq!(
+            dst,
+            vec![
+                0, 1, 2, 0xFF, 1, 1, 2, 0xFF, // row 0, cols 0..2
+                10, 1, 2, 0xFF, 11, 1, 2, 0xFF, // row 1, cols 0..2
+            ]
+        );
+
+        // Exact stride preserves alpha when set_opaque_alpha is false.
+        let exact = vec![5, 6, 7, 0x40, 8, 9, 10, 0x80];
+        pack_strided_bgra_rows(&exact, 8, 2, 1, false, &mut dst);
+        assert_eq!(dst, exact);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn cached_wic_factory_reuses_same_com_instance_on_thread() {
+        use windows::core::Interface;
+
+        let ptr1 = with_cached_wic_factory(|f| Ok(f.as_raw() as usize)).unwrap();
+        let ptr2 = with_cached_wic_factory(|f| Ok(f.as_raw() as usize)).unwrap();
+        assert_ne!(ptr1, 0);
+        assert_eq!(ptr1, ptr2, "thread-local WIC factory must be reused");
     }
 }

@@ -628,19 +628,19 @@ pub fn is_coord_verb(v: &str) -> bool {
     POINTER.contains(&v) || ["point_at", "circle", "arrow", "highlight", "copy"].contains(&v)
 }
 
-fn draw_alias(v: &str) -> String {
+fn draw_alias(v: &str) -> &str {
     DRAW_ALIASES
         .iter()
         .find(|(a, _)| *a == v)
-        .map_or_else(|| v.to_string(), |(_, b)| (*b).to_string())
+        .map_or(v, |(_, b)| *b)
 }
 
 /// `VERB_ALIASES`: the command aliases, then the drawing aliases (`rect` ...).
-fn alias(v: &str) -> String {
+fn alias(v: &str) -> &str {
     VERB_ALIASES
         .iter()
         .find(|(a, _)| *a == v)
-        .map_or_else(|| draw_alias(v), |(_, b)| (*b).to_string())
+        .map_or_else(|| draw_alias(v), |(_, b)| *b)
 }
 
 fn draw_base_verb(verb: &str) -> &str {
@@ -700,10 +700,14 @@ fn lstrip(s: &str) -> &str {
 }
 
 fn squash(s: &str) -> String {
-    s.split(is_space)
-        .filter(|p| !p.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ")
+    let mut out = String::with_capacity(s.len());
+    for part in s.split(is_space).filter(|p| !p.is_empty()) {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 fn char_len(s: &str) -> usize {
@@ -889,17 +893,24 @@ fn parse_draw_elem(s: &str) -> Option<i64> {
 
 /// Double-quoted, with the escapes `unquote` (and the Swift parser) read.
 pub fn quote(text: &str) -> String {
-    let s = text
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"")
-        .replace('\n', "\\n")
-        .replace('\t', "\\t");
-    format!("\"{s}\"")
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('"');
+    for c in text.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            _ => out.push(c),
+        }
+    }
+    out.push('"');
+    out
 }
 
 fn quoted(s: &str) -> bool {
-    let c: Vec<char> = s.chars().collect();
-    c.len() >= 2 && (c[0] == '"' || c[0] == '\'') && c[c.len() - 1] == c[0]
+    let b = s.as_bytes();
+    b.len() >= 2 && (b[0] == b'"' || b[0] == b'\'') && b[b.len() - 1] == b[0]
 }
 
 /// `_unquote`: strip, then drop matching quotes and read the escapes.
@@ -908,42 +919,42 @@ pub fn unquote(text: &str) -> String {
     if !quoted(s) {
         return s.to_string();
     }
-    let chars: Vec<char> = s.chars().collect();
-    let inner = &chars[1..chars.len() - 1];
-    let mut out = String::new();
-    let mut i = 0;
-    while i < inner.len() {
-        let ch = inner[i];
-        if ch == '\\' && i + 1 < inner.len() {
-            match inner[i + 1] {
-                'n' => out.push('\n'),
-                't' => out.push('\t'),
-                '"' => out.push('"'),
-                '\'' => out.push('\''),
-                '\\' => out.push('\\'),
-                other => {
-                    out.push('\\');
-                    out.push(other);
+    let inner = &s[1..s.len() - 1];
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(next) = chars.next() {
+                match next {
+                    'n' => out.push('\n'),
+                    't' => out.push('\t'),
+                    '"' => out.push('"'),
+                    '\'' => out.push('\''),
+                    '\\' => out.push('\\'),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
                 }
+            } else {
+                out.push('\\');
             }
-            i += 2;
-            continue;
+        } else {
+            out.push(ch);
         }
-        out.push(ch);
-        i += 1;
     }
     out
 }
 
 /// True when `text` opens a quote that never closes (a cut-off line).
 fn unterminated_quote(text: &str) -> bool {
-    let s: Vec<char> = strip(text).chars().collect();
-    if s.is_empty() || !(s[0] == '"' || s[0] == '\'') {
+    let s = strip(text).as_bytes();
+    if s.is_empty() || !(s[0] == b'"' || s[0] == b'\'') {
         return false;
     }
     let mut i = 1;
     while i < s.len() {
-        if s[i] == '\\' {
+        if s[i] == b'\\' {
             i += 2;
             continue;
         }
@@ -956,14 +967,23 @@ fn unterminated_quote(text: &str) -> bool {
 }
 
 fn clean(line: &str) -> String {
-    let s: String = line
-        .chars()
-        .map(|c| match c {
-            '“' | '”' | '„' => '"',
-            '‘' | '’' => '\'',
-            c => c,
-        })
-        .collect();
+    let s: std::borrow::Cow<'_, str> = if line.is_ascii()
+        || !line
+            .chars()
+            .any(|c| matches!(c, '“' | '”' | '„' | '‘' | '’'))
+    {
+        std::borrow::Cow::Borrowed(line)
+    } else {
+        std::borrow::Cow::Owned(
+            line.chars()
+                .map(|c| match c {
+                    '“' | '”' | '„' => '"',
+                    '‘' | '’' => '\'',
+                    c => c,
+                })
+                .collect(),
+        )
+    };
     let p = patterns();
     let stripped = strip(&s);
     let after_prefix = match p.prefix.find(stripped) {
@@ -1119,14 +1139,15 @@ pub fn link_error(name: &str) -> Option<&'static str> {
         return is_program_path(name).then_some(LINK_PATH_REFUSED);
     }
     let colon = scheme_end(name)?;
-    let scheme = name[..colon].to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "http" | "https" | "mailto") {
+    let scheme = &name[..colon];
+    let is_mailto = scheme.eq_ignore_ascii_case("mailto");
+    if !(scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https") || is_mailto) {
         return Some(LINK_SCHEME_REFUSED);
     }
     if has_bad_url_char(name) || !is_printable(&percent_unquote(name)) {
         return Some(LINK_INVALID_URL);
     }
-    if url_ok(name, colon, &scheme) {
+    if url_ok(name, colon, is_mailto) {
         None
     } else {
         Some(LINK_INVALID_URL)
@@ -1146,13 +1167,13 @@ fn scheme_end(name: &str) -> Option<usize> {
 }
 
 fn has_bad_url_char(name: &str) -> bool {
-    let chars: Vec<char> = name.chars().collect();
-    chars.iter().enumerate().any(|(i, &c)| {
+    let bytes = name.as_bytes();
+    name.char_indices().any(|(i, c)| {
         is_space(c)
             || matches!(c, '\\' | '"' | '<' | '>')
             || c == '%'
-                && !(chars.get(i + 1).is_some_and(char::is_ascii_hexdigit)
-                    && chars.get(i + 2).is_some_and(char::is_ascii_hexdigit))
+                && !(bytes.get(i + 1).is_some_and(u8::is_ascii_hexdigit)
+                    && bytes.get(i + 2).is_some_and(u8::is_ascii_hexdigit))
     })
 }
 
@@ -1201,7 +1222,7 @@ fn hex_digit(b: &u8) -> Option<u8> {
     (*b as char).to_digit(16).map(|d| d as u8)
 }
 
-fn url_ok(name: &str, colon: usize, scheme: &str) -> bool {
+fn url_ok(name: &str, colon: usize, is_mailto: bool) -> bool {
     let rest = &name[colon + 1..];
     let (netloc, mut url) = match rest.strip_prefix("//") {
         Some(after) => {
@@ -1231,7 +1252,7 @@ fn url_ok(name: &str, colon: usize, scheme: &str) -> bool {
     {
         return false;
     }
-    if scheme == "mailto" {
+    if is_mailto {
         if name[7..].starts_with("//")
             || name.contains('#')
             || !patterns().mailto_path.is_match(url)
@@ -1240,7 +1261,8 @@ fn url_ok(name: &str, colon: usize, scheme: &str) -> bool {
         }
         let bad_field = |f: &str| {
             let key = f.split('=').next().unwrap_or("");
-            !matches!(lower(key).as_str(), "subject" | "body") || !f.contains('=')
+            !(key.eq_ignore_ascii_case("subject") || key.eq_ignore_ascii_case("body"))
+                || !f.contains('=')
         };
         return query.is_empty() || !query.split('&').any(bad_field);
     }
@@ -1302,25 +1324,28 @@ fn bracketed_netloc_ok(netloc: &str) -> bool {
 }
 
 fn ipv4(s: &str) -> Option<u32> {
-    let octets: Vec<&str> = s.split('.').collect();
-    if octets.len() != 4 {
-        return None;
-    }
-    octets.iter().try_fold(0u32, |acc, o| {
+    let mut count = 0usize;
+    let acc = s.split('.').try_fold(0u32, |acc, o| {
+        count += 1;
+        if count > 4 {
+            return None;
+        }
         let ok = !o.is_empty()
             && o.len() <= 3
             && o.bytes().all(|b| b.is_ascii_digit())
-            && (*o == "0" || !o.starts_with('0'));
+            && (o == "0" || !o.starts_with('0'));
         let v: u32 = if ok { o.parse().ok()? } else { return None };
         (v <= 255).then_some(acc << 8 | v)
-    })
+    })?;
+    (count == 4).then_some(acc)
 }
 
 fn ipv6(s: &str) -> bool {
     if s.is_empty() || s.contains('%') {
         return false;
     }
-    let mut parts: Vec<String> = s.split(':').map(str::to_string).collect();
+    let mut parts: Vec<std::borrow::Cow<'_, str>> =
+        s.split(':').map(std::borrow::Cow::Borrowed).collect();
     if parts.len() < 3 {
         return false;
     }
@@ -1328,8 +1353,11 @@ fn ipv6(s: &str) -> bool {
         let Some(v4) = ipv4(&last) else {
             return false;
         };
-        parts.push(format!("{:x}", (v4 >> 16) & 0xFFFF));
-        parts.push(format!("{:x}", v4 & 0xFFFF));
+        parts.push(std::borrow::Cow::Owned(format!(
+            "{:x}",
+            (v4 >> 16) & 0xFFFF
+        )));
+        parts.push(std::borrow::Cow::Owned(format!("{:x}", v4 & 0xFFFF)));
     }
     if parts.len() > 9 {
         return false;
@@ -1370,8 +1398,9 @@ fn ipv6(s: &str) -> bool {
             (8, 0)
         }
     };
-    let hextet =
-        |p: &String| !p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_hexdigit());
+    let hextet = |p: &std::borrow::Cow<'_, str>| {
+        !p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_hexdigit())
+    };
     parts[..hi].iter().all(hextet) && parts[parts.len() - lo..].iter().all(hextet)
 }
 
@@ -1421,40 +1450,49 @@ fn draw_needs(verb: &str) -> &'static str {
 
 /// Split on spaces and commas outside quotes. A quote that never closes is an error.
 fn draw_tokens(rest: &str) -> Result<Vec<String>, &'static str> {
-    let chars: Vec<char> = rest.chars().collect();
     let mut out = vec![];
     let mut i = 0;
+    let len = rest.len();
     loop {
-        while i < chars.len() && (is_space(chars[i]) || chars[i] == ',') {
-            i += 1;
+        while i < len {
+            let c = rest[i..].chars().next().unwrap();
+            if is_space(c) || c == ',' {
+                i += c.len_utf8();
+            } else {
+                break;
+            }
         }
-        if i >= chars.len() {
+        if i >= len {
             return Ok(out);
         }
         let start = i;
-        let q = chars[i];
+        let q = rest[i..].chars().next().unwrap();
         if q == '"' || q == '\'' {
             i += 1;
             loop {
-                match chars.get(i) {
+                match rest[i..].chars().next() {
                     None => return Err("unterminated quoted string"),
-                    Some(&c) if c == q => {
+                    Some(c) if c == q => {
                         i += 1;
                         break;
                     }
-                    Some('\\') => match chars.get(i + 1) {
-                        Some(&n) if n != '\n' => i += 2,
+                    Some('\\') => match rest[i + 1..].chars().next() {
+                        Some(n) if n != '\n' => i += 1 + n.len_utf8(),
                         _ => return Err("unterminated quoted string"),
                     },
-                    Some(_) => i += 1,
+                    Some(c) => i += c.len_utf8(),
                 }
             }
         } else {
-            while i < chars.len() && !(is_space(chars[i]) || matches!(chars[i], ',' | '"' | '\'')) {
-                i += 1;
+            while i < len {
+                let c = rest[i..].chars().next().unwrap();
+                if is_space(c) || matches!(c, ',' | '"' | '\'') {
+                    break;
+                }
+                i += c.len_utf8();
             }
         }
-        out.push(chars[start..i].iter().collect());
+        out.push(rest[start..i].to_string());
     }
 }
 
@@ -1919,32 +1957,24 @@ fn draw_to_frame(cmd: Command, width: i64, height: i64) -> Parsed {
         let r = grid_len_to_px(map_int(&a, "r"), py_round((width + height) as f64 / 2.0));
         a.insert("r".into(), ArgValue::Int(r));
     }
-    if let Some(pts) = a
-        .get("pts")
-        .and_then(ArgValue::as_array)
-        .map(<[ArgValue]>::to_vec)
-    {
-        let px: Vec<[i64; 2]> = pts
-            .iter()
+    let px = a.get("pts").and_then(ArgValue::as_array).map(|pts| {
+        pts.iter()
             .map(|p| {
                 let pair = p.as_array().unwrap_or(&[]);
                 let x = pair.first().and_then(ArgValue::as_i64).unwrap_or(0);
                 let y = pair.get(1).and_then(ArgValue::as_i64).unwrap_or(0);
                 [grid_to_px(x, width), grid_to_px(y, height)]
             })
-            .collect();
+            .collect::<Vec<[i64; 2]>>()
+    });
+    if let Some(px) = px {
         a.insert("pts".into(), ArgValue::from(px));
     }
-    if let Some(moves) = cmd
-        .args
-        .get("moves")
-        .and_then(ArgValue::as_array)
-        .map(<[ArgValue]>::to_vec)
-    {
+    if let Some(moves) = cmd.args.get("moves").and_then(ArgValue::as_array) {
         let (mut gx, mut gy) = (map_int(&cmd.args, "x"), map_int(&cmd.args, "y"));
         let (mut x, mut y) = (map_int(&a, "x"), map_int(&a, "y"));
         let mut out = Vec::with_capacity(moves.len());
-        for m in &moves {
+        for m in moves {
             let pair = m.as_array().unwrap_or(&[]);
             gx += pair.first().and_then(ArgValue::as_i64).unwrap_or(0);
             gy += pair.get(1).and_then(ArgValue::as_i64).unwrap_or(0);
@@ -2103,11 +2133,12 @@ pub fn parse_line(
     if !verb_caps.is_match() {
         return None;
     }
-    let verb_word = verb_caps.get_group(1).map(|sp| s[sp.range()].to_string())?;
+    let verb_word = verb_caps.get_group(1).map(|sp| &s[sp.range()])?;
     let verb_raw = verb_word.to_ascii_lowercase();
+    let sub_low_owned: String;
     let mut verb = alias(&verb_raw);
-    let mut rest = strip(verb_caps.get_group(2).map_or("", |sp| &s[sp.range()])).to_string();
-    if !VERBS.contains(&verb.as_str()) && !is_draw_verb(&verb) {
+    let mut rest = strip(verb_caps.get_group(2).map_or("", |sp| &s[sp.range()]));
+    if !VERBS.contains(&verb) && !is_draw_verb(verb) {
         return None;
     }
     let raw = s.as_str();
@@ -2116,34 +2147,34 @@ pub fn parse_line(
 
     if verb == "ink" {
         let mut sub_caps = p.verb.create_captures();
-        p.verb.captures(&rest, &mut sub_caps);
+        p.verb.captures(rest, &mut sub_caps);
         let sub_verb = if sub_caps.is_match() {
             let sub_word = sub_caps.get_group(1).map_or("", |sp| &rest[sp.range()]);
-            draw_alias(&lower(sub_word))
+            sub_low_owned = lower(sub_word);
+            draw_alias(&sub_low_owned)
         } else {
-            String::new()
+            ""
         };
-        if !is_draw_verb(&sub_verb) {
-            return if first_upper(&verb_word) {
+        if !is_draw_verb(sub_verb) {
+            return if first_upper(verb_word) {
                 None
             } else {
                 bad("ink needs a shape: box, circle, arrow, line, pen, clear...".into())
             };
         }
-        let new_rest = strip(sub_caps.get_group(2).map_or("", |sp| &rest[sp.range()])).to_string();
+        rest = strip(sub_caps.get_group(2).map_or("", |sp| &rest[sp.range()]));
         verb = sub_verb;
-        rest = new_rest;
     }
 
     if verb == "focus"
-        || (["press", "click", "type", "point"].contains(&verb.as_str()) && rest.starts_with('#'))
+        || (["press", "click", "type", "point"].contains(&verb) && rest.starts_with('#'))
     {
-        return element_line(&verb, &verb_raw, &verb_word, &rest, raw, index, elements);
+        return element_line(verb, &verb_raw, verb_word, rest, raw, index, elements);
     }
 
-    if verb == "point" && starts_with_num(&rest) {
+    if verb == "point" && starts_with_num(rest) {
         let mut pm = p.point.create_captures();
-        p.point.captures(&rest, &mut pm);
+        p.point.captures(rest, &mut pm);
         let xy = if pm.is_match() {
             let gx = pm.get_group(1).map_or("", |sp| &rest[sp.range()]);
             let gy = pm.get_group(2).map_or("", |sp| &rest[sp.range()]);
@@ -2169,22 +2200,22 @@ pub fn parse_line(
         )));
     }
 
-    if is_draw_verb(&verb) {
-        return draw_parse(&verb, &verb_word, &rest, raw, index, bounds, elements);
+    if is_draw_verb(verb) {
+        return draw_parse(verb, verb_word, rest, raw, index, bounds, elements);
     }
 
-    if STRING_VERBS.contains(&verb.as_str()) {
-        let is_quoted = quoted(&rest);
-        if !is_quoted && first_upper(&verb_word) {
+    if STRING_VERBS.contains(&verb) {
+        let is_quoted = quoted(rest);
+        if !is_quoted && first_upper(verb_word) {
             return None; // "Type the query into..." is prose, not a command
         }
         if let Some(t) = rest.strip_prefix(':') {
-            rest = strip(t).to_string();
+            rest = strip(t);
         }
-        if unterminated_quote(&rest) {
+        if unterminated_quote(rest) {
             return bad("unterminated quoted string".into());
         }
-        let t = unquote(&rest);
+        let t = unquote(rest);
         if verb == "type" && t.is_empty() {
             return bad("type needs text".into());
         }
@@ -2209,7 +2240,7 @@ pub fn parse_line(
             }
         }
         return Some(Parsed::Command(Command::new(
-            &verb,
+            verb,
             args! {"text" => t},
             raw,
             index,
@@ -2223,7 +2254,7 @@ pub fn parse_line(
     let first_is_num = tokens.first().is_some_and(|t| starts_with_num(t));
     let cmd = |verb: &str, a: ArgMap| Some(Parsed::Command(Command::new(verb, a, raw, index)));
 
-    match verb.as_str() {
+    match verb {
         "move" | "double" => {
             let Some(xy) = nums(&tokens, 2) else {
                 return if first_is_num {
@@ -2235,7 +2266,7 @@ pub fn parse_line(
             if !bounds.contains(xy[0], xy[1]) {
                 return bad(format!("point {},{} outside screenshot", xy[0], xy[1]));
             }
-            cmd(&verb, args! {"x" => xy[0], "y" => xy[1]})
+            cmd(verb, args! {"x" => xy[0], "y" => xy[1]})
         }
         "click" => {
             let Some(xy) = nums(&tokens, 2) else {
@@ -2334,7 +2365,7 @@ pub fn parse_line(
             };
             match combo {
                 Some(keys) => cmd("press", args! {"keys" => keys}),
-                None => bad(format!("unknown key in {}", py_repr(&rest))),
+                None => bad(format!("unknown key in {}", py_repr(rest))),
             }
         }
         "hold" | "release" => {
@@ -2347,14 +2378,14 @@ pub fn parse_line(
                     return bad(format!("unknown mouse button {}", py_repr(tokens[1])));
                 }
                 return cmd(
-                    &verb,
+                    verb,
                     args! {"key" => "mouse", "button" => button, "modifier" => false},
                 );
             }
             match normalize_key(tokens[0], windows_keys) {
                 Some(key) => {
                     let m = is_modifier(&key);
-                    cmd(&verb, args! {"key" => key, "modifier" => m})
+                    cmd(verb, args! {"key" => key, "modifier" => m})
                 }
                 None if verb == "release" && lower(tokens[0]) == "all" => {
                     cmd("release", args! {"key" => "all"})
@@ -2372,7 +2403,7 @@ pub fn parse_line(
             cmd("wait", args! {"ms" => v[0]})
         }
         "task" => {
-            let (sub, tail) = rest.split_once(' ').unwrap_or((rest.as_str(), ""));
+            let (sub, tail) = rest.split_once(' ').unwrap_or((rest, ""));
             let sub = lower(sub);
             if sub == "add" {
                 if unterminated_quote(tail) {
@@ -2544,11 +2575,19 @@ impl LineParser {
 
     pub fn feed(&mut self, chunk: &str) -> Vec<Parsed> {
         self.buffer.push_str(chunk);
+        if !self.buffer.contains('\n') {
+            return vec![];
+        }
+        let buf = std::mem::take(&mut self.buffer);
         let mut out = vec![];
-        while let Some(i) = self.buffer.find('\n') {
-            let line = self.buffer[..i].to_string();
-            self.buffer = self.buffer[i + 1..].to_string();
-            out.extend(self.line(&line));
+        let mut consumed = 0;
+        while let Some(rel) = buf[consumed..].find('\n') {
+            let i = consumed + rel;
+            out.extend(self.line(&buf[consumed..i]));
+            consumed = i + 1;
+        }
+        if consumed < buf.len() {
+            self.buffer.push_str(&buf[consumed..]);
         }
         out
     }
@@ -2591,17 +2630,16 @@ impl LineParser {
                 }
             }
         }
-        let stripped = strip(rest).to_string();
-        let mut line = rest.to_string();
+        let stripped = strip(rest);
+        let mut line = rest;
         if stripped.starts_with("```") {
             self.in_fence = !self.in_fence;
-            let after = strip(stripped.trim_start_matches('`')).to_string();
+            let after = strip(stripped.trim_start_matches('`'));
             // ```text -> language tag, ignore; ```click 1 2``` -> command
-            let after_low = lower(&after);
             if after.is_empty()
-                || (is_fence_tag(&after)
-                    && !VERBS.contains(&after_low.as_str())
-                    && after_low != "clear")
+                || (is_fence_tag(after)
+                    && !VERBS.iter().any(|v| v.eq_ignore_ascii_case(after))
+                    && !after.eq_ignore_ascii_case("clear"))
             {
                 return vec![];
             }
@@ -2609,7 +2647,7 @@ impl LineParser {
         }
         let p = if self.space == NORM1000 {
             let p = parse_line(
-                &line,
+                line,
                 Some(GRID + 1),
                 Some(GRID + 1),
                 self.count,
@@ -2624,7 +2662,7 @@ impl LineParser {
             }
         } else {
             parse_line(
-                &line,
+                line,
                 self.width,
                 self.height,
                 self.count,
@@ -2635,7 +2673,7 @@ impl LineParser {
         match p {
             None => {
                 if !stripped.is_empty() {
-                    self.prose.push(stripped);
+                    self.prose.push(stripped.to_string());
                 }
                 vec![]
             }

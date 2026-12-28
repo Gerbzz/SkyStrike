@@ -264,6 +264,28 @@ fn map_vb(rect: Rect, x: f32, y: f32) -> Pos2 {
     )
 }
 
+/// Appends a circular arc in 24×24 viewBox space into `out`.
+#[allow(clippy::too_many_arguments)]
+fn push_arc_points(
+    out: &mut Vec<Pos2>,
+    rect: Rect,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    start: f32,
+    end: f32,
+    steps: usize,
+) {
+    let denom = steps.max(1) as f32;
+    let delta = end - start;
+    out.reserve(steps + 1);
+    for i in 0..=steps {
+        let t = i as f32 / denom;
+        let a = start + delta * t;
+        out.push(map_vb(rect, cx + a.cos() * r, cy + a.sin() * r));
+    }
+}
+
 /// Samples a circular arc in 24×24 viewBox space into screen points.
 fn arc_points(
     rect: Rect,
@@ -274,13 +296,9 @@ fn arc_points(
     end: f32,
     steps: usize,
 ) -> Vec<Pos2> {
-    (0..=steps)
-        .map(|i| {
-            let t = i as f32 / steps.max(1) as f32;
-            let a = start + (end - start) * t;
-            map_vb(rect, cx + a.cos() * r, cy + a.sin() * r)
-        })
-        .collect()
+    let mut pts = Vec::with_capacity(steps + 1);
+    push_arc_points(&mut pts, rect, cx, cy, r, start, end, steps);
+    pts
 }
 
 /// Paints an OpenSky [`UiIcon`] inside `rect` matching the 24×24 SVG paths from `ui.js`.
@@ -341,14 +359,14 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: UiIcon, color: Color32, s
             painter.line_segment([pt(17.0, 7.0), pt(7.0, 17.0)], stroke);
         }
         UiIcon::Chat => {
-            let mut pts = Vec::new();
-            pts.extend(arc_points(rect, 6.5, 6.5, 2.5, PI, PI * 1.5, 5));
-            pts.extend(arc_points(rect, 17.5, 6.5, 2.5, PI * 1.5, TAU, 5));
-            pts.extend(arc_points(rect, 17.5, 13.5, 2.5, 0.0, FRAC_PI_2, 5));
+            let mut pts = Vec::with_capacity(28);
+            push_arc_points(&mut pts, rect, 6.5, 6.5, 2.5, PI, PI * 1.5, 5);
+            push_arc_points(&mut pts, rect, 17.5, 6.5, 2.5, PI * 1.5, TAU, 5);
+            push_arc_points(&mut pts, rect, 17.5, 13.5, 2.5, 0.0, FRAC_PI_2, 5);
             pts.push(pt(11.0, 16.0));
             pts.push(pt(6.5, 20.0));
             pts.push(pt(6.5, 16.0));
-            pts.extend(arc_points(rect, 6.5, 13.5, 2.5, FRAC_PI_2, PI, 5));
+            push_arc_points(&mut pts, rect, 6.5, 13.5, 2.5, FRAC_PI_2, PI, 5);
             pts.push(pt(4.0, 6.5));
             painter.add(Shape::line(pts, stroke));
             painter.line_segment([pt(8.5, 10.0), pt(15.5, 10.0)], stroke);
@@ -361,8 +379,9 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: UiIcon, color: Color32, s
                 StrokeKind::Middle,
             );
             painter.line_segment([pt(1.5, 19.5), pt(22.5, 19.5)], stroke);
-            let mut shackle = vec![pt(10.0, 10.5)];
-            shackle.extend(arc_points(rect, 12.0, 9.5, 2.0, PI, TAU, 10));
+            let mut shackle = Vec::with_capacity(13);
+            shackle.push(pt(10.0, 10.5));
+            push_arc_points(&mut shackle, rect, 12.0, 9.5, 2.0, PI, TAU, 10);
             shackle.push(pt(14.0, 10.5));
             painter.add(Shape::line(shackle, stroke));
             painter.rect_stroke(
@@ -397,8 +416,9 @@ pub fn paint_icon(painter: &Painter, rect: Rect, icon: UiIcon, color: Color32, s
                 stroke,
                 StrokeKind::Middle,
             );
-            let mut shackle = vec![pt(8.0, 10.5)];
-            shackle.extend(arc_points(rect, 12.0, 8.0, 4.0, PI, TAU, 12));
+            let mut shackle = Vec::with_capacity(15);
+            shackle.push(pt(8.0, 10.5));
+            push_arc_points(&mut shackle, rect, 12.0, 8.0, 4.0, PI, TAU, 12);
             shackle.push(pt(16.0, 10.5));
             painter.add(Shape::line(shackle, stroke));
         }
@@ -1022,25 +1042,37 @@ pub fn toggles_optimistic(
 // Radio Choices & Segments (ui.js: choose, choices, segments)
 // ============================================================================
 
+fn move_radio_index_by(
+    len: usize,
+    is_enabled: impl Fn(usize) -> bool,
+    current: usize,
+    step: isize,
+) -> Option<usize> {
+    if step == 0 || current >= len || !is_enabled(current) {
+        return None;
+    }
+    let mut enabled_count = 0usize;
+    let mut at = 0usize;
+    for i in 0..len {
+        if is_enabled(i) {
+            if i == current {
+                at = enabled_count;
+            }
+            enabled_count += 1;
+        }
+    }
+    let target = (at as isize + step).rem_euclid(enabled_count as isize) as usize;
+    (0..len).filter(|&i| is_enabled(i)).nth(target)
+}
+
 /// Computes the next enabled radio index when pressing an arrow key (`step` = `+1` or `-1`).
 ///
 /// Matches OpenSky's `choose()` keyboard handler exactly: returns `None` if `current`
 /// is missing or points to a disabled item, otherwise wraps modulo the enabled list.
 #[must_use]
 pub fn move_radio_index(enabled: &[bool], current: Option<usize>, step: isize) -> Option<usize> {
-    if step == 0 {
-        return None;
-    }
     let current = current?;
-    let enabled_indices: Vec<usize> = enabled
-        .iter()
-        .enumerate()
-        .filter_map(|(i, &ok)| ok.then_some(i))
-        .collect();
-    let at = enabled_indices.iter().position(|&idx| idx == current)?;
-    let len = enabled_indices.len() as isize;
-    let next_at = ((at as isize + step).rem_euclid(len)) as usize;
-    Some(enabled_indices[next_at])
+    move_radio_index_by(enabled.len(), |i| enabled[i], current, step)
 }
 
 /// Computes the roving `tabIndex` (`0` or `-1`) matching `mark()` in OpenSky's `choose()`.
@@ -1176,7 +1208,6 @@ pub fn choices<T: Clone + PartialEq>(
 ) -> Option<T> {
     let mut picked = None;
     let mut focused_idx = None;
-    let enabled_flags: Vec<bool> = list.iter().map(|o| !o.disabled).collect();
 
     ui.vertical(|ui| {
         ui.spacing_mut().item_spacing.y = 4.0;
@@ -1287,7 +1318,7 @@ pub fn choices<T: Clone + PartialEq>(
         && let Some(cur) = focused_idx
     {
         let step = arrow_step(ui);
-        if let Some(next_idx) = move_radio_index(&enabled_flags, Some(cur), step) {
+        if let Some(next_idx) = move_radio_index_by(list.len(), |i| !list[i].disabled, cur, step) {
             ui.ctx()
                 .memory_mut(|m| m.request_focus(id.with(("opt", next_idx))));
             picked = Some(list[next_idx].value.clone());
@@ -1314,7 +1345,6 @@ pub fn segments<T: Clone + PartialEq>(
     }
     let mut picked = None;
     let mut focused_idx = None;
-    let enabled_flags = vec![true; list.len()];
 
     egui::Frame::new()
         .fill(p.viewport)
@@ -1377,7 +1407,8 @@ pub fn segments<T: Clone + PartialEq>(
         && let Some(cur) = focused_idx
     {
         let step = arrow_step(ui);
-        if let Some(next_idx) = move_radio_index(&enabled_flags, Some(cur), step) {
+        if step != 0 {
+            let next_idx = ((cur as isize + step).rem_euclid(list.len() as isize)) as usize;
             ui.ctx()
                 .memory_mut(|m| m.request_focus(id.with(("seg", next_idx))));
             picked = Some(list[next_idx].0.clone());

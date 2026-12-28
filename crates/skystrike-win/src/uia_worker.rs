@@ -126,8 +126,12 @@ pub(crate) fn window_identity(hwnd: isize) -> Option<BoundPrivateWindow> {
         {
             return None;
         }
-        let image = String::from_utf16(&path[..len as usize]).ok()?;
-        let process_name = image.rsplit(['\\', '/']).next()?.to_owned();
+        let slice = &path[..len as usize];
+        let start = slice
+            .iter()
+            .rposition(|&c| c == u16::from(b'\\') || c == u16::from(b'/'))
+            .map_or(0, |i| i + 1);
+        let process_name = String::from_utf16(&slice[start..]).ok()?;
         if process_name.is_empty() {
             return None;
         }
@@ -203,7 +207,7 @@ pub fn bind_private_window(app_name: &str) -> Result<BoundPrivateWindow, WinErro
             }
             BOOL(1)
         }
-        let mut windows = Vec::<isize>::new();
+        let mut windows = Vec::<isize>::with_capacity(64);
         unsafe {
             EnumWindows(
                 Some(collect),
@@ -262,17 +266,17 @@ pub fn is_valid_foreground_candidate(
     if rect[2] <= rect[0] || rect[3] <= rect[1] {
         return false;
     }
-    let class_lower = class_name.trim().to_ascii_lowercase();
-    if IGNORED_SHELL_CLASSES.contains(&class_lower.as_str()) {
+    let class_trimmed = class_name.trim();
+    if IGNORED_SHELL_CLASSES
+        .iter()
+        .any(|ignored| class_trimmed.eq_ignore_ascii_case(ignored))
+    {
         return false;
     }
-    if class_lower == "windows.ui.core.corewindow" && title.trim().is_empty() {
-        return false;
-    }
-    if title.trim().is_empty() && process_name.trim().is_empty() {
-        return false;
-    }
-    true
+    let title_empty = title.trim().is_empty();
+    !(title_empty
+        && (class_trimmed.eq_ignore_ascii_case("windows.ui.core.corewindow")
+            || process_name.trim().is_empty()))
 }
 
 /// Returns `true` if `hwnd` is non-zero and (on Windows) currently refers to a live window (`IsWindow`).
@@ -292,6 +296,25 @@ pub fn is_window_handle_valid(hwnd: isize) -> bool {
     }
 }
 
+#[cfg(windows)]
+unsafe fn read_window_text(h: windows::Win32::Foundation::HWND) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextLengthW, GetWindowTextW};
+    let len = unsafe { GetWindowTextLengthW(h) };
+    if len <= 0 {
+        return String::new();
+    }
+    let need = (len as usize) + 1;
+    if need <= 256 {
+        let mut stack_buf = [0u16; 256];
+        let copied = unsafe { GetWindowTextW(h, &mut stack_buf[..need]) };
+        String::from_utf16_lossy(&stack_buf[..copied.max(0) as usize])
+    } else {
+        let mut buf = vec![0u16; need];
+        let copied = unsafe { GetWindowTextW(h, &mut buf) };
+        String::from_utf16_lossy(&buf[..copied.max(0) as usize])
+    }
+}
+
 /// Reads the current Win32 window title for `hwnd`, if the window is valid.
 pub fn window_title_for_hwnd(hwnd: isize) -> Option<String> {
     if hwnd == 0 {
@@ -300,21 +323,13 @@ pub fn window_title_for_hwnd(hwnd: isize) -> Option<String> {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::HWND;
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetWindowTextLengthW, GetWindowTextW, IsWindow,
-        };
+        use windows::Win32::UI::WindowsAndMessaging::IsWindow;
         let h = HWND(hwnd as *mut std::ffi::c_void);
         unsafe {
             if !IsWindow(Some(h)).as_bool() {
                 return None;
             }
-            let len = GetWindowTextLengthW(h);
-            if len <= 0 {
-                return Some(String::new());
-            }
-            let mut buf = vec![0u16; (len as usize) + 1];
-            let copied = GetWindowTextW(h, &mut buf);
-            Some(String::from_utf16_lossy(&buf[..copied.max(0) as usize]))
+            Some(read_window_text(h))
         }
     }
     #[cfg(not(windows))]
@@ -352,8 +367,8 @@ pub fn capture_foreground_window(exclude_pid: u32) -> Option<ForegroundTarget> {
             DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute,
         };
         use windows::Win32::UI::WindowsAndMessaging::{
-            GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowTextLengthW,
-            GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+            GetClassNameW, GetForegroundWindow, GetWindowRect, GetWindowThreadProcessId, IsIconic,
+            IsWindowVisible,
         };
 
         unsafe {
@@ -369,6 +384,9 @@ pub fn capture_foreground_window(exclude_pid: u32) -> Option<ForegroundTarget> {
             }
 
             let visible = IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool();
+            if !visible {
+                return None;
+            }
             let mut cloaked_val: u32 = 0;
             let _ = DwmGetWindowAttribute(
                 hwnd,
@@ -377,6 +395,9 @@ pub fn capture_foreground_window(exclude_pid: u32) -> Option<ForegroundTarget> {
                 std::mem::size_of::<u32>() as u32,
             );
             let cloaked = cloaked_val != 0;
+            if cloaked {
+                return None;
+            }
 
             let mut r = RECT::default();
             if DwmGetWindowAttribute(
@@ -391,6 +412,9 @@ pub fn capture_foreground_window(exclude_pid: u32) -> Option<ForegroundTarget> {
                 return None;
             }
             let rect = [r.left, r.top, r.right, r.bottom];
+            if rect[2] <= rect[0] || rect[3] <= rect[1] {
+                return None;
+            }
 
             let mut cls_buf = [0u16; 128];
             let cls_len = GetClassNameW(hwnd, &mut cls_buf);
@@ -400,14 +424,7 @@ pub fn capture_foreground_window(exclude_pid: u32) -> Option<ForegroundTarget> {
                 String::new()
             };
 
-            let tlen = GetWindowTextLengthW(hwnd);
-            let title = if tlen > 0 {
-                let mut tbuf = vec![0u16; (tlen as usize) + 1];
-                let copied = GetWindowTextW(hwnd, &mut tbuf);
-                String::from_utf16_lossy(&tbuf[..copied.max(0) as usize])
-            } else {
-                String::new()
-            };
+            let title = read_window_text(hwnd);
 
             let identity = window_identity(hwnd_raw).filter(|w| w.pid == pid)?;
             let process_name = identity.process_name;
@@ -635,9 +652,12 @@ pub fn to_compact_nodes(elements: &[UiElement]) -> Vec<UiaCompactNode> {
             let mut flags = 0u16;
             // Never authorize a control from a truncated name or clamped
             // bounding box. These entries remain available for description.
-            if el.name.chars().nth(96).is_some()
-                || el.bounds.iter().any(|v| i16::try_from(*v).is_err())
-            {
+            let truncated_end = if el.name.len() > 96 {
+                el.name.char_indices().nth(96).map(|(byte_idx, _)| byte_idx)
+            } else {
+                None
+            };
+            if truncated_end.is_some() || el.bounds.iter().any(|v| i16::try_from(*v).is_err()) {
                 flags |= node_flags::INCOMPLETE;
             } else if el.is_enabled {
                 flags |= node_flags::ENABLED;
@@ -668,54 +688,55 @@ pub fn to_compact_nodes(elements: &[UiElement]) -> Vec<UiaCompactNode> {
                 bounds: UiaCompactNode::clamp_bounds(el.bounds),
                 name: if el.is_password {
                     "[REDACTED]".into()
+                } else if let Some(end) = truncated_end {
+                    el.name[..end].to_owned()
                 } else {
-                    el.name.chars().take(96).collect()
+                    el.name.clone()
                 },
             }
         })
         .collect()
 }
 
+fn from_compact_node(n: &UiaCompactNode) -> UiElement {
+    let is_password = (n.flags & node_flags::PASSWORD) != 0;
+    UiElement {
+        runtime_id: n.runtime_id.clone(),
+        name: if is_password {
+            "[REDACTED]".into()
+        } else {
+            n.name.clone()
+        },
+        control_type: n.role.as_str().to_string(),
+        bounds: [
+            i32::from(n.bounds[0]),
+            i32::from(n.bounds[1]),
+            i32::from(n.bounds[2]),
+            i32::from(n.bounds[3]),
+        ],
+        is_enabled: (n.flags & node_flags::ENABLED) != 0,
+        is_password,
+        is_selected: node_flags::decode_state(
+            n.flags,
+            node_flags::SELECTED_KNOWN,
+            node_flags::SELECTED,
+        ),
+        is_checked: node_flags::decode_state(
+            n.flags,
+            node_flags::CHECKED_KNOWN,
+            node_flags::CHECKED,
+        ),
+        is_expanded: node_flags::decode_state(
+            n.flags,
+            node_flags::EXPANDED_KNOWN,
+            node_flags::EXPANDED,
+        ),
+    }
+}
+
 /// Converts compact SHM `UiaCompactNode` entries back into full `UiElement` models.
 pub fn from_compact_nodes(nodes: &[UiaCompactNode]) -> Vec<UiElement> {
-    nodes
-        .iter()
-        .map(|n| {
-            let is_password = (n.flags & node_flags::PASSWORD) != 0;
-            UiElement {
-                runtime_id: n.runtime_id.clone(),
-                name: if is_password {
-                    "[REDACTED]".into()
-                } else {
-                    n.name.clone()
-                },
-                control_type: n.role.as_str().to_string(),
-                bounds: [
-                    i32::from(n.bounds[0]),
-                    i32::from(n.bounds[1]),
-                    i32::from(n.bounds[2]),
-                    i32::from(n.bounds[3]),
-                ],
-                is_enabled: (n.flags & node_flags::ENABLED) != 0,
-                is_password,
-                is_selected: node_flags::decode_state(
-                    n.flags,
-                    node_flags::SELECTED_KNOWN,
-                    node_flags::SELECTED,
-                ),
-                is_checked: node_flags::decode_state(
-                    n.flags,
-                    node_flags::CHECKED_KNOWN,
-                    node_flags::CHECKED,
-                ),
-                is_expanded: node_flags::decode_state(
-                    n.flags,
-                    node_flags::EXPANDED_KNOWN,
-                    node_flags::EXPANDED,
-                ),
-            }
-        })
-        .collect()
+    nodes.iter().map(from_compact_node).collect()
 }
 
 /// Coalesces rapid WinEvent triggers inside a `40 ms` debounce window.
@@ -848,7 +869,7 @@ impl UiaPrefetchSupervisor {
         if focused.next().is_some() || node.flags & node_flags::INCOMPLETE != 0 {
             return None;
         }
-        from_compact_nodes(std::slice::from_ref(node)).pop()
+        Some(from_compact_node(node))
     }
 
     /// Returns the most recent non-SkyStrike foreground window observed by the background tracker.
@@ -1005,18 +1026,18 @@ impl UiaPrefetchSupervisor {
                     } else {
                         None
                     };
-                    if let Some(ref fg) = polled
+                    let polled_hwnd = polled.as_ref().map(|fg| fg.hwnd);
+                    if let Some(fg) = polled
                         && let Ok(mut g) = last_target.lock()
                     {
-                        *g = Some(fg.clone());
+                        *g = Some(fg);
                     }
 
                     let (cur_req, requested_hwnd) =
                         *pending_request.lock().unwrap_or_else(|e| e.into_inner());
                     let explicit_req = cur_req != seen_req;
-                    let fg_changed = polled
-                        .as_ref()
-                        .is_some_and(|fg| fg.hwnd != 0 && fg.hwnd != last_snap_hwnd);
+                    let fg_changed =
+                        polled_hwnd.is_some_and(|hwnd| hwnd != 0 && hwnd != last_snap_hwnd);
                     let should_snap = explicit_req || fg_changed || debouncer.should_flush(now);
 
                     if should_snap {
@@ -1029,10 +1050,7 @@ impl UiaPrefetchSupervisor {
                         } else if explicit_req && requested_hwnd.is_some() {
                             requested_hwnd
                         } else {
-                            polled
-                                .as_ref()
-                                .map(|fg| fg.hwnd)
-                                .or_else(|| tracker.last_live_target().map(|fg| fg.hwnd))
+                            polled_hwnd.or_else(|| tracker.last_live_target().map(|fg| fg.hwnd))
                         };
 
                         if let Some(hwnd) = target_hwnd.filter(|&h| is_window_handle_valid(h)) {
@@ -1593,7 +1611,7 @@ pub fn capture_uia_elements_for_hwnd(hwnd: isize) -> Result<Vec<UiElement>, WinE
             let h = HWND(hwnd as *mut std::ffi::c_void);
             let root = unsafe { automation.ElementFromHandleBuildCache(h, &cache_req) }
                 .map_err(|e| WinError::Os(format!("ElementFromHandleBuildCache: {e}")))?;
-            let mut elements = Vec::new();
+            let mut elements = Vec::with_capacity(64);
             unsafe { walk_cached_uia_element(&root, 0, &mut elements, &mut Vec::new()) };
             Ok(elements)
         })();
@@ -1637,16 +1655,17 @@ pub(crate) fn runtime_id(
         }
         let lo = SafeArrayGetLBound(array.0, 1).ok()?;
         let hi = SafeArrayGetUBound(array.0, 1).ok()?;
-        if !(0..256).contains(&hi.checked_sub(lo)?) {
+        let span = hi.checked_sub(lo)?;
+        if !(0..256).contains(&span) {
             return None;
         }
-        (lo..=hi)
-            .map(|index| {
-                let mut value = 0i32;
-                SafeArrayGetElement(array.0, &index, (&raw mut value).cast()).ok()?;
-                Some(value)
-            })
-            .collect()
+        let mut out = Vec::with_capacity((span as usize) + 1);
+        for index in lo..=hi {
+            let mut value = 0i32;
+            SafeArrayGetElement(array.0, &index, (&raw mut value).cast()).ok()?;
+            out.push(value);
+        }
+        Some(out)
     }
 }
 
@@ -1729,8 +1748,8 @@ unsafe fn walk_cached_uia_element(
             [0, 0, 0, 0]
         });
     let ct = unsafe { el.CachedControlType() }
-        .map(|id| uia_control_type_name(id.0).to_string())
-        .unwrap_or_else(|_| "Other".into());
+        .map(|id| uia_control_type_name(id.0))
+        .unwrap_or("Other");
     let name = if is_password {
         "[REDACTED]".into()
     } else {
@@ -1746,8 +1765,7 @@ unsafe fn walk_cached_uia_element(
         || (!is_offscreen
             && bounds[2] > bounds[0]
             && bounds[3] > bounds[1]
-            && (!name.trim().is_empty()
-                || (has_focus && matches!(ct.as_str(), "Document" | "Edit"))))
+            && (!name.trim().is_empty() || (has_focus && matches!(ct, "Document" | "Edit"))))
     {
         if has_focus {
             focused.push(out.len());
@@ -1774,7 +1792,7 @@ unsafe fn walk_cached_uia_element(
         out.push(UiElement {
             runtime_id: runtime_id(el).unwrap_or_default(),
             name,
-            control_type: ct,
+            control_type: ct.to_string(),
             bounds,
             is_enabled,
             is_password,
@@ -1838,6 +1856,8 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
 
             let mut server = OverlappedPipeServer::create(pipe_name).map_err(|e| e.to_string())?;
             server.wait_for_client(5_000).map_err(|e| e.to_string())?;
+            let mut elements = Vec::with_capacity(128);
+            let mut focused = Vec::with_capacity(4);
 
             loop {
                 let raw = match server.read_message(60_000) {
@@ -1882,8 +1902,8 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
                             );
                             match unsafe { automation.ElementFromHandleBuildCache(h, &cache_req) } {
                                 Ok(root) => {
-                                    let mut elements = Vec::new();
-                                    let mut focused = Vec::new();
+                                    elements.clear();
+                                    focused.clear();
                                     let complete = unsafe {
                                         walk_cached_uia_element(
                                             &root,
@@ -1896,7 +1916,7 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
                                     if !complete && let Some(first) = compact.first_mut() {
                                         first.flags |= node_flags::INCOMPLETE;
                                     }
-                                    for idx in focused {
+                                    for &idx in &focused {
                                         compact[idx].flags |= node_flags::FOCUSED;
                                     }
                                     let count = compact.len() as u32;

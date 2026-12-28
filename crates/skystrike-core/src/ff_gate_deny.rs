@@ -12,6 +12,7 @@
 //! regex engine, so there are zero extra crate dependencies and adversarial
 //! inputs cannot trigger exponential backtracking.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
@@ -222,6 +223,7 @@ fn is_eol(c: char) -> bool {
 
 /// Case-fold a single character for regex `re.I` parity (ASCII plus long s
 /// `U+017F` -> `'s'` and Kelvin sign `U+212A` -> `'k'`).
+#[inline]
 fn fold_char(c: char) -> char {
     match c {
         'A'..='Z' => (c as u8 + 32) as char,
@@ -232,22 +234,35 @@ fn fold_char(c: char) -> char {
 }
 
 fn chars_folded(text: &str) -> Vec<char> {
-    text.chars().map(fold_char).collect()
+    if text.is_ascii() {
+        return text
+            .bytes()
+            .map(|b| b.to_ascii_lowercase() as char)
+            .collect();
+    }
+    let mut out = Vec::with_capacity(text.len());
+    out.extend(text.chars().map(fold_char));
+    out
 }
 
+#[inline]
 fn has_invisible_mark(text: &str) -> bool {
-    text.chars().any(is_invisible_mark)
+    !text.is_ascii() && text.chars().any(is_invisible_mark)
 }
 
 fn strip_invisible_marks(text: &str) -> String {
-    text.chars().filter(|&c| !is_invisible_mark(c)).collect()
+    let mut out = String::with_capacity(text.len());
+    out.extend(text.chars().filter(|&c| !is_invisible_mark(c)));
+    out
 }
 
+#[inline]
 fn has_escape_or_quote(text: &str) -> bool {
     text.contains(['^', '`', '\'', '"'])
 }
 
 /// Word boundary check before position `i` in `s`.
+#[inline]
 fn word_boundary_at(s: &[char], i: usize) -> bool {
     let prev_word = i > 0 && is_py_word(s[i - 1]);
     let curr_word = i < s.len() && is_py_word(s[i]);
@@ -255,10 +270,20 @@ fn word_boundary_at(s: &[char], i: usize) -> bool {
 }
 
 /// Matches lowercase ASCII literal `lit` at `s[i..]`.
+#[inline]
 fn starts_with_lit(s: &[char], i: usize, lit: &str) -> bool {
-    lit.chars()
-        .enumerate()
-        .all(|(offset, ch)| s.get(i + offset) == Some(&ch))
+    let bytes = lit.as_bytes();
+    let Some(slice) = s.get(i..i + bytes.len()) else {
+        return false;
+    };
+    slice.iter().zip(bytes).all(|(&ch, &b)| ch == b as char)
+}
+
+/// Exact equality between a `char` slice and an ASCII literal.
+#[inline]
+fn eq_lit(slice: &[char], lit: &str) -> bool {
+    let bytes = lit.as_bytes();
+    slice.len() == bytes.len() && slice.iter().zip(bytes).all(|(&ch, &b)| ch == b as char)
 }
 
 /// Matches lowercase ASCII literal `lit` at `s[i..]` followed by a word boundary.
@@ -374,16 +399,30 @@ fn prose_word_before_start(word: &str) -> bool {
 /// `"Please start rm work on the branch"`), where the start-anywhere rule
 /// would otherwise deny.
 pub fn prose_start(text: &str) -> bool {
-    let t = strip_invisible_marks(text)
-        .replace('\u{17f}', "s")
-        .replace('\u{212a}', "k");
-    if !t
-        .chars()
-        .all(|c| is_space(c) || ".,!?'-:\\/".contains(c) || is_py_alnum(c))
-    {
-        return false;
+    let mut t = String::with_capacity(text.len());
+    for c in text.chars() {
+        if is_invisible_mark(c) {
+            continue;
+        }
+        let c = match c {
+            '\u{17f}' => 's',
+            '\u{212a}' => 'k',
+            _ => c,
+        };
+        if !(is_space(c)
+            || matches!(c, '.' | ',' | '!' | '?' | '\'' | '-' | ':' | '\\' | '/')
+            || is_py_alnum(c))
+        {
+            return false;
+        }
+        t.push(c);
     }
-    let low = t.to_lowercase();
+    let low = if t.is_ascii() {
+        t.make_ascii_lowercase();
+        t
+    } else {
+        t.to_lowercase()
+    };
     if low.split(|c: char| !is_py_alnum(c)).any(|w| w == "if") {
         return false;
     }
@@ -408,11 +447,28 @@ pub fn prose_start(text: &str) -> bool {
 // Text normalization helpers (replacing regex Normalizer)
 // ---------------------------------------------------------------------------
 
-fn replace_ifs(text: &str) -> String {
-    text.replace("${IFS}", " ").replace("$IFS", " ")
+fn replace_ifs(text: &str) -> Cow<'_, str> {
+    let has_braced = text.contains("${IFS}");
+    let has_plain = text.contains("$IFS");
+    if !has_braced && !has_plain {
+        return Cow::Borrowed(text);
+    }
+    let out = if has_braced {
+        text.replace("${IFS}", " ")
+    } else {
+        text.to_string()
+    };
+    if has_plain {
+        Cow::Owned(out.replace("$IFS", " "))
+    } else {
+        Cow::Owned(out)
+    }
 }
 
-fn replace_line_escape(text: &str, triggers: &[char], replacement: &str) -> String {
+fn replace_line_escape<'a>(text: &'a str, triggers: &[char], replacement: &str) -> Cow<'a, str> {
+    if !text.contains('\n') || !text.contains(triggers) {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -438,27 +494,30 @@ fn replace_line_escape(text: &str, triggers: &[char], replacement: &str) -> Stri
         }
         out.push(c);
     }
-    out
+    Cow::Owned(out)
 }
 
-fn replace_continuation(text: &str) -> String {
+fn replace_continuation(text: &str) -> Cow<'_, str> {
     replace_line_escape(text, &['\\'], " ")
 }
 
-fn replace_caret_line(text: &str) -> String {
+fn replace_caret_line(text: &str) -> Cow<'_, str> {
     replace_line_escape(text, &['^'], "")
 }
 
-fn replace_backtick_line(text: &str) -> String {
+fn replace_backtick_line(text: &str) -> Cow<'_, str> {
     replace_line_escape(text, &['`'], " ")
 }
 
-fn replace_escape_line(text: &str) -> String {
+fn replace_escape_line(text: &str) -> Cow<'_, str> {
     replace_line_escape(text, &['^', '`'], " ")
 }
 
 /// Python `(['"])([\w./-]*)\1` -> inner text.
-fn replace_quoted(text: &str) -> String {
+fn replace_quoted(text: &str) -> Cow<'_, str> {
+    if !text.contains(['\'', '"']) {
+        return Cow::Borrowed(text);
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -480,11 +539,14 @@ fn replace_quoted(text: &str) -> String {
         out.push(q);
         i += 1;
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Python `(/[cCkK]\s*")\^` -> group 1.
-fn replace_cmd_quote_caret(text: &str) -> String {
+fn replace_cmd_quote_caret(text: &str) -> Cow<'_, str> {
+    if !text.contains('^') || !text.contains('/') || !text.contains('"') {
+        return Cow::Borrowed(text);
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -505,11 +567,14 @@ fn replace_cmd_quote_caret(text: &str) -> String {
         out.push(chars[i]);
         i += 1;
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Python `\\(?=[A-Za-z0-9./-])` -> kept char.
-fn replace_escape(text: &str, allow_punct: bool) -> String {
+fn replace_escape(text: &str, allow_punct: bool) -> Cow<'_, str> {
+    if !text.contains('\\') {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -525,11 +590,14 @@ fn replace_escape(text: &str, allow_punct: bool) -> String {
         }
         out.push(c);
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Python `_CARET.sub("", text)` with `_CARET = (?<!["'/])\^`.
 fn drop_carets(text: &str) -> String {
+    if !text.contains('^') {
+        return text.to_string();
+    }
     let mut out = String::with_capacity(text.len());
     let mut prev = None;
     for c in text.chars() {
@@ -542,20 +610,24 @@ fn drop_carets(text: &str) -> String {
 }
 
 /// Python `re.sub(r"(?<![\"'/])\^(?=[A-Za-z0-9_.-])|`(?=[A-Za-z0-9_.-])", "", text)`.
-fn drop_escapes(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
+fn drop_escapes(text: &str) -> Cow<'_, str> {
+    if !text.contains(['^', '`']) {
+        return Cow::Borrowed(text);
+    }
     let mut out = String::with_capacity(text.len());
-    for (i, &c) in chars.iter().enumerate() {
+    let mut chars = text.chars().peekable();
+    let mut prev = None;
+    while let Some(c) = chars.next() {
         let next = chars
-            .get(i + 1)
+            .peek()
             .is_some_and(|n| n.is_ascii_alphanumeric() || matches!(n, '_' | '.' | '-'));
-        let prev = i.checked_sub(1).map(|j| chars[j]);
         let drop = next && (c == '`' || (c == '^' && !matches!(prev, Some('"' | '\'' | '/'))));
         if !drop {
             out.push(c);
         }
+        prev = Some(c);
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Python `_PS_STRING`: `(?:'([\w./-]*+)'|"([\w./-]*+)")`.
@@ -577,7 +649,10 @@ fn parse_ps_string(chars: &[char], i: usize) -> Option<(usize, usize, usize)> {
 
 /// Python `_PS_BUILT_CALL.sub(_ps_built_name, text)`: `& ('Remove'+'-Item')`
 /// becomes `& Remove-Item`.
-fn join_built_calls(text: &str) -> String {
+fn join_built_calls(text: &str) -> Cow<'_, str> {
+    if !text.contains('+') || !text.contains('(') || !text.contains(['&', '.']) {
+        return Cow::Borrowed(text);
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -590,11 +665,12 @@ fn join_built_calls(text: &str) -> String {
                 if let Some((a, b, next)) = parse_ps_string(&chars, j) {
                     pieces.push((a, b));
                     j = next;
-                    while {
+                    loop {
                         let k = skip_spaces(&chars, j);
-                        k < chars.len() && chars[k] == '+'
-                    } {
-                        let after_plus = skip_spaces(&chars, skip_spaces(&chars, j) + 1);
+                        if k >= chars.len() || chars[k] != '+' {
+                            break;
+                        }
+                        let after_plus = skip_spaces(&chars, k + 1);
                         if let Some((a2, b2, next2)) = parse_ps_string(&chars, after_plus) {
                             pieces.push((a2, b2));
                             j = next2;
@@ -619,7 +695,7 @@ fn join_built_calls(text: &str) -> String {
         out.push(chars[i]);
         i += 1;
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Matches a cmd variable `%NAME[:subst]%` or `!NAME[:subst]!` at `chars[i..]`.
@@ -657,7 +733,10 @@ fn match_cmd_var(chars: &[char], i: usize) -> Option<usize> {
 
 /// Python `_WIN_SPLIT_VAR`: drop cmd variables touching an ASCII letter on
 /// either side.
-fn drop_split_vars(text: &str) -> String {
+fn drop_split_vars(text: &str) -> Cow<'_, str> {
+    if !text.contains(['%', '!']) {
+        return Cow::Borrowed(text);
+    }
     let chars: Vec<char> = text.chars().collect();
     let mut out = String::with_capacity(text.len());
     let mut i = 0;
@@ -675,21 +754,32 @@ fn drop_split_vars(text: &str) -> String {
         out.push(chars[i]);
         i += 1;
     }
-    out
+    Cow::Owned(out)
 }
 
 // ---------------------------------------------------------------------------
 // ANSI-C quoting ($'...') scanner
 // ---------------------------------------------------------------------------
 
+#[derive(Clone, Copy)]
 enum Escape {
     Code(u32),
-    Text(String),
+    Backslash,
+    EscapedChar(char),
+}
+
+fn parse_radix_chars(slice: &[char], radix: u32) -> Option<u32> {
+    let mut val: u32 = 0;
+    for &c in slice {
+        let d = c.to_digit(radix)?;
+        val = val.checked_mul(radix)?.checked_add(d)?;
+    }
+    Some(val)
 }
 
 fn ansi_c_escape(body: &[char], i: usize) -> (Escape, usize) {
     let Some(&c) = body.get(i + 1) else {
-        return (Escape::Text("\\".into()), i + 1);
+        return (Escape::Backslash, i + 1);
     };
     let digits = |from: usize, radix: u32, most: usize| {
         let mut j = from;
@@ -724,19 +814,17 @@ fn ansi_c_escape(body: &[char], i: usize) -> (Escape, usize) {
     } {
         let j = digits(i + 2, 16, most);
         if j == i + 2 {
-            return (Escape::Text(format!("\\{c}")), i + 2);
+            return (Escape::EscapedChar(c), i + 2);
         }
-        let hex: String = body[i + 2..j].iter().collect();
         return (
-            Escape::Code(u32::from_str_radix(&hex, 16).unwrap_or(u32::MAX)),
+            Escape::Code(parse_radix_chars(&body[i + 2..j], 16).unwrap_or(u32::MAX)),
             j,
         );
     }
     if c.is_digit(8) {
         let j = digits(i + 1, 8, 3);
-        let oct: String = body[i + 1..j].iter().collect();
         return (
-            Escape::Code(u32::from_str_radix(&oct, 8).unwrap_or(0) & 0xFF),
+            Escape::Code(parse_radix_chars(&body[i + 1..j], 8).unwrap_or(0) & 0xFF),
             j,
         );
     }
@@ -746,7 +834,8 @@ fn ansi_c_escape(body: &[char], i: usize) -> (Escape, usize) {
         let byte = if x.is_ascii() {
             x.to_ascii_uppercase() as u32
         } else {
-            x.to_string().as_bytes()[0] as u32
+            let mut buf = [0u8; 4];
+            x.encode_utf8(&mut buf).as_bytes()[0] as u32
         };
         let mut j = i + 3;
         if x == '\\' && body.get(j) == Some(&'\\') {
@@ -754,44 +843,37 @@ fn ansi_c_escape(body: &[char], i: usize) -> (Escape, usize) {
         }
         return (Escape::Code(byte & 0x1F), j);
     }
-    (Escape::Text(format!("\\{c}")), i + 2)
-}
-
-fn ansi_c_char(code: u32) -> String {
-    if code == 0 {
-        return "\0".into();
-    }
-    if code >= 0x8000_0000 {
-        return String::new();
-    }
-    match char::from_u32(code) {
-        Some(ch) if is_ansi_c_keep(ch) => ch.to_string(),
-        _ => "_".into(),
-    }
+    (Escape::EscapedChar(c), i + 2)
 }
 
 fn ansi_c_body(body: &[char], cut: bool) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(body.len());
     let mut i = 0;
     while i < body.len() {
-        let piece = if body[i] == '\\' {
+        if body[i] == '\\' {
             let (value, next) = ansi_c_escape(body, i);
             i = next;
             match value {
-                Escape::Code(code) => ansi_c_char(code),
-                Escape::Text(text) => text,
+                Escape::Code(0) => {
+                    if cut {
+                        break;
+                    }
+                    out.push('_');
+                }
+                Escape::Code(code) if code >= 0x8000_0000 => {}
+                Escape::Code(code) => match char::from_u32(code) {
+                    Some(ch) if is_ansi_c_keep(ch) => out.push(ch),
+                    _ => out.push('_'),
+                },
+                Escape::Backslash => out.push('\\'),
+                Escape::EscapedChar(ch) => {
+                    out.push('\\');
+                    out.push(ch);
+                }
             }
         } else {
+            out.push(body[i]);
             i += 1;
-            body[i - 1].to_string()
-        };
-        if piece == "\0" {
-            if cut {
-                break;
-            }
-            out.push('_');
-        } else {
-            out.push_str(&piece);
         }
     }
     out
@@ -921,17 +1003,13 @@ const LEAD_WORDS: [&str; 12] = [
 
 const END_WORDS: [&str; 4] = ["fi", "done", "}", "]]"];
 
-fn bare_word(t: &[char], i: usize, limit: usize) -> String {
+fn bare_word(t: &[char], i: usize, limit: usize) -> &[char] {
     let end = limit.min(i + 9);
     let mut j = i;
     while j < end && !word_start(t[j]) {
         j += 1;
     }
-    if j < end || j == limit {
-        t[i..j].iter().collect()
-    } else {
-        String::new()
-    }
+    if j < end || j == limit { &t[i..j] } else { &[] }
 }
 
 fn paren_pairs(t: &[char]) -> Vec<usize> {
@@ -1131,24 +1209,24 @@ fn bash_reading(t: &[char], cut: bool, legacy: bool) -> String {
                     }
                     let w = bare_word(t, i, limit);
                     let cases = stack[top].cases;
-                    let reserved = if at_cmd && LEAD_WORDS.contains(&w.as_str()) {
+                    let reserved = if at_cmd && LEAD_WORDS.iter().any(|&lw| eq_lit(w, lw)) {
                         Some((true, true, false))
-                    } else if at_cmd && w == "function" {
+                    } else if at_cmd && eq_lit(w, "function") {
                         Some((false, false, true))
-                    } else if (at_cmd && END_WORDS.contains(&w.as_str()))
-                        || w == "]]"
-                        || (w == "in" && cases > 0 && !at_cmd)
+                    } else if (at_cmd && END_WORDS.iter().any(|&ew| eq_lit(w, ew)))
+                        || eq_lit(w, "]]")
+                        || (eq_lit(w, "in") && cases > 0 && !at_cmd)
                     {
                         Some((false, true, false))
-                    } else if at_esac && w == "esac" {
+                    } else if at_esac && eq_lit(w, "esac") {
                         stack[top].cases = cases.saturating_sub(1);
                         Some((false, true, false))
                     } else {
                         None
                     };
                     if let Some(r) = reserved {
-                        out.push_str(&w);
-                        i += w.chars().count();
+                        out.extend(w);
+                        i += w.len();
                         (stack[top].cmd_pos, stack[top].esac_pos, stack[top].fname) = r;
                         continue;
                     }
@@ -1223,11 +1301,8 @@ fn bash_reading(t: &[char], cut: bool, legacy: bool) -> String {
     out
 }
 
-/// Python `ansi_c_strings_v1`: main's `$'...'` reading before #340 (`\xHH`
-/// and octal escapes in a body of word chars, `.`, `/` and `-`, cut at NUL).
-pub fn ansi_c_strings_v1(text: &str) -> String {
-    let chars: Vec<char> = text.chars().collect();
-    let mut out = String::with_capacity(text.len());
+fn ansi_c_strings_v1_chars(chars: &[char], cap: usize) -> String {
+    let mut out = String::with_capacity(cap);
     let mut i = 0;
     while i < chars.len() {
         if chars[i] == '$' && chars.get(i + 1) == Some(&'\'') {
@@ -1249,8 +1324,7 @@ pub fn ansi_c_strings_v1(text: &str) -> String {
                             valid = false;
                             break;
                         }
-                        let hex: String = chars[j + 2..k].iter().collect();
-                        let code = u32::from_str_radix(&hex, 16).ok();
+                        let code = parse_radix_chars(&chars[j + 2..k], 16);
                         match code.and_then(char::from_u32) {
                             Some('\0') => decoded.push('\0'),
                             Some(dc) if is_ansi_c_keep(dc) => decoded.push(dc),
@@ -1262,8 +1336,7 @@ pub fn ansi_c_strings_v1(text: &str) -> String {
                         while k < chars.len() && k - (j + 1) < 3 && chars[k].is_digit(8) {
                             k += 1;
                         }
-                        let oct: String = chars[j + 1..k].iter().collect();
-                        let code = u32::from_str_radix(&oct, 8).ok();
+                        let code = parse_radix_chars(&chars[j + 1..k], 8);
                         match code.and_then(char::from_u32) {
                             Some('\0') => decoded.push('\0'),
                             Some(dc) if is_ansi_c_keep(dc) => decoded.push(dc),
@@ -1295,10 +1368,23 @@ pub fn ansi_c_strings_v1(text: &str) -> String {
     out
 }
 
+/// Python `ansi_c_strings_v1`: main's `$'...'` reading before #340 (`\xHH`
+/// and octal escapes in a body of word chars, `.`, `/` and `-`, cut at NUL).
+pub fn ansi_c_strings_v1(text: &str) -> String {
+    if !text.contains("$'") {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    ansi_c_strings_v1_chars(&chars, text.len())
+}
+
 /// Python `ansi_c_spells_command`: whether a `$'...'` anywhere in `text`
 /// (including inside quotes) has a `\x`, `\u`, `\U`, or octal escape decoding
 /// to an ASCII letter or digit.
 pub fn ansi_c_spells_command(text: &str) -> bool {
+    if !text.contains("$'") {
+        return false;
+    }
     let t: Vec<char> = text.chars().collect();
     let n = t.len();
     let find = |from: usize| (from..n.saturating_sub(1)).find(|&k| t[k] == '$' && t[k + 1] == '\'');
@@ -1328,15 +1414,12 @@ pub fn ansi_c_spells_command(text: &str) -> bool {
     false
 }
 
-/// Python `ansi_c_strings(text, quotes, cut, legacy)`: replace `$'...'` with
-/// bash-decoded characters and `$"..."` with `"..."`.
-pub fn ansi_c_reading(text: &str, quotes: bool, cut: bool, legacy: bool) -> String {
-    let t: Vec<char> = text.chars().collect();
+fn ansi_c_reading_chars(t: &[char], cap: usize, quotes: bool, cut: bool, legacy: bool) -> String {
     if quotes {
-        return bash_reading(&t, cut, legacy);
+        return bash_reading(t, cut, legacy);
     }
     let n = t.len();
-    let mut out = String::with_capacity(text.len());
+    let mut out = String::with_capacity(cap);
     let mut i = 0;
     while i < n {
         let c = t[i];
@@ -1368,11 +1451,28 @@ pub fn ansi_c_reading(text: &str, quotes: bool, cut: bool, legacy: bool) -> Stri
     out
 }
 
+/// Python `ansi_c_strings(text, quotes, cut, legacy)`: replace `$'...'` with
+/// bash-decoded characters and `$"..."` with `"..."`.
+pub fn ansi_c_reading(text: &str, quotes: bool, cut: bool, legacy: bool) -> String {
+    if !text.contains("$'") && !text.contains("$\"") {
+        return text.to_string();
+    }
+    let t: Vec<char> = text.chars().collect();
+    ansi_c_reading_chars(&t, text.len(), quotes, cut, legacy)
+}
+
 /// Undo shell obfuscation for the deny check only; the typed text is unchanged.
 pub fn normalize_for_deny(text: &str) -> String {
     let out = replace_ifs(text);
     let out = replace_continuation(&out);
-    let mut readings: Vec<String> = vec![ansi_c_strings_v1(&out)];
+    if !out.contains("$'") && !out.contains("$\"") {
+        let r = replace_quoted(&out);
+        let r = replace_escape(&r, true);
+        return r.into_owned();
+    }
+    let chars: Vec<char> = out.chars().collect();
+    let cap = out.len();
+    let mut readings: Vec<String> = vec![ansi_c_strings_v1_chars(&chars, cap)];
     for (quotes, cut, legacy) in [
         (true, true, false),
         (true, false, false),
@@ -1381,15 +1481,15 @@ pub fn normalize_for_deny(text: &str) -> String {
         (false, true, false),
         (false, false, false),
     ] {
-        let r = ansi_c_reading(&out, quotes, cut, legacy);
+        let r = ansi_c_reading_chars(&chars, cap, quotes, cut, legacy);
         if !readings.contains(&r) {
             readings.push(r);
         }
     }
-    let mut done: Vec<String> = Vec::new();
+    let mut done: Vec<String> = Vec::with_capacity(readings.len());
     for r in readings {
         let r = replace_quoted(&r);
-        let r = replace_escape(&r, true);
+        let r = replace_escape(&r, true).into_owned();
         if !done.contains(&r) {
             done.push(r);
         }
@@ -1401,55 +1501,67 @@ pub fn normalize_for_deny(text: &str) -> String {
 pub fn normalize_for_deny_v1(text: &str) -> String {
     let out = replace_ifs(text);
     let out = replace_continuation(&out);
-    let out = ansi_c_strings_v1(&out);
+    let out: Cow<'_, str> = if out.contains("$'") {
+        Cow::Owned(ansi_c_strings_v1(&out))
+    } else {
+        out
+    };
     let out = replace_quoted(&out);
-    replace_escape(&out, false)
+    replace_escape(&out, false).into_owned()
+}
+
+fn apply_cow<'a>(out: Cow<'a, str>, f: impl FnOnce(&str) -> Cow<'_, str>) -> Cow<'a, str> {
+    let owned = match f(&out) {
+        Cow::Borrowed(_) => None,
+        Cow::Owned(s) => Some(s),
+    };
+    match owned {
+        Some(s) => Cow::Owned(s),
+        None => out,
+    }
+}
+
+fn normalize_windows_cow(text: &str, expand: bool) -> Cow<'_, str> {
+    let mut out = replace_caret_line(text);
+    out = apply_cow(out, replace_backtick_line);
+    if expand {
+        out = apply_cow(out, join_built_calls);
+    }
+    out = apply_cow(out, replace_quoted);
+    out = apply_cow(out, replace_cmd_quote_caret);
+    out = apply_cow(out, drop_escapes);
+    if expand {
+        out = apply_cow(out, drop_split_vars);
+    }
+    out
 }
 
 /// Undo cmd caret and PowerShell backtick escapes and quote splitting for the
 /// Windows checks; with `expand`, also join built string command names and
 /// drop cmd variables inside a word.
 pub fn normalize_windows_for_deny(text: &str, expand: bool) -> Result<String, DenyError> {
-    let out = replace_caret_line(text);
-    let out = replace_backtick_line(&out);
-    let out = if expand { join_built_calls(&out) } else { out };
-    let out = replace_quoted(&out);
-    let out = replace_cmd_quote_caret(&out);
-    let out = drop_escapes(&out);
-    if expand {
-        Ok(drop_split_vars(&out))
-    } else {
-        Ok(out)
-    }
+    Ok(normalize_windows_cow(text, expand).into_owned())
 }
 
 fn windows_caret_reading(text: &str) -> String {
     let out = replace_escape_line(text);
     let out = replace_quoted(&out);
     let out = replace_cmd_quote_caret(&out);
-    let chars: Vec<char> = drop_carets(&out).chars().collect();
-    let mut result = String::with_capacity(chars.len());
-    for (i, &c) in chars.iter().enumerate() {
+    let carets = drop_carets(&out);
+    if !carets.contains('`') {
+        return carets;
+    }
+    let mut result = String::with_capacity(carets.len());
+    let mut chars = carets.chars().peekable();
+    while let Some(c) = chars.next() {
         let next = chars
-            .get(i + 1)
+            .peek()
             .is_some_and(|n| n.is_ascii_alphanumeric() || matches!(n, '_' | '.' | '-'));
         if !(c == '`' && next) {
             result.push(c);
         }
     }
     result
-}
-
-fn windows_deny_texts(text: &str) -> Result<Vec<String>, DenyError> {
-    let normalized = normalize_windows_for_deny(text, false)?;
-    let expanded = normalize_windows_for_deny(text, true)?;
-    let mut out = vec![text.to_string()];
-    for t in [normalized, expanded] {
-        if !out.contains(&t) {
-            out.push(t);
-        }
-    }
-    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1955,18 +2067,21 @@ fn match_interpreter_stdin_at(s: &[char], pos: usize) -> bool {
             if flag_end == after + 1 {
                 break;
             }
-            let flag: String = s[after + 1..flag_end].iter().collect();
-            if matches!(
-                flag.as_str(),
-                "c" | "command"
-                    | "commandwithargs"
-                    | "cwa"
-                    | "e"
-                    | "ec"
-                    | "encodedcommand"
-                    | "f"
-                    | "file"
-            ) {
+            let flag = &s[after + 1..flag_end];
+            if [
+                "c",
+                "command",
+                "commandwithargs",
+                "cwa",
+                "e",
+                "ec",
+                "encodedcommand",
+                "f",
+                "file",
+            ]
+            .iter()
+            .any(|&f| eq_lit(flag, f))
+            {
                 break;
             }
             k = flag_end;
@@ -2559,13 +2674,254 @@ fn skip_win_start_wrapper(s: &[char], i: usize, v2: bool) -> Option<usize> {
     Some(after)
 }
 
-/// Matches `@?(?:(?:[a-z]:|\$env:\w++|\$\{env:\w++\})?[^\s;&|(){}<>'":]*[\\/])?`.
-fn skip_win_path_candidates(s: &[char], i: usize) -> Vec<usize> {
-    let mut out = vec![i];
-    let mut j = i;
+fn match_win_encoded_ps(s: &[char], ps_p: usize, allow_quotes_enc: bool) -> bool {
+    let Some(mut end) = match_any_lit(s, ps_p, &["powershell", "pwsh"]) else {
+        return false;
+    };
+    if starts_with_lit(s, end, ".exe") {
+        end += 4;
+    }
+    if end < s.len() && matches!(s[end], '\'' | '"') {
+        end += 1;
+    }
+    let is_sep = |c: char| is_space(c) || matches!(c, '\'' | '"' | ',' | '@' | '(');
+    if end < s.len() && is_sep(s[end]) {
+        let mut k = skip_while(s, end, is_sep);
+        loop {
+            // First check for encoded command switch!
+            if let Some(ee) = match_enc_switch_end(s, k, allow_quotes_enc, true)
+                && ee < s.len()
+                && (is_space(s[ee]) || matches!(s[ee], '\'' | '"' | ',' | ':'))
+            {
+                return true;
+            }
+            if k >= s.len() || !is_slash_or_dash(s[k]) {
+                break;
+            }
+            let next_k = match_win_valued_switch(s, k, false).or_else(|| {
+                let fe = skip_while(s, k + 1, |c| is_py_word(c) || c == ':');
+                (fe > k + 1).then_some(fe)
+            });
+            if let Some(nk) = next_k
+                && nk < s.len()
+                && is_sep(s[nk])
+            {
+                k = skip_while(s, nk, is_sep);
+                continue;
+            }
+            break;
+        }
+    }
+    false
+}
+
+fn match_win_target_candidate(s: &[char], p: usize, variant: WinVariant) -> bool {
+    if p >= s.len() {
+        return false;
+    }
+    let allow_quotes_enc = variant == WinVariant::V2;
+    // Bare destructive commands
+    for &cmd in WIN_BARE_DENY.iter().chain(["ri", "rm"].iter()) {
+        if starts_with_lit(s, p, cmd) {
+            let mut end = p + cmd.len();
+            if starts_with_lit(s, end, ".exe") {
+                end += 4;
+            }
+            let next = s.get(end).copied();
+            if next.is_none_or(|c| is_space(c) || matches!(c, '/' | ';' | '"' | '\'')) {
+                return true;
+            }
+        }
+    }
+    // cipher\s+/w
+    if starts_with_lit(s, p, "cipher") {
+        let mut end = p + 6;
+        if end < s.len() && is_space(s[end]) {
+            end = skip_spaces(s, end);
+            if starts_with_lit(s, end, "/w") {
+                let mut e2 = end + 2;
+                if starts_with_lit(s, e2, ".exe") {
+                    e2 += 4;
+                }
+                if s.get(e2)
+                    .copied()
+                    .is_none_or(|c| is_space(c) || matches!(c, '/' | ';' | '"' | '\''))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    // (?:invoke-expression|iex)\s*+\(
+    if let Some(end) = match_any_lit(s, p, &["invoke-expression", "iex"]) {
+        let after = skip_spaces(s, end);
+        if s.get(after) == Some(&'(') {
+            return true;
+        }
+    }
+    // \[scriptblock\]::create\s*+\(
+    if starts_with_lit(s, p, "[scriptblock]::create") {
+        let after = skip_spaces(s, p + 21);
+        if s.get(after) == Some(&'(') {
+            return true;
+        }
+    }
+    // format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
+    if starts_with_lit(s, p, "format") {
+        let mut end = p + 6;
+        if starts_with_lit(s, end, ".com") || starts_with_lit(s, end, ".exe") {
+            end += 4;
+        }
+        if end < s.len() && is_space(s[end]) {
+            let a = skip_spaces(s, end);
+            if a < s.len()
+                && (s[a] == '/' || (s[a].is_ascii_lowercase() && s.get(a + 1) == Some(&':')))
+            {
+                return true;
+            }
+        }
+    }
+    // sc(?:\.exe)?\s+delete\b
+    if starts_with_lit(s, p, "sc") {
+        let mut end = p + 2;
+        if starts_with_lit(s, end, ".exe") {
+            end += 4;
+        }
+        if end < s.len() && is_space(s[end]) {
+            let a = skip_spaces(s, end);
+            if starts_with_lit(s, a, "delete") && word_boundary_at(s, a + 6) {
+                return true;
+            }
+        }
+    }
+    // reg(?:\.exe)?\s+(?:delete|import|restore)\b
+    if starts_with_lit(s, p, "reg") {
+        let mut end = p + 3;
+        if starts_with_lit(s, end, ".exe") {
+            end += 4;
+        }
+        if end < s.len() && is_space(s[end]) {
+            let a = skip_spaces(s, end);
+            if match_any_lit(s, a, &["delete", "import", "restore"])
+                .is_some_and(|e| word_boundary_at(s, e))
+            {
+                return true;
+            }
+        }
+    }
+    // vssadmin(?:\.exe)?\s+delete\b
+    if starts_with_lit(s, p, "vssadmin") {
+        let mut end = p + 8;
+        if starts_with_lit(s, end, ".exe") {
+            end += 4;
+        }
+        if end < s.len() && is_space(s[end]) {
+            let a = skip_spaces(s, end);
+            if starts_with_lit(s, a, "delete") && word_boundary_at(s, a + 6) {
+                return true;
+            }
+        }
+    }
+    // wmic(?:\.exe)?\s++shadowcopy\b[^;&|\r\n]*?\bdelete\b
+    if starts_with_lit(s, p, "wmic") {
+        let mut end = p + 4;
+        if starts_with_lit(s, end, ".exe") {
+            end += 4;
+        }
+        if end < s.len() && is_space(s[end]) {
+            let a = skip_spaces(s, end);
+            if starts_with_lit(s, a, "shadowcopy") && word_boundary_at(s, a + 10) {
+                let mut k = a + 10;
+                while k < s.len() && !matches!(s[k], ';' | '&' | '|' | '\r' | '\n') {
+                    if match_word(s, k, "delete").is_some() {
+                        return true;
+                    }
+                    k += 1;
+                }
+            }
+        }
+    }
+    // Encoded PowerShell (v2 also allows drive path before powershell/pwsh)
+    if match_win_encoded_ps(s, p, allow_quotes_enc) {
+        return true;
+    }
+    if variant == WinVariant::V2 && p + 1 < s.len() && s[p].is_ascii_lowercase() && s[p + 1] == ':'
+    {
+        let mut k = p + 2;
+        while k < s.len() && !is_eol(s[k]) && !matches!(s[k], '"' | ':') {
+            if (s[k] == '\\' || s[k] == '/') && match_win_encoded_ps(s, k + 1, allow_quotes_enc) {
+                return true;
+            }
+            k += 1;
+        }
+    }
+    // Defender rules (V2 and V1, not Anywhere)
+    if variant != WinVariant::Anywhere
+        && let Some(end) = match_any_lit(s, p, &["set-mppreference", "add-mppreference"])
+        && word_boundary_at(s, end)
+    {
+        let mut k = end;
+        while k < s.len() && !matches!(s[k], ';' | '&' | '|' | '\r' | '\n') {
+            if is_space(s[k]) && s.get(k + 1).is_some_and(|&c| is_dash_variant(c)) {
+                let sw = k + 2;
+                if starts_with_lit(s, sw, "exclusion") {
+                    return true;
+                }
+                if s.get(sw) == Some(&'d') {
+                    if variant == WinVariant::V1 {
+                        return true;
+                    }
+                    // (?!e[bf])\w*+(?!(?::|\s++)['"]?(?:\$false|false|0)['"]?(?=[\s;&|)]|$))
+                    if !matches!(s.get(sw + 1), Some('e'))
+                        || !matches!(s.get(sw + 2), Some('b' | 'f'))
+                    {
+                        let sw_end = skip_while(s, sw, is_py_word);
+                        let is_false_val = {
+                            let v_start = if s.get(sw_end) == Some(&':') {
+                                Some(sw_end + 1)
+                            } else if sw_end < s.len() && is_space(s[sw_end]) {
+                                Some(skip_spaces(s, sw_end))
+                            } else {
+                                None
+                            };
+                            v_start.is_some_and(|mut vs| {
+                                if vs < s.len() && matches!(s[vs], '\'' | '"') {
+                                    vs += 1;
+                                }
+                                let val_end = match_any_lit(s, vs, &["$false", "false", "0"]);
+                                val_end.is_some_and(|mut ve| {
+                                    if ve < s.len() && matches!(s[ve], '\'' | '"') {
+                                        ve += 1;
+                                    }
+                                    s.get(ve).copied().is_none_or(|c| {
+                                        is_space(c) || matches!(c, ';' | '&' | '|' | ')')
+                                    })
+                                })
+                            })
+                        };
+                        if !is_false_val {
+                            return true;
+                        }
+                    }
+                }
+            }
+            k += 1;
+        }
+    }
+    false
+}
+
+/// Matches `@?(?:(?:[a-z]:|\$env:\w++|\$\{env:\w++\})?[^\s;&|(){}<>'":]*[\\/])?` target.
+fn match_win_target_at(s: &[char], pos: usize, variant: WinVariant) -> bool {
+    if match_win_target_candidate(s, pos, variant) {
+        return true;
+    }
+    let mut j = pos;
     if j < s.len() && s[j] == '@' {
         j += 1;
-        out.push(j);
+        if match_win_target_candidate(s, j, variant) {
+            return true;
+        }
     }
     // Optional drive or $env: prefix
     if j + 1 < s.len() && s[j].is_ascii_lowercase() && s[j + 1] == ':' {
@@ -2588,244 +2944,10 @@ fn skip_win_path_candidates(s: &[char], i: usize) -> Vec<usize> {
             ';' | '&' | '|' | '(' | ')' | '{' | '}' | '<' | '>' | '\'' | '"' | ':'
         )
     {
-        if s[j] == '\\' || s[j] == '/' {
-            out.push(j + 1);
+        if (s[j] == '\\' || s[j] == '/') && match_win_target_candidate(s, j + 1, variant) {
+            return true;
         }
         j += 1;
-    }
-    out
-}
-
-fn match_win_target_at(s: &[char], pos: usize, variant: WinVariant) -> bool {
-    let allow_quotes_enc = variant == WinVariant::V2;
-    for p in skip_win_path_candidates(s, pos) {
-        // Bare destructive commands
-        for &cmd in WIN_BARE_DENY.iter().chain(["ri", "rm"].iter()) {
-            if starts_with_lit(s, p, cmd) {
-                let mut end = p + cmd.len();
-                if starts_with_lit(s, end, ".exe") {
-                    end += 4;
-                }
-                let next = s.get(end).copied();
-                if next.is_none_or(|c| is_space(c) || matches!(c, '/' | ';' | '"' | '\'')) {
-                    return true;
-                }
-            }
-        }
-        // cipher\s+/w
-        if starts_with_lit(s, p, "cipher") {
-            let mut end = p + 6;
-            if end < s.len() && is_space(s[end]) {
-                end = skip_spaces(s, end);
-                if starts_with_lit(s, end, "/w") {
-                    let mut e2 = end + 2;
-                    if starts_with_lit(s, e2, ".exe") {
-                        e2 += 4;
-                    }
-                    if s.get(e2)
-                        .copied()
-                        .is_none_or(|c| is_space(c) || matches!(c, '/' | ';' | '"' | '\''))
-                    {
-                        return true;
-                    }
-                }
-            }
-        }
-        // (?:invoke-expression|iex)\s*+\(
-        if let Some(end) = match_any_lit(s, p, &["invoke-expression", "iex"]) {
-            let after = skip_spaces(s, end);
-            if s.get(after) == Some(&'(') {
-                return true;
-            }
-        }
-        // \[scriptblock\]::create\s*+\(
-        if starts_with_lit(s, p, "[scriptblock]::create") {
-            let after = skip_spaces(s, p + 21);
-            if s.get(after) == Some(&'(') {
-                return true;
-            }
-        }
-        // format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
-        if starts_with_lit(s, p, "format") {
-            let mut end = p + 6;
-            if starts_with_lit(s, end, ".com") || starts_with_lit(s, end, ".exe") {
-                end += 4;
-            }
-            if end < s.len() && is_space(s[end]) {
-                let a = skip_spaces(s, end);
-                if a < s.len()
-                    && (s[a] == '/' || (s[a].is_ascii_lowercase() && s.get(a + 1) == Some(&':')))
-                {
-                    return true;
-                }
-            }
-        }
-        // sc(?:\.exe)?\s+delete\b
-        if starts_with_lit(s, p, "sc") {
-            let mut end = p + 2;
-            if starts_with_lit(s, end, ".exe") {
-                end += 4;
-            }
-            if end < s.len() && is_space(s[end]) {
-                let a = skip_spaces(s, end);
-                if starts_with_lit(s, a, "delete") && word_boundary_at(s, a + 6) {
-                    return true;
-                }
-            }
-        }
-        // reg(?:\.exe)?\s+(?:delete|import|restore)\b
-        if starts_with_lit(s, p, "reg") {
-            let mut end = p + 3;
-            if starts_with_lit(s, end, ".exe") {
-                end += 4;
-            }
-            if end < s.len() && is_space(s[end]) {
-                let a = skip_spaces(s, end);
-                if match_any_lit(s, a, &["delete", "import", "restore"])
-                    .is_some_and(|e| word_boundary_at(s, e))
-                {
-                    return true;
-                }
-            }
-        }
-        // vssadmin(?:\.exe)?\s+delete\b
-        if starts_with_lit(s, p, "vssadmin") {
-            let mut end = p + 8;
-            if starts_with_lit(s, end, ".exe") {
-                end += 4;
-            }
-            if end < s.len() && is_space(s[end]) {
-                let a = skip_spaces(s, end);
-                if starts_with_lit(s, a, "delete") && word_boundary_at(s, a + 6) {
-                    return true;
-                }
-            }
-        }
-        // wmic(?:\.exe)?\s++shadowcopy\b[^;&|\r\n]*?\bdelete\b
-        if starts_with_lit(s, p, "wmic") {
-            let mut end = p + 4;
-            if starts_with_lit(s, end, ".exe") {
-                end += 4;
-            }
-            if end < s.len() && is_space(s[end]) {
-                let a = skip_spaces(s, end);
-                if starts_with_lit(s, a, "shadowcopy") && word_boundary_at(s, a + 10) {
-                    let mut k = a + 10;
-                    while k < s.len() && !matches!(s[k], ';' | '&' | '|' | '\r' | '\n') {
-                        if match_word(s, k, "delete").is_some() {
-                            return true;
-                        }
-                        k += 1;
-                    }
-                }
-            }
-        }
-        // Encoded PowerShell (v2 also allows drive path before powershell/pwsh)
-        let mut ps_starts = vec![p];
-        if variant == WinVariant::V2
-            && p + 1 < s.len()
-            && s[p].is_ascii_lowercase()
-            && s[p + 1] == ':'
-        {
-            let mut k = p + 2;
-            while k < s.len() && !is_eol(s[k]) && !matches!(s[k], '"' | ':') {
-                if s[k] == '\\' || s[k] == '/' {
-                    ps_starts.push(k + 1);
-                }
-                k += 1;
-            }
-        }
-        for ps_p in ps_starts {
-            if let Some(mut end) = match_any_lit(s, ps_p, &["powershell", "pwsh"]) {
-                if starts_with_lit(s, end, ".exe") {
-                    end += 4;
-                }
-                if end < s.len() && matches!(s[end], '\'' | '"') {
-                    end += 1;
-                }
-                let is_sep = |c: char| is_space(c) || matches!(c, '\'' | '"' | ',' | '@' | '(');
-                if end < s.len() && is_sep(s[end]) {
-                    let mut k = skip_while(s, end, is_sep);
-                    loop {
-                        // First check for encoded command switch!
-                        if let Some(ee) = match_enc_switch_end(s, k, allow_quotes_enc, true)
-                            && ee < s.len()
-                            && (is_space(s[ee]) || matches!(s[ee], '\'' | '"' | ',' | ':'))
-                        {
-                            return true;
-                        }
-                        if k >= s.len() || !is_slash_or_dash(s[k]) {
-                            break;
-                        }
-                        let next_k = match_win_valued_switch(s, k, false).or_else(|| {
-                            let fe = skip_while(s, k + 1, |c| is_py_word(c) || c == ':');
-                            (fe > k + 1).then_some(fe)
-                        });
-                        if let Some(nk) = next_k
-                            && nk < s.len()
-                            && is_sep(s[nk])
-                        {
-                            k = skip_while(s, nk, is_sep);
-                            continue;
-                        }
-                        break;
-                    }
-                }
-            }
-        }
-        // Defender rules (V2 and V1, not Anywhere)
-        if variant != WinVariant::Anywhere
-            && let Some(end) = match_any_lit(s, p, &["set-mppreference", "add-mppreference"])
-            && word_boundary_at(s, end)
-        {
-            let mut k = end;
-            while k < s.len() && !matches!(s[k], ';' | '&' | '|' | '\r' | '\n') {
-                if is_space(s[k]) && s.get(k + 1).is_some_and(|&c| is_dash_variant(c)) {
-                    let sw = k + 2;
-                    if starts_with_lit(s, sw, "exclusion") {
-                        return true;
-                    }
-                    if s.get(sw) == Some(&'d') {
-                        if variant == WinVariant::V1 {
-                            return true;
-                        }
-                        // (?!e[bf])\w*+(?!(?::|\s++)['"]?(?:\$false|false|0)['"]?(?=[\s;&|)]|$))
-                        if !matches!(s.get(sw + 1), Some('e'))
-                            || !matches!(s.get(sw + 2), Some('b' | 'f'))
-                        {
-                            let sw_end = skip_while(s, sw, is_py_word);
-                            let is_false_val = {
-                                let v_start = if s.get(sw_end) == Some(&':') {
-                                    Some(sw_end + 1)
-                                } else if sw_end < s.len() && is_space(s[sw_end]) {
-                                    Some(skip_spaces(s, sw_end))
-                                } else {
-                                    None
-                                };
-                                v_start.is_some_and(|mut vs| {
-                                    if vs < s.len() && matches!(s[vs], '\'' | '"') {
-                                        vs += 1;
-                                    }
-                                    let val_end = match_any_lit(s, vs, &["$false", "false", "0"]);
-                                    val_end.is_some_and(|mut ve| {
-                                        if ve < s.len() && matches!(s[ve], '\'' | '"') {
-                                            ve += 1;
-                                        }
-                                        s.get(ve).copied().is_none_or(|c| {
-                                            is_space(c) || matches!(c, ';' | '&' | '|' | ')')
-                                        })
-                                    })
-                                })
-                            };
-                            if !is_false_val {
-                                return true;
-                            }
-                        }
-                    }
-                }
-                k += 1;
-            }
-        }
     }
     false
 }
@@ -2908,16 +3030,15 @@ fn match_win_shell_prefix(s: &[char], i: usize) -> Option<usize> {
     None
 }
 
-fn match_windows_pattern(text: &str, variant: WinVariant) -> bool {
-    let s = chars_folded(text);
+fn match_windows_pattern_chars(s: &[char], variant: WinVariant) -> bool {
     let n = s.len();
     let v2 = variant == WinVariant::V2;
 
     for i in 0..n {
         // =\s*+(?:invoke-expression|iex)(?=[\s(])
         if s[i] == '=' {
-            let after = skip_spaces(&s, i + 1);
-            if let Some(end) = match_any_lit(&s, after, &["invoke-expression", "iex"])
+            let after = skip_spaces(s, i + 1);
+            if let Some(end) = match_any_lit(s, after, &["invoke-expression", "iex"])
                 && s.get(end).is_some_and(|&c| is_space(c) || c == '(')
             {
                 return true;
@@ -2936,33 +3057,33 @@ fn match_windows_pattern(text: &str, variant: WinVariant) -> bool {
         }
         for after in sep_positions.into_iter().take(sep_count).flatten() {
             let pos = if v2 {
-                skip_while(&s, after, |c| is_space(c) || is_invisible_mark(c))
+                skip_while(s, after, |c| is_space(c) || is_invisible_mark(c))
             } else {
-                skip_spaces(&s, after)
+                skip_spaces(s, after)
             };
-            if match_win_target_at(&s, pos, variant) {
+            if match_win_target_at(s, pos, variant) {
                 return true;
             }
-            if let Some(after_start) = skip_win_start_wrapper(&s, pos, v2)
-                && match_win_target_at(&s, after_start, variant)
+            if let Some(after_start) = skip_win_start_wrapper(s, pos, v2)
+                && match_win_target_at(s, after_start, variant)
             {
                 return true;
             }
         }
         // Shell launch prefix
         if matches!(s[i], 'c' | 'p' | '%' | '$')
-            && let Some(after) = match_win_shell_prefix(&s, i)
+            && let Some(after) = match_win_shell_prefix(s, i)
         {
             let pos = if v2 {
-                skip_while(&s, after, |c| is_space(c) || is_invisible_mark(c))
+                skip_while(s, after, |c| is_space(c) || is_invisible_mark(c))
             } else {
-                skip_spaces(&s, after)
+                skip_spaces(s, after)
             };
-            if match_win_target_at(&s, pos, variant) {
+            if match_win_target_at(s, pos, variant) {
                 return true;
             }
-            if let Some(after_start) = skip_win_start_wrapper(&s, pos, v2)
-                && match_win_target_at(&s, after_start, variant)
+            if let Some(after_start) = skip_win_start_wrapper(s, pos, v2)
+                && match_win_target_at(s, after_start, variant)
             {
                 return true;
             }
@@ -2971,15 +3092,15 @@ fn match_windows_pattern(text: &str, variant: WinVariant) -> bool {
         if v2 {
             let start_pos = match s[i] {
                 '@' => Some(i + 1),
-                '=' => Some(skip_spaces(&s, i + 1)),
-                'd' => match_word(&s, i, "do")
-                    .and_then(|e| (e < n && is_space(s[e])).then(|| skip_spaces(&s, e))),
-                'c' => match_word(&s, i, "call")
-                    .and_then(|e| (e < n && is_space(s[e])).then(|| skip_spaces(&s, e))),
-                'e' => match_word(&s, i, "else")
-                    .and_then(|e| (e < n && is_space(s[e])).then(|| skip_spaces(&s, e))),
+                '=' => Some(skip_spaces(s, i + 1)),
+                'd' => match_word(s, i, "do")
+                    .and_then(|e| (e < n && is_space(s[e])).then(|| skip_spaces(s, e))),
+                'c' => match_word(s, i, "call")
+                    .and_then(|e| (e < n && is_space(s[e])).then(|| skip_spaces(s, e))),
+                'e' => match_word(s, i, "else")
+                    .and_then(|e| (e < n && is_space(s[e])).then(|| skip_spaces(s, e))),
                 'i' => {
-                    if let Some(e) = match_word(&s, i, "if")
+                    if let Some(e) = match_word(s, i, "if")
                         && e < n
                         && is_space(s[e])
                     {
@@ -2987,9 +3108,9 @@ fn match_windows_pattern(text: &str, variant: WinVariant) -> bool {
                         let mut k = e;
                         while k < limit && !matches!(s[k], ';' | '&' | '|' | '\r' | '\n') {
                             if is_space(s[k]) {
-                                let cand = skip_spaces(&s, k);
-                                if let Some(after_start) = skip_win_start_wrapper(&s, cand, true)
-                                    && match_win_target_at(&s, after_start, variant)
+                                let cand = skip_spaces(s, k);
+                                if let Some(after_start) = skip_win_start_wrapper(s, cand, true)
+                                    && match_win_target_at(s, after_start, variant)
                                 {
                                     return true;
                                 }
@@ -3004,17 +3125,157 @@ fn match_windows_pattern(text: &str, variant: WinVariant) -> bool {
                 _ => None,
             };
             if let Some(sp) = start_pos
-                && let Some(after_start) = skip_win_start_wrapper(&s, sp, true)
-                && match_win_target_at(&s, after_start, variant)
+                && let Some(after_start) = skip_win_start_wrapper(s, sp, true)
+                && match_win_target_at(s, after_start, variant)
             {
                 return true;
             }
-        } else if matches!(s[i], 's') && word_boundary_at(&s, i) {
+        } else if matches!(s[i], 's') && word_boundary_at(s, i) {
             // V1 / Anywhere allow \b(?:start-process|saps|start) anywhere
-            if let Some(after_start) = skip_win_start_wrapper(&s, i, false)
-                && match_win_target_at(&s, after_start, variant)
+            if let Some(after_start) = skip_win_start_wrapper(s, i, false)
+                && match_win_target_at(s, after_start, variant)
             {
                 return true;
+            }
+        }
+    }
+    false
+}
+
+fn match_windows_pattern(text: &str, variant: WinVariant) -> bool {
+    let s = chars_folded(text);
+    match_windows_pattern_chars(&s, variant)
+}
+
+fn match_win_extra_target_at(s: &[char], p: usize) -> bool {
+    if p >= s.len() {
+        return false;
+    }
+    // Bare command with strict comma-before-path lookahead
+    for &cmd in WIN_BARE_DENY.iter().chain(["ri", "rm"].iter()) {
+        if starts_with_lit(s, p, cmd) {
+            let mut end = p + cmd.len();
+            if starts_with_lit(s, end, ".exe") {
+                end += 4;
+            }
+            let ok = match s.get(end).copied() {
+                None => true,
+                Some(c) if is_space(c) || matches!(c, '/' | ';' | '&' | '"' | '\'') => true,
+                Some(',') => {
+                    let next = s.get(end + 1).copied();
+                    next.is_some_and(|nc| {
+                        matches!(nc, '\\' | '/' | '.' | '%' | '"' | '\'')
+                            || (nc.is_ascii_lowercase() && s.get(end + 2) == Some(&':'))
+                    })
+                }
+                _ => false,
+            };
+            if ok {
+                return true;
+            }
+        }
+    }
+    // cipher\s+/w
+    if starts_with_lit(s, p, "cipher") {
+        let mut end = p + 6;
+        if end < s.len() && is_space(s[end]) {
+            end = skip_spaces(s, end);
+            if starts_with_lit(s, end, "/w") {
+                let mut e2 = end + 2;
+                if starts_with_lit(s, e2, ".exe") {
+                    e2 += 4;
+                }
+                let ok = match s.get(e2).copied() {
+                    None => true,
+                    Some(c) if is_space(c) || matches!(c, '/' | ';' | '&' | '"' | '\'') => true,
+                    _ => false,
+                };
+                if ok {
+                    return true;
+                }
+            }
+        }
+    }
+    // (?:invoke-expression|iex)\(
+    if let Some(end) = match_any_lit(s, p, &["invoke-expression", "iex"])
+        && s.get(end) == Some(&'(')
+    {
+        return true;
+    }
+    // format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
+    if starts_with_lit(s, p, "format") {
+        let mut end = p + 6;
+        if starts_with_lit(s, end, ".com") || starts_with_lit(s, end, ".exe") {
+            end += 4;
+        }
+        if end < s.len() && is_space(s[end]) {
+            let a = skip_spaces(s, end);
+            if a < s.len()
+                && (s[a] == '/' || (s[a].is_ascii_lowercase() && s.get(a + 1) == Some(&':')))
+            {
+                return true;
+            }
+        }
+    }
+    // sc / reg / vssadmin
+    if starts_with_lit(s, p, "sc") {
+        let mut end = p + 2;
+        if starts_with_lit(s, end, ".exe") {
+            end += 4;
+        }
+        if end < s.len() && is_space(s[end]) {
+            let a = skip_spaces(s, end);
+            if starts_with_lit(s, a, "delete") && word_boundary_at(s, a + 6) {
+                return true;
+            }
+        }
+    }
+    if starts_with_lit(s, p, "reg") {
+        let mut end = p + 3;
+        if starts_with_lit(s, end, ".exe") {
+            end += 4;
+        }
+        if end < s.len() && is_space(s[end]) {
+            let a = skip_spaces(s, end);
+            if match_any_lit(s, a, &["delete", "import", "restore"])
+                .is_some_and(|e| word_boundary_at(s, e))
+            {
+                return true;
+            }
+        }
+    }
+    if starts_with_lit(s, p, "vssadmin") {
+        let mut end = p + 8;
+        if starts_with_lit(s, end, ".exe") {
+            end += 4;
+        }
+        if end < s.len() && is_space(s[end]) {
+            let a = skip_spaces(s, end);
+            if starts_with_lit(s, a, "delete") && word_boundary_at(s, a + 6) {
+                return true;
+            }
+        }
+    }
+    // (?:powershell|pwsh)(?:\.exe)?\s+(?:-\w+\s+)*-e(?:nc(?:odedcommand)?)?\s
+    if let Some(mut end) = match_any_lit(s, p, &["powershell", "pwsh"]) {
+        if starts_with_lit(s, end, ".exe") {
+            end += 4;
+        }
+        if end < s.len() && is_space(s[end]) {
+            let mut k = skip_spaces(s, end);
+            while k < s.len() && s[k] == '-' {
+                if let Some(fl) = match_any_lit(s, k + 1, &["encodedcommand", "enc", "e"])
+                    && fl < s.len()
+                    && is_space(s[fl])
+                {
+                    return true;
+                }
+                let fe = skip_while(s, k + 1, is_py_word);
+                if fe > k + 1 && fe < s.len() && is_space(s[fe]) {
+                    k = skip_spaces(s, fe);
+                    continue;
+                }
+                break;
             }
         }
     }
@@ -3023,229 +3284,109 @@ fn match_windows_pattern(text: &str, variant: WinVariant) -> bool {
 
 /// Matches `WINDOWS_DENY_COMMAND` / `WINDOWS_DENY_LAUNCH` shared target.
 fn match_win_extra_target(s: &[char], pos: usize) -> bool {
-    let mut starts = vec![pos];
+    if match_win_extra_target_at(s, pos) {
+        return true;
+    }
     let mut j = pos;
     if s.get(j) == Some(&'@') {
         j += 1;
-        starts.push(j);
+        if match_win_extra_target_at(s, j) {
+            return true;
+        }
     }
     if j + 1 < s.len() && s[j].is_ascii_lowercase() && s[j + 1] == ':' {
         j += 2;
     }
     while j < s.len() && (is_py_word(s[j]) || matches!(s[j], '\\' | '/' | '.' | '-')) {
-        if s[j] == '\\' || s[j] == '/' {
-            starts.push(j + 1);
+        if (s[j] == '\\' || s[j] == '/') && match_win_extra_target_at(s, j + 1) {
+            return true;
         }
         j += 1;
     }
-    for p in starts {
-        // Bare command with strict comma-before-path lookahead
-        for &cmd in WIN_BARE_DENY.iter().chain(["ri", "rm"].iter()) {
-            if starts_with_lit(s, p, cmd) {
-                let mut end = p + cmd.len();
-                if starts_with_lit(s, end, ".exe") {
-                    end += 4;
-                }
-                let ok = match s.get(end).copied() {
-                    None => true,
-                    Some(c) if is_space(c) || matches!(c, '/' | ';' | '&' | '"' | '\'') => true,
-                    Some(',') => {
-                        let next = s.get(end + 1).copied();
-                        next.is_some_and(|nc| {
-                            matches!(nc, '\\' | '/' | '.' | '%' | '"' | '\'')
-                                || (nc.is_ascii_lowercase() && s.get(end + 2) == Some(&':'))
-                        })
-                    }
-                    _ => false,
-                };
-                if ok {
-                    return true;
-                }
-            }
-        }
-        // cipher\s+/w
-        if starts_with_lit(s, p, "cipher") {
-            let mut end = p + 6;
-            if end < s.len() && is_space(s[end]) {
-                end = skip_spaces(s, end);
-                if starts_with_lit(s, end, "/w") {
-                    let mut e2 = end + 2;
-                    if starts_with_lit(s, e2, ".exe") {
-                        e2 += 4;
-                    }
-                    let ok = match s.get(e2).copied() {
-                        None => true,
-                        Some(c) if is_space(c) || matches!(c, '/' | ';' | '&' | '"' | '\'') => true,
-                        _ => false,
-                    };
-                    if ok {
-                        return true;
-                    }
-                }
-            }
-        }
-        // (?:invoke-expression|iex)\(
-        if let Some(end) = match_any_lit(s, p, &["invoke-expression", "iex"])
-            && s.get(end) == Some(&'(')
-        {
-            return true;
-        }
-        // format(?:\.com|\.exe)?\s+(?:[a-z]:|/)
-        if starts_with_lit(s, p, "format") {
-            let mut end = p + 6;
-            if starts_with_lit(s, end, ".com") || starts_with_lit(s, end, ".exe") {
-                end += 4;
-            }
-            if end < s.len() && is_space(s[end]) {
-                let a = skip_spaces(s, end);
-                if a < s.len()
-                    && (s[a] == '/' || (s[a].is_ascii_lowercase() && s.get(a + 1) == Some(&':')))
-                {
-                    return true;
-                }
-            }
-        }
-        // sc / reg / vssadmin
-        if starts_with_lit(s, p, "sc") {
-            let mut end = p + 2;
-            if starts_with_lit(s, end, ".exe") {
-                end += 4;
-            }
-            if end < s.len() && is_space(s[end]) {
-                let a = skip_spaces(s, end);
-                if starts_with_lit(s, a, "delete") && word_boundary_at(s, a + 6) {
-                    return true;
-                }
-            }
-        }
-        if starts_with_lit(s, p, "reg") {
-            let mut end = p + 3;
-            if starts_with_lit(s, end, ".exe") {
-                end += 4;
-            }
-            if end < s.len() && is_space(s[end]) {
-                let a = skip_spaces(s, end);
-                if match_any_lit(s, a, &["delete", "import", "restore"])
-                    .is_some_and(|e| word_boundary_at(s, e))
-                {
-                    return true;
-                }
-            }
-        }
-        if starts_with_lit(s, p, "vssadmin") {
-            let mut end = p + 8;
-            if starts_with_lit(s, end, ".exe") {
-                end += 4;
-            }
-            if end < s.len() && is_space(s[end]) {
-                let a = skip_spaces(s, end);
-                if starts_with_lit(s, a, "delete") && word_boundary_at(s, a + 6) {
-                    return true;
-                }
-            }
-        }
-        // (?:powershell|pwsh)(?:\.exe)?\s+(?:-\w+\s+)*-e(?:nc(?:odedcommand)?)?\s
-        if let Some(mut end) = match_any_lit(s, p, &["powershell", "pwsh"]) {
-            if starts_with_lit(s, end, ".exe") {
-                end += 4;
-            }
-            if end < s.len() && is_space(s[end]) {
-                let mut k = skip_spaces(s, end);
-                while k < s.len() && s[k] == '-' {
-                    if let Some(fl) = match_any_lit(s, k + 1, &["encodedcommand", "enc", "e"])
-                        && fl < s.len()
-                        && is_space(s[fl])
-                    {
-                        return true;
-                    }
-                    let fe = skip_while(s, k + 1, is_py_word);
-                    if fe > k + 1 && fe < s.len() && is_space(s[fe]) {
-                        k = skip_spaces(s, fe);
-                        continue;
-                    }
-                    break;
-                }
-            }
-        }
-    }
     false
 }
 
-fn has_win_command_word(text: &str) -> bool {
-    const WORDS: [&str; 27] = [
-        "initialize-disk",
-        "restart-computer",
-        "remove-partition",
-        "invoke-expression",
-        "format-volume",
-        "remove-volume",
-        "stop-computer",
-        "stop-process",
-        "remove-item",
-        "clear-disk",
-        "shutdown",
-        "taskkill",
-        "diskpart",
-        "vssadmin",
-        "deltree",
-        "bcdedit",
-        "cipher",
-        "format",
-        "erase",
-        "rmdir",
-        "del",
-        "reg",
-        "iex",
-        "rd",
-        "ri",
-        "rm",
-        "sc",
-    ];
-    let s = chars_folded(text);
+fn has_win_command_word(s: &[char]) -> bool {
     for i in 0..s.len() {
-        if is_slash_or_dash(s[i]) && s.get(i + 1) == Some(&'e') {
+        let c = s[i];
+        if is_slash_or_dash(c) && s.get(i + 1) == Some(&'e') {
             return true;
         }
-        if WORDS.iter().any(|w| starts_with_lit(&s, i, w)) {
+        let matched = match c {
+            'b' => starts_with_lit(s, i, "bcdedit"),
+            'c' => starts_with_lit(s, i, "clear-disk") || starts_with_lit(s, i, "cipher"),
+            'd' => starts_with_lit(s, i, "diskpart") || starts_with_lit(s, i, "del"),
+            'e' => starts_with_lit(s, i, "erase"),
+            'f' => starts_with_lit(s, i, "format"),
+            'i' => {
+                starts_with_lit(s, i, "initialize-disk")
+                    || starts_with_lit(s, i, "invoke-expression")
+                    || starts_with_lit(s, i, "iex")
+            }
+            'r' => {
+                starts_with_lit(s, i, "rd")
+                    || starts_with_lit(s, i, "ri")
+                    || starts_with_lit(s, i, "rm")
+                    || starts_with_lit(s, i, "reg")
+                    || starts_with_lit(s, i, "restart-computer")
+                    || starts_with_lit(s, i, "remove-partition")
+                    || starts_with_lit(s, i, "remove-volume")
+                    || starts_with_lit(s, i, "remove-item")
+            }
+            's' => {
+                starts_with_lit(s, i, "sc")
+                    || starts_with_lit(s, i, "shutdown")
+                    || starts_with_lit(s, i, "stop-computer")
+                    || starts_with_lit(s, i, "stop-process")
+            }
+            't' => starts_with_lit(s, i, "taskkill"),
+            'v' => starts_with_lit(s, i, "vssadmin"),
+            _ => false,
+        };
+        if matched {
             return true;
         }
     }
     false
 }
 
-fn has_win_shell_word(text: &str) -> bool {
-    let s = chars_folded(text);
+fn has_win_shell_word(s: &[char]) -> bool {
     for i in 0..s.len() {
-        if match_any_lit(&s, i, &["powershell", "comspec", "pwsh", "cmd"]).is_some() {
+        let matched = match s[i] {
+            'p' => starts_with_lit(s, i, "powershell") || starts_with_lit(s, i, "pwsh"),
+            'c' => starts_with_lit(s, i, "comspec") || starts_with_lit(s, i, "cmd"),
+            _ => false,
+        };
+        if matched {
             return true;
         }
     }
     false
 }
 
-fn match_win_deny_command(text: &str) -> bool {
-    let s = chars_folded(text);
+fn match_win_deny_command(s: &[char]) -> bool {
     let n = s.len();
+    let mut prefixes: Vec<usize> = Vec::new();
     for i in 0..n {
-        let mut prefixes: Vec<usize> = Vec::new();
+        prefixes.clear();
         if i == 0 {
             prefixes.push(0);
         }
         if matches!(s[i], ';' | '&' | '|' | '(' | '{' | '\'' | '\r' | '\n' | '"') {
             prefixes.push(i + 1);
         }
-        if word_boundary_at(&s, i) && matches!(s[i], 'c' | 'p' | 's') {
+        if word_boundary_at(s, i) && matches!(s[i], 'c' | 'p' | 's') {
             // cmd/powershell/pwsh with optional switches
-            if let Some(mut e) = match_any_lit(&s, i, &["powershell", "pwsh", "cmd"]) {
-                if starts_with_lit(&s, e, ".exe") {
+            if let Some(mut e) = match_any_lit(s, i, &["powershell", "pwsh", "cmd"]) {
+                if starts_with_lit(s, e, ".exe") {
                     e += 4;
                 }
-                if word_boundary_at(&s, e) {
+                if word_boundary_at(s, e) {
                     let is_sep = |c: char| is_space(c) || matches!(c, ',' | ';' | '=');
                     let sep_end = if e < n && is_sep(s[e]) {
-                        Some(skip_while(&s, e, is_sep))
+                        Some(skip_while(s, e, is_sep))
                     } else if s.get(e) == Some(&'/') {
-                        let w_end = skip_while(&s, e + 1, is_py_word);
+                        let w_end = skip_while(s, e + 1, is_py_word);
                         (w_end > e + 1 && w_end < n && is_space(s[w_end])).then_some(e)
                     } else {
                         None
@@ -3253,17 +3394,17 @@ fn match_win_deny_command(text: &str) -> bool {
                     if let Some(mut k) = sep_end {
                         prefixes.push(k);
                         while k < n && matches!(s[k], '/' | '-') {
-                            if match_any_lit(&s, k + 1, &["powershell", "pwsh", "cmd"])
-                                .is_some_and(|we| word_boundary_at(&s, we))
+                            if match_any_lit(s, k + 1, &["powershell", "pwsh", "cmd"])
+                                .is_some_and(|we| word_boundary_at(s, we))
                             {
                                 break;
                             }
-                            if match_win_extra_target(&s, k) {
+                            if match_win_extra_target(s, k) {
                                 break;
                             }
-                            let fe = skip_while(&s, k + 1, is_py_word);
+                            let fe = skip_while(s, k + 1, is_py_word);
                             if fe > k + 1 && fe < n && is_space(s[fe]) {
-                                k = skip_spaces(&s, fe);
+                                k = skip_spaces(s, fe);
                                 prefixes.push(k);
                                 continue;
                             }
@@ -3273,20 +3414,20 @@ fn match_win_deny_command(text: &str) -> bool {
                 }
             }
             // \bset\s+(?:/[ap]\s+)?["']?[\w.#$@-]+=
-            if let Some(e) = match_word(&s, i, "set")
+            if let Some(e) = match_word(s, i, "set")
                 && e < n
                 && is_space(s[e])
             {
-                let mut k = skip_spaces(&s, e);
-                if (starts_with_lit(&s, k, "/a") || starts_with_lit(&s, k, "/p"))
+                let mut k = skip_spaces(s, e);
+                if (starts_with_lit(s, k, "/a") || starts_with_lit(s, k, "/p"))
                     && s.get(k + 2).is_some_and(|&c| is_space(c))
                 {
-                    k = skip_spaces(&s, k + 2);
+                    k = skip_spaces(s, k + 2);
                 }
                 if k < n && matches!(s[k], '"' | '\'') {
                     k += 1;
                 }
-                let var_end = skip_while(&s, k, |c| {
+                let var_end = skip_while(s, k, |c| {
                     is_py_word(c) || matches!(c, '.' | '#' | '$' | '@' | '-')
                 });
                 if var_end > k && s.get(var_end) == Some(&'=') {
@@ -3297,17 +3438,17 @@ fn match_win_deny_command(text: &str) -> bool {
         if prefixes.is_empty() {
             continue;
         }
-        for p in prefixes {
-            let mut k = skip_spaces(&s, p);
-            if match_win_extra_target(&s, k) {
+        for &p in &prefixes {
+            let mut k = skip_spaces(s, p);
+            if match_win_extra_target(s, k) {
                 return true;
             }
-            if let Some(ce) = match_word(&s, k, "call")
+            if let Some(ce) = match_word(s, k, "call")
                 && ce < n
                 && is_space(s[ce])
             {
-                k = skip_spaces(&s, ce);
-                if match_win_extra_target(&s, k) {
+                k = skip_spaces(s, ce);
+                if match_win_extra_target(s, k) {
                     return true;
                 }
             }
@@ -3321,23 +3462,22 @@ const WIN_LAUNCH_VALUED: [&str; 16] = [
     "cp", "if", "w",
 ];
 
-fn match_win_launch(text: &str) -> bool {
-    let s = chars_folded(text);
+fn match_win_launch(s: &[char]) -> bool {
     let n = s.len();
     for i in 0..n {
-        let shell_kind = if starts_with_lit(&s, i, "%comspec%") {
+        let shell_kind = if starts_with_lit(s, i, "%comspec%") {
             Some((true, i + 9))
-        } else if starts_with_lit(&s, i, "${env:comspec}") {
+        } else if starts_with_lit(s, i, "${env:comspec}") {
             Some((true, i + 14))
-        } else if starts_with_lit(&s, i, "$env:comspec") && word_boundary_at(&s, i + 12) {
+        } else if starts_with_lit(s, i, "$env:comspec") && word_boundary_at(s, i + 12) {
             Some((true, i + 12))
-        } else if word_boundary_at(&s, i) {
-            if let Some(mut e) = match_any_lit(&s, i, &["powershell", "pwsh", "cmd"]) {
+        } else if word_boundary_at(s, i) {
+            if let Some(mut e) = match_any_lit(s, i, &["powershell", "pwsh", "cmd"]) {
                 let is_cmd = s[i] == 'c';
-                if starts_with_lit(&s, e, ".exe") {
+                if starts_with_lit(s, e, ".exe") {
                     e += 4;
                 }
-                word_boundary_at(&s, e).then_some((is_cmd, e))
+                word_boundary_at(s, e).then_some((is_cmd, e))
             } else {
                 None
             }
@@ -3352,9 +3492,9 @@ fn match_win_launch(text: &str) -> bool {
         }
         let mut k = if is_cmd {
             if e < n && (is_space(s[e]) || matches!(s[e], ',' | ';' | '=')) {
-                skip_while(&s, e, |c| is_space(c) || matches!(c, ',' | ';' | '='))
+                skip_while(s, e, |c| is_space(c) || matches!(c, ',' | ';' | '='))
             } else if s.get(e) == Some(&'/') {
-                let w_end = skip_while(&s, e + 1, is_py_word);
+                let w_end = skip_while(s, e + 1, is_py_word);
                 if w_end > e + 1 && w_end < n && is_space(s[w_end]) {
                     e
                 } else {
@@ -3364,7 +3504,7 @@ fn match_win_launch(text: &str) -> bool {
                 continue;
             }
         } else if e < n && is_space(s[e]) {
-            skip_spaces(&s, e)
+            skip_spaces(s, e)
         } else {
             continue;
         };
@@ -3377,13 +3517,13 @@ fn match_win_launch(text: &str) -> bool {
                 }
                 if enc_pos < n
                     && is_slash_or_dash(s[enc_pos])
-                    && let Some(ee) = match_enc_prefix_exact(&s, enc_pos + 1, true)
+                    && let Some(ee) = match_enc_prefix_exact(s, enc_pos + 1, true)
                     && s.get(ee).is_some_and(|&c| is_space(c) || c == ':')
                 {
                     return true;
                 }
             }
-            if match_win_extra_target(&s, k) {
+            if match_win_extra_target(s, k) {
                 return true;
             }
             if k >= n || !is_slash_or_dash(s[k]) {
@@ -3391,35 +3531,35 @@ fn match_win_launch(text: &str) -> bool {
             }
             // Stop at nested shell switch
             if is_cmd {
-                if starts_with_lit(&s, k + 1, "cmd")
-                    || starts_with_lit(&s, k + 1, "%comspec%")
-                    || starts_with_lit(&s, k + 1, "$env:comspec")
-                    || starts_with_lit(&s, k + 1, "${env:comspec}")
+                if starts_with_lit(s, k + 1, "cmd")
+                    || starts_with_lit(s, k + 1, "%comspec%")
+                    || starts_with_lit(s, k + 1, "$env:comspec")
+                    || starts_with_lit(s, k + 1, "${env:comspec}")
                 {
                     break;
                 }
-            } else if match_any_lit(&s, k + 1, &["powershell", "pwsh"]).is_some() {
+            } else if match_any_lit(s, k + 1, &["powershell", "pwsh"]).is_some() {
                 break;
             }
             // Try valued switch
             let mut next_k = None;
             for &pref in &WIN_LAUNCH_VALUED {
-                if starts_with_lit(&s, k + 1, pref) {
+                if starts_with_lit(s, k + 1, pref) {
                     let mut m = k + 1 + pref.len();
                     if !matches!(pref, "ep" | "of" | "ea" | "cp" | "if") {
-                        m = skip_while(&s, m, is_py_word);
+                        m = skip_while(s, m, is_py_word);
                     }
                     if m < n && (is_space(s[m]) || s[m] == ':') {
-                        let vs = skip_while(&s, m, |c| is_space(c) || c == ':');
-                        if vs < n && !is_slash_or_dash(s[vs]) && !match_win_extra_target(&s, vs) {
+                        let vs = skip_while(s, m, |c| is_space(c) || c == ':');
+                        if vs < n && !is_slash_or_dash(s[vs]) && !match_win_extra_target(s, vs) {
                             let ve = if !is_cmd && matches!(s[vs], '"' | '\'') {
-                                skip_same_line_quoted_allow_empty(&s, vs).map(|qe| {
-                                    skip_while(&s, qe, |c| {
+                                skip_same_line_quoted_allow_empty(s, vs).map(|qe| {
+                                    skip_while(s, qe, |c| {
                                         !is_space(c) && !matches!(c, ';' | '&' | '|')
                                     })
                                 })
                             } else {
-                                Some(skip_while(&s, vs, |c| {
+                                Some(skip_while(s, vs, |c| {
                                     !is_space(c) && !matches!(c, ';' | '&' | '|')
                                 }))
                             };
@@ -3434,36 +3574,49 @@ fn match_win_launch(text: &str) -> bool {
                 }
             }
             if next_k.is_none() {
-                let fe = skip_while(&s, k + 1, is_py_word);
+                let fe = skip_while(s, k + 1, is_py_word);
                 if fe > k + 1 {
                     let mut m = fe;
                     if s.get(m) == Some(&':') {
-                        m = skip_while(&s, m + 1, |c| {
-                            !is_space(c) && !matches!(c, ';' | '&' | '|')
-                        });
+                        m = skip_while(s, m + 1, |c| !is_space(c) && !matches!(c, ';' | '&' | '|'));
                     }
                     next_k = Some(m);
                 }
             }
             let Some(nk) = next_k else { break };
             if nk < n && is_space(s[nk]) {
-                k = skip_spaces(&s, nk);
+                k = skip_spaces(s, nk);
                 continue;
             }
             break;
         }
-        if match_win_extra_target(&s, k) {
+        if match_win_extra_target(s, k) {
             return true;
         }
     }
     false
 }
 
-fn windows_extra_search(text: &str) -> Result<bool, DenyError> {
-    for t in windows_deny_texts(text)? {
-        if has_win_command_word(&t)
-            && (match_win_deny_command(&t) || (has_win_shell_word(&t) && match_win_launch(&t)))
-        {
+fn match_win_extra_folded(s: &[char]) -> bool {
+    has_win_command_word(s)
+        && (match_win_deny_command(s) || (has_win_shell_word(s) && match_win_launch(s)))
+}
+
+fn windows_extra_search(text: &str, raw_folded: &[char]) -> Result<bool, DenyError> {
+    if match_win_extra_folded(raw_folded) {
+        return Ok(true);
+    }
+    let normalized = normalize_windows_cow(text, false);
+    if normalized != text {
+        let s = chars_folded(&normalized);
+        if match_win_extra_folded(&s) {
+            return Ok(true);
+        }
+    }
+    let expanded = normalize_windows_cow(text, true);
+    if expanded != text && expanded != normalized {
+        let s = chars_folded(&expanded);
+        if match_win_extra_folded(&s) {
             return Ok(true);
         }
     }
@@ -3492,10 +3645,28 @@ fn windows_search_with(
 
 /// Raw searches of [`windows_deny_text`]; an error fails closed.
 pub fn windows_search(text: &str) -> Result<bool, DenyError> {
-    if windows_search_with(text, true, |t| match_windows_pattern(t, WinVariant::V2))?
-        || (windows_search_with(text, true, |t| {
-            match_windows_pattern(t, WinVariant::Anywhere)
-        })? && !prose_start(text))
+    let stripped = has_invisible_mark(text).then(|| strip_invisible_marks(text));
+    let mut folded_candidates: Vec<Vec<char>> = Vec::with_capacity(2);
+    for t in std::iter::once(text).chain(stripped.as_deref()) {
+        let s = chars_folded(t);
+        if match_windows_pattern_chars(&s, WinVariant::V2) {
+            return Ok(true);
+        }
+        folded_candidates.push(s);
+        if t.contains('^') {
+            let unquoted = replace_cmd_quote_caret(t);
+            let dropped = drop_carets(&unquoted);
+            let s_drop = chars_folded(&dropped);
+            if match_windows_pattern_chars(&s_drop, WinVariant::V2) {
+                return Ok(true);
+            }
+            folded_candidates.push(s_drop);
+        }
+    }
+    if folded_candidates
+        .iter()
+        .any(|s| match_windows_pattern_chars(s, WinVariant::Anywhere))
+        && !prose_start(text)
     {
         return Ok(true);
     }
@@ -3509,7 +3680,7 @@ pub fn windows_search(text: &str) -> Result<bool, DenyError> {
             return Ok(true);
         }
     }
-    windows_extra_search(text)
+    windows_extra_search(text, &folded_candidates[0])
 }
 
 /// `windows_deny_text(text)`: Windows shell command check across raw,
@@ -3717,7 +3888,9 @@ fn saved_names(command: &str) -> HashSet<String> {
     for stage in command.split('|') {
         let tokens = save_tokens(stage);
         let fetch = tokens.iter().any(|t| is_fetch(t));
-        let tee = tokens.first().is_some_and(|t| file_name(t) == "tee");
+        let tee = tokens
+            .first()
+            .is_some_and(|t| last_part(t.trim_end_matches('/')).eq_ignore_ascii_case("tee"));
         let mut take = false;
         for (i, t) in tokens.iter().enumerate() {
             if *t == ">" {
@@ -3746,21 +3919,38 @@ fn saved_names(command: &str) -> HashSet<String> {
 }
 
 fn runner_name(word: &str) -> bool {
-    let w = word.to_ascii_lowercase();
-    let w = w.as_str();
     let tail = |prefix: &str| {
-        w.strip_prefix(prefix)
-            .is_some_and(|r| r.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        word.len() >= prefix.len()
+            && word.is_char_boundary(prefix.len())
+            && word[..prefix.len()].eq_ignore_ascii_case(prefix)
+            && word[prefix.len()..]
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b'.')
     };
-    matches!(
-        w,
-        "fish" | "ruby" | "node" | "nodejs" | "osascript" | "source" | "."
-    ) || w.strip_suffix("sh").is_some_and(|p| {
-        matches!(
-            p,
-            "" | "ba" | "z" | "da" | "k" | "a" | "c" | "tc" | "mk" | "ya"
-        )
-    }) || tail("python")
+    word.eq_ignore_ascii_case("fish")
+        || word.eq_ignore_ascii_case("ruby")
+        || word.eq_ignore_ascii_case("node")
+        || word.eq_ignore_ascii_case("nodejs")
+        || word.eq_ignore_ascii_case("osascript")
+        || word.eq_ignore_ascii_case("source")
+        || word == "."
+        || (word.len() >= 2
+            && word.is_char_boundary(word.len() - 2)
+            && word[word.len() - 2..].eq_ignore_ascii_case("sh")
+            && {
+                let p = &word[..word.len() - 2];
+                p.is_empty()
+                    || p.eq_ignore_ascii_case("ba")
+                    || p.eq_ignore_ascii_case("z")
+                    || p.eq_ignore_ascii_case("da")
+                    || p.eq_ignore_ascii_case("k")
+                    || p.eq_ignore_ascii_case("a")
+                    || p.eq_ignore_ascii_case("c")
+                    || p.eq_ignore_ascii_case("tc")
+                    || p.eq_ignore_ascii_case("mk")
+                    || p.eq_ignore_ascii_case("ya")
+            })
+        || tail("python")
         || tail("perl")
         || tail("php")
 }
@@ -3822,6 +4012,9 @@ fn runs_saved(words: &[&str], saved: &HashSet<String>) -> bool {
 /// a file saved by an earlier `curl` or `wget` (`curl -o a.sh x; bash a.sh`).
 pub fn runs_downloaded_file(text: &str) -> bool {
     for line in text.split(['\r', '\n']) {
+        if !line.contains([';', '&']) {
+            continue;
+        }
         let mut saved: HashSet<String> = HashSet::new();
         for command in line.split([';', '&']) {
             if !saved.is_empty()
@@ -3831,7 +4024,10 @@ pub fn runs_downloaded_file(text: &str) -> bool {
             {
                 return true;
             }
-            if shell_words(command).iter().any(|w| is_fetch(w)) {
+            if command
+                .split(word_break)
+                .any(|w| !w.is_empty() && is_fetch(w))
+            {
                 saved.extend(saved_names(command));
             }
         }

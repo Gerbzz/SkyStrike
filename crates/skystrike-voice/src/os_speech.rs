@@ -34,11 +34,11 @@
 //!   local STT errors on an unknown clip during active work, and provides full 58-locale exact
 //!   [`is_spoken_stop`] priority matching.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use base64::Engine as _;
@@ -151,8 +151,25 @@ pub fn encode_wav_bytes(pcm_le_bytes: &[u8], sample_rate_hz: u32) -> Vec<u8> {
 
 /// Wraps mono `i16` samples in a standard 44-byte RIFF/WAVE byte buffer.
 pub fn encode_wav_samples(samples: &[i16], sample_rate_hz: u32) -> Vec<u8> {
-    let pcm_bytes = pcm16_samples_to_le_bytes(samples);
-    encode_wav_bytes(&pcm_bytes, sample_rate_hz)
+    let aligned_len = samples.len() * 2;
+    let data_len = aligned_len as u32;
+    let mut wav = Vec::with_capacity(44 + aligned_len);
+    wav.extend_from_slice(b"RIFF");
+    wav.extend_from_slice(&data_len.saturating_add(36).to_le_bytes());
+    wav.extend_from_slice(b"WAVEfmt ");
+    wav.extend_from_slice(&16u32.to_le_bytes());
+    wav.extend_from_slice(&1u16.to_le_bytes()); // PCM format = 1
+    wav.extend_from_slice(&1u16.to_le_bytes()); // Mono channels = 1
+    wav.extend_from_slice(&sample_rate_hz.to_le_bytes());
+    wav.extend_from_slice(&sample_rate_hz.saturating_mul(2).to_le_bytes());
+    wav.extend_from_slice(&2u16.to_le_bytes()); // Block align = 2 bytes
+    wav.extend_from_slice(&16u16.to_le_bytes()); // Bits per sample = 16
+    wav.extend_from_slice(b"data");
+    wav.extend_from_slice(&data_len.to_le_bytes());
+    for &sample in samples {
+        wav.extend_from_slice(&sample.to_le_bytes());
+    }
+    wav
 }
 
 /// Encodes raw little-endian mono PCM16 bytes as `"data:audio/wav;base64,..."`, matching
@@ -232,10 +249,16 @@ pub fn power_bytes(pcm_le_bytes: &[u8], ceiling: f64) -> f64 {
         return 0.0;
     }
     let mut sum = 0.0_f64;
-    for pair in pcm_le_bytes.as_chunks::<2>().0 {
-        let sample = i16::from_le_bytes(*pair) as f64;
-        let sq = sample * sample;
-        sum += sq.min(ceiling);
+    if ceiling.is_infinite() && ceiling.is_sign_positive() {
+        for pair in pcm_le_bytes.as_chunks::<2>().0 {
+            let sample = i16::from_le_bytes(*pair) as f64;
+            sum += sample * sample;
+        }
+    } else {
+        for pair in pcm_le_bytes.as_chunks::<2>().0 {
+            let sample = i16::from_le_bytes(*pair) as f64;
+            sum += (sample * sample).min(ceiling);
+        }
     }
     sum / (sample_count as f64)
 }
@@ -246,10 +269,16 @@ pub fn power_samples(samples: &[i16], ceiling: f64) -> f64 {
         return 0.0;
     }
     let mut sum = 0.0_f64;
-    for &s in samples {
-        let sample = s as f64;
-        let sq = sample * sample;
-        sum += sq.min(ceiling);
+    if ceiling.is_infinite() && ceiling.is_sign_positive() {
+        for &s in samples {
+            let sample = s as f64;
+            sum += sample * sample;
+        }
+    } else {
+        for &s in samples {
+            let sample = s as f64;
+            sum += (sample * sample).min(ceiling);
+        }
     }
     sum / (samples.len() as f64)
 }
@@ -346,6 +375,9 @@ impl RoomNoiseFloor {
         let level = power_bytes(pcm_le_bytes, f64::INFINITY);
         self.update_floor(level);
         let limit = self.limit;
+        if level <= limit {
+            return false;
+        }
         let effective = if limit_peaks {
             power_bytes(pcm_le_bytes, limit * 16.0)
         } else {
@@ -359,6 +391,9 @@ impl RoomNoiseFloor {
         let level = power_samples(samples, f64::INFINITY);
         self.update_floor(level);
         let limit = self.limit;
+        if level <= limit {
+            return false;
+        }
         let effective = if limit_peaks {
             power_samples(samples, limit * 16.0)
         } else {
@@ -371,9 +406,12 @@ impl RoomNoiseFloor {
         self.levels.push_back(level);
         if self.levels.len() > ROOM_WINDOW_BLOCKS {
             self.levels.pop_front();
-            let mut sorted: Vec<f64> = self.levels.iter().copied().collect();
-            sorted.sort_by(f64::total_cmp);
-            self.floor = sorted[ROOM_FLOOR_RANK];
+            let mut buf = [0.0_f64; ROOM_WINDOW_BLOCKS];
+            let (front, back) = self.levels.as_slices();
+            buf[..front.len()].copy_from_slice(front);
+            buf[front.len()..front.len() + back.len()].copy_from_slice(back);
+            buf.select_nth_unstable_by(ROOM_FLOOR_RANK, f64::total_cmp);
+            self.floor = buf[ROOM_FLOOR_RANK];
             // Three times room amplitude (9x power), capped at clear speech (4096^2) so a spoken
             // "Stop" is always heard, unless the room itself approaches/exceeds clear speech in
             // which case 1.7x room amplitude (2.89x power) ensures requests can still end.
@@ -597,8 +635,16 @@ pub fn normalize_stop_phrase(text: &str) -> String {
         }
     }
     let trimmed = collapsed.trim_end();
-    let without_punct = strip_trailing_sentence_punctuation(trimmed).trim();
-    without_punct.to_string()
+    let new_len = strip_trailing_sentence_punctuation(trimmed)
+        .trim_end()
+        .len();
+    collapsed.truncate(new_len);
+    collapsed
+}
+
+fn spoken_stop_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| SPOKEN_STOP_PHRASES.iter().copied().collect())
 }
 
 /// Returns `true` when `text` is an exact whole spoken `"Stop"` command in any of OpenSky's 58
@@ -610,7 +656,7 @@ pub fn is_spoken_stop(text: &str) -> bool {
     if normalized.is_empty() {
         return false;
     }
-    SPOKEN_STOP_PHRASES.contains(&normalized.as_str())
+    spoken_stop_set().contains(normalized.as_str())
 }
 
 const KNOWN_OPEN_TARGETS: &[&str] = &[
@@ -878,6 +924,16 @@ const BUILTIN_COMPLETE_PHRASES: &[&str] = &[
     "브라우저 열어줘",
 ];
 
+fn known_open_targets_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| KNOWN_OPEN_TARGETS.iter().copied().collect())
+}
+
+fn builtin_complete_phrases_set() -> &'static HashSet<&'static str> {
+    static SET: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SET.get_or_init(|| BUILTIN_COMPLETE_PHRASES.iter().copied().collect())
+}
+
 fn strip_polite_command_affixes(mut s: &str) -> &str {
     for prefix in [
         "hey, opensky, ",
@@ -961,7 +1017,7 @@ pub fn is_complete_command(text: &str) -> bool {
         return false;
     }
 
-    if BUILTIN_COMPLETE_PHRASES.contains(&spoken) {
+    if builtin_complete_phrases_set().contains(spoken) {
         return true;
     }
 
@@ -990,11 +1046,22 @@ pub fn is_complete_command(text: &str) -> bool {
 
     // Navigation key chords via `press ...` (only exact navigation chords, never typing keys like `press a` or `press enter`)
     if let Some(chord_raw) = spoken.strip_prefix("press ") {
-        let canonical = chord_raw
-            .replace('-', " ")
-            .split_whitespace()
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut canonical = String::with_capacity(chord_raw.len());
+        let mut prev_ws = true;
+        for ch in chord_raw.chars() {
+            if ch == '-' || ch.is_whitespace() {
+                if !prev_ws {
+                    canonical.push(' ');
+                    prev_ws = true;
+                }
+            } else {
+                canonical.push(ch);
+                prev_ws = false;
+            }
+        }
+        if canonical.ends_with(' ') {
+            canonical.pop();
+        }
         let nav_press = matches!(
             canonical.as_str(),
             "pageup"
@@ -1070,7 +1137,7 @@ pub fn is_complete_command(text: &str) -> bool {
         if is_folder && kind != Some("app") {
             return true;
         }
-        if !is_folder && kind != Some("folder") && KNOWN_OPEN_TARGETS.contains(&target) {
+        if !is_folder && kind != Some("folder") && known_open_targets_set().contains(target) {
             return true;
         }
     }
@@ -1108,9 +1175,15 @@ pub fn filter_whisper_hallucination(raw_text: &str, prompt_hint: Option<&str>) -
     let cleaned_candidate = line.trim_end_matches(['.', '!', '?', '。']).trim_end();
 
     // Preserve trailing punctuation in `run workflow <name> with .` argument syntax
-    let lower_cand = cleaned_candidate.to_ascii_lowercase();
-    let preserve_workflow_with = lower_cand.ends_with(" with")
-        && strip_polite_command_affixes(&lower_cand).starts_with("run workflow ");
+    let preserve_workflow_with = cleaned_candidate.len() >= 5
+        && cleaned_candidate
+            .as_bytes()
+            .get(cleaned_candidate.len() - 5..)
+            .is_some_and(|tail| tail.eq_ignore_ascii_case(b" with"))
+        && {
+            let lower_cand = cleaned_candidate.to_ascii_lowercase();
+            strip_polite_command_affixes(&lower_cand).starts_with("run workflow ")
+        };
 
     let trimmed = if preserve_literal_dot || preserve_workflow_with {
         line
@@ -1136,14 +1209,16 @@ pub fn filter_whisper_hallucination(raw_text: &str, prompt_hint: Option<&str>) -
         return String::new();
     }
 
-    if matches!(
-        trimmed.to_ascii_lowercase().as_str(),
-        "you" | "thank you" | "thanks for watching"
-    ) {
+    if trimmed.eq_ignore_ascii_case("you")
+        || trimmed.eq_ignore_ascii_case("thank you")
+        || trimmed.eq_ignore_ascii_case("thanks for watching")
+    {
         return String::new();
     }
 
-    trimmed.to_string()
+    let final_len = trimmed.len();
+    collapsed.truncate(final_len);
+    collapsed
 }
 
 /// Outcome produced when a completed audio utterance yields an empty transcript (`""`),
@@ -1469,18 +1544,26 @@ impl PendingTranscript {
 
     /// Settled transcript text, if recognition succeeded.
     pub fn text(&self) -> Option<String> {
-        match self.settled_outcome() {
-            Some(Ok(t)) => Some(t),
-            _ => None,
-        }
+        self.inner
+            .outcome
+            .lock()
+            .ok()
+            .and_then(|g| match g.as_ref() {
+                Some(Ok(t)) => Some(t.clone()),
+                _ => None,
+            })
     }
 
     /// Settled error, if recognition failed.
     pub fn error(&self) -> Option<SpeechTranscriptError> {
-        match self.settled_outcome() {
-            Some(Err(e)) => Some(e),
-            _ => None,
-        }
+        self.inner
+            .outcome
+            .lock()
+            .ok()
+            .and_then(|g| match g.as_ref() {
+                Some(Err(e)) => Some(e.clone()),
+                _ => None,
+            })
     }
 
     pub(crate) fn resolve(&self, result: Result<String, SpeechTranscriptError>) {
@@ -1737,23 +1820,25 @@ impl SpeechState {
     fn settle(&mut self) {
         self.limit = self.room.limit();
         let clear_threshold = self.room.floor() * 4.0;
-        let clear: Vec<bool> = self
-            .parts
-            .iter()
-            .map(|chunk| power_bytes(chunk, f64::INFINITY) > clear_threshold)
-            .collect();
-        let first = clear.windows(2).position(|pair| pair[0] && pair[1]);
+        let mut first: Option<usize> = None;
+        let mut prev_clear = false;
+        let mut sound_count = 0usize;
+        for (idx, chunk) in self.parts.iter().enumerate() {
+            let is_clear = power_bytes(chunk, f64::INFINITY) > clear_threshold;
+            if is_clear {
+                sound_count += 1;
+                if prev_clear && first.is_none() {
+                    first = Some(idx - 1);
+                }
+            }
+            prev_clear = is_clear;
+        }
         let keep_from = match first {
             Some(idx) => idx.saturating_sub(PREROLL_BLOCKS),
             None => self.parts.len().saturating_sub(PREROLL_BLOCKS),
         };
-        for _ in 0..keep_from {
-            self.parts.pop_front();
-        }
-        self.sound = match first {
-            Some(_) => clear.into_iter().filter(|&c| c).count(),
-            None => 0,
-        };
+        self.parts.drain(..keep_from);
+        self.sound = if first.is_some() { sound_count } else { 0 };
     }
 }
 
@@ -2250,19 +2335,10 @@ impl OsSpeech {
     /// advancing the room-noise tracker, speech onset/hangover state machine, speculative local
     /// previews, pause-for-thought joining, and spoken-Stop priority holds.
     pub fn push_bytes(&self, bytes: &[u8]) {
-        let is_working_cb = self
-            .inner
-            .callbacks
-            .lock()
-            .ok()
-            .and_then(|cb| cb.on_working.clone());
-        let complete_cb = self
-            .inner
-            .callbacks
-            .lock()
-            .ok()
-            .map(|cb| cb.on_complete.clone())
-            .unwrap_or_else(|| Arc::new(|_| false));
+        let (is_working_cb, complete_cb) = match self.inner.callbacks.lock() {
+            Ok(cb) => (cb.on_working.clone(), Some(cb.on_complete.clone())),
+            Err(_) => (None, None),
+        };
 
         let mut actions = Vec::new();
         {
@@ -2372,7 +2448,11 @@ impl OsSpeech {
                     Self::end_locked(&mut st, &mut actions);
                     st.overflow = !paused;
                 } else if st.has_local_recognizer {
-                    Self::decide_locked(&mut st, complete_cb.as_ref(), &mut actions);
+                    if let Some(ref cb) = complete_cb {
+                        Self::decide_locked(&mut st, cb.as_ref(), &mut actions);
+                    } else {
+                        Self::decide_locked(&mut st, &|_| false, &mut actions);
+                    }
                 }
             }
 
@@ -2549,11 +2629,9 @@ impl OsSpeech {
         if !st.has_local_recognizer {
             actions.push(CallbackAction::Prepare);
         }
-        let spoken_stop_detected = pending
-            .as_ref()
-            .and_then(PendingTranscript::text)
-            .is_some_and(|t| is_spoken_stop(&t));
-        if let Some(words) = pending.as_ref().and_then(PendingTranscript::text)
+        let pending_text = pending.as_ref().and_then(PendingTranscript::text);
+        let spoken_stop_detected = pending_text.as_deref().is_some_and(is_spoken_stop);
+        if let Some(words) = pending_text
             && spoken_stop_detected
         {
             actions.push(CallbackAction::SpokenStopPriority(words));

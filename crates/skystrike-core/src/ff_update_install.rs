@@ -21,6 +21,7 @@
 //!   `thiserror`.
 
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -397,13 +398,13 @@ impl UpdateState {
         out.push_str("  \"appPath\": ");
         push_json_string(&mut out, &self.app_path);
         out.push_str(",\n  \"brainFailures\": ");
-        out.push_str(&self.brain_failures.to_string());
+        let _ = write!(out, "{}", self.brain_failures);
         out.push_str(",\n  \"fromVersion\": ");
         push_json_string(&mut out, &self.from_version);
         out.push_str(",\n  \"healthy\": ");
         out.push_str(if self.healthy { "true" } else { "false" });
         out.push_str(",\n  \"launches\": ");
-        out.push_str(&self.launches.to_string());
+        let _ = write!(out, "{}", self.launches);
         out.push_str(",\n  \"previousPath\": ");
         push_json_string(&mut out, &self.previous_path);
         out.push_str(",\n  \"toVersion\": ");
@@ -416,7 +417,7 @@ impl UpdateState {
     pub fn from_json(raw: &str) -> Result<Self, UpdateInstallError> {
         let val = parse_json_root(raw)
             .ok_or_else(|| UpdateInstallError::new("Invalid update-state.json payload."))?;
-        let obj = match val {
+        let mut obj = match val {
             JsonValue::Object(map) => map,
             _ => {
                 return Err(UpdateInstallError::new(
@@ -424,15 +425,18 @@ impl UpdateState {
                 ));
             }
         };
-        let get_str = |k: &str| -> Result<String, UpdateInstallError> {
-            match obj.get(k) {
-                Some(JsonValue::String(s)) => Ok(s.clone()),
+        fn take_str(
+            obj: &mut BTreeMap<String, JsonValue>,
+            k: &str,
+        ) -> Result<String, UpdateInstallError> {
+            match obj.remove(k) {
+                Some(JsonValue::String(s)) => Ok(s),
                 _ => Err(UpdateInstallError::new(format!(
                     "Missing or invalid string field '{k}' in update-state.json."
                 ))),
             }
-        };
-        let get_u32 = |k: &str| -> Result<u32, UpdateInstallError> {
+        }
+        fn get_u32(obj: &BTreeMap<String, JsonValue>, k: &str) -> Result<u32, UpdateInstallError> {
             match obj.get(k) {
                 Some(JsonValue::Number(n)) => u32::try_from(*n).map_err(|_| {
                     UpdateInstallError::new(format!(
@@ -443,24 +447,27 @@ impl UpdateState {
                     "Missing or invalid integer field '{k}' in update-state.json."
                 ))),
             }
-        };
-        let get_bool = |k: &str| -> Result<bool, UpdateInstallError> {
+        }
+        fn get_bool(
+            obj: &BTreeMap<String, JsonValue>,
+            k: &str,
+        ) -> Result<bool, UpdateInstallError> {
             match obj.get(k) {
                 Some(JsonValue::Bool(b)) => Ok(*b),
                 _ => Err(UpdateInstallError::new(format!(
                     "Missing or invalid boolean field '{k}' in update-state.json."
                 ))),
             }
-        };
+        }
 
         Ok(Self {
-            from_version: get_str("fromVersion")?,
-            to_version: get_str("toVersion")?,
-            app_path: get_str("appPath")?,
-            previous_path: get_str("previousPath")?,
-            launches: get_u32("launches")?,
-            brain_failures: get_u32("brainFailures")?,
-            healthy: get_bool("healthy")?,
+            from_version: take_str(&mut obj, "fromVersion")?,
+            to_version: take_str(&mut obj, "toVersion")?,
+            app_path: take_str(&mut obj, "appPath")?,
+            previous_path: take_str(&mut obj, "previousPath")?,
+            launches: get_u32(&obj, "launches")?,
+            brain_failures: get_u32(&obj, "brainFailures")?,
+            healthy: get_bool(&obj, "healthy")?,
         })
     }
 }
@@ -561,18 +568,18 @@ impl<S: SignatureChecking, M: DiskImageMounting> UpdateInstaller<S, M> {
         let Some(root) = parse_plist_root(&raw) else {
             return BundleInfo::default();
         };
-        let Some(dict) = root.as_dict() else {
+        let PlistValue::Dict(mut dict) = root else {
             return BundleInfo::default();
         };
         BundleInfo {
-            id: dict
-                .get("CFBundleIdentifier")
-                .and_then(PlistValue::as_string)
-                .map(ToOwned::to_owned),
-            version: dict
-                .get("CFBundleShortVersionString")
-                .and_then(PlistValue::as_string)
-                .map(ToOwned::to_owned),
+            id: match dict.remove("CFBundleIdentifier") {
+                Some(PlistValue::String(s)) => Some(s),
+                _ => None,
+            },
+            version: match dict.remove("CFBundleShortVersionString") {
+                Some(PlistValue::String(s)) => Some(s),
+                _ => None,
+            },
         }
     }
 
@@ -729,31 +736,33 @@ impl<S: SignatureChecking, M: DiskImageMounting> UpdateInstaller<S, M> {
     /// has no trusted team (falling back to the ad-hoc manifest + SHA-256 rule).
     pub fn signature_pair(&self, running_app: &Path, staged: &Path) -> (Signature, Signature) {
         let mut running = self.signatures.signature(running_app, None);
-        if let Some(team) = running.team_id.clone()
-            && !running.adhoc
-            && !self.signatures.signature(running_app, Some(&team)).valid
-        {
-            running.team_id = None;
+        if !running.adhoc {
+            let unanchored = running
+                .team_id
+                .as_deref()
+                .is_some_and(|team| !self.signatures.signature(running_app, Some(team)).valid);
+            if unanchored {
+                running.team_id = None;
+            }
         }
-        let anchored_team = if running.adhoc {
-            None
-        } else {
-            running.team_id.as_deref()
+        let staged_sig = match running.team_id.as_deref() {
+            Some(team) if !running.adhoc => {
+                let anchored = self.signatures.signature(staged, Some(team));
+                if anchored.valid {
+                    anchored
+                } else {
+                    // Not a Developer ID of our team. Another valid signature keeps its own
+                    // team so the refusal names it; our team ID without Apple's anchor is broken.
+                    let mut plain = self.signatures.signature(staged, None);
+                    if plain.team_id.as_deref() == Some(team) {
+                        plain.valid = false;
+                    }
+                    plain
+                }
+            }
+            _ => self.signatures.signature(staged, None),
         };
-        let Some(team) = anchored_team else {
-            return (running.clone(), self.signatures.signature(staged, None));
-        };
-        let anchored = self.signatures.signature(staged, Some(team));
-        if anchored.valid {
-            return (running, anchored);
-        }
-        // Not a Developer ID of our team. Another valid signature keeps its own
-        // team so the refusal names it; our team ID without Apple's anchor is broken.
-        let mut plain = self.signatures.signature(staged, None);
-        if plain.team_id.as_deref() == Some(team) {
-            plain.valid = false;
-        }
-        (running, plain)
+        (running, staged_sig)
     }
 
     /// Swaps `staged` into `running_app`, stores the replaced bundle at
@@ -1168,7 +1177,11 @@ impl SpeechInstall {
         if self.working.as_deref() == Some(id) {
             return;
         }
-        self.states.insert(id.to_string(), state);
+        if let Some(slot) = self.states.get_mut(id) {
+            *slot = state;
+        } else {
+            self.states.insert(id.to_string(), state);
+        }
     }
 
     /// Begins downloading `id`.
@@ -1183,8 +1196,12 @@ impl SpeechInstall {
             return false;
         }
         self.working = Some(id.to_string());
-        self.states
-            .insert(id.to_string(), SpeechModelState::Downloading(0.0));
+        if let Some(slot) = self.states.get_mut(id) {
+            *slot = SpeechModelState::Downloading(0.0);
+        } else {
+            self.states
+                .insert(id.to_string(), SpeechModelState::Downloading(0.0));
+        }
         true
     }
 
@@ -1197,13 +1214,17 @@ impl SpeechInstall {
         let Some(next) = SpeechModelState::parse_line(line) else {
             return;
         };
-        if let (SpeechModelState::Downloading(p), Some(SpeechModelState::Downloading(before))) =
-            (&next, self.states.get(id))
-            && p < before
-        {
-            return;
+        if let Some(slot) = self.states.get_mut(id) {
+            if let (SpeechModelState::Downloading(p), SpeechModelState::Downloading(before)) =
+                (&next, &*slot)
+                && p < before
+            {
+                return;
+            }
+            *slot = next;
+        } else {
+            self.states.insert(id.to_string(), next);
         }
-        self.states.insert(id.to_string(), next);
     }
 
     /// Marks the active install command as exited.
@@ -1239,14 +1260,18 @@ impl SpeechInstall {
         if self.working.as_deref() == Some(id) {
             return;
         }
-        self.states
-            .insert(id.to_string(), SpeechModelState::Missing);
+        if let Some(slot) = self.states.get_mut(id) {
+            *slot = SpeechModelState::Missing;
+        } else {
+            self.states
+                .insert(id.to_string(), SpeechModelState::Missing);
+        }
     }
 
     /// Returns progress in `0.0..=1.0` while `id` is downloading.
     pub fn progress(&self, id: &str) -> Option<f64> {
-        match self.state(id) {
-            SpeechModelState::Downloading(p) => Some(p),
+        match self.states.get(id) {
+            Some(SpeechModelState::Downloading(p)) => Some(*p),
             _ => None,
         }
     }
@@ -1544,7 +1569,7 @@ impl<'a> XmlParser<'a> {
             }
             let next_lt = rest.find('<')?;
             let chunk = &rest[..next_lt];
-            out.push_str(&decode_xml_entities(chunk)?);
+            push_decoded_xml_entities(&mut out, chunk)?;
             self.pos += next_lt;
         }
     }
@@ -1631,11 +1656,12 @@ impl<'a> XmlParser<'a> {
     }
 }
 
-fn decode_xml_entities(text: &str) -> Option<String> {
+fn push_decoded_xml_entities(out: &mut String, text: &str) -> Option<()> {
     if !text.contains('&') {
-        return Some(text.to_string());
+        out.push_str(text);
+        return Some(());
     }
-    let mut out = String::with_capacity(text.len());
+    out.reserve(text.len());
     let mut rest = text;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
@@ -1661,7 +1687,7 @@ fn decode_xml_entities(text: &str) -> Option<String> {
         rest = &after[semi + 1..];
     }
     out.push_str(rest);
-    Some(out)
+    Some(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1670,20 +1696,35 @@ fn decode_xml_entities(text: &str) -> Option<String> {
 
 fn push_json_string(out: &mut String, s: &str) {
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => "\\\"",
+            b'\\' => "\\\\",
+            0x08 => "\\b",
+            0x0c => "\\f",
+            b'\n' => "\\n",
+            b'\r' => "\\r",
+            b'\t' => "\\t",
+            0x00..=0x1f => {
+                if start < i {
+                    out.push_str(&s[start..i]);
+                }
+                let _ = write!(out, "\\u{:04x}", b);
+                start = i + 1;
+                continue;
             }
-            c => out.push(c),
+            _ => continue,
+        };
+        if start < i {
+            out.push_str(&s[start..i]);
         }
+        out.push_str(esc);
+        start = i + 1;
+    }
+    if start < bytes.len() {
+        out.push_str(&s[start..]);
     }
     out.push('"');
 }
@@ -1847,7 +1888,30 @@ impl<'a> JsonParser<'a> {
 
     fn parse_string(&mut self) -> Option<String> {
         self.expect(b'"')?;
-        let mut out = Vec::new();
+        let start = self.pos;
+        let mut i = start;
+        while i < self.bytes.len() {
+            let b = self.bytes[i];
+            if b == b'"' {
+                self.pos = i + 1;
+                return std::str::from_utf8(&self.bytes[start..i])
+                    .ok()
+                    .map(ToOwned::to_owned);
+            }
+            if b == b'\\' {
+                break;
+            }
+            if b < 0x20 {
+                return None;
+            }
+            i += 1;
+        }
+        if i == self.bytes.len() {
+            return None;
+        }
+        let mut out = Vec::with_capacity((i - start) + 16);
+        out.extend_from_slice(&self.bytes[start..i]);
+        self.pos = i;
         loop {
             let b = *self.bytes.get(self.pos)?;
             self.pos += 1;

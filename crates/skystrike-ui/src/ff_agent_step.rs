@@ -512,8 +512,7 @@ pub fn brain_allows_base_url(base_url: &str, allow_cleartext: bool) -> bool {
     let Some((scheme, after_scheme)) = trimmed.split_once("://") else {
         return false;
     };
-    let scheme_lower = scheme.to_ascii_lowercase();
-    if scheme_lower != "https" && scheme_lower != "http" {
+    if !scheme.eq_ignore_ascii_case("https") && !scheme.eq_ignore_ascii_case("http") {
         return false;
     }
     let authority = after_scheme
@@ -523,7 +522,7 @@ pub fn brain_allows_base_url(base_url: &str, allow_cleartext: bool) -> bool {
     if authority.is_empty()
         || authority.chars().any(char::is_whitespace)
         || authority.contains('@')
-        || authority.to_ascii_lowercase().contains("%40")
+        || authority.contains("%40")
     {
         return false;
     }
@@ -560,7 +559,7 @@ pub fn brain_allows_base_url(base_url: &str, allow_cleartext: bool) -> bool {
         return false;
     }
 
-    if scheme_lower == "https" {
+    if scheme.eq_ignore_ascii_case("https") {
         return true;
     }
 
@@ -750,11 +749,11 @@ impl KeyDraft {
     where
         F: FnOnce(&str) -> bool,
     {
-        let key = self.trimmed_value().to_owned();
+        let key = self.trimmed_value();
         if key.is_empty() {
             return false;
         }
-        if !persist(&key) {
+        if !persist(key) {
             self.save_failed = true;
             return false;
         }
@@ -1271,7 +1270,7 @@ pub fn run_codex_login_status(launch: &CodexLaunch, timeout: Duration) -> SignIn
     }
 
     let code = status.and_then(|s| s.code()).unwrap_or(-1);
-    let raw = buf.lock().clone();
+    let raw = std::mem::take(&mut *buf.lock());
     let text = String::from_utf8_lossy(&raw);
     ff_chatgpt_plan::classify_login_status(code, &text)
 }
@@ -1614,7 +1613,7 @@ impl AgentStepState {
     pub fn show_manual(&self) -> bool {
         let manual = is_manual_provider(&self.provider);
         self.manual_open.unwrap_or_else(|| {
-            (self.signed_in_clis().is_empty() && !self.checking_accounts())
+            (!self.checking_accounts() && self.signed_in_clis().is_empty())
                 || (manual && self.has_key())
         })
     }
@@ -1623,14 +1622,16 @@ impl AgentStepState {
     /// matching `OnboardingView.dataLine(_:)`.
     #[must_use]
     pub fn data_line(&self, provider: &str) -> String {
+        let owned_model;
         let model = if provider == self.provider {
-            self.model.clone()
+            self.model.as_str()
         } else {
-            preselected_model(provider, &self.picks)
+            owned_model = preselected_model(provider, &self.picks);
+            owned_model.as_str()
         };
         let recs = recipients(&RecipientConfig {
             provider,
-            model: Some(model.as_str()),
+            model: Some(model),
             live_provider: None,
             openai_key: self.key_is_saved("OPENAI_API_KEY"),
             local_base_url: self.local_base_url.as_deref(),
@@ -1683,15 +1684,13 @@ impl AgentStepState {
     /// Resets the API key form whenever the provider changes.
     pub fn pick(&mut self, name: &str) -> bool {
         let spec = provider_by_name(name);
-        let before = self.provider.clone();
-        self.provider = spec.name.to_owned();
-        self.model = preselected_model(spec.name, &self.picks);
-        if self.provider != before {
+        let changed = self.provider != spec.name;
+        if changed {
+            self.provider = spec.name.to_owned();
             self.key_form = OnboardingKeyForm::new();
-            true
-        } else {
-            false
         }
+        self.model = preselected_model(spec.name, &self.picks);
+        changed
     }
 
     /// Handles clicking an account card action button (`OnboardingView.use`).

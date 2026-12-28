@@ -18,7 +18,7 @@
 //! - Both schema-1 signed manifests (`skystrike-update.json`) and electron-updater SHA-512
 //!   manifests (`latest*.yml`) are validated strictly before any download or restart.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -295,16 +295,39 @@ impl TargetPlatform {
     /// Maps Rust (`windows`, `macos`, `linux`, `x86_64`, `aarch64`) or Node/Electron
     /// (`win32`, `darwin`, `linux`, `x64`, `arm64`) platform pairs into a [`TargetPlatform`].
     pub fn from_os_arch(os: &str, arch: &str) -> Option<Self> {
-        let os_norm = os.trim().to_ascii_lowercase();
-        let arch_norm = arch.trim().to_ascii_lowercase();
-        match (os_norm.as_str(), arch_norm.as_str()) {
-            ("windows" | "win32", "x86_64" | "x64" | "amd64") => Some(Self::WindowsX64),
-            ("windows" | "win32", "aarch64" | "arm64") => Some(Self::WindowsArm64),
-            ("macos" | "darwin", "aarch64" | "arm64") => Some(Self::MacosArm64),
-            ("macos" | "darwin", "x86_64" | "x64" | "amd64") => Some(Self::MacosX64),
-            ("linux", "x86_64" | "x64" | "amd64") => Some(Self::LinuxX64),
-            ("linux", "aarch64" | "arm64") => Some(Self::LinuxArm64),
-            _ => None,
+        let os_t = os.trim();
+        let arch_t = arch.trim();
+        let is_x64 = arch_t.eq_ignore_ascii_case("x86_64")
+            || arch_t.eq_ignore_ascii_case("x64")
+            || arch_t.eq_ignore_ascii_case("amd64");
+        let is_arm64 =
+            arch_t.eq_ignore_ascii_case("aarch64") || arch_t.eq_ignore_ascii_case("arm64");
+        if os_t.eq_ignore_ascii_case("windows") || os_t.eq_ignore_ascii_case("win32") {
+            if is_x64 {
+                Some(Self::WindowsX64)
+            } else if is_arm64 {
+                Some(Self::WindowsArm64)
+            } else {
+                None
+            }
+        } else if os_t.eq_ignore_ascii_case("macos") || os_t.eq_ignore_ascii_case("darwin") {
+            if is_arm64 {
+                Some(Self::MacosArm64)
+            } else if is_x64 {
+                Some(Self::MacosX64)
+            } else {
+                None
+            }
+        } else if os_t.eq_ignore_ascii_case("linux") {
+            if is_x64 {
+                Some(Self::LinuxX64)
+            } else if is_arm64 {
+                Some(Self::LinuxArm64)
+            } else {
+                None
+            }
+        } else {
+            None
         }
     }
 
@@ -574,9 +597,8 @@ impl GitHubReleaseAsset {
     pub fn sha256_hex(&self) -> Option<String> {
         let raw = self.digest.as_deref()?;
         let hex = raw.strip_prefix("sha256:").unwrap_or(raw);
-        let lower = hex.to_ascii_lowercase();
-        if is_valid_sha256_hex(&lower) {
-            Some(lower)
+        if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Some(hex.to_ascii_lowercase())
         } else {
             None
         }
@@ -655,37 +677,45 @@ pub fn find_update(
             continue;
         }
 
-        let uploaded: BTreeMap<&str, &GitHubReleaseAsset> = release
-            .assets
-            .iter()
-            .filter(|a| a.is_uploaded() && !a.name.is_empty())
-            .map(|a| (a.name.as_str(), a))
-            .collect();
-
         let pattern = platform.expected_assets(&feed.asset_prefix, version);
-        let primary_asset = uploaded.get(pattern.primary_file.as_str()).copied();
-        let manual_asset = uploaded.get(pattern.manual_file.as_str()).copied();
+        let mut primary_asset: Option<&GitHubReleaseAsset> = None;
+        let mut manual_asset: Option<&GitHubReleaseAsset> = None;
+        let mut has_metadata = false;
+        for asset in &release.assets {
+            if !asset.is_uploaded() || asset.name.is_empty() {
+                continue;
+            }
+            let name = asset.name.as_str();
+            if name == pattern.primary_file {
+                primary_asset = Some(asset);
+            }
+            if name == pattern.manual_file {
+                manual_asset = Some(asset);
+            }
+            if name == pattern.metadata_file {
+                has_metadata = true;
+            }
+        }
 
         let Some(chosen) = primary_asset.or(manual_asset) else {
             continue;
         };
 
-        let automatic =
-            primary_asset.is_some() && uploaded.contains_key(pattern.metadata_file.as_str());
+        let automatic = primary_asset.is_some() && has_metadata;
         let tag = version.tag();
-        let selected_file = chosen.name.clone();
+        let download_url = feed.asset_download_url(&tag, &chosen.name);
 
         best = Some(ReleaseCandidate {
             version,
-            tag: tag.clone(),
+            tag,
             file: pattern.primary_file,
             manual_file: pattern.manual_file,
-            selected_file: selected_file.clone(),
+            selected_file: chosen.name.clone(),
             selected_size: chosen.size,
             selected_sha256: chosen.sha256_hex(),
             automatic,
             release_url: feed.release_tag_url(version),
-            download_url: feed.asset_download_url(&tag, &selected_file),
+            download_url,
             published_at: release.published_at.clone(),
         });
     }
@@ -773,8 +803,8 @@ pub fn parse_github_releases_json(json: &str) -> Result<Vec<GitHubRelease>, Upda
             .and_then(JsonValue::as_str)
             .map(ToOwned::to_owned);
 
-        let mut assets = Vec::new();
-        if let Some(raw_assets) = obj.get("assets").and_then(JsonValue::as_array) {
+        let assets = if let Some(raw_assets) = obj.get("assets").and_then(JsonValue::as_array) {
+            let mut assets = Vec::with_capacity(raw_assets.len());
             for raw_asset in raw_assets {
                 let Some(aobj) = raw_asset.as_object() else {
                     continue;
@@ -803,7 +833,10 @@ pub fn parse_github_releases_json(json: &str) -> Result<Vec<GitHubRelease>, Upda
                     digest,
                 });
             }
-        }
+            assets
+        } else {
+            Vec::new()
+        };
 
         releases.push(GitHubRelease {
             tag_name: tag_name.to_owned(),
@@ -932,18 +965,17 @@ pub fn parse_signed_manifest(raw: &[u8]) -> Result<SignedManifest, UpdateError> 
         .as_object()
         .ok_or_else(|| UpdateError::InvalidManifest("manifest root must be an object".into()))?;
 
-    let expected_top: BTreeSet<&str> = [
+    const EXPECTED_TOP_KEYS: &[&str] = &[
         "schema",
         "version",
         "tag",
         "published",
         "notes_url",
         "assets",
-    ]
-    .into_iter()
-    .collect();
-    let actual_top: BTreeSet<&str> = obj.keys().map(String::as_str).collect();
-    if actual_top != expected_top {
+    ];
+    if obj.len() != EXPECTED_TOP_KEYS.len()
+        || !EXPECTED_TOP_KEYS.iter().all(|k| obj.contains_key(*k))
+    {
         return Err(UpdateError::InvalidManifest(
             "unexpected top-level manifest fields".to_string(),
         ));
@@ -974,7 +1006,7 @@ pub fn parse_signed_manifest(raw: &[u8]) -> Result<SignedManifest, UpdateError> 
         .get("tag")
         .and_then(JsonValue::as_str)
         .ok_or_else(|| UpdateError::InvalidManifest("tag must be a string".to_string()))?;
-    if tag != version.tag() {
+    if tag.strip_prefix('v') != Some(version_str) {
         return Err(UpdateError::InvalidManifest(format!(
             "tag '{tag}' does not match version '{version}'"
         )));
@@ -1011,9 +1043,7 @@ pub fn parse_signed_manifest(raw: &[u8]) -> Result<SignedManifest, UpdateError> 
         let aobj = val.as_object().ok_or_else(|| {
             UpdateError::InvalidManifest(format!("asset entry '{plat}' must be an object"))
         })?;
-        let expected_keys: BTreeSet<&str> = allowed_keys.iter().copied().collect();
-        let actual_keys: BTreeSet<&str> = aobj.keys().map(String::as_str).collect();
-        if actual_keys != expected_keys {
+        if aobj.len() != allowed_keys.len() || !allowed_keys.iter().all(|k| aobj.contains_key(*k)) {
             return Err(UpdateError::InvalidManifest(format!(
                 "unexpected fields in asset '{plat}'"
             )));
@@ -1262,7 +1292,7 @@ pub fn parse_outcome(data: &[u8], current: &str) -> UpdateOutcome {
             };
 
             if version != version.trim()
-                || tag != format!("v{version}")
+                || tag.strip_prefix('v') != Some(version)
                 || asset_name.is_empty()
                 || asset_size == 0
                 || asset_size > MAX_ASSET_BYTES

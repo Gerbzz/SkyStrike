@@ -561,23 +561,26 @@ impl From<BrowserError> for WinError {
 ///
 /// Port `:443` is omitted because [`browser_url`] canonicalizes default HTTPS ports.
 pub fn url_origin(raw: &str) -> Option<String> {
-    let canonical = browser_url(raw)?;
+    let mut canonical = browser_url(raw)?;
     let rest = canonical.strip_prefix("https://")?;
     let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() {
+    if authority_end == 0 {
         return None;
     }
-    Some(format!("https://{authority}"))
+    canonical.truncate("https://".len() + authority_end);
+    Some(canonical)
 }
 
 /// Return `true` only when `raw` is a valid credential-free `https://` URL
 /// whose canonical origin exactly matches `origin` (scheme, hostname, and port).
 pub fn same_origin(raw: &str, origin: &str) -> bool {
-    match (url_origin(raw), url_origin(origin)) {
-        (Some(candidate), Some(expected)) => candidate == expected && origin == expected,
-        _ => false,
+    let Some(candidate) = url_origin(raw) else {
+        return false;
+    };
+    if candidate != origin {
+        return false;
     }
+    url_origin(origin).as_deref() == Some(origin)
 }
 
 /// Generate a unique ephemeral (non-persistent) session partition identifier.
@@ -949,15 +952,17 @@ pub fn apply_csp_lockdown(
     if resource_type != "mainFrame" {
         return false;
     }
-    let key = headers
-        .keys()
-        .find(|k| k.eq_ignore_ascii_case("content-security-policy"))
-        .cloned()
-        .unwrap_or_else(|| "Content-Security-Policy".to_string());
-    headers
-        .entry(key)
-        .or_default()
-        .push(CSP_LOCKDOWN_DIRECTIVE.to_string());
+    if let Some((_, values)) = headers
+        .iter_mut()
+        .find(|(k, _)| k.eq_ignore_ascii_case("content-security-policy"))
+    {
+        values.push(CSP_LOCKDOWN_DIRECTIVE.to_string());
+    } else {
+        headers.insert(
+            "Content-Security-Policy".to_string(),
+            vec![CSP_LOCKDOWN_DIRECTIVE.to_string()],
+        );
+    }
     true
 }
 
@@ -1081,6 +1086,21 @@ pub fn normalize_control_text(s: &str) -> String {
     out
 }
 
+fn normalized_control_text_eq(raw: &str, normalized_wanted: &str) -> bool {
+    let mut wanted_chars = normalized_wanted.chars();
+    for (idx, part) in raw.split_whitespace().enumerate() {
+        if idx > 0 && wanted_chars.next() != Some(' ') {
+            return false;
+        }
+        for ch in part.chars().flat_map(char::to_lowercase) {
+            if wanted_chars.next() != Some(ch) {
+                return false;
+            }
+        }
+    }
+    wanted_chars.next().is_none()
+}
+
 #[inline]
 fn is_js_word_char(ch: u8) -> bool {
     ch.is_ascii_alphanumeric() || ch == b'_'
@@ -1150,25 +1170,36 @@ fn contains_word_ci(haystack: &[u8], needle: &[u8]) -> bool {
 }
 
 fn contains_one_dot_time_ci(haystack: &str) -> bool {
-    let chars: Vec<char> = haystack.chars().collect();
-    // "one" + any single char except '\r'/'\n' + "time" = 8 chars
-    if chars.len() < 8 {
+    let bytes = haystack.as_bytes();
+    // "one" (3 bytes) + any single char except '\r'/'\n' (>= 1 byte) + "time" (4 bytes) >= 8 bytes
+    if bytes.len() < 8 {
         return false;
     }
-    for i in 0..=(chars.len() - 8) {
-        if chars[i].eq_ignore_ascii_case(&'o')
-            && chars[i + 1].eq_ignore_ascii_case(&'n')
-            && chars[i + 2].eq_ignore_ascii_case(&'e')
-            && !matches!(chars[i + 3], '\r' | '\n')
-            && chars[i + 4].eq_ignore_ascii_case(&'t')
-            && chars[i + 5].eq_ignore_ascii_case(&'i')
-            && chars[i + 6].eq_ignore_ascii_case(&'m')
-            && chars[i + 7].eq_ignore_ascii_case(&'e')
-        {
-            return true;
+    for i in 0..=(bytes.len() - 8) {
+        if bytes[i..i + 3].eq_ignore_ascii_case(b"one") {
+            let mut rest = haystack[i + 3..].chars();
+            if let Some(sep) = rest.next()
+                && !matches!(sep, '\r' | '\n')
+                && rest.as_str().len() >= 4
+                && rest.as_str().as_bytes()[..4].eq_ignore_ascii_case(b"time")
+            {
+                return true;
+            }
         }
     }
     false
+}
+
+#[inline]
+fn ends_with_ascii_ci(s: &str, suffix: &[u8]) -> bool {
+    let b = s.as_bytes();
+    b.len() >= suffix.len() && b[b.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+}
+
+#[inline]
+fn starts_with_ascii_ci(s: &str, prefix: &[u8]) -> bool {
+    let b = s.as_bytes();
+    b.len() >= prefix.len() && b[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
 /// Exact port of the sensitive-field regex in `control.js`:
@@ -1199,8 +1230,11 @@ pub fn is_sensitive_input(
     if !matches!(autocomplete, "" | "on" | "off") {
         return true;
     }
-    let combined = format!("{element_name} {element_id} {requested_name}");
-    is_sensitive_field_label(&combined)
+    is_sensitive_field_label(element_name)
+        || is_sensitive_field_label(element_id)
+        || is_sensitive_field_label(requested_name)
+        || (ends_with_ascii_ci(element_name, b"one") && starts_with_ascii_ci(element_id, b"time"))
+        || (ends_with_ascii_ci(element_id, b"one") && starts_with_ascii_ci(requested_name, b"time"))
 }
 
 /// HTML element category tracked by the pure-Rust `control.js` snapshot model.
@@ -1466,7 +1500,7 @@ fn option_for(node: &DomNode, wanted_option: &str) -> Result<Option<usize>, ()> 
     }
     let mut matched: Option<usize> = None;
     for opt in &node.options {
-        if normalize_control_text(&opt.label) != wanted_option {
+        if !normalized_control_text_eq(&opt.label, wanted_option) {
             continue;
         }
         if matched.is_some() || opt.disabled || opt.hidden_or_aria_hidden_or_disabled {
@@ -1542,20 +1576,21 @@ pub fn locate_in_snapshot(
 
     let group_id = if let Some(scope_name) = scope {
         let wanted_scope = normalize_control_text(scope_name);
-        let group_candidates: Vec<&DomNode> = snapshot
+        let mut group_count = 0usize;
+        let mut found_group: Option<u64> = None;
+        for g in snapshot
             .nodes
             .iter()
             .filter(|n| in_root(n) && node_is_group(n))
-            .collect();
-        if group_candidates.len() > MAX_GROUPS {
-            return LocateOutcome::UnsafeOrAmbiguous;
-        }
-        let mut found_group: Option<u64> = None;
-        for g in group_candidates {
+        {
+            group_count += 1;
+            if group_count > MAX_GROUPS {
+                return LocateOutcome::UnsafeOrAmbiguous;
+            }
             if !g.visible || g.inside_unavailable {
                 continue;
             }
-            if normalize_control_text(&g.label) != wanted_scope {
+            if !normalized_control_text_eq(&g.label, &wanted_scope) {
                 continue;
             }
             if found_group.is_some() {
@@ -1576,21 +1611,21 @@ pub fn locate_in_snapshot(
         Some(gid) => node.ancestors.contains(&gid),
     };
 
-    let candidates: Vec<&DomNode> = snapshot
+    let wanted = normalize_control_text(name);
+    let wanted_option = choice.map(normalize_control_text);
+    let mut candidate_count = 0usize;
+    let mut found: Option<LocatedControl> = None;
+
+    for el in snapshot
         .nodes
         .iter()
         .filter(|n| in_group(n) && node_matches_selector(n, action))
-        .collect();
-    if candidates.len() > MAX_NODES {
-        return LocateOutcome::UnsafeOrAmbiguous;
-    }
-
-    let wanted = normalize_control_text(name);
-    let wanted_option = choice.map(normalize_control_text);
-    let mut found: Option<LocatedControl> = None;
-
-    for el in candidates {
-        if !el.visible || normalize_control_text(&el.label) != wanted {
+    {
+        candidate_count += 1;
+        if candidate_count > MAX_NODES {
+            return LocateOutcome::UnsafeOrAmbiguous;
+        }
+        if !el.visible || !normalized_control_text_eq(&el.label, &wanted) {
             continue;
         }
         let r = el.rect;
@@ -1677,7 +1712,7 @@ pub struct LabelTextLimitError;
 /// and rejects `\r`/`\n` for single-line `<input>` elements.
 pub fn validate_commit_text(tag: DomTag, max_length: Option<usize>, text: &str) -> bool {
     if let Some(max) = max_length
-        && text.encode_utf16().count() > max
+        && !utf16_len_le(text, max)
     {
         return false;
     }
@@ -1688,18 +1723,23 @@ pub fn validate_commit_text(tag: DomTag, max_length: Option<usize>, text: &str) 
 pub fn collect_label_text<'a>(
     parts: impl IntoIterator<Item = (&'a str, bool)>,
 ) -> Result<String, LabelTextLimitError> {
-    let mut out = Vec::new();
+    let mut out = String::new();
     let mut visited = 0usize;
+    let mut has_part = false;
     for (data, excluded) in parts {
         visited += 1;
         if visited > MAX_LABEL_TEXT_NODES {
             return Err(LabelTextLimitError);
         }
         if !excluded {
-            out.push(data);
+            if has_part {
+                out.push(' ');
+            }
+            out.push_str(data);
+            has_part = true;
         }
     }
-    Ok(out.join(" "))
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1934,7 +1974,7 @@ impl CdpControlHandle {
         deadline: tokio::time::Instant,
     ) -> Result<Value, BrowserError> {
         let arguments: Vec<Value> = values.into_iter().map(|v| json!({ "value": v })).collect();
-        let answer = race_wait(
+        let mut answer = race_wait(
             self.client.send_command(
                 "Runtime.callFunctionOn",
                 json!({
@@ -1956,8 +1996,8 @@ impl CdpControlHandle {
             return Err(BrowserError::new(BrowserErrorCode::Changed));
         }
         Ok(answer
-            .pointer("/result/value")
-            .cloned()
+            .pointer_mut("/result/value")
+            .map(Value::take)
             .unwrap_or(Value::Null))
     }
 
@@ -2604,8 +2644,8 @@ impl BrowserController {
 
             let approval_req = BrowserApprovalRequest {
                 action: validated.action,
-                name: validated.name.clone(),
-                scope: validated.scope.clone(),
+                name: validated.name,
+                scope: validated.scope,
                 text: validated.text.clone(),
                 role: info.role,
                 origin: origin.clone(),

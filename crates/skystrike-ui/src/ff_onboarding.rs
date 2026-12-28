@@ -659,12 +659,15 @@ pub fn is_local_endpoint(url: &str) -> bool {
     } else {
         host_port.split(':').next().unwrap_or("")
     };
-    let lower = host.to_ascii_lowercase();
-    if matches!(lower.as_str(), "localhost" | "::1" | "0:0:0:0:0:0:0:1") {
+    if host.eq_ignore_ascii_case("localhost") || matches!(host, "::1" | "0:0:0:0:0:0:0:1") {
         return true;
     }
-    let parts: Vec<&str> = lower.split('.').collect();
-    parts.len() == 4 && parts[0] == "127" && parts.iter().all(|octet| octet.parse::<u8>().is_ok())
+    let mut parts = host.split('.');
+    parts.next() == Some("127")
+        && parts.next().is_some_and(|o| o.parse::<u8>().is_ok())
+        && parts.next().is_some_and(|o| o.parse::<u8>().is_ok())
+        && parts.next().is_some_and(|o| o.parse::<u8>().is_ok())
+        && parts.next().is_none()
 }
 
 // ============================================================================
@@ -717,8 +720,10 @@ impl OnboardingPermission {
     }
 
     pub fn all_needed_granted(grants: &[bool], drive_or_live: bool) -> bool {
-        Self::needed(drive_or_live)
-            .into_iter()
+        Self::ALL
+            .iter()
+            .copied()
+            .filter(|p| drive_or_live || !p.only_for_drive_and_live())
             .all(|p| grants.get(p.index()).copied().unwrap_or(false))
     }
 
@@ -768,15 +773,23 @@ impl PermissionFocus {
     /// Computes focus for each permission row: granted ones fold to `Done`, the first
     /// missing required one is `Current`, and the rest are `Waiting`.
     pub fn rows(granted: &[bool], optional: &[usize]) -> Vec<Self> {
-        let missing: Vec<usize> = (0..granted.len()).filter(|&i| !granted[i]).collect();
-        let first = missing
+        let mut first_required = None;
+        let mut first_any = None;
+        for (i, &is_granted) in granted.iter().enumerate() {
+            if !is_granted {
+                first_any.get_or_insert(i);
+                if !optional.contains(&i) {
+                    first_required = Some(i);
+                    break;
+                }
+            }
+        }
+        let first = first_required.or(first_any);
+        granted
             .iter()
-            .copied()
-            .find(|i| !optional.contains(i))
-            .or_else(|| missing.first().copied());
-        (0..granted.len())
-            .map(|i| {
-                if granted[i] {
+            .enumerate()
+            .map(|(i, &is_granted)| {
+                if is_granted {
                     Self::Done
                 } else if Some(i) == first {
                     Self::Current
@@ -1156,13 +1169,18 @@ impl OnboardingState {
     }
 
     pub fn needed_count(&self) -> usize {
-        self.needed_permissions().len()
+        OnboardingPermission::ALL
+            .iter()
+            .filter(|p| self.drive_or_live || !p.only_for_drive_and_live())
+            .count()
     }
 
     pub fn granted_count(&self) -> usize {
-        self.needed_permissions()
-            .into_iter()
-            .filter(|p| self.grants[p.index()])
+        OnboardingPermission::ALL
+            .iter()
+            .filter(|p| {
+                (self.drive_or_live || !p.only_for_drive_and_live()) && self.grants[p.index()]
+            })
             .count()
     }
 
@@ -1252,9 +1270,15 @@ impl OnboardingState {
             }
             OnboardingStep::Permissions => "Goes to Voice".to_owned(),
             _ => {
-                let mut probe = self.flow.clone();
-                if probe.next(self.facts()) {
-                    format!("Goes to {}", probe.step().name())
+                let facts = self.facts();
+                if self.flow.can_continue(facts)
+                    && let Some(mut next_step) = self.flow.step().next_step()
+                    && self.flow.can_enter(next_step, facts)
+                {
+                    if next_step == OnboardingStep::Permissions && facts.permissions_granted {
+                        next_step = OnboardingStep::Voice;
+                    }
+                    format!("Goes to {}", next_step.name())
                 } else {
                     "Goes to the next step".to_owned()
                 }
@@ -1518,11 +1542,13 @@ pub fn ob_choice_card(
         Some(f) if !f.is_empty() => format!("{line}. {f}"),
         _ => line.to_owned(),
     };
-    a11y.record_control(
-        title,
-        hint.clone(),
-        Some(if selected { "Selected" } else { "Not selected" }.to_owned()),
-    );
+    if a11y.recording {
+        a11y.record_control(
+            title,
+            hint.clone(),
+            Some(if selected { "Selected" } else { "Not selected" }.to_owned()),
+        );
+    }
 
     let bg = if selected {
         colors.card_on
@@ -1630,11 +1656,13 @@ pub fn ob_segments<T: Copy + PartialEq>(
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
             for &(val, title) in options {
                 let on = val == *selection;
-                a11y.record_control(
-                    format!("{label}: {title}"),
-                    format!("Choose {title} for {}", label.to_ascii_lowercase()),
-                    Some(if on { "Selected" } else { "Not selected" }.to_owned()),
-                );
+                if a11y.recording {
+                    a11y.record_control(
+                        format!("{label}: {title}"),
+                        format!("Choose {title} for {}", label.to_ascii_lowercase()),
+                        Some(if on { "Selected" } else { "Not selected" }.to_owned()),
+                    );
+                }
                 let display = if on {
                     format!("✓ {title}")
                 } else {
@@ -1684,11 +1712,13 @@ pub fn ob_switch(
     hint: &str,
     a11y: &mut AccessibilityLog,
 ) -> bool {
-    a11y.record_control(
-        title,
-        hint,
-        Some(if *is_on { "On" } else { "Off" }.to_owned()),
-    );
+    if a11y.recording {
+        a11y.record_control(
+            title,
+            hint,
+            Some(if *is_on { "On" } else { "Off" }.to_owned()),
+        );
+    }
     let mut toggled = false;
     let row = ui
         .horizontal(|ui| {
@@ -1869,6 +1899,8 @@ pub fn ob_progress_bar(ui: &mut Ui, colors: &ObColors, progress: f32, width: f32
 pub fn paint_sky_gradient(painter: &egui::Painter, rect: Rect, stops: [Color32; 4]) {
     let mut mesh = Mesh::default();
     let bands = stops.len() - 1;
+    mesh.vertices.reserve(bands * 4);
+    mesh.indices.reserve(bands * 6);
     for i in 0..bands {
         let t0 = i as f32 / bands as f32;
         let t1 = (i + 1) as f32 / bands as f32;
@@ -2002,7 +2034,7 @@ pub fn paint_share_art(
     if recipients.is_empty() {
         paint_sky_chip(painter, Pos2::new(chip_x, cy), "This device only", true);
     } else {
-        let shown: Vec<&String> = recipients.iter().take(3).collect();
+        let shown = &recipients[..recipients.len().min(3)];
         let start_y = cy - ((shown.len().saturating_sub(1)) as f32 * 38.0) * 0.5;
         for (i, name) in shown.iter().enumerate() {
             paint_sky_chip(
@@ -2439,9 +2471,11 @@ pub fn show_instant_onboarding_card(
                         .font(FontId::proportional(13.5))
                         .color(colors.ink2),
                 );
-                state
-                    .a11y
-                    .record_label(format!("Practice: {}", state.guide.caption()));
+                if state.a11y.recording {
+                    state
+                        .a11y
+                        .record_label(format!("Practice: {}", state.guide.caption()));
+                }
             });
 
             if state.first_look_allowed() {
@@ -2691,8 +2725,10 @@ fn render_top_bar(ui: &mut Ui, colors: &ObColors, state: &mut OnboardingState) {
                 .color(colors.ink),
         );
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            let progress_label = state.flow.progress_label();
-            state.a11y.record_label(progress_label);
+            if state.a11y.recording {
+                let progress_label = state.flow.progress_label();
+                state.a11y.record_label(progress_label);
+            }
             egui::Frame::new()
                 .fill(colors.card)
                 .stroke(Stroke::new(1.0, colors.line))
@@ -2719,17 +2755,17 @@ fn render_top_bar(ui: &mut Ui, colors: &ObColors, state: &mut OnboardingState) {
                             } else {
                                 colors.ink2
                             };
-                            let prefix = if done && !current {
-                                "✓".to_owned()
+                            let pill_text = if done && !current {
+                                format!("✓  {}", tab.name())
                             } else {
-                                tab.number().to_string()
+                                format!("{}  {}", tab.number(), tab.name())
                             };
                             egui::Frame::new()
                                 .fill(pill_fill)
                                 .corner_radius(CornerRadius::same(14))
                                 .inner_margin(Margin::symmetric(12, 5))
                                 .show(ui, |ui| {
-                                    let mut rt = RichText::new(format!("{prefix}  {}", tab.name()))
+                                    let mut rt = RichText::new(pill_text)
                                         .font(FontId::proportional(13.0))
                                         .color(fg);
                                     if current {
@@ -2750,8 +2786,7 @@ fn render_agent_step(
     state: &mut OnboardingState,
     actions: &mut Vec<OnboardingAction>,
 ) {
-    let options = state.agent_options.clone();
-    for opt in options {
+    for opt in &state.agent_options {
         let selected = state.selected_agent == opt.id;
         if ob_choice_card(
             ui,
@@ -2767,7 +2802,7 @@ fn render_agent_step(
         .clicked()
         {
             state.selected_agent = opt.id.clone();
-            actions.push(OnboardingAction::SetAgentChoice(opt.id));
+            actions.push(OnboardingAction::SetAgentChoice(opt.id.clone()));
         }
         ui.add_space(8.0);
     }
@@ -2819,7 +2854,9 @@ fn render_disclosure_card(
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            state.a11y.record_label(state.disclosure_text.clone());
+            if state.a11y.recording {
+                state.a11y.record_label(state.disclosure_text.clone());
+            }
             ui.label(
                 RichText::new(&state.disclosure_text)
                     .font(FontId::proportional(15.0))
@@ -2889,11 +2926,13 @@ fn render_disclosure_card(
                     .color(colors.ink2),
             );
             ui.add_space(6.0);
-            state.a11y.record_control(
-                "App to share in Private mode",
-                "Only this app's windows are sent. The rest is blacked out.",
-                Some(state.private_app.clone()),
-            );
+            if state.a11y.recording {
+                state.a11y.record_control(
+                    "App to share in Private mode",
+                    "Only this app's windows are sent. The rest is blacked out.",
+                    Some(state.private_app.clone()),
+                );
+            }
             if state.is_static {
                 let placeholder = state.private_app.is_empty();
                 let label = if placeholder {
@@ -2904,18 +2943,17 @@ fn render_disclosure_card(
                 ob_field_look(ui, colors, label, placeholder, false, true, 220.0);
             } else {
                 let selected_label = if state.private_app.is_empty() {
-                    "Pick an app".to_owned()
+                    "Pick an app"
                 } else {
-                    state.private_app.clone()
+                    state.private_app.as_str()
                 };
-                let choices = state.app_choices.clone();
                 let mut picked = state.private_app.clone();
                 egui::ComboBox::from_id_salt("ff-onboarding-private-app")
                     .width(220.0)
                     .selected_text(selected_label)
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut picked, String::new(), "Pick an app");
-                        for app in &choices {
+                        for app in &state.app_choices {
                             ui.selectable_value(&mut picked, app.clone(), app);
                         }
                     });
@@ -2957,19 +2995,20 @@ fn render_permissions_step(
     state: &mut OnboardingState,
     actions: &mut Vec<OnboardingAction>,
 ) {
-    let needed = state.needed_permissions();
-    let optional: Vec<usize> = OnboardingPermission::ALL
-        .iter()
-        .filter(|p| !needed.contains(p))
-        .map(|p| p.index())
-        .collect();
-    let focus = PermissionFocus::rows(&state.grants, &optional);
+    let optional: &[usize] = if state.drive_or_live {
+        &[]
+    } else {
+        &[OnboardingPermission::InputMonitoring.index()]
+    };
+    let focus = PermissionFocus::rows(&state.grants, optional);
 
     for (idx, &perm) in OnboardingPermission::ALL.iter().enumerate() {
         let info = perm.info();
         if focus[idx] == PermissionFocus::Done {
             // Folded granted row
-            state.a11y.record_label(format!("{}: allowed", info.name));
+            if state.a11y.recording {
+                state.a11y.record_label(format!("{}: allowed", info.name));
+            }
             egui::Frame::new()
                 .fill(colors.card)
                 .stroke(Stroke::new(1.5, colors.ok))
@@ -3009,9 +3048,11 @@ fn render_permissions_step(
                 info.settings_hint
             };
 
-            state
-                .a11y
-                .record_label(format!("{}: not allowed yet", info.name));
+            if state.a11y.recording {
+                state
+                    .a11y
+                    .record_label(format!("{}: not allowed yet", info.name));
+            }
 
             egui::Frame::new()
                 .fill(if current { colors.card_on } else { colors.card })
@@ -3136,10 +3177,12 @@ fn render_voice_step(
                 .color(colors.ink),
         );
     });
-    state.a11y.record_label(format!(
-        "Hold {} to talk, in any app. Change it in Settings > Shortcuts.",
-        state.talk_shortcut_display
-    ));
+    if state.a11y.recording {
+        state.a11y.record_label(format!(
+            "Hold {} to talk, in any app. Change it in Settings > Shortcuts.",
+            state.talk_shortcut_display
+        ));
+    }
 
     ui.add_space(12.0);
     ui.label(
@@ -3151,14 +3194,13 @@ fn render_voice_step(
     state.a11y.record_label("Speech to text");
     ui.add_space(6.0);
 
-    let models = state.speech_models.clone();
     egui::Frame::new()
         .fill(colors.card)
         .stroke(Stroke::new(1.0, colors.line))
         .corner_radius(CornerRadius::same(14))
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
-            for (idx, model) in models.iter().enumerate() {
+            for (idx, model) in state.speech_models.iter().enumerate() {
                 if idx > 0 {
                     paint_divider(ui, colors);
                     ui.add_space(8.0);
@@ -3284,9 +3326,11 @@ fn render_practice_step(
                 .font(FontId::proportional(14.0))
                 .color(colors.ink2),
         );
-        state
-            .a11y
-            .record_label(format!("Practice: {}", state.guide.caption()));
+        if state.a11y.recording {
+            state
+                .a11y
+                .record_label(format!("Practice: {}", state.guide.caption()));
+        }
     });
 
     ui.add_space(8.0);
@@ -3359,12 +3403,11 @@ fn render_practice_step(
         .inner_margin(Margin::same(12))
         .show(ui, |ui| {
             let mut launch = state.launch_at_login;
-            let launch_note = state.launch_note.clone();
             if ob_switch(
                 ui,
                 colors,
                 "Open at login",
-                launch_note.as_deref(),
+                state.launch_note.as_deref(),
                 &mut launch,
                 "Starts automatically when you log in",
                 &mut state.a11y,
@@ -3437,9 +3480,11 @@ fn render_open_line(ui: &mut Ui, colors: &ObColors, state: &mut OnboardingState)
                     .strong()
                     .color(colors.ink),
             );
-            state
-                .a11y
-                .record_label(format!("Press {shortcut} to open from any app."));
+            if state.a11y.recording {
+                state
+                    .a11y
+                    .record_label(format!("Press {shortcut} to open from any app."));
+            }
         } else {
             ui.label(
                 RichText::new(FALLBACK_OPEN_LINE)

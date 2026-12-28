@@ -604,9 +604,13 @@ impl WindowsKeyboard {
                 self.latched.insert(key);
             }
         }
-        let currently_held = self.held_keys(&mut read);
-        for key in currently_held {
-            self.before.insert(key);
+        for vk in VK_SCAN_START..VK_SCAN_END_EXCLUSIVE {
+            if is_gamepad_vk(vk) {
+                continue;
+            }
+            if self.held(vk, &mut read) < 0 {
+                self.before.insert(vk);
+            }
         }
     }
 
@@ -641,8 +645,16 @@ impl WindowsKeyboard {
     /// Returns `true` if a non-idle key held *before* [`Self::begin`] is still continuously down
     /// (`held.stuck()`).
     pub fn is_stuck(&mut self, mut read: impl FnMut(u16) -> i16) -> bool {
-        let active = self.held_keys(&mut read);
-        active.into_iter().any(|key| self.before.contains(&key))
+        let mut stuck = false;
+        for vk in VK_SCAN_START..VK_SCAN_END_EXCLUSIVE {
+            if is_gamepad_vk(vk) {
+                continue;
+            }
+            if self.held(vk, &mut read) < 0 && self.before.contains(&vk) {
+                stuck = true;
+            }
+        }
+        stuck
     }
 
     pub const fn latched_keys(&self) -> &BTreeSet<u16> {
@@ -880,7 +892,7 @@ impl PressCounter {
 /// matching OpenSky's `countStrokes(held)`.
 #[derive(Debug, Clone, Default)]
 pub struct StrokeCounter {
-    down: BTreeSet<u16>,
+    down: [u64; 4],
     count: u64,
 }
 
@@ -891,11 +903,19 @@ impl StrokeCounter {
 
     /// Scans all keyboard VKs via `held`, increments the counter for each newly pressed
     /// non-modifier key, and returns the cumulative stroke count.
-    pub fn sample(&mut self, held: impl FnMut(u16) -> i16) -> u64 {
-        let now: BTreeSet<u16> = windows_keys(held).into_iter().collect();
-        for &key in &now {
-            if !self.down.contains(&key) && !is_modifier_vk(key) {
-                self.count += 1;
+    pub fn sample(&mut self, mut held: impl FnMut(u16) -> i16) -> u64 {
+        let mut now = [0u64; 4];
+        for vk in VK_SCAN_START..VK_SCAN_END_EXCLUSIVE {
+            if is_gamepad_vk(vk) {
+                continue;
+            }
+            if held(vk) < 0 {
+                let word = (vk >> 6) as usize;
+                let bit = 1u64 << (vk & 63);
+                now[word] |= bit;
+                if (self.down[word] & bit) == 0 && !is_modifier_vk(vk) {
+                    self.count += 1;
+                }
             }
         }
         self.down = now;
@@ -1075,6 +1095,9 @@ where
 
 /// Normalizes `\r\n` and standalone `\r` into `\n` (`text.replace(/\r\n?/g, "\n")`).
 pub fn normalize_windows_newlines(text: &str) -> String {
+    if !text.as_bytes().contains(&b'\r') {
+        return text.to_owned();
+    }
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {
@@ -1407,7 +1430,18 @@ where
     DelayFut: Future<Output = ()>,
     NowFn: FnMut() -> u64,
 {
-    let chars: Vec<char> = normalize_windows_newlines(text).chars().collect();
+    let mut chars = Vec::with_capacity(text.len());
+    let mut iter = text.chars().peekable();
+    while let Some(c) = iter.next() {
+        if c == '\r' {
+            if iter.peek() == Some(&'\n') {
+                let _ = iter.next();
+            }
+            chars.push('\n');
+        } else {
+            chars.push(c);
+        }
+    }
     TypeWindowsTextFuture(Box::new(TypeWindowsTextInner {
         chars: chars.into_iter(),
         target,
@@ -1468,38 +1502,41 @@ fn is_grapheme_extending(c: char) -> bool {
     )
 }
 
-fn segment_graphemes(text: &str) -> Vec<String> {
-    let mut segments: Vec<String> = Vec::new();
+fn segment_graphemes(text: &str) -> Vec<&str> {
+    let mut segments: Vec<&str> = Vec::new();
+    let mut seg_start = 0usize;
+    let mut prev_was_cr = false;
     let mut prev_was_zwj = false;
     let mut regional_run = 0usize;
 
-    for ch in text.chars() {
-        if segments.is_empty() {
-            segments.push(ch.to_string());
+    for (idx, ch) in text.char_indices() {
+        if idx == 0 {
+            seg_start = 0;
+            prev_was_cr = ch == '\r';
             prev_was_zwj = ch == '\u{200D}';
             regional_run = usize::from(is_regional_indicator(ch));
             continue;
         }
-        let last_is_cr = segments.last().is_some_and(|s| s == "\r");
-        let join = (last_is_cr && ch == '\n')
+        let join = (prev_was_cr && ch == '\n')
             || prev_was_zwj
             || is_grapheme_extending(ch)
             || (is_regional_indicator(ch) && regional_run % 2 == 1);
 
-        if join {
-            if let Some(last) = segments.last_mut() {
-                last.push(ch);
-            }
-        } else {
-            segments.push(ch.to_string());
+        if !join {
+            segments.push(&text[seg_start..idx]);
+            seg_start = idx;
         }
 
+        prev_was_cr = !join && ch == '\r';
         prev_was_zwj = ch == '\u{200D}';
         if is_regional_indicator(ch) {
             regional_run += 1;
         } else {
             regional_run = 0;
         }
+    }
+    if !text.is_empty() {
+        segments.push(&text[seg_start..]);
     }
     segments
 }
@@ -1508,22 +1545,24 @@ fn segment_graphemes(text: &str) -> Vec<String> {
 /// (parts of at most `60` Unicode code points, keeping spaces/tabs/newlines attached to neighbors
 /// and never splitting emoji/accents/ZWJ clusters unless a cluster exceeds `20` UTF-16 units).
 pub fn mac_text(text: &str) -> Vec<Vec<String>> {
-    let mut pieces: Vec<String> = Vec::new();
-    for seg in segment_graphemes(text) {
-        let utf16_units = seg.encode_utf16().count();
+    let segments = segment_graphemes(text);
+    let mut pieces: Vec<&str> = Vec::with_capacity(segments.len());
+    for seg in segments {
+        let utf16_units: usize = seg.chars().map(char::len_utf16).sum();
         if utf16_units > 20 {
-            let mut chunk = String::new();
+            let mut chunk_start = 0usize;
             let mut count = 0usize;
-            for ch in seg.chars() {
-                chunk.push(ch);
+            for (idx, ch) in seg.char_indices() {
                 count += 1;
                 if count == 10 {
-                    pieces.push(std::mem::take(&mut chunk));
+                    let end = idx + ch.len_utf8();
+                    pieces.push(&seg[chunk_start..end]);
+                    chunk_start = end;
                     count = 0;
                 }
             }
-            if !chunk.is_empty() {
-                pieces.push(chunk);
+            if chunk_start < seg.len() {
+                pieces.push(&seg[chunk_start..]);
             }
         } else {
             pieces.push(seg);
@@ -1531,24 +1570,34 @@ pub fn mac_text(text: &str) -> Vec<Vec<String>> {
     }
 
     let has_control = text.chars().any(is_cc_control);
-    let has_letter = text.chars().any(char::is_alphabetic);
-    let alone = !has_control && (pieces.len() <= 60 || !has_letter);
+    let alone = !has_control && (pieces.len() <= 60 || !text.chars().any(char::is_alphabetic));
 
     let mut batches: Vec<Vec<String>> = Vec::new();
     let mut part: Vec<String> = Vec::new();
     let mut total = 0usize;
+    let mut last_utf16 = 0usize;
+    let mut last_cps = 0usize;
 
     for piece in pieces {
-        let length = piece.chars().count();
-        let control = !piece.is_empty() && piece.chars().all(is_cc_control);
+        let mut length = 0usize;
+        let mut piece_utf16 = 0usize;
+        let mut all_control = !piece.is_empty();
+        for ch in piece.chars() {
+            length += 1;
+            piece_utf16 += ch.len_utf16();
+            if all_control && !is_cc_control(ch) {
+                all_control = false;
+            }
+        }
+        let control = all_control;
         if total + length > 60 && !control && !part.is_empty() {
             batches.push(std::mem::take(&mut part));
             total = 0;
+            last_utf16 = 0;
+            last_cps = 0;
         }
         total += length;
-        let last_utf16 = part.last().map_or(0, |s| s.encode_utf16().count());
-        let last_cps = part.last().map_or(0, |s| s.chars().count());
-        let joined_utf16 = last_utf16 + piece.encode_utf16().count();
+        let joined_utf16 = last_utf16 + piece_utf16;
         let joined_cps = last_cps + length;
 
         if (alone && piece != " ")
@@ -1556,9 +1605,13 @@ pub fn mac_text(text: &str) -> Vec<Vec<String>> {
             || joined_utf16 > if control { 20 } else { 18 }
             || (joined_cps > 12 && !control)
         {
-            part.push(piece);
+            part.push(piece.to_owned());
+            last_utf16 = piece_utf16;
+            last_cps = length;
         } else if let Some(last) = part.last_mut() {
-            last.push_str(&piece);
+            last.push_str(piece);
+            last_utf16 = joined_utf16;
+            last_cps = joined_cps;
         }
     }
     if !part.is_empty() {
@@ -1575,7 +1628,7 @@ enum ReleaseStep<DelayFut> {
 
 struct WaitForReleaseInner<HeldFn, AbortFn, InterruptFn, ReadyFn, DelayFn, DelayFut, NowFn> {
     held: HeldFn,
-    remaining: BTreeSet<u16>,
+    remaining: [u64; 4],
     aborted: AbortFn,
     interrupted: InterruptFn,
     ready: ReadyFn,
@@ -1616,11 +1669,26 @@ where
                         inner.step = ReleaseStep::Finished;
                         return Poll::Ready(Err(InputGuardError::Aborted));
                     }
-                    let down = windows_keys(&mut inner.held);
+                    let mut next_remaining = [0u64; 4];
+                    let mut any_down = false;
+                    let mut disallowed_key = false;
+                    for vk in VK_SCAN_START..VK_SCAN_END_EXCLUSIVE {
+                        if is_gamepad_vk(vk) {
+                            continue;
+                        }
+                        if (inner.held)(vk) < 0 {
+                            any_down = true;
+                            let word = (vk >> 6) as usize;
+                            let bit = 1u64 << (vk & 63);
+                            next_remaining[word] |= bit;
+                            if (inner.remaining[word] & bit) == 0 {
+                                disallowed_key = true;
+                            }
+                        }
+                    }
                     let mouse_down = MOUSE_BUTTON_VKS
                         .iter()
                         .any(|&button| (inner.held)(button) < 0);
-                    let disallowed_key = down.iter().any(|key| !inner.remaining.contains(key));
 
                     if (inner.now_ms)() >= deadline
                         || (inner.interrupted)()
@@ -1630,11 +1698,11 @@ where
                         inner.step = ReleaseStep::Finished;
                         return Poll::Ready(Err(InputGuardError::UserTookControl));
                     }
-                    if down.is_empty() && (inner.ready)() {
+                    if !any_down && (inner.ready)() {
                         inner.step = ReleaseStep::Finished;
                         return Poll::Ready(Ok(()));
                     }
-                    inner.remaining = down.into_iter().collect();
+                    inner.remaining = next_remaining;
                     let fut = Box::pin((inner.delay)(RELEASE_POLL_DELAY_MS));
                     inner.step = ReleaseStep::Delaying(fut);
                 }
@@ -1677,9 +1745,15 @@ where
     DelayFut: Future<Output = ()>,
     NowFn: FnMut() -> u64,
 {
+    let mut remaining = [0u64; 4];
+    for &vk in allowed {
+        if vk < 256 {
+            remaining[(vk >> 6) as usize] |= 1u64 << (vk & 63);
+        }
+    }
     WaitForReleaseFuture(Box::new(WaitForReleaseInner {
         held,
-        remaining: allowed.iter().copied().collect(),
+        remaining,
         aborted,
         interrupted,
         ready,
@@ -2036,11 +2110,12 @@ impl OsInputGuard {
         }
 
         self.keyboard.begin(&mut read_key);
-        self.release_allowed = initial_release_keys
-            .iter()
-            .copied()
-            .filter(|&vk| self.keyboard.held(vk, &mut read_key) < 0)
-            .collect();
+        self.release_allowed.clear();
+        for &vk in initial_release_keys {
+            if self.keyboard.held(vk, &mut read_key) < 0 {
+                self.release_allowed.insert(vk);
+            }
+        }
 
         let snap = self.sample_hands(&mut read_key, now_ms);
         self.baseline_hands = Some(snap);
@@ -2348,21 +2423,18 @@ impl OsInputGuard {
         let hands = self.sample_hands(&mut read_key, now_ms);
 
         // Filter out reserved control keys & still-lifting initial submit/approval keys.
-        let unexpected_held: Vec<u16> = held_now
-            .into_iter()
-            .filter(|&vk| !(vk == 0xA3 && self.allow_ptt_rcontrol))
-            .filter(|&vk| !(vk == 0x77 && self.f8_approval_armed))
-            .filter(|vk| !self.release_allowed.contains(vk))
-            .collect();
+        let first_unexpected = held_now.into_iter().find(|&vk| {
+            !(vk == 0xA3 && self.allow_ptt_rcontrol)
+                && !(vk == 0x77 && self.f8_approval_armed)
+                && !self.release_allowed.contains(&vk)
+        });
 
-        if !unexpected_held.is_empty() {
+        if let Some(vk) = first_unexpected {
             if self.keyboard.is_stuck(&mut read_key) {
                 self.latched_verdict = TakeoverVerdict::KeyStuck;
                 return TakeoverVerdict::KeyStuck;
             }
-            return self.latch_takeover(TakeoverReason::PhysicalKey {
-                vk: unexpected_held[0],
-            });
+            return self.latch_takeover(TakeoverReason::PhysicalKey { vk });
         }
 
         if let Some(baseline) = self.baseline_hands {

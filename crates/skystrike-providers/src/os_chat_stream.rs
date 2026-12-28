@@ -14,6 +14,7 @@
 //!   text-wrapped tool-plan detection (`detect_desktop_plan_as_text`), and
 //!   vision/history payload helpers.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::pin::Pin;
 use std::time::Duration;
@@ -452,30 +453,44 @@ impl SseEventParser {
         self.feed_str(&decoded)
     }
 
-    fn decode_utf8_chunk(&mut self, chunk: &[u8]) -> Result<String, ChatStreamError> {
-        let mut combined;
-        let bytes: &[u8] = if self.utf8_pending.is_empty() {
-            chunk
-        } else {
-            combined = Vec::with_capacity(self.utf8_pending.len() + chunk.len());
-            combined.extend_from_slice(&self.utf8_pending);
-            combined.extend_from_slice(chunk);
-            self.utf8_pending.clear();
-            &combined
-        };
+    fn decode_utf8_chunk<'a>(&mut self, chunk: &'a [u8]) -> Result<Cow<'a, str>, ChatStreamError> {
+        if self.utf8_pending.is_empty() {
+            return match std::str::from_utf8(chunk) {
+                Ok(valid) => Ok(Cow::Borrowed(valid)),
+                Err(err) => {
+                    let valid_up_to = err.valid_up_to();
+                    if err.error_len().is_some() {
+                        return Err(ChatStreamError::InvalidResponse);
+                    }
+                    // Incomplete multi-byte UTF-8 character at chunk boundary: buffer for next chunk.
+                    self.utf8_pending.extend_from_slice(&chunk[valid_up_to..]);
+                    let valid = std::str::from_utf8(&chunk[..valid_up_to])
+                        .map_err(|_| ChatStreamError::InvalidResponse)?;
+                    Ok(Cow::Borrowed(valid))
+                }
+            };
+        }
 
-        match std::str::from_utf8(bytes) {
-            Ok(valid) => Ok(valid.to_string()),
+        let mut combined = Vec::with_capacity(self.utf8_pending.len() + chunk.len());
+        combined.extend_from_slice(&self.utf8_pending);
+        combined.extend_from_slice(chunk);
+        self.utf8_pending.clear();
+
+        match String::from_utf8(combined) {
+            Ok(valid) => Ok(Cow::Owned(valid)),
             Err(err) => {
-                let valid_up_to = err.valid_up_to();
-                if err.error_len().is_some() {
+                let utf8_err = err.utf8_error();
+                if utf8_err.error_len().is_some() {
                     return Err(ChatStreamError::InvalidResponse);
                 }
+                let valid_up_to = utf8_err.valid_up_to();
+                let mut bytes = err.into_bytes();
                 // Incomplete multi-byte UTF-8 character at chunk boundary: buffer for next chunk.
                 self.utf8_pending.extend_from_slice(&bytes[valid_up_to..]);
-                let valid = std::str::from_utf8(&bytes[..valid_up_to])
-                    .map_err(|_| ChatStreamError::InvalidResponse)?;
-                Ok(valid.to_string())
+                bytes.truncate(valid_up_to);
+                String::from_utf8(bytes)
+                    .map(Cow::Owned)
+                    .map_err(|_| ChatStreamError::InvalidResponse)
             }
         }
     }
@@ -496,13 +511,6 @@ impl SseEventParser {
             let b = bytes[i];
             if b == b'\r' || b == b'\n' {
                 let segment = &text[start..i];
-                let line = if self.partial.is_empty() {
-                    segment.to_string()
-                } else {
-                    let mut full = std::mem::take(&mut self.partial);
-                    full.push_str(segment);
-                    full
-                };
 
                 if b == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
                     i += 2;
@@ -511,7 +519,17 @@ impl SseEventParser {
                 }
                 start = i;
 
-                if let Some(event) = self.process_line(&line)? {
+                let event = if self.partial.is_empty() {
+                    self.process_line(segment)?
+                } else {
+                    let mut full = std::mem::take(&mut self.partial);
+                    full.push_str(segment);
+                    let res = self.process_line(&full)?;
+                    full.clear();
+                    self.partial = full;
+                    res
+                };
+                if let Some(event) = event {
                     events.push(event);
                 }
                 if self.done {
@@ -1148,13 +1166,14 @@ where
         return Err(ChatStreamError::from_http_status(status.as_u16(), label));
     }
 
-    let content_type = response
-        .headers()
-        .get(reqwest::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(ToString::to_string);
+    let is_sse = is_event_stream_content_type(
+        response
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok()),
+    );
 
-    if is_event_stream_content_type(content_type.as_deref()) {
+    if is_sse {
         let mut byte_stream: Pin<Box<_>> = Box::pin(response.bytes_stream());
         let msg = read_sse_stream(&mut byte_stream, cancel, timeout, &mut on_text).await?;
         return Ok(Some(msg));
@@ -1260,18 +1279,18 @@ pub fn detect_desktop_plan_as_text(content: &str) -> bool {
     let without_open = trimmed.strip_prefix("<tool_call>").unwrap_or(trimmed);
     let candidate = if let Some(before_close) = without_open.strip_suffix("</tool_call>") {
         let before_ws = before_close.trim_end();
-        if let Some(stripped) = before_ws.strip_suffix("}}") {
-            format!("{stripped}}}")
-        } else if let Some(stripped) = before_ws.strip_suffix('}') {
-            format!("{stripped}}}")
+        if before_ws.ends_with("}}") {
+            before_ws.strip_suffix('}').unwrap_or(before_ws)
+        } else if before_ws.ends_with('}') {
+            before_ws
         } else {
             return false;
         }
     } else {
-        without_open.to_string()
+        without_open
     };
 
-    let Ok(Value::Object(plan)) = serde_json::from_str::<Value>(&candidate) else {
+    let Ok(Value::Object(plan)) = serde_json::from_str::<Value>(candidate) else {
         return false;
     };
     if plan.len() != 1 {

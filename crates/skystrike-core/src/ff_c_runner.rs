@@ -258,19 +258,23 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
     let mut a = Args::default();
     let mut it = args.iter();
     while let Some(flag) = it.next() {
-        let mut value = || it.next().cloned().ok_or(format!("{flag} needs a value"));
+        let mut value = || {
+            it.next()
+                .map(String::as_str)
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
         match flag.as_str() {
-            "--brain" => a.brain = value()?,
+            "--brain" => a.brain = value()?.to_owned(),
             // Given twice, the first request or app would otherwise be silently dropped:
             // refuse immediately before anything is sent or shared.
             "--text" if a.text.is_some() => return Err(REPEATED_TEXT.into()),
-            "--text" => a.text = Some(value()?),
+            "--text" => a.text = Some(value()?.to_owned()),
             "--mode" => {
                 a.mode =
-                    parse_mode(&value()?).ok_or("mode is dry-run, background, guide or drive")?;
+                    parse_mode(value()?).ok_or("mode is dry-run, background, guide or drive")?;
             }
             "--private" if a.private.is_some() => return Err(REPEATED_PRIVATE.into()),
-            "--private" => a.private = Some(value()?),
+            "--private" => a.private = Some(value()?.to_owned()),
             "--seconds" => {
                 a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?;
             }
@@ -535,19 +539,29 @@ pub fn missing_key_fix(env: &str, platform: Option<&str>) -> String {
 /// Formats session log lines with `prefix`, collapsing consecutive identical
 /// entries with a `(xN)` repeat counter.
 pub fn log_lines(prefix: &str, log: impl IntoIterator<Item = String>) -> Vec<String> {
-    let mut runs: Vec<(String, usize)> = Vec::new();
+    let mut out = Vec::new();
+    let mut current: Option<(String, usize)> = None;
+    let push_run = |out: &mut Vec<String>, line: String, count: usize| {
+        if count == 1 {
+            out.push(format!("{prefix}: {line}"));
+        } else {
+            out.push(format!("{prefix}: {line} (x{count})"));
+        }
+    };
     for line in log {
-        match runs.last_mut() {
+        match &mut current {
             Some((last, n)) if *last == line => *n += 1,
-            _ => runs.push((line, 1)),
+            slot => {
+                if let Some((prev, count)) = slot.replace((line, 1)) {
+                    push_run(&mut out, prev, count);
+                }
+            }
         }
     }
-    runs.into_iter()
-        .map(|(line, n)| match n {
-            1 => format!("{prefix}: {line}"),
-            n => format!("{prefix}: {line} (x{n})"),
-        })
-        .collect()
+    if let Some((prev, count)) = current {
+        push_run(&mut out, prev, count);
+    }
+    out
 }
 
 /// High-level phase of the step runner lifecycle.
@@ -900,31 +914,36 @@ impl RunnerConsentGate for ConsentGate {
         output: &mut dyn FnMut(String),
         idle: &mut dyn FnMut(),
     ) -> Result<(), String> {
-        let before = self.accepted.clone();
-        let new: Vec<&String> = recipients
-            .iter()
-            .filter(|r| !before.as_ref().is_some_and(|a| a.contains(*r)))
-            .collect();
-        if before.is_some() && new.is_empty() {
+        let had_accepted = self.accepted.is_some();
+        let new: Vec<&str> = match &self.accepted {
+            Some(accepted) => recipients
+                .iter()
+                .filter(|r| !accepted.contains(r.as_str()))
+                .map(String::as_str)
+                .collect(),
+            None => Vec::new(),
+        };
+        if had_accepted && new.is_empty() {
             output("consent: accepted on an earlier run for these recipients".into());
             if let Some(line) = &self.sharing {
                 output(line.clone());
             }
             return Ok(());
         }
+        let whom_buf;
         let whom = if recipients.is_empty() {
-            "the brain on this computer; it names no hosted service".to_string()
+            "the brain on this computer; it names no hosted service"
         } else {
-            recipients.join(", ")
+            whom_buf = recipients.join(", ");
+            whom_buf.as_str()
         };
         if self.yes {
             output(format!("consent: accepted with --yes for {whom}"));
         } else {
-            let changed = if before.is_some() {
-                let names: Vec<&str> = new.iter().map(|s| s.as_str()).collect();
+            let changed = if had_accepted {
                 format!(
                     " The recipients changed since you last accepted: {} is new.",
-                    names.join(", ")
+                    new.join(", ")
                 )
             } else {
                 String::new()
@@ -936,8 +955,8 @@ impl RunnerConsentGate for ConsentGate {
             );
             let answer = (self.ask)(&question, idle);
             let yes = answer.as_deref().is_some_and(|a| {
-                let a = a.trim().to_ascii_lowercase();
-                a.is_empty() || a == "y" || a == "yes"
+                let a = a.trim();
+                a.is_empty() || a.eq_ignore_ascii_case("y") || a.eq_ignore_ascii_case("yes")
             });
             if !yes {
                 return Err(match answer {
@@ -950,9 +969,9 @@ impl RunnerConsentGate for ConsentGate {
             }
             output(format!("consent: accepted for {whom}"));
         }
-        let mut accepted = before.unwrap_or_default();
-        accepted.extend(recipients.iter().cloned());
-        self.accepted = Some(accepted);
+        self.accepted
+            .get_or_insert_default()
+            .extend(recipients.iter().cloned());
         if let Some(line) = &self.sharing {
             output(line.clone());
         }
@@ -1104,7 +1123,7 @@ pub fn run_with_clock<S: RunnerSession>(
     let mut cfg = RunnerConfig::new(client_name);
     cfg.owner_token = hooks
         .owner_token
-        .clone()
+        .take()
         .or_else(|| env_owner_token(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
@@ -1138,8 +1157,8 @@ pub fn run_with_clock<S: RunnerSession>(
     } else {
         output(format!("{NOT_VERIFIED} at {}", a.brain));
     }
-    if let Some(disclosure) = &created.disclosure_line {
-        output(disclosure.clone());
+    if let Some(disclosure) = created.disclosure_line {
+        output(disclosure);
     }
 
     // Bare launch without --text checks connectivity only and sends no frame.
@@ -1156,7 +1175,7 @@ pub fn run_with_clock<S: RunnerSession>(
 
     // Real runs require explicit recipient consent before the first frame.
     if let Some(gate) = hooks.consent.as_deref_mut() {
-        let mut recipients = created.recipients.clone();
+        let mut recipients = created.recipients;
         if let Some(remote_brain) = brain_recipient(&a.brain)
             && !recipients.contains(&remote_brain)
         {

@@ -31,7 +31,9 @@ const ACP_TURN_TIMEOUT: Duration = Duration::from_secs(90);
 const ACP_VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_PREWARM_TIMEOUT: Duration = Duration::from_secs(20);
 const ACP_STAGE_TIMEOUT: Duration = Duration::from_secs(10);
+const ACP_POST_TURN_STAGE_DEBOUNCE: Duration = Duration::from_millis(800);
 const ACP_CONFIG_CONFIRM_WAIT: Duration = Duration::from_millis(150);
+const MODEL_DISCOVERY_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_ACP_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Preferred model ranking for Antigravity live discovery (fastest vision-accurate models first).
@@ -230,11 +232,13 @@ fn is_excluded_antigravity_model(id: &str, display_name: &str) -> bool {
     let name_l = display_name.to_ascii_lowercase();
     id_l.contains("deprecated")
         || name_l.contains("deprecated")
-        || id_l.contains("opus-5-5")
-        || name_l.contains("opus 5.5")
+        || id_l.contains("opus")
+        || name_l.contains("opus")
+        || id_l.contains("astra")
+        || name_l.contains("astra")
 }
 
-/// Parses `agy models` output (`<id>\t<name>`), excluding deprecated / opus-5-5 entries
+/// Parses `agy models` output (`<id>\t<name>`), excluding deprecated / opus / astra entries
 /// and ranking SkyStrike's recommended Gemini Helium / Hydrogen / Neon / Carbon / Orchestrator models first.
 pub(crate) fn parse_antigravity_models(stdout: &str) -> Vec<String> {
     let mut parsed = Vec::new();
@@ -277,8 +281,44 @@ pub(crate) fn parse_antigravity_models(stdout: &str) -> Vec<String> {
     parsed
 }
 
-/// Queries live Antigravity models via `agy models`, falling back to curated defaults if absent.
+type ModelDiscoveryCache = Option<(Instant, Vec<String>)>;
+
+fn model_discovery_cache() -> &'static std::sync::Mutex<ModelDiscoveryCache> {
+    static CACHE: OnceLock<std::sync::Mutex<ModelDiscoveryCache>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn cached_models_if_fresh(
+    entry: Option<&(Instant, Vec<String>)>,
+    now: Instant,
+) -> Option<Vec<String>> {
+    entry.and_then(|(cached_at, models)| {
+        now.checked_duration_since(*cached_at)
+            .is_some_and(|age| age < MODEL_DISCOVERY_CACHE_TTL)
+            .then(|| models.clone())
+    })
+}
+
+/// Queries live Antigravity models via `agy models` (cached for 60 s), falling back to curated
+/// defaults if absent.
 pub fn discover_antigravity_models() -> Vec<String> {
+    if let Some(cached) = cached_models_if_fresh(
+        model_discovery_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref(),
+        Instant::now(),
+    ) {
+        return cached;
+    }
+    let discovered = discover_antigravity_models_uncached();
+    *model_discovery_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), discovered.clone()));
+    discovered
+}
+
+fn discover_antigravity_models_uncached() -> Vec<String> {
     let Some(binary) = find_antigravity_binary() else {
         return ProviderRoute::AntigravityCli
             .curated_models()
@@ -1268,6 +1308,13 @@ pub fn prewarm_antigravity_session_background(binary: PathBuf, preferred_model: 
                         && SHUTDOWN_EPOCH.load(Ordering::Acquire) == shutdown_epoch
                     {
                         *slot = Some(existing);
+                    } else if SHUTDOWN_EPOCH.load(Ordering::Acquire) == shutdown_epoch
+                        && existing.stdio_healthy
+                        && existing.is_alive()
+                        && existing.last_session.is_some()
+                    {
+                        existing.ready_session = None;
+                        *slot = Some(existing);
                     } else {
                         existing.shutdown().await;
                     }
@@ -1338,8 +1385,16 @@ fn schedule_post_turn_stage(binary: PathBuf, model: String, expected_turn_epoch:
     let task_model = model.clone();
     let join = handle.spawn(async move {
         let _guard = PrewarmGuard(generation);
-        // Yield once so an immediate back-to-back multi-step round claims the pool first.
-        tokio::task::yield_now().await;
+        // Check before sleeping so an already-superseded turn exits immediately.
+        if SHUTDOWN_EPOCH.load(Ordering::Acquire) != shutdown_epoch
+            || TURN_EPOCH.load(Ordering::Acquire) != expected_turn_epoch
+            || !is_prewarm_generation_current(generation)
+        {
+            return;
+        }
+        // Debounce so back-to-back multi-step Round 2+ turns claim `last_session` without
+        // stalling on an unused `ready_session` staging RPC.
+        tokio::time::sleep(ACP_POST_TURN_STAGE_DEBOUNCE).await;
 
         if SHUTDOWN_EPOCH.load(Ordering::Acquire) != shutdown_epoch
             || TURN_EPOCH.load(Ordering::Acquire) != expected_turn_epoch
@@ -1383,6 +1438,14 @@ fn schedule_post_turn_stage(binary: PathBuf, model: String, expected_turn_epoch:
 
         if matches!(staged, Ok(Ok(()))) && SHUTDOWN_EPOCH.load(Ordering::Acquire) == shutdown_epoch
         {
+            *slot = Some(client);
+        } else if SHUTDOWN_EPOCH.load(Ordering::Acquire) == shutdown_epoch
+            && client.stdio_healthy
+            && client.is_alive()
+            && client.last_session.is_some()
+        {
+            // Never tear down a healthy active `last_session` KV-cache on staging timeout/error.
+            client.ready_session = None;
             *slot = Some(client);
         } else {
             client.shutdown().await;
@@ -1585,6 +1648,12 @@ where
                     } else {
                         Err(first_err)
                     }
+                } else if matches!(first_err, ProviderError::Config(_))
+                    && client.stdio_healthy
+                    && client.is_alive()
+                {
+                    *slot = Some(client);
+                    Err(first_err)
                 } else {
                     client.shutdown().await;
                     Err(first_err)
@@ -1817,8 +1886,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_and_ranks_antigravity_models_including_helium_and_excluding_deprecated_and_opus_5_5()
-    {
+    fn parses_and_ranks_antigravity_models_excluding_deprecated_opus_and_astra() {
         let sample = "\
 Fetching available models...
 gemini-4-neon-high\tGemini Neon (High)
@@ -1837,6 +1905,8 @@ gemini-4-hydrogen-low\tGemini Hydrogen (Low)
 gemini-pro-orchestrator-neon\tOrchestrator (Neon)
 gemini-old\tLegacy Model (Deprecated)
 claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)
+claude-opus-5-6-high\tClaude Opus 5.6 (High)
+gpt-6-3-astra\tGPT 6.3 Astra
 claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
 ";
         let models = parse_antigravity_models(sample);
@@ -1862,6 +1932,9 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
             "gemini-helium-medium",
             "gemini-helium-high",
             "gemini-helium-xhigh",
+            "gemini-4-neon-low",
+            "gemini-4-hydrogen-low",
+            "gemini-4-carbon-low",
         ] {
             assert!(
                 models.iter().any(|m| m == expected),
@@ -1872,9 +1945,29 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
         assert_eq!(pos("gemini-helium-low"), 0);
         assert!(pos("gemini-helium-low") < pos("gemini-4-hydrogen-low"));
         assert!(pos("gemini-helium-low") < pos("gemini-4-neon-medium"));
-        assert!(!models.iter().any(|m| m.contains("opus-5-5")));
+        assert!(!models.iter().any(|m| {
+            let l = m.to_ascii_lowercase();
+            l.contains("opus") || l.contains("astra")
+        }));
+        assert!(is_excluded_antigravity_model("custom-model", "Brand Astra"));
+        assert!(is_excluded_antigravity_model("custom-model", "Brand Opus"));
         assert!(!models.iter().any(|m| m == "gemini-old"));
         assert!(models.iter().any(|m| m == "claude-sonnet-5-5-medium"));
+    }
+
+    #[test]
+    fn model_discovery_cache_respects_60s_ttl() {
+        let t0 = Instant::now();
+        let entry = (t0, vec!["gemini-helium-low".to_owned()]);
+        assert_eq!(
+            cached_models_if_fresh(Some(&entry), t0 + Duration::from_secs(59)),
+            Some(vec!["gemini-helium-low".to_owned()])
+        );
+        assert_eq!(
+            cached_models_if_fresh(Some(&entry), t0 + Duration::from_secs(60)),
+            None
+        );
+        assert_eq!(cached_models_if_fresh(None, t0), None);
     }
 
     #[test]

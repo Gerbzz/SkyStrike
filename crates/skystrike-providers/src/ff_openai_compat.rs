@@ -187,7 +187,9 @@ fn has_norm1000_prefix(leaf: &str) -> bool {
 /// HTTP 400 `"only 1 is allowed"` to any sampling temperature other than `1`.
 pub fn requires_unit_temperature(model: &str) -> bool {
     let leaf = model.rsplit('/').next().unwrap_or(model);
-    leaf.to_ascii_lowercase().starts_with("kimi-")
+    leaf.as_bytes()
+        .get(..5)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"kimi-"))
 }
 
 /// Returns the Ollama thinking-off fields merged into `/chat/completions` payloads.
@@ -308,7 +310,13 @@ impl Frame {
 
     /// Returns a `data:<mime>;base64,...` URI suitable for OpenAI `image_url.url`.
     pub fn data_url(&self) -> String {
-        format!("data:{};base64,{}", self.mime, self.base64_data())
+        let encoded_len = self.bytes.len().div_ceil(3).saturating_mul(4);
+        let mut out = String::with_capacity(5 + self.mime.len() + 8 + encoded_len);
+        out.push_str("data:");
+        out.push_str(&self.mime);
+        out.push_str(";base64,");
+        BASE64_STANDARD.encode_string(&self.bytes, &mut out);
+        out
     }
 }
 
@@ -574,9 +582,8 @@ pub fn is_loopback_host(host: &str) -> bool {
     let name = trimmed
         .trim_start_matches('[')
         .trim_end_matches(']')
-        .to_ascii_lowercase();
-    let name = name.trim_end_matches('.');
-    if name == "localhost" {
+        .trim_end_matches('.');
+    if name.eq_ignore_ascii_case("localhost") {
         return true;
     }
     match name.parse::<IpAddr>() {
@@ -851,34 +858,39 @@ impl SseJsonParser {
     /// Feeds raw bytes from an HTTP response body, returning every complete JSON object decoded.
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<Vec<Value>, OpenAICompatError> {
         let mut events = Vec::new();
-        for &byte in chunk {
-            if self.done {
-                break;
-            }
+        let mut pos = 0;
+        while pos < chunk.len() && !self.done {
             if self.saw_cr {
                 self.saw_cr = false;
-                if byte == b'\n' {
+                if chunk[pos] == b'\n' {
+                    pos += 1;
                     continue;
                 }
             }
-            match byte {
-                b'\r' => {
-                    self.saw_cr = true;
-                    let line = self.take_line();
-                    self.process_line(&line, &mut events);
-                }
-                b'\n' => {
-                    let line = self.take_line();
-                    self.process_line(&line, &mut events);
-                }
-                other => {
-                    if self.line_buf.len() >= MAX_SSE_LINE_BYTES {
+            let remaining = &chunk[pos..];
+            if let Some(rel) = remaining.iter().position(|&b| b == b'\r' || b == b'\n') {
+                let slice = &remaining[..rel];
+                if !slice.is_empty() {
+                    if slice.len() > MAX_SSE_LINE_BYTES.saturating_sub(self.line_buf.len()) {
                         return Err(OpenAICompatError::LineTooLong {
                             max_bytes: MAX_SSE_LINE_BYTES,
                         });
                     }
-                    self.line_buf.push(other);
+                    self.line_buf.extend_from_slice(slice);
                 }
+                if remaining[rel] == b'\r' {
+                    self.saw_cr = true;
+                }
+                pos += rel + 1;
+                self.process_current_line(&mut events);
+            } else {
+                if remaining.len() > MAX_SSE_LINE_BYTES.saturating_sub(self.line_buf.len()) {
+                    return Err(OpenAICompatError::LineTooLong {
+                        max_bytes: MAX_SSE_LINE_BYTES,
+                    });
+                }
+                self.line_buf.extend_from_slice(remaining);
+                break;
             }
         }
         Ok(events)
@@ -894,8 +906,7 @@ impl SseJsonParser {
     ) -> Result<Vec<Value>, OpenAICompatError> {
         let mut events = Vec::new();
         if !self.done && !self.line_buf.is_empty() {
-            let line = self.take_line();
-            self.process_line(&line, &mut events);
+            self.process_current_line(&mut events);
         }
         if !self.done {
             if !self.saw_data {
@@ -910,19 +921,38 @@ impl SseJsonParser {
                     content_type: kind.to_string(),
                 });
             }
-            self.flush_pending(&mut events);
+            Self::flush_pending(&mut self.pending, &mut events);
         }
         Ok(events)
     }
 
-    fn take_line(&mut self) -> String {
-        let bytes = std::mem::take(&mut self.line_buf);
-        String::from_utf8_lossy(&bytes).into_owned()
+    fn process_current_line(&mut self, events: &mut Vec<Value>) {
+        if self.line_buf.is_empty() {
+            Self::flush_pending(&mut self.pending, events);
+            return;
+        }
+        {
+            let line = String::from_utf8_lossy(&self.line_buf);
+            Self::process_line(
+                &line,
+                &mut self.saw_data,
+                &mut self.done,
+                &mut self.pending,
+                events,
+            );
+        }
+        self.line_buf.clear();
     }
 
-    fn process_line(&mut self, line: &str, events: &mut Vec<Value>) {
+    fn process_line(
+        line: &str,
+        saw_data: &mut bool,
+        done: &mut bool,
+        pending: &mut Vec<String>,
+        events: &mut Vec<Value>,
+    ) {
         if line.is_empty() {
-            self.flush_pending(events);
+            Self::flush_pending(pending, events);
             return;
         }
         let Some(rest) = line.strip_prefix("data:") else {
@@ -932,14 +962,14 @@ impl SseJsonParser {
         if data.is_empty() {
             return;
         }
-        self.saw_data = true;
+        *saw_data = true;
         if data == "[DONE]" {
-            self.flush_pending(events);
-            self.done = true;
+            Self::flush_pending(pending, events);
+            *done = true;
             return;
         }
-        if !self.pending.is_empty() {
-            self.pending.push(data.to_string());
+        if !pending.is_empty() {
+            pending.push(data.to_string());
             return;
         }
         match serde_json::from_str::<Value>(data) {
@@ -947,18 +977,18 @@ impl SseJsonParser {
             Ok(_) => {}
             Err(err) if err.is_eof() => {
                 // Only an incomplete first line can continue across subsequent `data:` lines.
-                self.pending.push(data.to_string());
+                pending.push(data.to_string());
             }
             Err(_) => {}
         }
     }
 
-    fn flush_pending(&mut self, events: &mut Vec<Value>) {
-        if self.pending.is_empty() {
+    fn flush_pending(pending: &mut Vec<String>, events: &mut Vec<Value>) {
+        if pending.is_empty() {
             return;
         }
-        let raw = self.pending.join("\n");
-        self.pending.clear();
+        let raw = pending.join("\n");
+        pending.clear();
         if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(&raw) {
             events.push(Value::Object(map));
         }
@@ -1017,13 +1047,13 @@ impl HttpClientPool {
     ///
     /// Loopback targets automatically disable system proxies and use [`LOCAL_READ_TIMEOUT`].
     pub async fn client(&self, base_url: &str) -> Result<reqwest::Client, OpenAICompatError> {
-        let key = base_url.trim().to_string();
+        let trimmed = base_url.trim();
         let mut guard = self.clients.lock().await;
-        if let Some(existing) = guard.get(&key) {
+        if let Some(existing) = guard.get(trimmed) {
             return Ok(existing.clone());
         }
-        let built = build_http_client(&key)?;
-        guard.insert(key, built.clone());
+        let built = build_http_client(trimmed)?;
+        guard.insert(trimmed.to_string(), built.clone());
         Ok(built)
     }
 
@@ -1092,12 +1122,15 @@ impl HttpClientPool {
         base_url: &str,
         timeout: Option<Duration>,
     ) -> Result<Value, OpenAICompatError> {
-        let pool_key = if base_url.trim().is_empty() {
-            url_origin(url)?
+        let trimmed_base = base_url.trim();
+        let owned_origin;
+        let pool_key: &str = if trimmed_base.is_empty() {
+            owned_origin = url_origin(url)?;
+            &owned_origin
         } else {
-            base_url.trim().to_string()
+            trimmed_base
         };
-        let client = self.client(&pool_key).await?;
+        let client = self.client(pool_key).await?;
         let host = extract_host(url);
 
         let mut req_builder = client.post(url).headers(headers).json(payload);
@@ -1164,12 +1197,15 @@ impl HttpClientPool {
             return Err(OpenAICompatError::Cancelled);
         }
 
-        let pool_key = if req.base_url.trim().is_empty() {
-            url_origin(req.url)?
+        let trimmed_base = req.base_url.trim();
+        let owned_origin;
+        let pool_key: &str = if trimmed_base.is_empty() {
+            owned_origin = url_origin(req.url)?;
+            &owned_origin
         } else {
-            req.base_url.trim().to_string()
+            trimmed_base
         };
-        let client = self.client(&pool_key).await?;
+        let client = self.client(pool_key).await?;
         let host = extract_host(req.url);
 
         let send_fut = client
@@ -1322,18 +1358,16 @@ pub fn build_payload(
     images: &[Frame],
     max_tokens: u32,
 ) -> Value {
-    let mut out: Vec<Map<String, Value>> = messages
-        .iter()
-        .map(|m| {
-            let mut obj = Map::new();
-            obj.insert(
-                "role".to_string(),
-                Value::String(m.role.as_str().to_string()),
-            );
-            obj.insert("content".to_string(), Value::String(m.content.clone()));
-            obj
-        })
-        .collect();
+    let mut out: Vec<Value> = Vec::with_capacity(messages.len() + usize::from(!images.is_empty()));
+    for m in messages {
+        let mut obj = Map::with_capacity(2);
+        obj.insert(
+            "role".to_string(),
+            Value::String(m.role.as_str().to_string()),
+        );
+        obj.insert("content".to_string(), Value::String(m.content.clone()));
+        out.push(Value::Object(obj));
+    }
 
     if !images.is_empty() {
         let last_is_user = out
@@ -1342,28 +1376,26 @@ pub fn build_payload(
             .and_then(Value::as_str)
             == Some("user");
         if !last_is_user {
-            let mut user_msg = Map::new();
+            let mut user_msg = Map::with_capacity(2);
             user_msg.insert("role".to_string(), Value::String("user".to_string()));
             user_msg.insert("content".to_string(), Value::String(String::new()));
-            out.push(user_msg);
+            out.push(Value::Object(user_msg));
         }
-        if let Some(last) = out.last_mut() {
-            let text = last
-                .get("content")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string();
-            let mut parts: Vec<Value> = images
-                .iter()
-                .map(|frame| {
-                    json!({
-                        "type": "image_url",
-                        "image_url": {
-                            "url": frame.data_url(),
-                        }
-                    })
-                })
-                .collect();
+        if let Some(Value::Object(last)) = out.last_mut() {
+            let text = match last.remove("content") {
+                Some(Value::String(s)) => s,
+                _ => String::new(),
+            };
+            let mut parts: Vec<Value> =
+                Vec::with_capacity(images.len() + usize::from(!text.is_empty()));
+            for frame in images {
+                parts.push(json!({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": frame.data_url(),
+                    }
+                }));
+            }
             if !text.is_empty() {
                 parts.push(json!({
                     "type": "text",
@@ -1382,7 +1414,7 @@ pub fn build_payload(
 
     json!({
         "model": model,
-        "messages": out.into_iter().map(Value::Object).collect::<Vec<_>>(),
+        "messages": out,
         "stream": true,
         "max_tokens": max_tokens,
         "temperature": temperature,
@@ -1473,13 +1505,9 @@ impl OpenAICompatSseParser {
         ev: &Value,
         out: &mut Vec<OpenAICompatStreamEvent>,
     ) -> Result<(), OpenAICompatError> {
-        let extra: Vec<&str> = self
-            .api_key
-            .as_deref()
-            .filter(|k| !k.is_empty())
-            .into_iter()
-            .collect();
-        apply_chat_completion_event(ev, &self.vendor, &extra, &mut self.timing, |delta| {
+        let key_opt = self.api_key.as_deref().filter(|k| !k.is_empty());
+        let extra: &[&str] = key_opt.as_slice();
+        apply_chat_completion_event(ev, &self.vendor, extra, &mut self.timing, |delta| {
             out.push(OpenAICompatStreamEvent::TextDelta(delta.to_string()));
         })
     }
@@ -1945,13 +1973,9 @@ impl OpenAICompatibleProvider {
         let headers = self.headers()?;
         let payload = self.payload(messages, images, max_tokens);
         let url = self.chat_completions_url();
-        let vendor = self.vendor.clone();
-        let extra_secrets: Vec<&str> = self
-            .api_key
-            .as_deref()
-            .filter(|k| !k.is_empty())
-            .into_iter()
-            .collect();
+        let vendor = &self.vendor;
+        let key_opt = self.api_key.as_deref().filter(|k| !k.is_empty());
+        let extra_secrets: &[&str] = key_opt.as_slice();
 
         let mut timing = StreamTiming::new();
         let mut collected = String::new();
@@ -1962,7 +1986,7 @@ impl OpenAICompatibleProvider {
             payload: &payload,
             base_url: &self.base_url,
             model_spec: &self.name,
-            extra_secrets: &extra_secrets,
+            extra_secrets,
         };
 
         let result = self
@@ -1976,8 +2000,8 @@ impl OpenAICompatibleProvider {
                     if let Some(timing_ref) = t {
                         apply_chat_completion_event(
                             &ev,
-                            &vendor,
-                            &extra_secrets,
+                            vendor,
+                            extra_secrets,
                             timing_ref,
                             |text| {
                                 collected.push_str(text);

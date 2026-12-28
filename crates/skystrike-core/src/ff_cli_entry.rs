@@ -14,7 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::env;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::net::IpAddr;
 use std::path::Path;
 
@@ -328,8 +328,14 @@ pub fn report_lines(text: &str, width: usize, first: &str, rest: Option<&str>) -
         out.extend(wrap_words(text, width, indent, indent));
         return out;
     }
-    let fallback_rest = " ".repeat(first_len);
-    let subsequent = rest.unwrap_or(&fallback_rest);
+    let fallback_rest;
+    let subsequent = match rest {
+        Some(r) => r,
+        None => {
+            fallback_rest = " ".repeat(first_len);
+            &fallback_rest
+        }
+    };
     let out = wrap_words(text, width, first, subsequent);
     if out.is_empty() {
         vec![first.to_string()]
@@ -339,32 +345,29 @@ pub fn report_lines(text: &str, width: usize, first: &str, rest: Option<&str>) -
 }
 
 fn wrap_words(text: &str, width: usize, initial: &str, subsequent: &str) -> Vec<String> {
-    let words: Vec<&str> = text.split_whitespace().collect();
-    if words.is_empty() {
-        return Vec::new();
-    }
     let mut lines = Vec::new();
-    let mut prefix = initial;
+    let initial_len = initial.chars().count();
+    let subsequent_len = subsequent.chars().count();
     let mut current = String::new();
-    let mut current_len = prefix.chars().count();
+    let mut current_len = 0;
 
-    for word in words {
+    for word in text.split_whitespace() {
         let word_len = word.chars().count();
         if current.is_empty() {
-            current.push_str(prefix);
+            current.reserve(initial.len() + word.len());
+            current.push_str(initial);
             current.push_str(word);
-            current_len = prefix.chars().count() + word_len;
+            current_len = initial_len + word_len;
         } else if current_len + 1 + word_len <= width {
             current.push(' ');
             current.push_str(word);
             current_len += 1 + word_len;
         } else {
             lines.push(current);
-            prefix = subsequent;
-            current = String::with_capacity(prefix.len() + word.len());
-            current.push_str(prefix);
+            current = String::with_capacity(subsequent.len() + word.len());
+            current.push_str(subsequent);
             current.push_str(word);
-            current_len = prefix.chars().count() + word_len;
+            current_len = subsequent_len + word_len;
         }
     }
     if !current.is_empty() {
@@ -477,10 +480,10 @@ pub fn key_env_for(vendor: &str) -> Option<&'static str> {
 
 /// Maps a desktop app provider label to its brain vendor name.
 pub fn app_provider_vendor(name: &str) -> Option<&'static str> {
-    let lower = name.trim().to_ascii_lowercase();
+    let trimmed = name.trim();
     APP_PROVIDERS
         .iter()
-        .find(|(label, _)| *label == lower)
+        .find(|(label, _)| label.eq_ignore_ascii_case(trimmed))
         .map(|(_, vendor)| *vendor)
 }
 
@@ -509,30 +512,23 @@ pub fn host_app_name(term_program: Option<&str>) -> String {
 
 /// Extracts the bare hostname from a URL string, stripping scheme, userinfo,
 /// port, path, query, and fragment.
-fn extract_url_host(url: &str) -> Option<String> {
+fn extract_url_host(url: &str) -> Option<&str> {
     let trimmed = url.trim();
-    let after_scheme = match trimmed.split_once("://") {
-        Some((_, rest)) => rest,
-        None => return None,
-    };
-    let authority = after_scheme.split(&['/', '?', '#'][..]).next()?;
+    let (_, after_scheme) = trimmed.split_once("://")?;
+    let authority = after_scheme.split(['/', '?', '#']).next()?;
     let host_port = match authority.rsplit_once('@') {
         Some((_, hp)) => hp,
         None => authority,
     };
-    if host_port.starts_with('[') {
-        let end = host_port.find(']')?;
-        return Some(host_port[1..end].to_ascii_lowercase());
+    if let Some(rest) = host_port.strip_prefix('[') {
+        let end = rest.find(']')?;
+        return Some(&rest[..end]);
     }
     let host = match host_port.rsplit_once(':') {
-        Some((h, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => h,
+        Some((h, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => h,
         _ => host_port,
     };
-    if host.is_empty() {
-        None
-    } else {
-        Some(host.to_ascii_lowercase())
-    }
+    if host.is_empty() { None } else { Some(host) }
 }
 
 /// Returns `true` if `url` targets a loopback address (`localhost`, `*.localhost`,
@@ -541,7 +537,12 @@ pub fn is_loopback_url(url: &str) -> bool {
     let Some(host) = extract_url_host(url) else {
         return false;
     };
-    if host == "localhost" || host == "::1" || host.ends_with(".localhost") {
+    if host.eq_ignore_ascii_case("localhost")
+        || host == "::1"
+        || (host.len() >= ".localhost".len()
+            && host.as_bytes()[host.len() - ".localhost".len()..]
+                .eq_ignore_ascii_case(b".localhost"))
+    {
         return true;
     }
     host.parse::<IpAddr>()
@@ -574,25 +575,40 @@ pub fn safe_url(raw: &str) -> String {
 
 /// Normalizes an Ollama model name with its default registry, namespace, and `:latest` tag.
 pub fn ollama_model_name(model: &str) -> String {
-    let lower = model.trim().to_ascii_lowercase();
-    let stripped = lower
-        .strip_prefix("https://")
-        .or_else(|| lower.strip_prefix("http://"))
-        .unwrap_or(&lower);
-    let mut parts: Vec<String> = stripped.rsplitn(3, '/').map(ToString::to_string).collect();
-    parts.reverse();
-    if parts.len() == 1 {
-        parts.insert(0, "library".to_string());
+    let trimmed = model.trim();
+    let stripped =
+        if trimmed.len() >= 8 && trimmed.as_bytes()[..8].eq_ignore_ascii_case(b"https://") {
+            &trimmed[8..]
+        } else if trimmed.len() >= 7 && trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"http://") {
+            &trimmed[7..]
+        } else {
+            trimmed
+        };
+    let mut it = stripped.rsplitn(3, '/');
+    let p_last = it.next().unwrap_or("");
+    let p_mid = it.next();
+    let p_first = it.next();
+
+    let (registry, namespace, name) = match (p_first, p_mid) {
+        (Some(r), Some(ns)) => (r, ns, p_last),
+        (None, Some(ns)) => ("registry.ollama.ai", ns, p_last),
+        (None, None) => ("registry.ollama.ai", "library", p_last),
+        (Some(_), None) => unreachable!(),
+    };
+    let needs_tag = !name.contains(':');
+    let mut out = String::with_capacity(
+        registry.len() + 1 + namespace.len() + 1 + name.len() + if needs_tag { 7 } else { 0 },
+    );
+    out.push_str(registry);
+    out.push('/');
+    out.push_str(namespace);
+    out.push('/');
+    out.push_str(name);
+    if needs_tag {
+        out.push_str(":latest");
     }
-    if parts.len() == 2 {
-        parts.insert(0, "registry.ollama.ai".to_string());
-    }
-    if let Some(last) = parts.last_mut()
-        && !last.contains(':')
-    {
-        last.push_str(":latest");
-    }
-    parts.join("/")
+    out.make_ascii_lowercase();
+    out
 }
 
 /// Summarizes a `/models` response from a local OpenAI-compatible server.
@@ -794,11 +810,14 @@ pub fn all_good_line(has_app: bool, terminal_ready: bool) -> String {
     if !has_app {
         return format!("All good. Try a safe dry run: {CLI_TRY}");
     }
-    let mut line = "All good. Try a request in Freefall.app: hold the talk shortcut, or click its menu bar icon and type.".to_string();
     if terminal_ready {
-        line.push_str(&format!(" From this terminal: {CLI_TRY}"));
+        format!(
+            "All good. Try a request in Freefall.app: hold the talk shortcut, or click its menu bar icon and type. From this terminal: {CLI_TRY}"
+        )
+    } else {
+        "All good. Try a request in Freefall.app: hold the talk shortcut, or click its menu bar icon and type."
+            .to_string()
     }
-    line
 }
 
 /// Produces actionable fixes for missing terminal permissions.
@@ -903,9 +922,11 @@ pub fn doctor_fixes(
         if let Some(app_name) = &selection.provider
             && app_provider_vendor(app_name) != Some(kv.as_str())
         {
-            fix.push_str(&format!(
-                " This is only for a brain you start in this terminal: Freefall.app uses {app_name}."
-            ));
+            fix.push_str(
+                " This is only for a brain you start in this terminal: Freefall.app uses ",
+            );
+            fix.push_str(app_name);
+            fix.push('.');
         }
         fixes.push(fix);
     } else if let Some(&(_, display_name, start_cmd)) =
@@ -1246,12 +1267,15 @@ pub fn format_run_result(result: &RunResultSummary) -> String {
             result.status, result.turns, result.commands
         );
         if !result.summary.is_empty() {
-            line.push_str(&format!(": {}", result.summary));
+            line.push_str(": ");
+            line.push_str(&result.summary);
         }
         if let Some(err) = &result.error
             && !err.is_empty()
         {
-            line.push_str(&format!(" [{err}]"));
+            line.push_str(" [");
+            line.push_str(err);
+            line.push(']');
         }
         line
     }
@@ -1478,14 +1502,13 @@ where
     } else if let Some(vendor) = kv
         && let Some(src) = key_source(&vendor)
     {
-        let supplied: BTreeSet<&str> = ctx
+        let is_supplied = ctx
             .from_app_keys
             .as_deref()
             .unwrap_or("")
             .split(',')
-            .filter(|s| !s.is_empty())
-            .collect();
-        let origin = if supplied.contains(src.as_str()) {
+            .any(|s| !s.is_empty() && s == src.as_str());
+        let origin = if is_supplied {
             "from Freefall.app (Keychain)"
         } else {
             "from this environment"
@@ -1610,7 +1633,8 @@ pub fn format_replay_output(
     timing_header: &str,
     incomplete_tail: bool,
 ) -> (Vec<String>, i32) {
-    let mut lines = vec![format!("replay {path_display}")];
+    let mut lines = Vec::with_capacity(events.len() + 1);
+    lines.push(format!("replay {path_display}"));
     let mut timing_rows = Vec::new();
     for event in events {
         match event {
@@ -1640,6 +1664,7 @@ pub fn format_replay_output(
         }
     }
     if !timing_rows.is_empty() {
+        lines.reserve(timing_rows.len() + 2);
         lines.push(String::new());
         lines.push(timing_header.to_string());
         for row in timing_rows {
@@ -1657,8 +1682,9 @@ pub fn median_f64(values: &[f64]) -> Option<f64> {
         return None;
     }
     let mut sorted = values.to_vec();
-    sorted.sort_by(|a, b| a.total_cmp(b));
-    Some(sorted[sorted.len() / 2])
+    let mid = sorted.len() / 2;
+    let (_, median, _) = sorted.select_nth_unstable_by(mid, f64::total_cmp);
+    Some(*median)
 }
 
 /// Computes the upper-middle median for byte sizes.
@@ -1667,8 +1693,9 @@ pub fn median_usize(values: &[usize]) -> Option<usize> {
         return None;
     }
     let mut sorted = values.to_vec();
-    sorted.sort_unstable();
-    Some(sorted[sorted.len() / 2])
+    let mid = sorted.len() / 2;
+    let (_, median, _) = sorted.select_nth_unstable(mid);
+    Some(*median)
 }
 
 /// Summary statistics for `freefall bench capture`.
@@ -1737,38 +1764,27 @@ pub fn format_models_text(
     vision: bool,
     tools: bool,
 ) -> Vec<String> {
-    let mut parts = Vec::new();
-    if vision {
-        parts.push("take images");
-    }
-    if tools {
-        parts.push("call tools");
-    }
-    let wants = if parts.is_empty() {
-        String::new()
-    } else {
-        format!(" that {}", parts.join(" and "))
+    let wants = match (vision, tools) {
+        (true, true) => " that take images and call tools",
+        (true, false) => " that take images",
+        (false, true) => " that call tools",
+        (false, false) => "",
     };
-    let mut lines = vec![format!(
+    let mut lines = Vec::with_capacity(filtered.len() + 2);
+    lines.push(format!(
         "{} models{wants}: {} of {} (catalog from {}, {})",
         snapshot.vendor,
         filtered.len(),
         snapshot.models.len(),
         snapshot.date,
         snapshot.source
-    )];
+    ));
     for m in filtered {
-        let mut caps = Vec::new();
-        if m.vision {
-            caps.push("images");
-        }
-        if m.tools {
-            caps.push("tools");
-        }
-        let caps_str = if caps.is_empty() {
-            "-".to_string()
-        } else {
-            caps.join(",")
+        let caps_str = match (m.vision, m.tools) {
+            (true, true) => "images,tools",
+            (true, false) => "images",
+            (false, true) => "tools",
+            (false, false) => "-",
         };
         let mark = if m.tested {
             "  tested with Freefall"
@@ -1812,8 +1828,8 @@ impl NotesJsonResponse {
     /// Serializes as strict ASCII-only JSON (escaping non-ASCII chars as `\uXXXX`),
     /// matching Python's `json.dumps(out, ensure_ascii=True)`.
     pub fn to_ascii_json(&self) -> String {
-        let mut out = String::from("{");
-        out.push_str("\"ok\":");
+        let mut out = String::with_capacity(64 + self.apps.len() * 32);
+        out.push_str("{\"ok\":");
         out.push_str(if self.ok { "true" } else { "false" });
         out.push_str(",\"error\":");
         push_json_opt_str(&mut out, self.error.as_deref());
@@ -1860,13 +1876,13 @@ fn push_ascii_json_str(out: &mut String, s: &str) {
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
             c if (c as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", c as u32));
+                let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c if c.is_ascii() => out.push(c),
             c => {
                 let mut buf = [0u16; 2];
                 for unit in c.encode_utf16(&mut buf) {
-                    out.push_str(&format!("\\u{unit:04x}"));
+                    let _ = write!(out, "\\u{unit:04x}");
                 }
             }
         }
@@ -1894,7 +1910,7 @@ pub fn format_speech_status_lines(
     if !python_supported {
         return vec!["unavailable".to_string()];
     }
-    let mut lines = Vec::new();
+    let mut lines = Vec::with_capacity(SPEECH_MODEL_SPECS.len() + usize::from(!runtime_available));
     if !runtime_available {
         lines.push("needs-runtime".to_string());
     }
@@ -2176,8 +2192,7 @@ pub enum BrainCliCommand {
 }
 
 struct Cursor {
-    args: Vec<String>,
-    idx: usize,
+    iter: std::vec::IntoIter<String>,
 }
 
 impl Cursor {
@@ -2186,25 +2201,23 @@ impl Cursor {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
+        let args: Vec<String> = argv.into_iter().map(Into::into).collect();
         Self {
-            args: argv.into_iter().map(Into::into).collect(),
-            idx: 0,
+            iter: args.into_iter(),
         }
     }
 
     fn next(&mut self) -> Option<String> {
-        if self.idx < self.args.len() {
-            let item = self.args[self.idx].clone();
-            self.idx += 1;
-            Some(item)
-        } else {
-            None
-        }
+        self.iter.next()
     }
 
-    fn take_value(&mut self, flag: &str, inline: Option<String>) -> Result<String, CliError> {
+    fn collect_rest(&mut self) -> Vec<String> {
+        self.iter.by_ref().collect()
+    }
+
+    fn take_value(&mut self, flag: &str, inline: Option<&str>) -> Result<String, CliError> {
         match inline {
-            Some(v) => Ok(v),
+            Some(v) => Ok(v.to_string()),
             None => self
                 .next()
                 .ok_or_else(|| CliError::MissingValue(flag.to_string())),
@@ -2212,9 +2225,9 @@ impl Cursor {
     }
 }
 
-fn split_flag(token: &str) -> (&str, Option<String>) {
+fn split_flag(token: &str) -> (&str, Option<&str>) {
     match token.split_once('=') {
-        Some((name, val)) => (name, Some(val.to_string())),
+        Some((name, val)) => (name, Some(val)),
         None => (token, None),
     }
 }
@@ -2277,7 +2290,7 @@ fn parse_choice(flag: &str, value: &str, choices: &[&str]) -> Result<String, Cli
 
 fn parse_common_flag(
     flag: &str,
-    inline: Option<String>,
+    inline: Option<&str>,
     cur: &mut Cursor,
     common: &mut CommonArgs,
 ) -> Result<bool, CliError> {
@@ -2369,7 +2382,7 @@ fn parse_run_args(cur: &mut Cursor) -> Result<RunArgs, CliError> {
     let mut saw_dry_run = false;
     while let Some(tok) = cur.next() {
         let (flag, inline) = split_flag(&tok);
-        if parse_common_flag(flag, inline.clone(), cur, &mut out.common)? {
+        if parse_common_flag(flag, inline, cur, &mut out.common)? {
             continue;
         }
         match flag {
@@ -2432,7 +2445,7 @@ fn parse_doctor_args(cur: &mut Cursor) -> Result<DoctorArgs, CliError> {
     let mut out = DoctorArgs::default();
     while let Some(tok) = cur.next() {
         let (flag, inline) = split_flag(&tok);
-        if parse_common_flag(flag, inline.clone(), cur, &mut out.common)? {
+        if parse_common_flag(flag, inline, cur, &mut out.common)? {
             continue;
         }
         match flag {
@@ -2542,7 +2555,7 @@ fn parse_bench_args(cur: &mut Cursor) -> Result<BenchArgs, CliError> {
             continue;
         }
         let (flag, inline) = split_flag(&tok);
-        if parse_common_flag(flag, inline.clone(), cur, &mut out.common)? {
+        if parse_common_flag(flag, inline, cur, &mut out.common)? {
             continue;
         }
         match flag {
@@ -2664,10 +2677,7 @@ fn parse_mcp_args(cur: &mut Cursor) -> Result<McpArgs, CliError> {
 
 fn parse_update_args(cur: &mut Cursor) -> Result<UpdateArgs, CliError> {
     let action = cur.next();
-    let mut rest = Vec::new();
-    while let Some(tok) = cur.next() {
-        rest.push(tok);
-    }
+    let rest = cur.collect_rest();
     Ok(UpdateArgs { action, rest })
 }
 
@@ -2711,8 +2721,8 @@ fn parse_notes_args(cur: &mut Cursor) -> Result<NotesArgs, CliError> {
                 )));
             }
             NotesCommand::Add {
-                app: positional[1].clone(),
-                text: positional[2].clone(),
+                app: std::mem::take(&mut positional[1]),
+                text: std::mem::take(&mut positional[2]),
             }
         }
         Some("remove") => {
@@ -2728,7 +2738,7 @@ fn parse_notes_args(cur: &mut Cursor) -> Result<NotesArgs, CliError> {
                 )));
             }
             NotesCommand::Remove {
-                app: positional[1].clone(),
+                app: std::mem::take(&mut positional[1]),
             }
         }
         Some("clear") => {
@@ -2783,26 +2793,22 @@ impl ClientArgs {
         I: IntoIterator<Item = S>,
         S: Into<String>,
     {
-        let items: Vec<String> = argv.into_iter().map(Into::into).collect();
+        let mut iter = argv.into_iter().map(Into::<String>::into);
         let mut out = Self::default();
-        let mut i = 0;
-        while i < items.len() {
-            let a = &items[i];
+        while let Some(a) = iter.next() {
             if let Some(key) = a.strip_prefix("--") {
                 if let Some((k, v)) = key.split_once('=') {
                     out.options.insert(k.to_string(), v.to_string());
                 } else if CLIENT_FLAG_NAMES.contains(&key) {
                     out.flags.insert(key.to_string());
-                } else if i + 1 < items.len() {
-                    out.options.insert(key.to_string(), items[i + 1].clone());
-                    i += 1;
+                } else if let Some(val) = iter.next() {
+                    out.options.insert(key.to_string(), val);
                 } else {
                     out.flags.insert(key.to_string());
                 }
             } else {
-                out.positional.push(a.clone());
+                out.positional.push(a);
             }
-            i += 1;
         }
         out
     }
@@ -2952,12 +2958,11 @@ where
     I: IntoIterator<Item = S>,
     S: Into<String>,
 {
-    let mut items: Vec<String> = argv.into_iter().map(Into::into).collect();
-    if items.is_empty() {
+    let mut iter = argv.into_iter().map(Into::<String>::into);
+    let Some(sub) = iter.next() else {
         return Err(CliError::Usage(CLIENT_USAGE.to_string()));
-    }
-    let sub = items.remove(0);
-    let args = ClientArgs::parse(items);
+    };
+    let args = ClientArgs::parse(iter);
     match sub.as_str() {
         "ax" => {
             let app = args
@@ -3009,11 +3014,13 @@ where
                     "act refuses drive mode; use the app with explicit consent".to_string(),
                 ));
             }
+            let app = args.app().map(ToString::to_string);
+            let prefer_ax = !args.has_flag("no-ax");
             Ok(ClientCommand::Act {
-                lines: args.positional.clone(),
+                lines: args.positional,
                 mode,
-                app: args.app().map(ToString::to_string),
-                prefer_ax: !args.has_flag("no-ax"),
+                app,
+                prefer_ax,
             })
         }
         "hit" => {
@@ -3052,11 +3059,13 @@ where
                 .get("reads")
                 .and_then(|s| s.parse::<usize>().ok())
                 .unwrap_or(1);
+            let app = app.to_string();
+            let json = args.has_flag("json");
             Ok(ClientCommand::Elements {
-                app: app.to_string(),
-                lines: args.positional.clone(),
+                app,
+                lines: args.positional,
                 mode,
-                json: args.has_flag("json"),
+                json,
                 reads,
             })
         }

@@ -707,12 +707,15 @@ pub enum ReplyBlock {
 /// Strips `**bold**` markers and leading markdown heading hashes (`#..######`) for screen readers.
 #[must_use]
 pub fn without_marks(text: &str) -> String {
-    let mut out_lines = Vec::new();
-    for line in text.split('\n') {
+    let mut out = String::with_capacity(text.len());
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
         let stripped = strip_heading_prefix(line);
-        out_lines.push(strip_bold_marks(stripped));
+        push_stripped_bold_marks(stripped, &mut out);
     }
-    out_lines.join("\n")
+    out
 }
 
 fn strip_heading_prefix(line: &str) -> &str {
@@ -735,8 +738,7 @@ fn strip_heading_prefix(line: &str) -> &str {
     line
 }
 
-fn strip_bold_marks(line: &str) -> String {
-    let mut out = String::with_capacity(line.len());
+fn push_stripped_bold_marks(line: &str, out: &mut String) {
     let mut rest = line;
     while let Some(start) = rest.find("**") {
         out.push_str(&rest[..start]);
@@ -753,7 +755,6 @@ fn strip_bold_marks(line: &str) -> String {
         }
     }
     out.push_str(rest);
-    out
 }
 
 /// Parses inline `**bold**` and `https://...` spans (mirrors `inline()` in `bar.js`).
@@ -763,34 +764,38 @@ fn strip_bold_marks(line: &str) -> String {
 #[must_use]
 pub fn parse_inline(text: &str) -> Vec<ReplyInline> {
     let mut spans = Vec::new();
-    let mut plain = String::new();
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut plain_start = 0;
     let mut i = 0;
-    let len = text.len();
-
-    let flush_plain = |plain: &mut String, spans: &mut Vec<ReplyInline>| {
-        if !plain.is_empty() {
-            spans.push(ReplyInline::Text(std::mem::take(plain)));
-        }
-    };
 
     while i < len {
+        if bytes[i] != b'*' && bytes[i] != b'h' {
+            i += 1;
+            continue;
+        }
+
         let rest = &text[i..];
 
         // **bold** (no newlines, no nested asterisks, non-empty inner text)
-        if rest.starts_with("**")
+        if bytes[i] == b'*'
+            && rest.starts_with("**")
             && let Some(end_rel) = rest[2..].find("**")
         {
             let inner = &rest[2..2 + end_rel];
             if !inner.is_empty() && !inner.contains('*') && !inner.contains('\n') {
-                flush_plain(&mut plain, &mut spans);
+                if plain_start < i {
+                    spans.push(ReplyInline::Text(text[plain_start..i].to_owned()));
+                }
                 spans.push(ReplyInline::Bold(inner.to_owned()));
                 i += 4 + end_rel;
+                plain_start = i;
                 continue;
             }
         }
 
         // https:// link (excludes whitespace and <>"”)], trims trailing .,;:!?)
-        if rest.starts_with("https://") {
+        if bytes[i] == b'h' && rest.starts_with("https://") {
             let body_start = "https://".len();
             let mut end_rel = body_start;
             for (offset, ch) in rest[body_start..].char_indices() {
@@ -799,31 +804,24 @@ pub fn parse_inline(text: &str) -> Vec<ReplyInline> {
                 }
                 end_rel = body_start + offset + ch.len_utf8();
             }
-            let mut url = &rest[..end_rel];
-            while let Some(last) = url.chars().last() {
-                if matches!(last, '.' | ',' | ';' | ':' | '!' | '?') {
-                    url = &url[..url.len() - last.len_utf8()];
-                } else {
-                    break;
-                }
-            }
+            let url = rest[..end_rel].trim_end_matches(['.', ',', ';', ':', '!', '?']);
             if url.len() > body_start {
-                flush_plain(&mut plain, &mut spans);
+                if plain_start < i {
+                    spans.push(ReplyInline::Text(text[plain_start..i].to_owned()));
+                }
                 spans.push(ReplyInline::Link(url.to_owned()));
                 i += url.len();
+                plain_start = i;
                 continue;
             }
         }
 
-        if let Some(ch) = rest.chars().next() {
-            plain.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
+        i += 1;
     }
 
-    flush_plain(&mut plain, &mut spans);
+    if plain_start < len {
+        spans.push(ReplyInline::Text(text[plain_start..len].to_owned()));
+    }
     spans
 }
 
@@ -927,10 +925,8 @@ pub fn sync_reply_blocks(current: &mut Vec<ReplyBlock>, next: Vec<ReplyBlock>) -
     }
 
     if next_len > current.len() {
-        for candidate in iter {
-            current.push(candidate);
-            changes += 1;
-        }
+        changes += next_len - current.len();
+        current.extend(iter);
     } else if current.len() > next_len {
         changes += current.len() - next_len;
         current.truncate(next_len);
@@ -1132,9 +1128,11 @@ pub fn format_clock(seconds: u32) -> String {
 pub fn format_recording_label(elapsed_secs: u32, total_secs: u32) -> String {
     let clamped = elapsed_secs.min(total_secs);
     format!(
-        "Recording, {} of {}",
-        format_clock(clamped),
-        format_clock(total_secs)
+        "Recording, {}:{:02} of {}:{:02}",
+        clamped / 60,
+        clamped % 60,
+        total_secs / 60,
+        total_secs % 60
     )
 }
 
@@ -1544,15 +1542,16 @@ impl BarState {
         self.done_timer_due_ms = None;
         self.recording_clock = None;
         self.mode = next;
-        self.said = text.clone();
         self.hint.clear();
         if !matches!(next, BarMode::Idle | BarMode::Listening) {
             self.close_sheet(out);
         }
         if next == BarMode::Listening {
+            self.said = text;
             self.wave.start();
             self.announce("Listening", out);
         } else {
+            self.said = text.clone();
             self.wave.stop();
             self.announce(text, out);
         }
@@ -1898,10 +1897,11 @@ impl BarState {
             self.start_error_due_ms = None;
             self.close_sheet(&mut out);
             let editor = self.lesson.as_ref().is_some_and(|l| l.editor);
-            let text = self.draft.clone();
-            if !editor {
-                self.draft.clear();
-            }
+            let text = if editor {
+                self.draft.clone()
+            } else {
+                std::mem::take(&mut self.draft)
+            };
             out.push(BarCommand::SubmitCommand { text, editor });
             return out;
         }
@@ -1919,7 +1919,8 @@ impl BarState {
     /// Updates `draft` text and fires `Warm` when the first character is typed outside lesson/Wayland.
     pub fn set_draft(&mut self, next: String) -> Vec<BarCommand> {
         let mut out = Vec::new();
-        let became_len_one = self.draft.chars().count() != 1 && next.chars().count() == 1;
+        let became_len_one =
+            self.draft.chars().take(2).count() != 1 && next.chars().take(2).count() == 1;
         self.draft = next;
         if became_len_one && self.lesson.is_none() && !self.prefs.wayland {
             out.push(BarCommand::Warm);
@@ -1940,7 +1941,7 @@ impl BarState {
         if !self.waiting && !paused && !listening_empty {
             return None;
         }
-        if mods.has_shortcut_mod() || text.chars().count() != 1 {
+        if mods.has_shortcut_mod() || text.chars().take(2).count() != 1 {
             return None;
         }
         if text == " " && on_button {
@@ -1979,7 +1980,7 @@ impl BarState {
                 });
             }
             if kind == SheetKind::Offer
-                && let Some(close_action) = self.offer_close_action.clone()
+                && let Some(close_action) = self.offer_close_action.take()
             {
                 out.push(BarCommand::Next {
                     action: close_action,
@@ -2033,15 +2034,15 @@ impl BarState {
     /// Handles clicking the close button on a reply sheet.
     pub fn click_close_reply(&mut self) -> Vec<BarCommand> {
         let mut out = Vec::new();
-        let pres = self.presentation(approximate_text_width(&self.said));
-        if !pres.close_reply_visible {
-            return out;
-        }
-        if self
-            .sheet
-            .as_ref()
-            .is_some_and(|s| s.kind == SheetKind::Reply)
-        {
+        let can_close = self.lesson.is_none()
+            && self.mode == BarMode::Idle
+            && !self.voice
+            && !self.busy
+            && self
+                .sheet
+                .as_ref()
+                .is_some_and(|s| s.kind == SheetKind::Reply);
+        if can_close {
             self.close_sheet(&mut out);
             out.push(BarCommand::Hide);
         }
@@ -2401,20 +2402,20 @@ pub fn show_floating_bar(
     origin: Pos2,
     time_secs: f64,
 ) -> BarRenderOutput {
-    let mut output = BarRenderOutput {
-        commands: Vec::new(),
-        rect: Rect::from_min_size(origin, Vec2::ZERO),
-        input_has_focus: false,
-        presentation: state.presentation(approximate_text_width(&state.said)),
-    };
+    let mut output = None;
     egui::Area::new(Id::new("skystrike-os-bar-area"))
         .order(Order::Foreground)
         .fixed_pos(origin)
         .movable(false)
         .show(ctx, |ui| {
-            output = show_bar(ui, state, time_secs);
+            output = Some(show_bar(ui, state, time_secs));
         });
-    output
+    output.unwrap_or_else(|| BarRenderOutput {
+        commands: Vec::new(),
+        rect: Rect::from_min_size(origin, Vec2::ZERO),
+        input_has_focus: false,
+        presentation: state.presentation(approximate_text_width(&state.said)),
+    })
 }
 
 /// Renders the floating OpenSky command bar and any open sheet (`Reply`, `Notice`, `Offer`,
@@ -2453,12 +2454,19 @@ where
     } else {
         &state.said
     };
-    let measured_w = ui
-        .painter()
-        .layout_no_wrap(measure_source.clone(), font_body(14.0), tokens.text)
-        .size()
-        .x;
+    let measured_w = if measure_source.is_empty() || state.sheet.is_some() || state.settings_open {
+        0.0
+    } else {
+        ui.painter()
+            .layout_no_wrap(measure_source.clone(), font_body(14.0), tokens.text)
+            .size()
+            .x
+    };
     let pres = state.presentation(measured_w);
+
+    let can_type_instead = state.waiting
+        || state.mode == BarMode::Paused
+        || (state.mode == BarMode::Listening && state.said.is_empty());
 
     // Handle keyboard events before drawing widgets.
     let (esc_pressed, enter_repeat, tab_mods, typed_chars) = ui.input(|i| {
@@ -2485,15 +2493,17 @@ where
             None
         };
         let mut chars = Vec::new();
-        let mods = KeyMods {
-            ctrl: i.modifiers.ctrl,
-            alt: i.modifiers.alt,
-            meta: i.modifiers.command,
-            shift: i.modifiers.shift,
-        };
-        for ev in &i.events {
-            if let egui::Event::Text(t) = ev {
-                chars.push((t.clone(), mods));
+        if can_type_instead {
+            let mods = KeyMods {
+                ctrl: i.modifiers.ctrl,
+                alt: i.modifiers.alt,
+                meta: i.modifiers.command,
+                shift: i.modifiers.shift,
+            };
+            for ev in &i.events {
+                if let egui::Event::Text(t) = ev {
+                    chars.push((t.clone(), mods));
+                }
             }
         }
         (esc, repeat_enter, tab, chars)
@@ -2725,7 +2735,7 @@ fn render_command_row(
 
                 // Prompt input (#prompt) or live words (#words)
                 if pres.input_visible {
-                    let prev_draft = state.draft.clone();
+                    let prev_was_len_one = state.draft.chars().take(2).count() == 1;
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut state.draft)
                             .id(input_id)
@@ -2743,10 +2753,12 @@ fn render_command_row(
                         resp.request_focus();
                     }
                     input_has_focus = resp.has_focus();
-                    if state.draft != prev_draft {
-                        let new_draft = std::mem::take(&mut state.draft);
-                        state.draft = prev_draft;
-                        commands.extend(state.set_draft(new_draft));
+                    if !prev_was_len_one
+                        && state.draft.chars().take(2).count() == 1
+                        && state.lesson.is_none()
+                        && !state.prefs.wayland
+                    {
+                        commands.push(BarCommand::Warm);
                     }
                     let submitted = resp.lost_focus()
                         && ui.input(|i| i.key_pressed(Key::Enter))
@@ -2882,11 +2894,6 @@ fn render_sheet(
         })
         .show(ui, |ui| match kind {
             SheetKind::Reply => {
-                let blocks = state
-                    .sheet
-                    .as_ref()
-                    .map(|s| s.reply_blocks.clone())
-                    .unwrap_or_default();
                 let reply_max_h = max_height.min(REPLY_MAX_HEIGHT);
                 let scroll = ScrollArea::vertical()
                     .id_salt("skystrike-os-bar-reply-scroll")
@@ -2894,8 +2901,10 @@ fn render_sheet(
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 10.0;
-                        for block in &blocks {
-                            render_reply_block(ui, block, tokens, commands);
+                        if let Some(sheet) = &state.sheet {
+                            for block in &sheet.reply_blocks {
+                                render_reply_block(ui, block, tokens, commands);
+                            }
                         }
                     });
                 if let Some(sheet) = &mut state.sheet {
@@ -2903,48 +2912,58 @@ fn render_sheet(
                 }
             }
             SheetKind::Notice | SheetKind::Offer | SheetKind::Update => {
-                let Some(notice) = state.sheet.as_ref().and_then(|s| s.notice.clone()) else {
-                    return;
-                };
-                ui.label(
-                    RichText::new(&notice.title)
-                        .font(font_semibold(17.0))
-                        .color(tokens.text),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(&notice.text)
-                        .font(font_body(14.0))
-                        .color(tokens.text_2),
-                );
-                ui.add_space(16.0);
+                let mut clicked_left = false;
+                let mut clicked_right = false;
+                {
+                    let Some(notice) = state.sheet.as_ref().and_then(|s| s.notice.as_ref()) else {
+                        return;
+                    };
+                    ui.label(
+                        RichText::new(&notice.title)
+                            .font(font_semibold(17.0))
+                            .color(tokens.text),
+                    );
+                    ui.add_space(4.0);
+                    ui.label(
+                        RichText::new(&notice.text)
+                            .font(font_body(14.0))
+                            .color(tokens.text_2),
+                    );
+                    ui.add_space(16.0);
 
-                if let Some(pct) = notice.progress {
-                    paint_progress_bar(ui, pct, tokens);
-                    ui.add_space(14.0);
+                    if let Some(pct) = notice.progress {
+                        paint_progress_bar(ui, pct, tokens);
+                        ui.add_space(14.0);
+                    }
+
+                    if notice.left.is_some() || notice.right.is_some() {
+                        ui.horizontal(|ui| {
+                            let count = usize::from(notice.left.is_some())
+                                + usize::from(notice.right.is_some());
+                            let btn_w = if count == 2 {
+                                (ui.available_width() - 9.0) * 0.5
+                            } else {
+                                ui.available_width()
+                            };
+                            ui.spacing_mut().item_spacing.x = 9.0;
+                            if let Some(left) = &notice.left
+                                && sheet_action_button(ui, &left.label, false, btn_w, tokens)
+                            {
+                                clicked_left = true;
+                            }
+                            if let Some(right) = &notice.right
+                                && sheet_action_button(ui, &right.label, true, btn_w, tokens)
+                            {
+                                clicked_right = true;
+                            }
+                        });
+                    }
                 }
-
-                if notice.left.is_some() || notice.right.is_some() {
-                    ui.horizontal(|ui| {
-                        let count = usize::from(notice.left.is_some())
-                            + usize::from(notice.right.is_some());
-                        let btn_w = if count == 2 {
-                            (ui.available_width() - 9.0) * 0.5
-                        } else {
-                            ui.available_width()
-                        };
-                        ui.spacing_mut().item_spacing.x = 9.0;
-                        if let Some(left) = &notice.left
-                            && sheet_action_button(ui, &left.label, false, btn_w, tokens)
-                        {
-                            commands.extend(state.click_notice_button(false));
-                        }
-                        if let Some(right) = &notice.right
-                            && sheet_action_button(ui, &right.label, true, btn_w, tokens)
-                        {
-                            commands.extend(state.click_notice_button(true));
-                        }
-                    });
+                if clicked_left {
+                    commands.extend(state.click_notice_button(false));
+                }
+                if clicked_right {
+                    commands.extend(state.click_notice_button(true));
                 }
             }
         });
@@ -3053,16 +3072,26 @@ pub fn paint_wave(
         (ink.gamma_multiply(0.95), 1.0_f32, 0.85_f32),
     ];
 
+    let steps = ((w / 2.0).ceil() as usize).max(2);
+    let inv_steps = 1.0 / steps as f32;
+    let amp = (4.0 + level * 19.0) * (h / 26.0);
+    let left = rect.left();
+    let top_bound = rect.top();
+
     for (color, pace, stretch) in layers {
         let mut mesh = Mesh::default();
-        let steps = ((w / 2.0).ceil() as usize).max(2);
+        mesh.vertices.reserve((steps + 1) * 2);
+        mesh.indices.reserve(steps * 6);
+        let time_phase = t / (900.0 * pace);
+        let seed = 5.0 + pace * 9.0;
         for s in 0..=steps {
-            let x_local = (s as f32 / steps as f32) * w;
-            let edge = (std::f32::consts::PI * (x_local / w)).sin();
-            let peak = ridge_noise((x_local / w) * 4.5 + t / (900.0 * pace), 5.0 + pace * 9.0);
-            let y_offset = edge * (2.0 + peak * (4.0 + level * 19.0) * (h / 26.0)) * stretch;
-            let top = Pos2::new(rect.left() + x_local, (base_y - y_offset).max(rect.top()));
-            let bot = Pos2::new(rect.left() + x_local, base_y);
+            let u = s as f32 * inv_steps;
+            let x = left + u * w;
+            let edge = (std::f32::consts::PI * u).sin();
+            let peak = ridge_noise(u * 4.5 + time_phase, seed);
+            let y_offset = edge * (2.0 + peak * amp) * stretch;
+            let top = Pos2::new(x, (base_y - y_offset).max(top_bound));
+            let bot = Pos2::new(x, base_y);
             let idx = (s as u32) * 2;
             mesh.colored_vertex(top, color);
             mesh.colored_vertex(bot, color);
@@ -3335,8 +3364,9 @@ fn paint_icon(painter: &egui::Painter, c: Pos2, icon: BarIcon, color: Color32) {
             painter.circle_stroke(c, 5.6, Stroke::new(1.2, color.gamma_multiply(0.8)));
             for k in 0..8 {
                 let a = (k as f32 / 8.0) * std::f32::consts::TAU;
-                let p0 = Pos2::new(c.x + a.cos() * 5.2, c.y + a.sin() * 5.2);
-                let p1 = Pos2::new(c.x + a.cos() * 7.2, c.y + a.sin() * 7.2);
+                let (sin, cos) = a.sin_cos();
+                let p0 = Pos2::new(c.x + cos * 5.2, c.y + sin * 5.2);
+                let p1 = Pos2::new(c.x + cos * 7.2, c.y + sin * 7.2);
                 painter.line_segment([p0, p1], Stroke::new(1.6, color));
             }
         }

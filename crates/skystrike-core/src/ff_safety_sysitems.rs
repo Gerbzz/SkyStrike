@@ -96,14 +96,30 @@ impl FromStr for SystemAction {
     type Err = ();
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "log out" | "log_out" | "logout" => Ok(Self::LogOut),
-            "lock" => Ok(Self::Lock),
-            "sleep" => Ok(Self::Sleep),
-            "restart" => Ok(Self::Restart),
-            "shut down" | "shut_down" | "shutdown" => Ok(Self::ShutDown),
-            "force quit" | "force_quit" | "forcequit" => Ok(Self::ForceQuit),
-            _ => Err(()),
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("log out")
+            || t.eq_ignore_ascii_case("log_out")
+            || t.eq_ignore_ascii_case("logout")
+        {
+            Ok(Self::LogOut)
+        } else if t.eq_ignore_ascii_case("lock") {
+            Ok(Self::Lock)
+        } else if t.eq_ignore_ascii_case("sleep") {
+            Ok(Self::Sleep)
+        } else if t.eq_ignore_ascii_case("restart") {
+            Ok(Self::Restart)
+        } else if t.eq_ignore_ascii_case("shut down")
+            || t.eq_ignore_ascii_case("shut_down")
+            || t.eq_ignore_ascii_case("shutdown")
+        {
+            Ok(Self::ShutDown)
+        } else if t.eq_ignore_ascii_case("force quit")
+            || t.eq_ignore_ascii_case("force_quit")
+            || t.eq_ignore_ascii_case("forcequit")
+        {
+            Ok(Self::ForceQuit)
+        } else {
+            Err(())
         }
     }
 }
@@ -139,11 +155,21 @@ impl FromStr for Platform {
     type Err = ();
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.trim().to_ascii_lowercase().as_str() {
-            "macos" | "mac" | "darwin" => Ok(Self::MacOs),
-            "windows" | "win" | "win32" => Ok(Self::Windows),
-            "linux" => Ok(Self::Linux),
-            _ => Err(()),
+        let t = s.trim();
+        if t.eq_ignore_ascii_case("macos")
+            || t.eq_ignore_ascii_case("mac")
+            || t.eq_ignore_ascii_case("darwin")
+        {
+            Ok(Self::MacOs)
+        } else if t.eq_ignore_ascii_case("windows")
+            || t.eq_ignore_ascii_case("win")
+            || t.eq_ignore_ascii_case("win32")
+        {
+            Ok(Self::Windows)
+        } else if t.eq_ignore_ascii_case("linux") {
+            Ok(Self::Linux)
+        } else {
+            Err(())
         }
     }
 }
@@ -293,43 +319,44 @@ pub fn effect_for(action: &str) -> Option<&'static str> {
 
 /// Returns `true` if `kind` is one of [`NOT_PRESSED`] (`"cell"`, `"text"`, `"field"`).
 pub fn is_not_pressed(kind: &str) -> bool {
-    let lower = kind.trim().to_ascii_lowercase();
-    NOT_PRESSED.contains(&lower.as_str())
+    let trimmed = kind.trim();
+    NOT_PRESSED.iter().any(|k| trimmed.eq_ignore_ascii_case(k))
 }
 
 /// Returns `true` if `el` represents a menu item (by role or `layer == "menu"`).
 pub fn is_menu_item(el: &SystemUiElement) -> bool {
-    if let Some(role) = el.role.as_deref() {
-        let lower = role.to_ascii_lowercase();
-        if matches!(lower.as_str(), "axmenuitem" | "menuitem" | "menu item") {
-            return true;
-        }
+    el.role.as_deref().is_some_and(|role| {
+        role.eq_ignore_ascii_case("axmenuitem")
+            || role.eq_ignore_ascii_case("menuitem")
+            || role.eq_ignore_ascii_case("menu item")
+    }) || el.layer.as_deref() == Some("menu")
+}
+
+fn normalize_host_name(app: &str) -> Option<String> {
+    let trimmed = app.trim();
+    if trimmed.is_empty() {
+        return None;
     }
-    el.layer.as_deref() == Some("menu")
+    let base = trimmed.rsplit(['/', '\\']).next().unwrap_or(trimmed);
+    let mut lower = base.to_lowercase();
+    if lower.ends_with(".exe") {
+        lower.truncate(lower.len() - 4);
+    }
+    Some(lower)
 }
 
 /// Normalizes app names or bundle IDs the way [`SYSTEM_UI`] lists them:
 /// trimmed, lowercase, path prefix stripped (`\` and `/`), and trailing `".exe"` removed.
 pub fn host_names(apps: &[&str]) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for app in apps {
-        let trimmed = app.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let lower = trimmed.to_lowercase().replace('\\', "/");
-        let base = lower.rsplit('/').next().unwrap_or(&lower);
-        let stripped = base.strip_suffix(".exe").unwrap_or(base);
-        out.insert(stripped.to_string());
-    }
-    out
+    apps.iter()
+        .filter_map(|app| normalize_host_name(app))
+        .collect()
 }
 
 /// Returns `true` if any of `apps` names a known system UI host in [`SYSTEM_UI`].
 pub fn system_host(apps: &[&str]) -> bool {
-    host_names(apps)
-        .iter()
-        .any(|name| SYSTEM_UI.contains(&name.as_str()))
+    apps.iter()
+        .any(|app| normalize_host_name(app).is_some_and(|name| SYSTEM_UI.contains(&name.as_str())))
 }
 
 fn is_apple_menu_item(el: &SystemUiElement) -> bool {
@@ -360,9 +387,13 @@ pub fn system_dialog(text: &str) -> bool {
     if text.trim().is_empty() {
         return false;
     }
-    let slice: String = text.chars().take(MAX_DIALOG_TEXT_LEN).collect();
+    let end = text
+        .char_indices()
+        .nth(MAX_DIALOG_TEXT_LEN)
+        .map_or(text.len(), |(i, _)| i);
+    let slice = &text[..end];
     let dialog = &patterns().system_dialog;
-    readings(&slice).iter().any(|r| dialog.is_match(r))
+    readings(slice).iter().any(|r| dialog.is_match(r))
 }
 
 /// Returns `true` when `el`'s title alone may name a system item:
@@ -503,29 +534,24 @@ pub fn request_named_actions(request: &str) -> Vec<SystemAction> {
 /// Splits camelCase (`[a-z0-9][A-Z]`), replaces runs of `_`, `-`, `.`, `:`, and
 /// whitespace with a single space, trims, and casefolds.
 fn normalize_identifier(trimmed: &str) -> String {
-    let mut split = String::with_capacity(trimmed.len() + 8);
+    let mut collapsed = String::with_capacity(trimmed.len() + 8);
     let mut prev_lower_or_digit = false;
-    for c in trimmed.chars() {
-        if prev_lower_or_digit && c.is_ascii_uppercase() {
-            split.push(' ');
-        }
-        split.push(c);
-        prev_lower_or_digit = c.is_ascii_lowercase() || c.is_ascii_digit();
-    }
-
-    let mut collapsed = String::with_capacity(split.len());
     let mut need_space = false;
-    for c in split.chars() {
+    for c in trimmed.chars() {
         if matches!(c, '_' | '-' | '.' | ':') || c.is_whitespace() {
             if !collapsed.is_empty() {
                 need_space = true;
             }
+            prev_lower_or_digit = false;
         } else {
-            if need_space {
-                collapsed.push(' ');
+            if need_space || (prev_lower_or_digit && c.is_ascii_uppercase()) {
+                if !collapsed.is_empty() {
+                    collapsed.push(' ');
+                }
                 need_space = false;
             }
             push_casefold(c, &mut collapsed);
+            prev_lower_or_digit = c.is_ascii_lowercase() || c.is_ascii_digit();
         }
     }
     collapsed
@@ -602,7 +628,11 @@ fn title_readings(text: &str) -> Vec<String> {
         }
         let trimmed = collapsed.trim_matches(|c| TRIM_CHARS.contains(&c));
         if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
-            out.push(trimmed.to_string());
+            if trimmed.len() == collapsed.len() {
+                out.push(collapsed);
+            } else {
+                out.push(trimmed.to_string());
+            }
         }
     }
     out

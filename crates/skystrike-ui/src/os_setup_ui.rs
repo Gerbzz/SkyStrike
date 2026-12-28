@@ -13,6 +13,10 @@
 //! [`SetupWindowCommand`] so the state machine and all three surfaces are
 //! deterministic, pure-Rust, and exhaustively testable without Electron.
 
+use std::borrow::Cow;
+use std::fmt::Write as _;
+use std::sync::OnceLock;
+
 use egui::{
     Align, Align2, Color32, CornerRadius, FontId, Id, Key, Layout, Margin, Mesh, Painter, Pos2,
     Rect, Response, RichText, Sense, Shape, Stroke, StrokeKind, Ui, Vec2,
@@ -280,14 +284,21 @@ impl PermissionStatus {
 
     #[must_use]
     pub fn from_str_lossy(value: &str) -> Self {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "allow" => Self::Allow,
-            "settings" => Self::Settings,
-            "restricted" => Self::Restricted,
-            "test" => Self::Test,
-            "help" => Self::Help,
-            "ready" => Self::Ready,
-            _ => Self::Unknown,
+        let trimmed = value.trim();
+        if trimmed.eq_ignore_ascii_case("allow") {
+            Self::Allow
+        } else if trimmed.eq_ignore_ascii_case("settings") {
+            Self::Settings
+        } else if trimmed.eq_ignore_ascii_case("restricted") {
+            Self::Restricted
+        } else if trimmed.eq_ignore_ascii_case("test") {
+            Self::Test
+        } else if trimmed.eq_ignore_ascii_case("help") {
+            Self::Help
+        } else if trimmed.eq_ignore_ascii_case("ready") {
+            Self::Ready
+        } else {
+            Self::Unknown
         }
     }
 }
@@ -407,24 +418,26 @@ pub fn modifier_word(key: &str) -> Option<&'static str> {
 /// Mirrors `spelled(keys)` in `setup.js`: capitalizes each word and joins with `" + "`.
 #[must_use]
 pub fn spelled_keys(keys: &[String]) -> String {
-    keys.iter()
-        .map(|k| {
-            let word = modifier_word(k).unwrap_or(k.as_str());
-            let mut chars = word.chars();
-            match chars.next() {
-                Some(first) => {
-                    let mut out = String::with_capacity(word.len());
-                    for c in first.to_uppercase() {
-                        out.push(c);
-                    }
-                    out.push_str(chars.as_str());
-                    out
-                }
-                None => String::new(),
+    let cap: usize = keys
+        .iter()
+        .map(|k| modifier_word(k).unwrap_or(k.as_str()).len())
+        .sum::<usize>()
+        + keys.len().saturating_sub(1) * 3;
+    let mut out = String::with_capacity(cap);
+    for (i, k) in keys.iter().enumerate() {
+        if i > 0 {
+            out.push_str(" + ");
+        }
+        let word = modifier_word(k).unwrap_or(k.as_str());
+        let mut chars = word.chars();
+        if let Some(first) = chars.next() {
+            for c in first.to_uppercase() {
+                out.push(c);
             }
-        })
-        .collect::<Vec<_>>()
-        .join(" + ")
+            out.push_str(chars.as_str());
+        }
+    }
+    out
 }
 
 /// Keycap top glyph + bottom label matching `shortcut()` in `setup.js`.
@@ -467,10 +480,27 @@ pub fn format_mb(bytes: u64) -> u64 {
 
 /// Replaces `{key}` placeholders in a template string.
 fn fmt_tpl(template: &str, pairs: &[(&str, &str)]) -> String {
-    let mut out = template.to_owned();
-    for (k, v) in pairs {
-        out = out.replace(&format!("{{{k}}}"), v);
+    let mut out = String::with_capacity(template.len() + 16);
+    let mut rest = template;
+    while let Some(open) = rest.find('{') {
+        out.push_str(&rest[..open]);
+        let after_open = &rest[open + 1..];
+        if let Some(close) = after_open.find('}') {
+            let key = &after_open[..close];
+            if let Some(&(_, val)) = pairs.iter().find(|&&(k, _)| k == key) {
+                out.push_str(val);
+            } else {
+                out.push('{');
+                out.push_str(key);
+                out.push('}');
+            }
+            rest = &after_open[close + 1..];
+        } else {
+            out.push('{');
+            rest = after_open;
+        }
     }
+    out.push_str(rest);
     out
 }
 
@@ -602,32 +632,55 @@ impl SetupStep {
     }
 }
 
+const SETUP_PATH_DEFAULT: &[SetupStep] = &[
+    SetupStep::Welcome,
+    SetupStep::Mic,
+    SetupStep::Ai,
+    SetupStep::Access,
+    SetupStep::Shortcut,
+    SetupStep::Practice,
+    SetupStep::Ready,
+];
+
+const SETUP_PATH_WINDOWS: &[SetupStep] = &[
+    SetupStep::Welcome,
+    SetupStep::Mic,
+    SetupStep::Ai,
+    SetupStep::Shortcut,
+    SetupStep::Practice,
+    SetupStep::Ready,
+];
+
+#[must_use]
+const fn setup_path_slice(platform: SetupPlatform) -> &'static [SetupStep] {
+    if platform.is_windows() {
+        SETUP_PATH_WINDOWS
+    } else {
+        SETUP_PATH_DEFAULT
+    }
+}
+
 /// Ordered main milestone path matching `path()` in `setup.js`.
 /// Windows skips the `access` screen.
 #[must_use]
 pub fn setup_path(platform: SetupPlatform) -> Vec<SetupStep> {
-    let mut path = vec![SetupStep::Welcome, SetupStep::Mic, SetupStep::Ai];
-    if !platform.is_windows() {
-        path.push(SetupStep::Access);
-    }
-    path.push(SetupStep::Shortcut);
-    path.push(SetupStep::Practice);
-    path.push(SetupStep::Ready);
-    path
+    setup_path_slice(platform).to_vec()
 }
 
 /// Index of `step` (or its parent milestone) along `setup_path(platform)`.
 #[must_use]
 pub fn step_index(step: SetupStep, platform: SetupPlatform) -> usize {
     let target = step.parent_step().unwrap_or(step);
-    let list = setup_path(platform);
-    list.iter().position(|&s| s == target).unwrap_or(0)
+    setup_path_slice(platform)
+        .iter()
+        .position(|&s| s == target)
+        .unwrap_or(0)
 }
 
 /// Normalized altimeter progress in `[0.0, 1.0]`.
 #[must_use]
 pub fn rail_progress(step: SetupStep, platform: SetupPlatform) -> f32 {
-    let last = setup_path(platform).len().saturating_sub(1);
+    let last = setup_path_slice(platform).len().saturating_sub(1);
     if last == 0 {
         return 0.0;
     }
@@ -645,7 +698,7 @@ pub struct RailTick {
 /// Generates all altimeter rail tick marks matching `rail()` in `setup.js`.
 #[must_use]
 pub fn rail_ticks(step: SetupStep, platform: SetupPlatform) -> Vec<RailTick> {
-    let last = setup_path(platform).len().saturating_sub(1);
+    let last = setup_path_slice(platform).len().saturating_sub(1);
     let now = rail_progress(step, platform);
     let total = last * RAIL_TICKS_PER_STEP;
     let mut ticks = Vec::with_capacity(total + 1);
@@ -1027,14 +1080,17 @@ impl WelcomeDemoState {
         if reduced_motion || self.phase == WelcomeDemoPhase::Work {
             return ask.to_owned();
         }
+        let take = self.typed_count.max(1);
         if ask.contains(' ') {
-            let parts: Vec<&str> = ask.split(' ').collect();
-            let take = self.typed_count.clamp(1, parts.len());
-            parts[..take].join(" ")
+            match ask.match_indices(' ').nth(take - 1) {
+                Some((idx, _)) => ask[..idx].to_owned(),
+                None => ask.to_owned(),
+            }
         } else {
-            let parts: Vec<char> = ask.chars().collect();
-            let take = self.typed_count.clamp(1, parts.len());
-            parts[..take].iter().collect()
+            match ask.char_indices().nth(take) {
+                Some((idx, _)) => ask[..idx].to_owned(),
+                None => ask.to_owned(),
+            }
         }
     }
 
@@ -1432,11 +1488,6 @@ impl OnDeviceState {
         let storage_right = format!("{free_floor} GB free");
 
         let mut subtitle = self.error.clone().unwrap_or_else(|| base_desc.to_owned());
-        let amount = format!(
-            "{} of {} GB",
-            format_gb(self.done_bytes),
-            format_gb(self.total_bytes)
-        );
         let mut progress_fraction = if self.total_bytes == 0 {
             0.0
         } else {
@@ -1462,7 +1513,11 @@ impl OnDeviceState {
             ),
             OnDevicePhase::Getting => (
                 StatusKind::Go,
-                amount,
+                format!(
+                    "{:.1} of {:.1} GB",
+                    (self.done_bytes as f64) / 1.0e9,
+                    (self.total_bytes as f64) / 1.0e9
+                ),
                 "Continue while it downloads",
                 LocalPrimaryKind::UseLocal,
             ),
@@ -1471,9 +1526,13 @@ impl OnDeviceState {
                 let stopped = phase.is_stopped();
                 let resume = self.done_bytes > 0;
                 let right = if resume {
-                    amount
+                    format!(
+                        "{:.1} of {:.1} GB",
+                        (self.done_bytes as f64) / 1.0e9,
+                        (self.total_bytes as f64) / 1.0e9
+                    )
                 } else {
-                    format!("{} GB", format_gb(self.total_bytes))
+                    format!("{:.1} GB", (self.total_bytes as f64) / 1.0e9)
                 };
                 if stopped && self.error.is_none() {
                     subtitle = if refused {
@@ -1696,9 +1755,8 @@ pub fn is_unencrypted_remote_http(value: &str) -> bool {
     let Some(rest) = strip_ascii_prefix_ignore_case(trimmed, "http://") else {
         return false;
     };
-    let lower = rest.to_ascii_lowercase();
     for host in ["localhost", "127.0.0.1", "[::1]"] {
-        if let Some(after) = lower.strip_prefix(host)
+        if let Some(after) = strip_ascii_prefix_ignore_case(rest, host)
             && (after.is_empty() || after.starts_with(':') || after.starts_with('/'))
         {
             return false;
@@ -1708,7 +1766,10 @@ pub fn is_unencrypted_remote_http(value: &str) -> bool {
 }
 
 fn strip_ascii_prefix_ignore_case<'a>(s: &'a str, prefix: &str) -> Option<&'a str> {
-    if s.len() >= prefix.len() && s[..prefix.len()].eq_ignore_ascii_case(prefix) {
+    if s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
+    {
         Some(&s[prefix.len()..])
     } else {
         None
@@ -3044,7 +3105,7 @@ impl OsSetupState {
         if self.single {
             return vec![OsSetupAction::Close];
         }
-        let list = setup_path(self.prefs.platform);
+        let list = setup_path_slice(self.prefs.platform);
         let idx = step_index(self.step, self.prefs.platform);
         let next = list.get(idx + 1).copied().unwrap_or(SetupStep::Ready);
         self.go(next, "")
@@ -3060,7 +3121,7 @@ impl OsSetupState {
             };
             return self.go(target, "");
         }
-        let list = setup_path(self.prefs.platform);
+        let list = setup_path_slice(self.prefs.platform);
         let idx = step_index(self.step, self.prefs.platform);
         let prev = list
             .get(idx.saturating_sub(1))
@@ -3104,12 +3165,16 @@ impl OsSetupState {
     /// Records the accessible announcement matching `copy()` in `setup.js`.
     pub fn announce_copy(&mut self, title: &str, text: &str) {
         let now = step_index(self.step, self.prefs.platform) + 1;
-        let total = setup_path(self.prefs.platform).len();
-        self.live_announcement = if self.single {
-            format!("{title}. {text}")
+        let total = setup_path_slice(self.prefs.platform).len();
+        self.live_announcement.clear();
+        if self.single {
+            let _ = write!(self.live_announcement, "{title}. {text}");
         } else {
-            format!("{title}. {text} Step {now} of {total}")
-        };
+            let _ = write!(
+                self.live_announcement,
+                "{title}. {text} Step {now} of {total}"
+            );
+        }
     }
 
     /// Handles a `"heard"` event from the voice trial (`heard()` in `setup.js`).
@@ -3136,7 +3201,11 @@ impl OsSetupState {
 
     /// Mirrors `voiceTrouble(error)` in `setup.js`.
     pub fn on_voice_trouble(&mut self, reason: &str) -> Vec<OsSetupAction> {
-        if reason.to_ascii_lowercase().contains("microphone") {
+        if reason
+            .as_bytes()
+            .windows(10)
+            .any(|w| w.eq_ignore_ascii_case(b"microphone"))
+        {
             return self.go(SetupStep::Mic, "mic");
         }
         self.voice.error_message = Some(
@@ -3456,6 +3525,47 @@ const RIDGE_ROWS: &[(f32, f32, f64, f64, f32)] = &[
     (540.0, 96.0, 0.008, 211.0, 0.97),
 ];
 
+const RIDGE_SAMPLES: usize = 60;
+
+#[derive(Clone, Copy)]
+struct StarSpec {
+    x_frac: f32,
+    y_base: f32,
+    size: f32,
+    brightness: f32,
+}
+
+fn cached_star_specs() -> &'static [StarSpec; 120] {
+    static STARS: OnceLock<[StarSpec; 120]> = OnceLock::new();
+    STARS.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let fi = i as f64;
+            let y_base = hash01(fi + 9.0) as f32 * 340.0;
+            let size = if hash01(fi + 200.0) > 0.93 { 1.9 } else { 1.05 };
+            let brightness = (0.2 + 0.7 * hash01(fi + 50.0) as f32) * (1.0 - y_base / 400.0);
+            StarSpec {
+                x_frac: hash01(fi) as f32,
+                y_base,
+                size,
+                brightness,
+            }
+        })
+    })
+}
+
+fn cached_ridge_heights() -> &'static [[f32; RIDGE_SAMPLES + 1]; 5] {
+    static HEIGHTS: OnceLock<[[f32; RIDGE_SAMPLES + 1]; 5]> = OnceLock::new();
+    HEIGHTS.get_or_init(|| {
+        std::array::from_fn(|depth| {
+            let (_, _, rate, seed, _) = RIDGE_ROWS[depth];
+            std::array::from_fn(|i| {
+                let fx = (i as f32 / RIDGE_SAMPLES as f32) * SETUP_WINDOW_WIDTH;
+                ridge_noise(fx as f64 * rate, seed) as f32
+            })
+        })
+    })
+}
+
 /// Paints the altitude-driven sky gradient, twinkling stars, horizon glow,
 /// 5 mountain ridges, and daylight cloud cover ported from `opensky/app/sky.js`.
 pub fn paint_sky_backdrop(
@@ -3502,6 +3612,8 @@ pub fn paint_sky_backdrop(
 
     // 3-stop sky gradient via vertex-colored mesh.
     let mut mesh = Mesh::default();
+    mesh.vertices.reserve(8);
+    mesh.indices.reserve(18);
     let c_top = rgb_color(top, 1.0);
     let c_mid = rgb_color(mid, 1.0);
     let c_hor = rgb_color(horizon, 1.0);
@@ -3525,17 +3637,13 @@ pub fn paint_sky_backdrop(
     // Twinkling stars fading out between altitudes 0.1 and 0.5.
     let stars = 1.0 - smoothstep(0.1, 0.5, up);
     if stars > 0.0 {
-        for i in 0..120 {
-            let fi = i as f64;
-            let y_base = hash01(fi + 9.0) as f32 * 340.0;
-            let twinkle = 0.75 + 0.25 * (t_s / 0.9 + fi).sin() as f32;
-            let size = if hash01(fi + 200.0) > 0.93 { 1.9 } else { 1.05 };
-            let alpha =
-                stars * (0.2 + 0.7 * hash01(fi + 50.0) as f32) * (1.0 - y_base / 400.0) * twinkle;
-            let px = rect.left() + hash01(fi) as f32 * rect.width();
-            let py = rect.top() + (y_base + up * 90.0) * sy;
+        for (i, star) in cached_star_specs().iter().enumerate() {
+            let twinkle = 0.75 + 0.25 * (t_s / 0.9 + i as f64).sin() as f32;
+            let alpha = stars * star.brightness * twinkle;
+            let px = rect.left() + star.x_frac * rect.width();
+            let py = rect.top() + (star.y_base + up * 90.0) * sy;
             painter.rect_filled(
-                Rect::from_min_size(Pos2::new(px, py), Vec2::new(size * sx, size * sy)),
+                Rect::from_min_size(Pos2::new(px, py), Vec2::new(star.size * sx, star.size * sy)),
                 CornerRadius::ZERO,
                 Color32::from_rgba_unmultiplied(
                     225,
@@ -3563,9 +3671,9 @@ pub fn paint_sky_backdrop(
 
     // 5 layered mountain silhouettes.
     let fall = smoothstep(0.68, 1.0, up);
-    let samples = 60_usize;
     let base_col = mix_rgb(horizon, mid, 0.35);
-    for (depth, &(row_y, tall, rate, seed, mix_t)) in RIDGE_ROWS.iter().enumerate() {
+    let ridge_heights = cached_ridge_heights();
+    for (depth, &(row_y, tall, _rate, _seed, mix_t)) in RIDGE_ROWS.iter().enumerate() {
         let y_row = row_y + up * 26.0 * depth as f32 + fall * (120.0 + depth as f32 * 95.0);
         let col = mix_rgb(base_col, ink, mix_t);
         let ridge_col = rgb_color(col, 1.0);
@@ -3574,22 +3682,23 @@ pub fn paint_sky_backdrop(
             0.34 - depth as f32 * 0.06,
         );
 
-        let mut pts = Vec::with_capacity(samples + 1);
-        for i in 0..=samples {
-            let fx = (i as f32 / samples as f32) * SETUP_WINDOW_WIDTH;
-            let h = ridge_noise(fx as f64 * rate, seed) as f32;
+        let mut pts = Vec::with_capacity(RIDGE_SAMPLES + 1);
+        for (i, &h) in ridge_heights[depth].iter().enumerate() {
+            let fx = (i as f32 / RIDGE_SAMPLES as f32) * SETUP_WINDOW_WIDTH;
             let py = rect.top() + (y_row - (h - 0.42) * tall * 1.5) * sy;
             pts.push(Pos2::new(rect.left() + fx * sx, py));
         }
 
         // Fill ridge quads down to the bottom edge.
         let mut ridge_mesh = Mesh::default();
+        ridge_mesh.vertices.reserve(RIDGE_SAMPLES * 4);
+        ridge_mesh.indices.reserve(RIDGE_SAMPLES * 6);
         let bottom_col = if depth < 4 {
             rgb_color(mix_rgb(col, horizon, 0.42 - depth as f32 * 0.08), 1.0)
         } else {
             ridge_col
         };
-        for i in 0..samples {
+        for i in 0..RIDGE_SAMPLES {
             let p0 = pts[i];
             let p1 = pts[i + 1];
             let base = ridge_mesh.vertices.len() as u32;
@@ -3682,6 +3791,8 @@ pub fn paint_voice_wave(
             (alpha * 255.0).round() as u8,
         );
         let mut mesh = Mesh::default();
+        mesh.vertices.reserve((steps + 1) * 2);
+        mesh.indices.reserve(steps * 6);
         for i in 0..=steps {
             let x_frac = i as f32 / steps as f32;
             let px = rect.left() + x_frac * w;
@@ -3972,12 +4083,22 @@ fn paint_rail(
     platform: SetupPlatform,
     p: &OsSetupPalette,
 ) {
-    let ticks = rail_ticks(step, platform);
-    for tick in ticks {
-        let w = if tick.tall { 13.0 } else { 7.0 };
-        let alpha: f32 = if tick.done {
+    let last = setup_path_slice(platform).len().saturating_sub(1);
+    let now = rail_progress(step, platform);
+    let total = last * RAIL_TICKS_PER_STEP;
+    for i in 0..=total {
+        let part = if total == 0 {
+            0.0
+        } else {
+            i as f32 / total as f32
+        };
+        let top_px = (1.0 - part) * RAIL_HEIGHT_PX;
+        let tall = i % RAIL_TICKS_PER_STEP == 0;
+        let done = part <= now + f32::EPSILON;
+        let w = if tall { 13.0 } else { 7.0 };
+        let alpha: f32 = if done {
             1.0
-        } else if tick.tall {
+        } else if tall {
             0.6
         } else {
             0.3
@@ -3989,15 +4110,12 @@ fn paint_rail(
             (alpha * 255.0).round() as u8,
         );
         painter.rect_filled(
-            Rect::from_min_size(
-                Pos2::new(origin.x, origin.y + tick.top_px),
-                Vec2::new(w, 1.5),
-            ),
+            Rect::from_min_size(Pos2::new(origin.x, origin.y + top_px), Vec2::new(w, 1.5)),
             CornerRadius::ZERO,
             col,
         );
     }
-    let needle_y = origin.y + needle_top_px(rail_progress(step, platform));
+    let needle_y = origin.y + needle_top_px(now);
     painter.rect_filled(
         Rect::from_min_size(Pos2::new(origin.x, needle_y), Vec2::new(20.0, 2.5)),
         CornerRadius::ZERO,
@@ -4517,16 +4635,18 @@ pub fn show_setup_window(ui: &mut Ui, state: &mut OsSetupState) -> Vec<OsSetupAc
         }
 
         SetupStep::Chatgpt => {
-            if let ChatGptStage::Failed(err) = state.chatgpt.stage.clone() {
+            if matches!(state.chatgpt.stage, ChatGptStage::Failed(_)) {
                 let title = "ChatGPT isn’t connected yet";
                 let sub = "Nothing has changed. You can try again or choose another way.";
                 state.announce_copy(title, sub);
                 paint_copy(ui, copy_top_rect, title, sub, false, &p);
-                ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
-                    card_frame(&p, radii).show(ui, |ui| {
-                        status_line(ui, StatusKind::No, "Sign in", &err, "", &p);
+                if let ChatGptStage::Failed(err) = &state.chatgpt.stage {
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(card_rect), |ui| {
+                        card_frame(&p, radii).show(ui, |ui| {
+                            status_line(ui, StatusKind::No, "Sign in", err, "", &p);
+                        });
                     });
-                });
+                }
                 foot_link = Some(("Choose another way", false));
                 foot_primary = Some(("Try again", true));
             } else {
@@ -4843,13 +4963,13 @@ pub fn show_setup_window(ui: &mut Ui, state: &mut OsSetupState) -> Vec<OsSetupAc
                                 .models
                                 .iter()
                                 .find(|m| m.sees != Some(false))
-                                .map(|m| m.id.clone());
-                            let models = state.server.models.clone();
-                            for m in models {
+                                .map(|m| m.id.as_str());
+                            let mut clicked_model: Option<String> = None;
+                            for m in &state.server.models {
                                 let disabled = m.sees == Some(false);
                                 let selected =
-                                    state.server.chosen_model_id.as_deref() == Some(&m.id);
-                                let suggested = first_ok.as_deref() == Some(&m.id)
+                                    state.server.chosen_model_id.as_deref() == Some(m.id.as_str());
+                                let suggested = first_ok == Some(m.id.as_str())
                                     && (state.server.deferred || m.sees == Some(true))
                                     && !m.named;
                                 let label = if suggested {
@@ -4864,8 +4984,11 @@ pub fn show_setup_window(ui: &mut Ui, state: &mut OsSetupState) -> Vec<OsSetupAc
                                     .inner
                                     .clicked()
                                 {
-                                    state.server.select_model(&m.id);
+                                    clicked_model = Some(m.id.clone());
                                 }
+                            }
+                            if let Some(id) = clicked_model {
+                                state.server.select_model(&id);
                             }
                         }
                     });
@@ -5010,21 +5133,25 @@ pub fn show_setup_window(ui: &mut Ui, state: &mut OsSetupState) -> Vec<OsSetupAc
                 paint_copy(ui, copy_bottom_rect, title, sub, false, &p);
                 foot_primary = Some(("Continue", true));
             } else {
-                let keys = state.prefs.shortcut_keys.clone();
                 let down = state.shortcut.keys_down();
+                let is_mac = state.prefs.platform.is_mac();
                 let cap_area = Rect::from_min_max(
                     Pos2::new(stage_rect.left(), stage_rect.top() + 50.0),
                     Pos2::new(stage_rect.right(), stage_rect.top() + 220.0),
                 );
-                let total_weight: f32 = keys
+                let total_weight: f32 = state
+                    .prefs
+                    .shortcut_keys
                     .iter()
                     .map(|k| if k == "Space" { 2.7 } else { 1.0 })
                     .sum();
                 let gap = 18.0;
-                let avail_w =
-                    (cap_area.width() - gap * (keys.len().saturating_sub(1) as f32)).max(120.0);
+                let avail_w = (cap_area.width()
+                    - gap * (state.prefs.shortcut_keys.len().saturating_sub(1) as f32))
+                    .max(120.0);
                 let mut x = cap_area.left();
-                for (i, key) in keys.iter().enumerate() {
+                let mut shortcut_clicked = false;
+                for (i, key) in state.prefs.shortcut_keys.iter().enumerate() {
                     let weight = if key == "Space" { 2.7 } else { 1.0 };
                     let w = (avail_w * (weight / total_weight)).min(if key == "Space" {
                         avail_w
@@ -5042,7 +5169,7 @@ pub fn show_setup_window(ui: &mut Ui, state: &mut OsSetupState) -> Vec<OsSetupAc
                     );
                     painter.rect_filled(side, CornerRadius::same(radii.sheet), p.key_side);
                     painter.rect_filled(cap, CornerRadius::same(radii.sheet), p.primary);
-                    let (sign, label) = key_cap_parts(key, state.prefs.platform.is_mac());
+                    let (sign, label) = key_cap_parts(key, is_mac);
                     if !sign.is_empty() {
                         painter.text(
                             Pos2::new(cap.left() + 20.0, cap.top() + 30.0),
@@ -5063,9 +5190,12 @@ pub fn show_setup_window(ui: &mut Ui, state: &mut OsSetupState) -> Vec<OsSetupAc
                         .interact(cap, Id::new(("os_kc", i)), Sense::click())
                         .clicked()
                     {
-                        actions.extend(state.on_shortcut_pressed());
+                        shortcut_clicked = true;
                     }
                     x += w + gap;
+                }
+                if shortcut_clicked {
+                    actions.extend(state.on_shortcut_pressed());
                 }
                 let (title, sub) = if state.shortcut.pressed_once {
                     (
@@ -5076,7 +5206,10 @@ pub fn show_setup_window(ui: &mut Ui, state: &mut OsSetupState) -> Vec<OsSetupAc
                 } else {
                     (
                         "Call it from anywhere".to_owned(),
-                        fmt_tpl("Press {keys} together.", &[("keys", &spelled_keys(&keys))]),
+                        fmt_tpl(
+                            "Press {keys} together.",
+                            &[("keys", &spelled_keys(&state.prefs.shortcut_keys))],
+                        ),
                     )
                 };
                 state.announce_copy(&title, &sub);
@@ -5481,10 +5614,10 @@ pub fn show_helper_window(ui: &mut Ui, state: &mut OsSetupState) -> Vec<OsSetupA
 /// Renders the floating practice coach panel (`app/coach.js`).
 pub fn show_coach_window(ui: &mut Ui, state: &mut OsSetupState) -> Vec<OsSetupAction> {
     let mut actions = Vec::new();
-    let card = state
-        .coach_card
-        .clone()
-        .unwrap_or_else(|| state.build_coach_card(state.task_done));
+    let card = match &state.coach_card {
+        Some(c) => Cow::Borrowed(c),
+        None => Cow::Owned(state.build_coach_card(state.task_done)),
+    };
     let p = state.palette;
     let radii = state.radii();
     let width = coach_panel_width(ui.available_width());
@@ -5495,6 +5628,7 @@ pub fn show_coach_window(ui: &mut Ui, state: &mut OsSetupState) -> Vec<OsSetupAc
         .corner_radius(CornerRadius::same(radii.window))
         .inner_margin(Margin::symmetric(24, 18));
 
+    let mut clicked_action: Option<CoachAction> = None;
     frame.show(ui, |ui| {
         ui.set_max_width(width);
         ui.label(RichText::new(&card.title).size(24.0).strong().color(p.text));
@@ -5503,8 +5637,7 @@ pub fn show_coach_window(ui: &mut Ui, state: &mut OsSetupState) -> Vec<OsSetupAc
         ui.add_space(12.0);
         ui.horizontal(|ui| {
             if back_btn(ui, &p, radii, false).clicked() {
-                actions.push(OsSetupAction::CoachAction(CoachAction::Back));
-                actions.extend(state.on_coach_action(CoachAction::Back));
+                clicked_action = Some(CoachAction::Back);
             }
             ui.add_space(10.0);
             for i in 0..PRACTICE_TASKS.len() {
@@ -5523,12 +5656,16 @@ pub fn show_coach_window(ui: &mut Ui, state: &mut OsSetupState) -> Vec<OsSetupAc
                     link_btn(ui, &card.skip, &p, false).clicked()
                 };
                 if pressed {
-                    actions.push(OsSetupAction::CoachAction(CoachAction::Next));
-                    actions.extend(state.on_coach_action(CoachAction::Next));
+                    clicked_action = Some(CoachAction::Next);
                 }
             });
         });
     });
+    drop(card);
+    if let Some(action) = clicked_action {
+        actions.push(OsSetupAction::CoachAction(action));
+        actions.extend(state.on_coach_action(action));
+    }
 
     if state.coach_focused {
         let (tab, shift) = ui.input(|i| (i.key_pressed(Key::Tab), i.modifiers.shift));

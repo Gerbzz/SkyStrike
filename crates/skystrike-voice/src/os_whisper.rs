@@ -18,12 +18,13 @@
 use std::collections::hash_map::RandomState;
 use std::future::Future;
 use std::hash::{BuildHasher, Hasher};
+use std::io::Read as _;
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use reqwest::multipart::{Form, Part};
@@ -225,13 +226,23 @@ pub fn generate_request_path() -> String {
     }
 
     let digest = hasher.finalize();
+    let mut hex = [0u8; 32];
+    encode_hex_lower(&digest[..16], &mut hex);
     let mut path = String::with_capacity(33);
     path.push('/');
-    for byte in &digest[..16] {
-        use std::fmt::Write as _;
-        let _ = write!(&mut path, "{byte:02x}");
+    if let Ok(hex_str) = std::str::from_utf8(&hex) {
+        path.push_str(hex_str);
     }
     path
+}
+
+fn encode_hex_lower<const N: usize>(bytes: &[u8], out: &mut [u8; N]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    debug_assert_eq!(N, bytes.len() * 2);
+    for (i, &byte) in bytes.iter().enumerate() {
+        out[i * 2] = HEX[(byte >> 4) as usize];
+        out[i * 2 + 1] = HEX[(byte & 0x0f) as usize];
+    }
 }
 
 /// Builds the CLI arguments passed to `whisper-server`.
@@ -253,23 +264,39 @@ pub fn build_whisper_args(port: u16, request_path: &str) -> Vec<String> {
 
 /// Builds a `1.0 s`, `16 kHz`, mono PCM16 silence WAV buffer used for warm-up inference.
 pub fn build_warmup_silence_wav() -> Vec<u8> {
-    let samples = vec![0i16; WARMUP_SILENCE_SAMPLES];
-    encode_wav_pcm16(&samples, WARMUP_SAMPLE_RATE_HZ)
+    static WARMUP_WAV: OnceLock<Vec<u8>> = OnceLock::new();
+    WARMUP_WAV
+        .get_or_init(|| {
+            let samples = vec![0i16; WARMUP_SILENCE_SAMPLES];
+            encode_wav_pcm16(&samples, WARMUP_SAMPLE_RATE_HZ)
+        })
+        .clone()
 }
 
 /// Computes the lowercase hex SHA-256 digest of `path` and checks it against `expected_hex`.
 pub fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<bool, WhisperServerError> {
-    let bytes = std::fs::read(path).map_err(|source| WhisperServerError::Io {
+    let mut file = std::fs::File::open(path).map_err(|source| WhisperServerError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    let digest = Sha256::digest(&bytes);
-    let mut actual = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut actual, "{byte:02x}");
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buf)
+            .map_err(|source| WhisperServerError::Io {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if read == 0 {
+            break;
+        }
+        hasher.update(&buf[..read]);
     }
-    Ok(actual.eq_ignore_ascii_case(expected_hex))
+    let digest = hasher.finalize();
+    let mut actual = [0u8; 64];
+    encode_hex_lower(&digest, &mut actual);
+    Ok(actual.eq_ignore_ascii_case(expected_hex.as_bytes()))
 }
 
 /// Verifies [`WHISPER_MODEL`] inside `dir` against [`WHISPER_MODEL_DIGEST`].

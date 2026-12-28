@@ -294,6 +294,7 @@ pub fn supports_low_reasoning_effort(model: &str) -> bool {
 
 /// Percent-encodes a query component for the Realtime WebSocket URL (`encodeURIComponent` subset).
 pub fn encode_uri_component(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let mut out = String::with_capacity(input.len());
     for byte in input.as_bytes() {
         let is_unreserved = byte.is_ascii_alphanumeric()
@@ -304,7 +305,9 @@ pub fn encode_uri_component(input: &str) -> String {
         if is_unreserved {
             out.push(*byte as char);
         } else {
-            out.push_str(&format!("%{:02X}", byte));
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0F) as usize] as char);
         }
     }
     out
@@ -333,39 +336,63 @@ pub fn allowed_app_names(platform: Platform) -> Vec<&'static str> {
 
 /// Normalizes an app name or common model alias (e.g. `"Google Chrome.app"` -> `"chrome"`).
 pub fn normalize_app_name(text: &str) -> String {
-    let collapsed: String = text
-        .trim()
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    let stripped = collapsed.strip_suffix(".app").unwrap_or(&collapsed);
-    match stripped {
-        "safari" | "web browser" | "default browser" => "browser".to_string(),
-        "google chrome" => "chrome".to_string(),
-        "microsoft edge" => "edge".to_string(),
-        "microsoft word" => "word".to_string(),
-        "microsoft excel" => "excel".to_string(),
-        "microsoft teams" => "teams".to_string(),
-        "visual studio code" | "vs code" => "vscode".to_string(),
-        "finder" | "file explorer" => "files".to_string(),
-        "system settings" | "system preferences" => "settings".to_string(),
-        "photo booth" => "camera".to_string(),
-        "apple music" => "music".to_string(),
-        other => other.to_string(),
+    let trimmed = text.trim();
+    let mut collapsed = String::with_capacity(trimmed.len());
+    for word in trimmed.split_whitespace() {
+        if !collapsed.is_empty() {
+            collapsed.push(' ');
+        }
+        for ch in word.chars() {
+            collapsed.push(ch.to_ascii_lowercase());
+        }
     }
+    let has_app_suffix = collapsed.ends_with(".app");
+    let stripped = if has_app_suffix {
+        &collapsed[..collapsed.len() - 4]
+    } else {
+        collapsed.as_str()
+    };
+    let mapped = match stripped {
+        "safari" | "web browser" | "default browser" => Some("browser"),
+        "google chrome" => Some("chrome"),
+        "microsoft edge" => Some("edge"),
+        "microsoft word" => Some("word"),
+        "microsoft excel" => Some("excel"),
+        "microsoft teams" => Some("teams"),
+        "visual studio code" | "vs code" => Some("vscode"),
+        "finder" | "file explorer" => Some("files"),
+        "system settings" | "system preferences" => Some("settings"),
+        "photo booth" => Some("camera"),
+        "apple music" => Some("music"),
+        _ => None,
+    };
+    if let Some(m) = mapped {
+        return m.to_string();
+    }
+    if has_app_suffix {
+        collapsed.truncate(collapsed.len() - 4);
+    }
+    collapsed
 }
 
 /// Normalizes key aliases in a shortcut chord (e.g. `"Cmd + Return"` -> `"primary+enter"`).
 pub fn normalize_shortcut(value: &str) -> String {
-    let collapsed = value
-        .to_ascii_lowercase()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ");
-    collapsed
-        .split('+')
-        .map(|raw| match raw.trim() {
+    let mut out = String::with_capacity(value.len());
+    let mut part = String::new();
+    for (idx, raw) in value.split('+').enumerate() {
+        if idx > 0 {
+            out.push('+');
+        }
+        part.clear();
+        for word in raw.split_whitespace() {
+            if !part.is_empty() {
+                part.push(' ');
+            }
+            for ch in word.chars() {
+                part.push(ch.to_ascii_lowercase());
+            }
+        }
+        let mapped = match part.as_str() {
             "control" | "ctl" => "ctrl",
             "cmd" | "command" => "primary",
             "win" | "windows" | "super" | "os" | "gui" => "meta",
@@ -389,26 +416,30 @@ pub fn normalize_shortcut(value: &str) -> String {
             "bracketleft" | "leftbracket" => "[",
             "bracketright" | "rightbracket" => "]",
             other => other,
-        })
-        .collect::<Vec<_>>()
-        .join("+")
+        };
+        out.push_str(mapped);
+    }
+    out
 }
 
 /// Validates a normalized shortcut chord against OpenSky's canonical chord grammar.
 pub fn is_valid_chord(chord: &str) -> bool {
-    let parts: Vec<&str> = chord.split('+').collect();
-    if parts.is_empty() || parts.len() > 5 {
+    let mut iter = chord.split('+');
+    let Some(mut last) = iter.next() else {
         return false;
+    };
+    let mut count = 1usize;
+    for next in iter {
+        count += 1;
+        if count > 5 {
+            return false;
+        }
+        if !matches!(last, "primary" | "ctrl" | "alt" | "shift" | "meta") {
+            return false;
+        }
+        last = next;
     }
-    let modifiers = &parts[..parts.len() - 1];
-    let key = parts[parts.len() - 1];
-    if !modifiers
-        .iter()
-        .all(|m| matches!(*m, "primary" | "ctrl" | "alt" | "shift" | "meta"))
-    {
-        return false;
-    }
-    is_valid_chord_key(key)
+    is_valid_chord_key(last)
 }
 
 fn is_valid_chord_key(key: &str) -> bool {
@@ -643,15 +674,19 @@ impl PlanError {
 /// Formats the feedback message returned to the model when an `InvalidPlan` prevented execution.
 pub fn plan_again(message: &str, hint: Option<&str>) -> String {
     let trimmed = message.strip_suffix('.').unwrap_or(message);
-    let mut parts = vec![format!("Nothing ran. {trimmed}.")];
-    if let Some(h) = hint.filter(|h| !h.is_empty()) {
-        parts.push(h.to_string());
+    let suffix = " Do not repeat earlier actions. Send a corrected plan in a new desktop call, or answer if no action is needed.";
+    let hint_opt = hint.filter(|h| !h.is_empty());
+    let extra = hint_opt.map_or(0, |h| 1 + h.len());
+    let mut out = String::with_capacity(13 + trimmed.len() + 1 + extra + suffix.len());
+    out.push_str("Nothing ran. ");
+    out.push_str(trimmed);
+    out.push('.');
+    if let Some(h) = hint_opt {
+        out.push(' ');
+        out.push_str(h);
     }
-    parts.push(
-        "Do not repeat earlier actions. Send a corrected plan in a new desktop call, or answer if no action is needed."
-            .to_string(),
-    );
-    parts.join(" ")
+    out.push_str(suffix);
+    out
 }
 
 fn mutates_screen(action: &str) -> bool {
@@ -1036,7 +1071,7 @@ pub fn audio_append_event(pcm_bytes: &[u8]) -> Value {
 
 /// Builds a `conversation.item.create` user message containing optional image, observation hint, and text.
 pub fn user_message_event(frame: Option<&str>, hint: Option<&str>, text: Option<&str>) -> Value {
-    let mut content = Vec::new();
+    let mut content = Vec::with_capacity(3);
     if let Some(image_url) = frame {
         content.push(json!({ "type": "input_image", "image_url": image_url }));
     }
@@ -1292,15 +1327,17 @@ impl RealtimeState {
         if self.speaking != Some(g) || frame.is_empty() {
             return Ok(None);
         }
+        let res = if self.uploaded.is_none() {
+            self.uploaded = Some(frame.clone());
+            self.send_event(&user_message_event(Some(&frame), None, None))
+        } else {
+            Ok(None)
+        };
         self.preview = Some(PreviewFrame {
-            frame: frame.clone(),
+            frame,
             captured_at_ms,
         });
-        if self.uploaded.is_none() {
-            self.uploaded = Some(frame.clone());
-            return self.send_event(&user_message_event(Some(&frame), None, None));
-        }
-        Ok(None)
+        res
     }
 
     /// Handles `response.created` by latching `response_id` when metadata matches the active turn.
@@ -1308,7 +1345,7 @@ impl RealtimeState {
         let turn = event
             .pointer("/response/metadata/turn")
             .and_then(Value::as_str);
-        if turn == Some(self.generation.to_string().as_str()) {
+        if matches_generation(turn, self.generation) {
             self.response_id = event
                 .pointer("/response/id")
                 .and_then(Value::as_str)
@@ -1391,7 +1428,7 @@ impl RealtimeState {
         let turn = response.pointer("/metadata/turn").and_then(Value::as_str);
         let resp_id = response.get("id").and_then(Value::as_str);
 
-        if turn != Some(g.to_string().as_str())
+        if !matches_generation(turn, g)
             || !self.pending
             || (self.response_id.is_some()
                 && resp_id.is_some()
@@ -1464,9 +1501,10 @@ impl RealtimeState {
             }
         }
 
-        let mut ids = HashSet::new();
+        let mut ids: HashSet<&str> = HashSet::with_capacity(calls.len());
         let mut wrong: Option<(String, Option<String>)> = None;
         let mut validated_steps: Vec<Option<Vec<DesktopStep>>> = Vec::with_capacity(calls.len());
+        let supports_references = self.supports_references();
 
         for call in &calls {
             let bad_status = call
@@ -1475,7 +1513,7 @@ impl RealtimeState {
                 .is_some_and(|status| status != "completed");
             if call.name != DESKTOP_TOOL_NAME
                 || call.call_id.is_empty()
-                || ids.contains(&call.call_id)
+                || ids.contains(call.call_id.as_str())
                 || bad_status
             {
                 return Err("Invalid Realtime tool call.".into());
@@ -1487,11 +1525,11 @@ impl RealtimeState {
             if self.seen.contains(&call.call_id) && !is_started {
                 return Err("Paused · Duplicate or missing tool ID.".into());
             }
-            ids.insert(call.call_id.clone());
+            ids.insert(call.call_id.as_str());
 
             match validate_tool_steps(
                 call,
-                self.supports_references(),
+                supports_references,
                 self.has_binding,
                 self.config.platform,
             ) {
@@ -1528,7 +1566,7 @@ impl RealtimeState {
             return Err(LONG_PAUSE.into());
         }
 
-        let started_id = self.started.as_ref().map(|s| s.call_id.clone());
+        let started_id = self.started.as_ref().map(|s| s.call_id.as_str());
         let mut plan = Vec::with_capacity(calls.len());
 
         for (idx, (call, steps_opt)) in calls.into_iter().zip(validated_steps).enumerate() {
@@ -1544,7 +1582,7 @@ impl RealtimeState {
                     call_id: call.call_id,
                     output: ONE_AT_A_TIME.to_string(),
                 });
-            } else if started_id.as_deref() == Some(call.call_id.as_str()) {
+            } else if started_id == Some(call.call_id.as_str()) {
                 plan.push(CallDispatch::AwaitStarted {
                     call_id: call.call_id,
                 });
@@ -2242,6 +2280,24 @@ fn build_ws_request(ws_url: &str, api_key: &str) -> Result<Request<()>, Provider
     auth.set_sensitive(true);
     request.headers_mut().insert(AUTHORIZATION, auth);
     Ok(request)
+}
+
+fn matches_generation(turn: Option<&str>, generation: u64) -> bool {
+    let Some(s) = turn else {
+        return false;
+    };
+    if generation == 0 {
+        return s == "0";
+    }
+    let mut n = generation;
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    s.as_bytes() == &buf[i..]
 }
 
 fn now_ms() -> u64 {

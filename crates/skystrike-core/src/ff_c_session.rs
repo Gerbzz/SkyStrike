@@ -11,7 +11,7 @@
 //! - Password manager windows are hidden by default and password fields fail
 //!   closed until explicitly confirmed on a retained frame.
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fmt;
 use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -634,7 +634,9 @@ impl OwnerRole {
 
 /// HMAC-SHA256(token, role_label + nonce) as lowercase hex.
 pub fn owner_proof(token: &str, role: OwnerRole, nonce: &str) -> String {
-    let mut message = role.label().to_vec();
+    let label = role.label();
+    let mut message = Vec::with_capacity(label.len() + nonce.len());
+    message.extend_from_slice(label);
     message.extend_from_slice(nonce.as_bytes());
     hex_encode(&hmac_sha256(token.as_bytes(), &message))
 }
@@ -676,10 +678,11 @@ pub fn random_nonce_hex() -> Result<String, String> {
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
-    for b in bytes {
-        use std::fmt::Write;
-        let _ = write!(&mut out, "{b:02x}");
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
 }
@@ -691,10 +694,16 @@ fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     } else {
         block[..key.len()].copy_from_slice(key);
     }
-    let mut inner: Vec<u8> = block.iter().map(|b| b ^ 0x36).collect();
+    let mut inner = Vec::with_capacity(64 + message.len());
+    for b in block {
+        inner.push(b ^ 0x36);
+    }
     inner.extend_from_slice(message);
-    let mut outer: Vec<u8> = block.iter().map(|b| b ^ 0x5c).collect();
-    outer.extend_from_slice(&sha256(&inner));
+    let mut outer = [0u8; 96];
+    for (dst, b) in outer[..64].iter_mut().zip(block) {
+        *dst = b ^ 0x5c;
+    }
+    outer[64..].copy_from_slice(&sha256(&inner));
     sha256(&outer)
 }
 
@@ -714,11 +723,11 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
         0x5be0cd19,
     ];
-    let mut padded = data.to_vec();
+    let pad_zeros = (64 - (data.len() + 9) % 64) % 64;
+    let mut padded = Vec::with_capacity(data.len() + 1 + pad_zeros + 8);
+    padded.extend_from_slice(data);
     padded.push(0x80);
-    while padded.len() % 64 != 56 {
-        padded.push(0);
-    }
+    padded.resize(padded.len() + pad_zeros, 0);
     padded.extend_from_slice(&((data.len() as u64) * 8).to_be_bytes());
     for chunk in padded.chunks(64) {
         let mut w = [0u32; 64];
@@ -774,12 +783,26 @@ const QUOTES: [(char, char); 5] = [('"', '"'), ('\'', '\''), ('“', '”'), ('�
 /// Replaces typed values in `type "..."`, `type #N "..."`, and `write "..."`
 /// with `[typed N chars]` so secrets never leak into local session logs.
 pub fn without_typed_text(s: &str) -> String {
-    s.split_inclusive('\n').map(scrub_typed_line).collect()
+    let mut out = String::with_capacity(s.len());
+    for line in s.split_inclusive('\n') {
+        scrub_typed_line(line, &mut out);
+    }
+    out
 }
 
-fn scrub_typed_line(s: &str) -> String {
+fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle.len())
+        .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+fn scrub_typed_line(s: &str, out: &mut String) {
+    if !contains_ascii_ci(s, b"type") && !contains_ascii_ci(s, b"write") {
+        out.push_str(s);
+        return;
+    }
     let chars: Vec<char> = s.chars().collect();
-    let mut out = String::with_capacity(s.len());
     let mut i = 0;
     while i < chars.len() {
         if let Some((verb_end, open)) = type_start(&chars, i) {
@@ -801,17 +824,14 @@ fn scrub_typed_line(s: &str) -> String {
             };
             let n = value_end - start;
             out.extend(&chars[i..verb_end]);
-            out.push_str(&format!(
-                " [typed {n} char{}]",
-                if n == 1 { "" } else { "s" }
-            ));
+            use std::fmt::Write as _;
+            let _ = write!(out, " [typed {n} char{}]", if n == 1 { "" } else { "s" });
             out.extend(&chars[tail..]);
-            return out;
+            return;
         }
         out.push(chars[i]);
         i += 1;
     }
-    out
 }
 
 fn type_start(c: &[char], i: usize) -> Option<(usize, usize)> {
@@ -823,8 +843,8 @@ fn type_start(c: &[char], i: usize) -> Option<(usize, usize)> {
         i + n <= c.len()
             && c[i..i + n]
                 .iter()
-                .collect::<String>()
-                .eq_ignore_ascii_case(w)
+                .zip(w.bytes())
+                .all(|(&ch, b)| ch.is_ascii() && (ch as u8).eq_ignore_ascii_case(&b))
     })?;
     let mut j = i + word.len();
     if j < c.len() && (c[j].is_alphanumeric() || c[j] == '_') {
@@ -868,7 +888,10 @@ fn type_start(c: &[char], i: usize) -> Option<(usize, usize)> {
     if QUOTES.iter().any(|q| q.0 == c[k] || q.1 == c[k]) {
         return Some((verb_end, k));
     }
-    let lowercase = c[i..i + word.len()].iter().collect::<String>() == word;
+    let lowercase = c[i..i + word.len()]
+        .iter()
+        .zip(word.bytes())
+        .all(|(&ch, b)| ch == b as char);
     (lowercase && c[k] != '[' && at_command(c, i)).then_some((verb_end, k))
 }
 
@@ -1086,11 +1109,16 @@ pub struct AxNode {
     pub children: Vec<AxNode>,
 }
 
-const AX_CONTROLS: [&str; 13] = [
-    "button", "field", "link", "tab", "menuitem", "cell", "row", "checkbox", "radio", "combobox",
-    "slider", "document", "terminal",
-];
-const AX_CONTENT: [&str; 2] = ["text", "image"];
+fn normalize_whitespace(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for word in s.split_whitespace() {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(word);
+    }
+    out
+}
 
 pub fn dialog_text(d: &AxNode, binding: TargetBinding) -> String {
     let own = d
@@ -1118,12 +1146,30 @@ pub fn dialog_text(d: &AxNode, binding: TargetBinding) -> String {
     }
     let mut out: Vec<String> = Vec::new();
     for p in parts {
-        let p = p.split_whitespace().collect::<Vec<_>>().join(" ");
+        let p = normalize_whitespace(p);
         if !p.is_empty() && !out.contains(&p) {
             out.push(p);
         }
     }
-    out.join(" ").chars().take(DIALOG_LIMIT).collect()
+    let mut joined = String::with_capacity(DIALOG_LIMIT);
+    let mut chars_left = DIALOG_LIMIT;
+    for (idx, part) in out.iter().enumerate() {
+        if chars_left == 0 {
+            break;
+        }
+        if idx > 0 {
+            joined.push(' ');
+            chars_left -= 1;
+            if chars_left == 0 {
+                break;
+            }
+        }
+        for ch in part.chars().take(chars_left) {
+            joined.push(ch);
+            chars_left -= 1;
+        }
+    }
+    joined
 }
 
 type FoundNodes<'a> = Vec<(u8, &'a AxNode, Option<String>)>;
@@ -1161,12 +1207,13 @@ fn collect_rows<'a>(
             }
             return;
         }
-        let group = if AX_CONTROLS.contains(&n.role.as_str()) {
-            Some(if n.enabled { 0 } else { 1 })
-        } else if AX_CONTENT.contains(&n.role.as_str()) {
-            Some(2)
-        } else {
-            None
+        let group = match n.role.as_str() {
+            "button" | "field" | "link" | "tab" | "menuitem" | "cell" | "row" | "checkbox"
+            | "radio" | "combobox" | "slider" | "document" | "terminal" => {
+                Some(if n.enabled { 0 } else { 1 })
+            }
+            "text" | "image" => Some(2),
+            _ => None,
         };
         if let (Some(g), true) = (group, inside) {
             out.push((g, n, dialog.map(str::to_string)));
@@ -1243,32 +1290,38 @@ pub fn gate_table(
     table: &[AxElement],
 ) -> Vec<AxElement> {
     let before = number_rows(collect_rows(roots, binding, frame, &|n| n.first_read));
-    let same = |a: &AxElement, b: &AxElement| {
-        (
-            &a.role,
-            &a.title,
-            &a.label,
-            &a.placeholder,
-            &a.id,
-            a.x,
-            a.y,
-            a.w,
-            a.h,
-        ) == (
-            &b.role,
-            &b.title,
-            &b.label,
-            &b.placeholder,
-            &b.id,
-            b.x,
-            b.y,
-            b.w,
-            b.h,
+    if before.is_empty() {
+        return Vec::new();
+    }
+    #[derive(PartialEq, Eq, Hash)]
+    struct GateKey<'a>(
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+        i64,
+        i64,
+        i64,
+        i64,
+    );
+    fn key(e: &AxElement) -> GateKey<'_> {
+        GateKey(
+            e.role.as_str(),
+            e.title.as_deref(),
+            e.label.as_deref(),
+            e.placeholder.as_deref(),
+            e.id.as_deref(),
+            e.x,
+            e.y,
+            e.w,
+            e.h,
         )
-    };
+    }
+    let existing: HashSet<GateKey<'_>> = table.iter().map(key).collect();
     before
         .into_iter()
-        .filter(|e| !table.iter().any(|t| same(t, e)))
+        .filter(|e| !existing.contains(&key(e)))
         .map(|e| AxElement { n: None, ..e })
         .collect()
 }
@@ -1297,37 +1350,43 @@ pub fn types_into_secure_tree(
 /// password fields to `(SECURE_ROLE, "")`.
 pub fn focused_element(roots: &[AxNode], binding: TargetBinding) -> Option<(String, String)> {
     fn own_name(n: &AxNode) -> Option<String> {
-        [&n.title, &n.label, &n.placeholder]
-            .into_iter()
-            .flatten()
-            .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
-            .find(|s| !s.is_empty())
+        [
+            n.title.as_deref(),
+            n.label.as_deref(),
+            n.placeholder.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(normalize_whitespace)
+        .find(|s| !s.is_empty())
     }
     fn any_focused(n: &AxNode) -> bool {
         n.focused || n.children.iter().any(any_focused)
     }
-    fn walk(n: &AxNode, binding: TargetBinding, named: Option<&str>) -> Option<(String, String)> {
+    fn walk(n: &AxNode, binding: TargetBinding) -> Option<(String, Option<String>)> {
         if n.owner != Some(binding) {
             return None;
         }
         if n.secure {
-            return any_focused(n).then(|| (SECURE_ROLE.to_string(), String::new()));
+            return any_focused(n).then(|| (SECURE_ROLE.to_string(), Some(String::new())));
         }
-        let own = own_name(n);
-        let named = own.as_deref().or(named);
-        if let Some(inner) = n.children.iter().find_map(|c| walk(c, binding, named)) {
-            return Some(inner);
+        if let Some((role, name)) = n.children.iter().find_map(|c| walk(c, binding)) {
+            let name = name.or_else(|| own_name(n));
+            return Some((role, name));
         }
-        n.focused.then(|| {
-            let name = named
+        n.focused.then(|| (n.role.clone(), own_name(n)))
+    }
+    roots
+        .iter()
+        .find_map(|r| walk(r, binding))
+        .map(|(role, name)| {
+            let name = name
                 .unwrap_or_default()
                 .chars()
                 .take(FOCUS_NAME_LIMIT)
                 .collect();
-            (n.role.clone(), name)
+            (role, name)
         })
-    }
-    roots.iter().find_map(|r| walk(r, binding, None))
 }
 
 /// Returns the target app name only when `frontmost` matches the bound Private target.
@@ -1534,7 +1593,7 @@ fn unquote_text(s: &str) -> Result<String, String> {
     if !is_quoted_text(s) {
         return Ok(s.into());
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(s.len() - 2);
     let mut chars = s[1..s.len() - 1].chars();
     while let Some(c) = chars.next() {
         if c != '\\' {
@@ -1561,10 +1620,12 @@ fn validate_typed(text: String) -> Result<String, String> {
 }
 
 fn canonical_key_name(key: &str) -> String {
-    let key = key.to_lowercase();
-    match KEY_ALIASES.iter().find(|(alias, _)| *alias == key) {
+    match KEY_ALIASES
+        .iter()
+        .find(|(alias, _)| alias.eq_ignore_ascii_case(key))
+    {
         Some((_, name)) => (*name).into(),
-        None => key,
+        None => key.to_lowercase(),
     }
 }
 
@@ -1652,14 +1713,20 @@ pub fn parse_line(line: &str) -> Result<Line, String> {
             let mut button = if right { Button::Right } else { Button::Left };
             let mut count = 1;
             for t in toks {
-                match t.to_ascii_lowercase().as_str() {
-                    "left" => button = Button::Left,
-                    "right" => button = Button::Right,
-                    "middle" => button = Button::Middle,
-                    "x1" => count = 1,
-                    "x2" => count = 2,
-                    "x3" => count = 3,
-                    _ => return Err(format!("unknown click option {t}")),
+                if t.eq_ignore_ascii_case("left") {
+                    button = Button::Left;
+                } else if t.eq_ignore_ascii_case("right") {
+                    button = Button::Right;
+                } else if t.eq_ignore_ascii_case("middle") {
+                    button = Button::Middle;
+                } else if t.eq_ignore_ascii_case("x1") {
+                    count = 1;
+                } else if t.eq_ignore_ascii_case("x2") {
+                    count = 2;
+                } else if t.eq_ignore_ascii_case("x3") {
+                    count = 3;
+                } else {
+                    return Err(format!("unknown click option {t}"));
                 }
             }
             Line::Click {
@@ -1692,19 +1759,20 @@ pub fn parse_line(line: &str) -> Result<Line, String> {
             keys: parse_combo(rest)?,
         },
         "hold" | "release" => {
-            let mut key = toks.next().ok_or("missing key")?.to_ascii_lowercase();
-            if key == "mouse" {
-                let button = toks
-                    .next()
-                    .map(str::to_ascii_lowercase)
-                    .unwrap_or_else(|| "left".into());
-                if !matches!(button.as_str(), "left" | "right" | "middle") {
-                    return Err(format!("unknown mouse button {button:?}"));
+            let tok = toks.next().ok_or("missing key")?;
+            let key = if tok.eq_ignore_ascii_case("mouse") {
+                match toks.next() {
+                    None => "mouse_left".into(),
+                    Some(b) if b.eq_ignore_ascii_case("left") => "mouse_left".into(),
+                    Some(b) if b.eq_ignore_ascii_case("right") => "mouse_right".into(),
+                    Some(b) if b.eq_ignore_ascii_case("middle") => "mouse_middle".into(),
+                    Some(b) => {
+                        return Err(format!("unknown mouse button {:?}", b.to_ascii_lowercase()));
+                    }
                 }
-                key = format!("mouse_{button}");
             } else {
-                key = canonical_key_name(&key);
-            }
+                canonical_key_name(tok)
+            };
             if verb == "hold" {
                 Line::Hold { key }
             } else {
@@ -2474,7 +2542,7 @@ pub struct Client<T: Transport> {
     frames: VecDeque<(u32, Mapping)>,
     guard: FrameGuard,
     tables: VecDeque<(String, Vec<AxElement>)>,
-    last_table: Option<(Vec<AxElement>, Vec<AxElement>, [u32; 2])>,
+    last_table: Option<(Vec<AxElement>, [u32; 2])>,
     table_serial: u32,
     arbiter: InputArbiter,
     background_actions: u8,
@@ -2798,12 +2866,12 @@ impl<T: Transport> Client<T> {
         self.report_focus(&tree, target)?;
         let (elements, truncated) = element_table(&tree, target, size);
         let offscreen = gate_table(&tree, target, size, &elements);
-        let unchanged_table = self
-            .last_table
-            .as_ref()
-            .is_some_and(|prev| prev.0 == elements && prev.1 == offscreen && prev.2 == size)
-            .then(|| self.tables.back().map(|(t, _)| t.clone()))
-            .flatten();
+        let unchanged_table = self.last_table.as_ref().zip(self.tables.back()).and_then(
+            |((prev_offscreen, prev_size), (prev_table, prev_elements))| {
+                (*prev_elements == elements && *prev_offscreen == offscreen && *prev_size == size)
+                    .then(|| prev_table.clone())
+            },
+        );
         if let Some(table) = unchanged_table {
             return self.send(
                 ev::AX_ELEMENTS,
@@ -2824,7 +2892,7 @@ impl<T: Transport> Client<T> {
         while self.tables.len() > KEEP_TABLES {
             self.tables.pop_front();
         }
-        self.last_table = Some((elements.clone(), offscreen.clone(), size));
+        self.last_table = Some((offscreen.clone(), size));
         self.send(
             ev::AX_ELEMENTS,
             ClientPayload::AxElements(AxElements {
@@ -2927,12 +2995,13 @@ impl<T: Transport> Client<T> {
     }
 
     fn run_queue(&mut self) -> Result<(), String> {
-        while let Some(c) = self.queue.front().cloned() {
+        while !self.queue.is_empty() {
             if self.poll_user()? != Decision::Ignore {
                 break;
             }
             if !self.stopped
-                && let Ok(Line::Wait { ms }) = parse_line(&c.line)
+                && let Some(front) = self.queue.front()
+                && let Ok(Line::Wait { ms }) = parse_line(&front.line)
             {
                 let now = Instant::now();
                 if now < *self.wake.get_or_insert(now + Duration::from_millis(ms)) {
@@ -2940,9 +3009,11 @@ impl<T: Transport> Client<T> {
                 }
                 self.wake = None;
             }
+            let Some(c) = self.queue.pop_front() else {
+                break;
+            };
             let result = self.execute(&c);
             self.finished.push(result);
-            self.queue.pop_front();
         }
         self.send_results()
     }
@@ -3037,18 +3108,17 @@ impl<T: Transport> Client<T> {
             .frame_seq
             .or(c.seq)
             .is_some_and(|seq| self.frames.iter().any(|(s, _)| *s == seq));
-        if mapping.is_none()
-            && !frame_retained
+        let needs_frame_check = mapping.is_none() && !frame_retained;
+        let needs_confirm_check = c.confirmed != Some(true);
+        if (needs_frame_check || needs_confirm_check)
             && (leaves_field_then_types(&line)
                 || (into_focused_field(&line) && self.types_into_secure()))
         {
-            return Err("no_frame_mapping".into());
-        }
-        if c.confirmed != Some(true)
-            && (leaves_field_then_types(&line)
-                || (into_focused_field(&line) && self.types_into_secure()))
-        {
-            return Err(SECURE_FIELD.into());
+            return Err(if needs_frame_check {
+                "no_frame_mapping".into()
+            } else {
+                SECURE_FIELD.into()
+            });
         }
 
         let via = self.post(&c.cmd_id, &events, target)?;

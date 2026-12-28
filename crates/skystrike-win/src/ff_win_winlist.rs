@@ -8,8 +8,6 @@
 //! `DwmGetWindowAttribute` (`DWMWA_CLOAKED`, `DWMWA_EXTENDED_FRAME_BOUNDS`),
 //! `GetClassNameW`, `GetWindowDisplayAffinity`, and `GetProcessTimes`.
 
-use std::collections::HashSet;
-
 use skystrike_core::WindowIdentity;
 
 /// Process identity pinned by `(pid, start_time)` (`GetProcessTimes` creation
@@ -177,12 +175,16 @@ pub fn shared_windows(
     order: Vec<(isize, [f64; 4])>,
     class: impl Fn(isize) -> String,
 ) -> Vec<(isize, [f64; 4])> {
-    let classes: Vec<(isize, String)> = order.iter().map(|(h, _)| (*h, class(*h))).collect();
-    let named: Vec<(isize, &str)> = classes.iter().map(|(h, c)| (*h, c.as_str())).collect();
-    let keep: HashSet<isize> = ax_windows(&named).into_iter().collect();
+    let classes: Vec<String> = order.iter().map(|(h, _)| class(*h)).collect();
+    let has_folder = classes.iter().any(|c| FOLDER_CLASSES.contains(&c.as_str()));
+    if !has_folder {
+        return order;
+    }
     order
         .into_iter()
-        .filter(|(h, _)| keep.contains(h))
+        .zip(classes)
+        .filter(|(_, c)| !(c.is_empty() || is_shell_window(c)))
+        .map(|(item, _)| item)
         .collect()
 }
 
@@ -278,10 +280,13 @@ pub const PASSWORD_MANAGER_TITLES: &[(&str, &str)] = &[
 ];
 
 fn squash_alnum(s: &str) -> String {
-    s.chars()
-        .filter(|c| c.is_alphanumeric())
-        .flat_map(char::to_lowercase)
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars().filter(|c| c.is_alphanumeric()) {
+        for lc in c.to_lowercase() {
+            out.push(lc);
+        }
+    }
+    out
 }
 
 /// Returns true when a window owned by `exe` with caption `title` belongs to a
@@ -295,6 +300,12 @@ pub fn is_password_manager(exe: &str, title: &str) -> bool {
     let app = squash_alnum(stem);
     if !app.is_empty() && PASSWORD_MANAGER_APPS.iter().any(|m| app.starts_with(m)) {
         return true;
+    }
+    if !PASSWORD_MANAGER_TITLES
+        .iter()
+        .any(|(owner, _)| app.starts_with(owner))
+    {
+        return false;
     }
     let squashed_title = squash_alnum(title);
     PASSWORD_MANAGER_TITLES
@@ -330,9 +341,11 @@ pub fn visible_parts(rect: [f64; 4], above: &[[f64; 4]]) -> Vec<[f64; 4]> {
         return Vec::new();
     }
     let mut parts = vec![rect];
+    let mut next = Vec::new();
     for hole in above {
-        let mut next = Vec::with_capacity(parts.len() + 3);
-        for p in parts {
+        next.clear();
+        next.reserve(parts.len() + 3);
+        for &p in &parts {
             let Some([hx, hy, hw, hh]) = intersect_rect(p, *hole) else {
                 next.push(p);
                 continue;
@@ -351,7 +364,7 @@ pub fn visible_parts(rect: [f64; 4], above: &[[f64; 4]]) -> Vec<[f64; 4]> {
                 next.push([hx + hw, hy, x + w - (hx + hw), hh]);
             }
         }
-        parts = next;
+        std::mem::swap(&mut parts, &mut next);
         if parts.is_empty() {
             break;
         }
@@ -456,8 +469,11 @@ pub const ES_READONLY: u32 = 0x0800;
 /// Returns true for classic Win32 `Edit` and `RichEdit*` controls (including
 /// Windows 11 Notepad's `RichEditD2DPT`).
 pub fn is_text_control_class(class: &str) -> bool {
-    let lower = class.to_ascii_lowercase();
-    lower == "edit" || lower.starts_with("richedit")
+    class.eq_ignore_ascii_case("edit")
+        || class
+            .as_bytes()
+            .get(..8)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"richedit"))
 }
 
 /// One descendant child window under a target's topmost window.
@@ -581,7 +597,6 @@ pub fn background_key_target(
         LastClick::Lost => return Ok(KeyTarget::TopFallback(fallback)),
         LastClick::Window(c) => Some(c),
     };
-    let writable: Vec<&ChildWindow> = children.iter().filter(|c| c.is_writable_text()).collect();
     let mut clicked_window = None;
     if let Some(clicked) = clicked {
         let Some(exact) = children.iter().find(|c| c.hwnd == clicked) else {
@@ -593,15 +608,14 @@ pub fn background_key_target(
         if exact.is_writable_text() {
             return Ok(KeyTarget::ClickedText(clicked));
         }
-        let under: Vec<isize> = writable
-            .iter()
-            .filter(|c| c.under_clicked)
-            .map(|c| c.hwnd)
-            .collect();
-        if under.len() == 1 {
-            return Ok(KeyTarget::ClickedText(under[0]));
-        }
         clicked_window = Some(exact);
+    }
+    let writable: Vec<&ChildWindow> = children.iter().filter(|c| c.is_writable_text()).collect();
+    if clicked_window.is_some() {
+        let mut under = writable.iter().filter(|c| c.under_clicked);
+        if let (Some(only), None) = (under.next(), under.next()) {
+            return Ok(KeyTarget::ClickedText(only.hwnd));
+        }
     }
     if writable.len() == 1 {
         return Ok(KeyTarget::UniqueText(writable[0].hwnd));

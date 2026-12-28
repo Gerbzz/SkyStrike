@@ -98,6 +98,7 @@ pub struct ResolvedLaunch {
 #[derive(Debug, Clone, Default)]
 pub struct AppIndex {
     entries: Vec<IndexedApp>,
+    lnk_stem_resolved: Vec<bool>,
 }
 
 impl AppIndex {
@@ -149,7 +150,11 @@ impl AppIndex {
             }
         }
 
-        Self { entries: deduped }
+        let lnk_stem_resolved = vec![false; deduped.len()];
+        Self {
+            entries: deduped,
+            lnk_stem_resolved,
+        }
     }
 
     /// Returns all indexed application entries.
@@ -162,11 +167,22 @@ impl AppIndex {
     /// if the query is invalid or no candidate meets [`MIN_CONFIDENCE_SCORE`].
     #[must_use]
     pub fn resolve(&self, query: &str) -> Option<ResolvedLaunch> {
+        self.resolve_entry_index(query).map(|idx| {
+            let app = &self.entries[idx];
+            ResolvedLaunch {
+                launch_target: app.launch_target.clone(),
+                display_name: app.display_name.clone(),
+                exe_stem: app.exe_stem.clone(),
+            }
+        })
+    }
+
+    fn resolve_entry_index(&self, query: &str) -> Option<usize> {
         let query_variants = build_query_variants(query)?;
 
-        let mut best: Option<(u16, &IndexedApp)> = None;
+        let mut best: Option<(u16, usize)> = None;
 
-        for candidate in &self.entries {
+        for (idx, candidate) in self.entries.iter().enumerate() {
             let mut best_for_candidate = 0u16;
             for (norm_q, q_tokens, penalty) in &query_variants {
                 let raw_score = score_candidate(norm_q, q_tokens, candidate);
@@ -182,21 +198,56 @@ impl AppIndex {
 
             let replace = match best {
                 None => true,
-                Some((best_score, best_app)) => {
-                    is_better_match(best_for_candidate, candidate, best_score, best_app)
-                }
+                Some((best_score, best_idx)) => is_better_match(
+                    best_for_candidate,
+                    candidate,
+                    best_score,
+                    &self.entries[best_idx],
+                ),
             };
 
             if replace {
-                best = Some((best_for_candidate, candidate));
+                best = Some((best_for_candidate, idx));
             }
         }
 
-        best.map(|(_, app)| ResolvedLaunch {
-            launch_target: app.launch_target.clone(),
-            display_name: app.display_name.clone(),
-            exe_stem: app.exe_stem.clone(),
-        })
+        best.map(|(_, idx)| idx)
+    }
+
+    fn resolve_with_lnk_state(&self, query: &str) -> Option<(ResolvedLaunch, bool)> {
+        let idx = self.resolve_entry_index(query)?;
+        let app = &self.entries[idx];
+        let needs_lnk_extract = app.exe_stem.is_none()
+            && !self.lnk_stem_resolved.get(idx).copied().unwrap_or(false)
+            && is_lnk_path(&app.launch_target);
+        Some((
+            ResolvedLaunch {
+                launch_target: app.launch_target.clone(),
+                display_name: app.display_name.clone(),
+                exe_stem: app.exe_stem.clone(),
+            },
+            needs_lnk_extract,
+        ))
+    }
+
+    fn cache_lnk_exe_stem(&mut self, launch_target: &str, exe_stem: Option<String>) {
+        let normalized = exe_stem.and_then(|s| {
+            let lower = s.trim().to_ascii_lowercase();
+            let stripped = lower.strip_suffix(".exe").unwrap_or(&lower).trim();
+            (!stripped.is_empty()).then(|| stripped.to_owned())
+        });
+        if let Some(idx) = self
+            .entries
+            .iter()
+            .position(|entry| entry.launch_target.eq_ignore_ascii_case(launch_target))
+        {
+            if let Some(slot) = self.lnk_stem_resolved.get_mut(idx) {
+                *slot = true;
+            }
+            if let Some(stem) = normalized {
+                self.entries[idx].exe_stem = Some(stem);
+            }
+        }
     }
 }
 
@@ -840,16 +891,45 @@ pub fn is_excluded_shortcut_name(stem: &str) -> bool {
     if EXCLUDED_PREFIXES
         .iter()
         .any(|prefix| lower.starts_with(prefix))
+        || lower.contains("release notes")
     {
         return true;
     }
-    tokenize(&normalize_name(&lower))
-        .iter()
-        .any(|tok| tok == "uninstall" || tok == "uninstaller")
+    tokenize(&normalize_name(&lower)).iter().any(|tok| {
+        matches!(
+            tok.as_str(),
+            "uninstall" | "uninstaller" | "website" | "homepage"
+        )
+    })
 }
 
-/// Recursively scans a Start Menu `Programs` directory for `.lnk` shortcuts up to
-/// [`MAX_START_MENU_DEPTH`], excluding uninstallers and documentation links.
+/// Returns `true` when a `.url` Internet Shortcut explicitly targets an `http://` or `https://`
+/// web page (such as documentation, FAQs, or support links) rather than a desktop/game launcher
+/// URI protocol (`steam://`, `com.epicgames.launcher://`, etc.).
+fn url_shortcut_is_web_link(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() == 0 || meta.len() > 8192 {
+        return false;
+    }
+    let Ok(contents) = fs::read_to_string(path) else {
+        return false;
+    };
+    for line in contents.lines() {
+        let trimmed = line.trim();
+        if let Some((key, value)) = trimmed.split_once('=')
+            && key.trim().eq_ignore_ascii_case("url")
+        {
+            let target = value.trim().to_ascii_lowercase();
+            return target.starts_with("http://") || target.starts_with("https://");
+        }
+    }
+    false
+}
+
+/// Recursively scans a Start Menu `Programs` directory for `.lnk` and `.url` shortcuts up to
+/// [`MAX_START_MENU_DEPTH`], excluding uninstallers, web links, and documentation shortcuts.
 pub fn scan_start_menu_dir(root: &Path, priority: u8, out: &mut Vec<IndexedApp>) {
     let mut visited = 0usize;
     scan_start_menu_dir_inner(root, 0, priority, &mut visited, out);
@@ -896,11 +976,12 @@ fn scan_start_menu_dir_inner(
             continue;
         }
 
-        let is_lnk = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("lnk"));
-        if !is_lnk {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            continue;
+        };
+        let is_lnk = ext.eq_ignore_ascii_case("lnk");
+        let is_url = ext.eq_ignore_ascii_case("url");
+        if !is_lnk && !is_url {
             continue;
         }
 
@@ -909,6 +990,9 @@ fn scan_start_menu_dir_inner(
         };
         let display_name = stem.trim();
         if is_excluded_shortcut_name(display_name) {
+            continue;
+        }
+        if is_url && url_shortcut_is_web_link(&path) {
             continue;
         }
 
@@ -1185,18 +1269,11 @@ fn extract_squirrel_process_start_stem(args: &str) -> Option<String> {
     None
 }
 
-fn enrich_resolved_launch(mut resolved: ResolvedLaunch) -> ResolvedLaunch {
-    if resolved.exe_stem.is_none() {
-        let path = Path::new(&resolved.launch_target);
-        let is_lnk = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
-        if is_lnk {
-            resolved.exe_stem = extract_lnk_exe_stem(path);
-        }
-    }
-    resolved
+fn is_lnk_path(launch_target: &str) -> bool {
+    Path::new(launch_target)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("lnk"))
 }
 
 struct CachedAppIndex {
@@ -1232,36 +1309,76 @@ pub fn warmup_app_index() {
     let _ = global_cache();
 }
 
+fn resolve_launch_target_with(
+    cache: &RwLock<CachedAppIndex>,
+    query: &str,
+    scan_fn: impl FnOnce() -> Vec<IndexedApp>,
+    extract_lnk_fn: impl FnOnce(&Path) -> Option<String>,
+) -> Option<ResolvedLaunch> {
+    build_query_variants(query)?;
+
+    let lookup = {
+        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(hit) = guard.index.resolve_with_lnk_state(query) {
+            Ok(hit)
+        } else {
+            Err((
+                guard.last_scanned,
+                guard.last_scanned.elapsed() >= RESCAN_COOLDOWN,
+            ))
+        }
+    };
+
+    let (mut resolved, needs_lnk_extract) = match lookup {
+        Ok(hit) => hit,
+        Err((_, false)) => return None,
+        Err((prev_scanned, true)) => {
+            // Run filesystem and registry scanning completely outside the RwLock write guard
+            // so concurrent readers are never stalled during the 30 s miss rescan.
+            let fresh_index = AppIndex::from_entries(scan_fn());
+            let hit = {
+                let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+                if guard.last_scanned == prev_scanned
+                    && guard.last_scanned.elapsed() >= RESCAN_COOLDOWN
+                {
+                    guard.index = fresh_index;
+                    guard.last_scanned = Instant::now();
+                }
+                guard.index.resolve_with_lnk_state(query)
+            };
+            hit?
+        }
+    };
+
+    if needs_lnk_extract {
+        // Resolve the `.lnk` target executable outside any lock and cache the result inside
+        // the index so repeated lookups never re-read the shortcut file from disk.
+        let extracted = extract_lnk_fn(Path::new(&resolved.launch_target));
+        {
+            let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
+            guard
+                .index
+                .cache_lnk_exe_stem(&resolved.launch_target, extracted.clone());
+        }
+        resolved.exe_stem = extracted;
+    }
+
+    Some(resolved)
+}
+
 /// Resolves a query against the cached global Windows application index.
 ///
 /// Auto-scans on first call if [`warmup_app_index`] has not yet run. On a miss, rescans
-/// at most once every 30 seconds in case the user recently installed an application.
+/// at most once every 30 seconds outside the write lock in case the user recently installed
+/// an application.
 #[must_use]
 pub fn resolve_launch_target(query: &str) -> Option<ResolvedLaunch> {
-    build_query_variants(query)?;
-
-    let cache = global_cache();
-    let should_rescan = {
-        let guard = cache.read().unwrap_or_else(|e| e.into_inner());
-        if let Some(resolved) = guard.index.resolve(query) {
-            return Some(enrich_resolved_launch(resolved));
-        }
-        guard.last_scanned.elapsed() >= RESCAN_COOLDOWN
-    };
-
-    if should_rescan {
-        let mut guard = cache.write().unwrap_or_else(|e| e.into_inner());
-        if guard.last_scanned.elapsed() >= RESCAN_COOLDOWN {
-            let entries = scan_installed_apps();
-            guard.index = AppIndex::from_entries(entries);
-            guard.last_scanned = Instant::now();
-        }
-        if let Some(resolved) = guard.index.resolve(query) {
-            return Some(enrich_resolved_launch(resolved));
-        }
-    }
-
-    None
+    resolve_launch_target_with(
+        global_cache(),
+        query,
+        scan_installed_apps,
+        extract_lnk_exe_stem,
+    )
 }
 
 #[cfg(test)]
@@ -1542,5 +1659,185 @@ mod tests {
         warmup_app_index();
         assert!(resolve_launch_target("notepad").is_some());
         assert!(resolve_launch_target("zzzzqxj").is_none());
+    }
+
+    #[test]
+    fn scans_steam_and_epic_url_shortcuts_while_excluding_web_links() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("clock")
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "skystrike_app_index_url_test_{}_{}",
+            std::process::id(),
+            unique
+        ));
+        let steam_dir = root.join("Steam");
+        let epic_dir = root.join("Epic Games");
+        fs::create_dir_all(&steam_dir).expect("create steam dir");
+        fs::create_dir_all(&epic_dir).expect("create epic dir");
+
+        fs::write(
+            steam_dir.join("Path of Exile 2.url"),
+            b"[InternetShortcut]\r\nURL=steam://rungameid/2694490\r\n",
+        )
+        .unwrap();
+        fs::write(
+            epic_dir.join("Fortnite.url"),
+            b"[InternetShortcut]\r\nURL=com.epicgames.launcher://apps/Fortnite?action=launch\r\n",
+        )
+        .unwrap();
+        fs::write(
+            steam_dir.join("Steam Support Center.url"),
+            b"[InternetShortcut]\r\nURL=https://help.steampowered.com/\r\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Unity Release Notes.url"),
+            b"[InternetShortcut]\r\nURL=https://unity.com/releases\r\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("Blender Website.url"),
+            b"[InternetShortcut]\r\nURL=https://blender.org/\r\n",
+        )
+        .unwrap();
+
+        let mut scanned = Vec::new();
+        scan_start_menu_dir(&root, PRIORITY_START_MENU_USER, &mut scanned);
+        let _ = fs::remove_dir_all(&root);
+
+        let index = AppIndex::from_entries(scanned);
+        let poe = index.resolve("poe 2").expect("Steam .url should resolve");
+        assert_eq!(poe.display_name, "Path of Exile 2");
+        assert!(poe.launch_target.ends_with("Path of Exile 2.url"));
+
+        let fortnite = index.resolve("fortnite").expect("Epic .url should resolve");
+        assert_eq!(fortnite.display_name, "Fortnite");
+        assert!(fortnite.launch_target.ends_with("Fortnite.url"));
+
+        assert_eq!(index.resolve("steam support"), None);
+        assert_eq!(index.resolve("unity release"), None);
+        assert_eq!(index.resolve("blender website"), None);
+    }
+
+    #[test]
+    fn rescan_runs_outside_rwlock_and_lnk_exe_stem_is_cached_in_index() {
+        use std::sync::{Arc, atomic::AtomicUsize, mpsc};
+
+        let initial = AppIndex::from_entries(vec![
+            IndexedApp::new(
+                "Discord",
+                r"C:\Users\Test\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Discord.lnk",
+                None,
+                PRIORITY_START_MENU_USER,
+            ),
+            IndexedApp::new(
+                "Custom Tool",
+                r"C:\Users\Test\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Custom Tool.lnk",
+                None,
+                PRIORITY_START_MENU_USER,
+            ),
+        ]);
+        let cache = Arc::new(RwLock::new(CachedAppIndex {
+            index: initial,
+            last_scanned: Instant::now() - RESCAN_COOLDOWN - Duration::from_secs(1),
+        }));
+
+        // 1. First hit extracts `.lnk` exe_stem once; subsequent hits reuse cached stem with zero disk reads.
+        let lnk_reads = AtomicUsize::new(0);
+        let first = resolve_launch_target_with(
+            &cache,
+            "discord",
+            || panic!("hit must not rescan"),
+            |_| {
+                lnk_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some("discord".into())
+            },
+        )
+        .expect("discord hit");
+        assert_eq!(first.exe_stem.as_deref(), Some("discord"));
+        assert_eq!(lnk_reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        let second = resolve_launch_target_with(
+            &cache,
+            "discord",
+            || panic!("hit must not rescan"),
+            |_| {
+                lnk_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some("unexpected".into())
+            },
+        )
+        .expect("cached discord hit");
+        assert_eq!(second.exe_stem.as_deref(), Some("discord"));
+        assert_eq!(lnk_reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Negative `.lnk` resolution (None) is also cached so disk is not re-read on repeat hits.
+        let neg1 = resolve_launch_target_with(
+            &cache,
+            "custom tool",
+            || panic!("hit must not rescan"),
+            |_| {
+                lnk_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                None
+            },
+        )
+        .expect("custom tool hit");
+        assert_eq!(neg1.exe_stem, None);
+        assert_eq!(lnk_reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        let neg2 = resolve_launch_target_with(
+            &cache,
+            "custom tool",
+            || panic!("hit must not rescan"),
+            |_| {
+                lnk_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Some("should_not_read".into())
+            },
+        )
+        .expect("cached negative hit");
+        assert_eq!(neg2.exe_stem, None);
+        assert_eq!(lnk_reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+        // 2. 30 s miss rescan executes `scan_fn` OUTSIDE the RwLock write guard so concurrent
+        //    readers can acquire `cache.read()` immediately without stalling.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let cache_bg = Arc::clone(&cache);
+        let worker = std::thread::spawn(move || {
+            resolve_launch_target_with(
+                &cache_bg,
+                "blender",
+                move || {
+                    entered_tx.send(()).unwrap();
+                    release_rx.recv().unwrap();
+                    vec![IndexedApp::new(
+                        "Blender 4.3",
+                        r"C:\ProgramData\Microsoft\Windows\Start Menu\Programs\Blender 4.3.lnk",
+                        Some("blender".into()),
+                        PRIORITY_START_MENU,
+                    )]
+                },
+                |_| None,
+            )
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("rescan entered");
+        // Must succeed immediately without blocking while scan_fn is paused!
+        let reader = cache
+            .try_read()
+            .expect("RwLock write guard must NOT be held during scan_installed_apps()");
+        assert!(reader.index.resolve("discord").is_some());
+        drop(reader);
+
+        release_tx.send(()).unwrap();
+        let rescanned = worker
+            .join()
+            .expect("worker panicked")
+            .expect("blender should resolve after rescan");
+        assert_eq!(rescanned.display_name, "Blender 4.3");
+        assert_eq!(rescanned.exe_stem.as_deref(), Some("blender"));
     }
 }

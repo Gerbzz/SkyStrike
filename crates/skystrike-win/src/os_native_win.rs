@@ -355,7 +355,7 @@ pub fn is_modifier_key_name(name: &str) -> bool {
 /// Returns `true` when `vk` requires `KEYEVENTF_EXTENDEDKEY` on Windows.
 #[inline]
 pub fn is_extended_vk(vk: u16) -> bool {
-    EXTENDED_VKS.contains(&vk)
+    matches!(vk, 33..=40 | 46 | 91)
 }
 
 fn shortcut_alias(part: &str) -> &str {
@@ -386,19 +386,46 @@ fn shortcut_alias(part: &str) -> &str {
     }
 }
 
+fn normalize_shortcut_part<'a>(raw_part: &'a str, buf: &'a mut String) -> &'a str {
+    let trimmed = raw_part.trim();
+    if trimmed
+        .bytes()
+        .all(|b| b.is_ascii() && !b.is_ascii_uppercase() && !b.is_ascii_whitespace())
+    {
+        return shortcut_alias(trimmed);
+    }
+    buf.clear();
+    for (w_idx, word) in trimmed.split_whitespace().enumerate() {
+        if w_idx > 0 {
+            buf.push(' ');
+        }
+        for ch in word.chars() {
+            if ch.is_ascii() {
+                buf.push(ch.to_ascii_lowercase());
+            } else {
+                for lc in ch.to_lowercase() {
+                    buf.push(lc);
+                }
+            }
+        }
+    }
+    shortcut_alias(buf.as_str())
+}
+
 /// Exact port of `opensky/app/commands.js:normalizeShortcut`.
 ///
 /// Empty components are preserved so inputs such as `"+delete"`, `"ctrl++a"`, and
 /// `"ctrl+enter+"` stay rejected by chord validation rather than silently dropping tokens.
 pub fn normalize_shortcut(value: &str) -> String {
-    let lower = value.to_lowercase();
-    let collapsed = lower.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut parts = Vec::new();
-    for raw_part in collapsed.split('+') {
-        let trimmed = raw_part.trim();
-        parts.push(shortcut_alias(trimmed));
+    let mut out = String::with_capacity(value.len());
+    let mut part_buf = String::new();
+    for (idx, raw_part) in value.split('+').enumerate() {
+        if idx > 0 {
+            out.push('+');
+        }
+        out.push_str(normalize_shortcut_part(raw_part, &mut part_buf));
     }
-    parts.join("+")
+    out
 }
 
 /// Parsed chord key step `(canonical_name, win_vk, modifier_flag_bit)`.
@@ -414,14 +441,15 @@ pub struct ChordKeyStep {
 /// - Every token must exist in [`lookup_key_pair`].
 /// - Every token before the final key must be a modifier (`primary`, `meta`, `shift`, `ctrl`, `alt`).
 pub fn parse_shortcut_chord(value: &str) -> Result<Vec<ChordKeyStep>, NativeWinError> {
-    let normalized = normalize_shortcut(value);
-    let tokens: Vec<&str> = normalized.split('+').collect();
-    if tokens.is_empty() || tokens.len() > MAX_SHORTCUT_CHORD_LEN {
+    let count = value.bytes().filter(|&b| b == b'+').count() + 1;
+    if count > MAX_SHORTCUT_CHORD_LEN {
         return Err(NativeWinError::UnsupportedShortcut);
     }
-    let last_idx = tokens.len() - 1;
-    let mut steps = Vec::with_capacity(tokens.len());
-    for (i, token) in tokens.into_iter().enumerate() {
+    let last_idx = count - 1;
+    let mut steps = Vec::with_capacity(count);
+    let mut part_buf = String::new();
+    for (i, raw_part) in value.split('+').enumerate() {
+        let token = normalize_shortcut_part(raw_part, &mut part_buf);
         let Some(pair) = lookup_key_pair(token) else {
             return Err(NativeWinError::UnsupportedShortcut);
         };
@@ -436,6 +464,29 @@ pub fn parse_shortcut_chord(value: &str) -> Result<Vec<ChordKeyStep>, NativeWinE
         });
     }
     Ok(steps)
+}
+
+fn parse_shortcut_vks(
+    value: &str,
+) -> Result<([u16; MAX_SHORTCUT_CHORD_LEN], usize), NativeWinError> {
+    let count = value.bytes().filter(|&b| b == b'+').count() + 1;
+    if count > MAX_SHORTCUT_CHORD_LEN {
+        return Err(NativeWinError::UnsupportedShortcut);
+    }
+    let last_idx = count - 1;
+    let mut vks = [0u16; MAX_SHORTCUT_CHORD_LEN];
+    let mut part_buf = String::new();
+    for (i, raw_part) in value.split('+').enumerate() {
+        let token = normalize_shortcut_part(raw_part, &mut part_buf);
+        let Some(pair) = lookup_key_pair(token) else {
+            return Err(NativeWinError::UnsupportedShortcut);
+        };
+        if i < last_idx && modifier_flag_bit(token).is_none() {
+            return Err(NativeWinError::UnsupportedShortcut);
+        }
+        vks[i] = pair.win_vk;
+    }
+    Ok((vks, count))
 }
 
 // ---------------------------------------------------------------------------
@@ -969,8 +1020,21 @@ impl<B: NativeWinBackend> NativeWindowsDriver<B> {
 
     /// Returns the Windows enumeration index of the sole attached primary display, if unambiguous.
     pub fn primary_screen(&self) -> Option<usize> {
-        let devices = self.collect_display_devices();
-        find_primary_screen_index(&devices)
+        let mut found = None;
+        for i in 0..MAX_DISPLAY_DEVICES {
+            let Some(dev) = self.backend.enum_display_device(i) else {
+                break;
+            };
+            if (dev.state_flags & DISPLAY_DEVICE_ACTIVE_PRIMARY_FLAGS)
+                == DISPLAY_DEVICE_ACTIVE_PRIMARY_FLAGS
+            {
+                if found.is_some() {
+                    return None;
+                }
+                found = Some(i as usize);
+            }
+        }
+        found
     }
 
     /// Matches a monitor with exact physical `bounds` to its Windows display enumeration index.
@@ -980,19 +1044,23 @@ impl<B: NativeWinBackend> NativeWindowsDriver<B> {
             return None;
         }
         let name = info.device_name?;
-        let devices = self.collect_display_devices();
-        find_screen_number_by_name(&devices, &name)
-    }
-
-    fn collect_display_devices(&self) -> Vec<DisplayDeviceEntry> {
-        let mut devices = Vec::new();
+        if name.is_empty() {
+            return None;
+        }
+        let mut found = None;
         for i in 0..MAX_DISPLAY_DEVICES {
             let Some(dev) = self.backend.enum_display_device(i) else {
                 break;
             };
-            devices.push(dev);
+            if (dev.state_flags & DISPLAY_DEVICE_ATTACHED_FLAG) == 0 || dev.device_name != name {
+                continue;
+            }
+            if found.is_some() {
+                return None;
+            }
+            found = Some(i as usize);
         }
-        devices
+        found
     }
 
     /// Returns `true` when Windows confirmed `WDA_EXCLUDEFROMCAPTURE` (`0x11`) on `hwnd`.
@@ -1143,14 +1211,14 @@ impl<B: NativeWinBackend> NativeWindowsDriver<B> {
     ///
     /// Integrity checks run only on key-down so an already-pressed key can always be released.
     pub fn key(&mut self, code: u16, down: bool, unicode: bool) -> Result<(), NativeWinError> {
+        let active = if down || !unicode { self.active() } else { 0 };
         if down {
-            let active = self.active();
             self.may_use(&[active])?;
         }
         let scan_code = if unicode {
             code
         } else {
-            self.backend.map_scan_code_for_window(self.active(), code) & 0xff
+            self.backend.map_scan_code_for_window(active, code) & 0xff
         };
         let event = KeyEventSpec {
             code,
@@ -1175,7 +1243,7 @@ impl<B: NativeWinBackend> NativeWindowsDriver<B> {
     pub fn type_text(&mut self, value: &str) -> Result<(), NativeWinError> {
         for unit in value.encode_utf16() {
             if unit == u16::from(b'\n') && self.in_browser() {
-                self.press("shift+enter")?;
+                self.press_vks(&[16, VK_RETURN_CODE])?;
             } else {
                 self.key(unit, true, true)?;
                 self.key(unit, false, true)?;
@@ -1184,19 +1252,18 @@ impl<B: NativeWinBackend> NativeWindowsDriver<B> {
         Ok(())
     }
 
-    /// Presses and releases a shortcut chord in strict LIFO order.
-    ///
-    /// Attempts every remaining release even when a press or earlier release fails, preserving
-    /// the original press error (or the first release error if all presses succeeded).
-    pub fn press(&mut self, value: &str) -> Result<(), NativeWinError> {
-        let chord = parse_shortcut_chord(value)?;
-        let mut held: Vec<u16> = Vec::with_capacity(chord.len());
+    fn press_vks(&mut self, vks: &[u16]) -> Result<(), NativeWinError> {
+        let mut held = [0u16; MAX_SHORTCUT_CHORD_LEN];
+        let mut held_len = 0usize;
         let mut press_error: Option<NativeWinError> = None;
         let mut release_error: Option<NativeWinError> = None;
 
-        for step in &chord {
-            match self.key_vk(step.win_vk, true) {
-                Ok(()) => held.push(step.win_vk),
+        for &vk in vks {
+            match self.key_vk(vk, true) {
+                Ok(()) => {
+                    held[held_len] = vk;
+                    held_len += 1;
+                }
                 Err(err) => {
                     press_error = Some(err);
                     break;
@@ -1204,7 +1271,7 @@ impl<B: NativeWinBackend> NativeWindowsDriver<B> {
             }
         }
 
-        for vk in held.into_iter().rev() {
+        for &vk in held[..held_len].iter().rev() {
             if let Err(err) = self.key_vk(vk, false)
                 && release_error.is_none()
             {
@@ -1219,6 +1286,15 @@ impl<B: NativeWinBackend> NativeWindowsDriver<B> {
         } else {
             Ok(())
         }
+    }
+
+    /// Presses and releases a shortcut chord in strict LIFO order.
+    ///
+    /// Attempts every remaining release even when a press or earlier release fails, preserving
+    /// the original press error (or the first release error if all presses succeeded).
+    pub fn press(&mut self, value: &str) -> Result<(), NativeWinError> {
+        let (vks, len) = parse_shortcut_vks(value)?;
+        self.press_vks(&vks[..len])
     }
 }
 
