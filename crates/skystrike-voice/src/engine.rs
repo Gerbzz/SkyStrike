@@ -13,6 +13,7 @@ use transcribe_rs::onnx::moonshine::{MoonshineModel, MoonshineParams, MoonshineV
 use transcribe_rs::onnx::parakeet::{ParakeetModel, ParakeetParams, TimestampGranularity};
 
 use crate::VoiceError;
+use crate::fast_parakeet::FastParakeetV3;
 use crate::models::{
     AcceleratorMode, ModelInstallStatus, SpeechEngineKind, VoiceModelId, default_models_root,
     inspect_model_status, model_dir, model_spec, resolve_onnxruntime_dylib,
@@ -254,9 +255,51 @@ pub trait SkyStrikeSpeechEngine: Send {
     ) -> Result<String, VoiceError>;
 }
 
+fn try_load_directml_onnx<T>(
+    root: &Path,
+    load: impl Fn() -> Result<T, VoiceError>,
+) -> Result<Option<T>, VoiceError> {
+    let runtime = crate::models::ensure_ort_for_root(root)?;
+    if preferred_accelerator(AcceleratorMode::DirectMl, &runtime)
+        != transcribe_rs::OrtAccelerator::DirectMl
+    {
+        return Ok(None);
+    }
+    let _lock = ENGINE_LOAD
+        .lock()
+        .map_err(|_| VoiceError::Bridge("Engine lock poisoned".into()))?;
+    let previous = transcribe_rs::get_ort_accelerator();
+    transcribe_rs::set_ort_accelerator(transcribe_rs::OrtAccelerator::DirectMl);
+    DML_PLACEMENT.store(false, std::sync::atomic::Ordering::Relaxed);
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&load))
+        .map_err(|_| VoiceError::Bridge("ONNX model initialization panicked".into()))
+        .and_then(|res| res)
+        .and_then(|model| {
+            if !DML_PLACEMENT.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(VoiceError::Bridge(
+                    "No DirectML node placement reported".into(),
+                ));
+            }
+            Ok(model)
+        });
+    transcribe_rs::set_ort_accelerator(previous);
+    match result {
+        Ok(model) => Ok(Some(model)),
+        Err(err) => {
+            tracing::warn!("DirectML unavailable, retrying with FastParakeetV3 CPU: {err}");
+            Ok(None)
+        }
+    }
+}
+
+enum ParakeetBackend {
+    FastCpu(Box<FastParakeetV3>),
+    DirectMl(Box<ParakeetModel>),
+}
+
 /// NVIDIA Parakeet TDT 0.6B v3 INT8 local ONNX engine.
 pub struct ParakeetV3Engine {
-    model: ParakeetModel,
+    model: ParakeetBackend,
     accelerator: &'static str,
 }
 
@@ -268,21 +311,43 @@ impl ParakeetV3Engine {
         // against games; explicit `DirectMl` still honors DirectML with CPU fallback.
         let effective_accelerator =
             resolve_engine_accelerator(SpeechEngineKind::ParakeetV3, accelerator);
-        let (model, accelerator) = load_onnx(models_root, effective_accelerator, || {
-            let mut model = ParakeetModel::load(&dir, &Quantization::Int8).map_err(|e| {
-                VoiceError::Bridge(format!(
-                    "Parakeet V3 load failed from {}: {e}",
-                    dir.display()
-                ))
-            })?;
-            // DirectML can fail during the first graph execution. Run silence
-            // before committing a switch so those failures also retry on CPU.
+
+        if effective_accelerator == AcceleratorMode::DirectMl
+            && let Some(model) = try_load_directml_onnx(models_root, || {
+                let mut model = ParakeetModel::load(&dir, &Quantization::Int8).map_err(|e| {
+                    VoiceError::Bridge(format!(
+                        "Parakeet V3 load failed from {}: {e}",
+                        dir.display()
+                    ))
+                })?;
+                // DirectML can fail during the first graph execution. Run silence
+                // before committing a switch so those failures also retry on CPU.
+                model
+                    .transcribe_with(&[0.; 16_000], &ParakeetParams::default())
+                    .map_err(|e| VoiceError::Bridge(format!("Parakeet warmup failed: {e}")))?;
+                Ok(model)
+            })?
+        {
+            return Ok(Self {
+                model: ParakeetBackend::DirectMl(Box::new(model)),
+                accelerator: "DirectML GPU",
+            });
+        }
+
+        crate::models::ensure_ort_for_root(models_root)?;
+        let fast = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let mut model = FastParakeetV3::load(&dir)?;
             model
-                .transcribe_with(&[0.; 16_000], &ParakeetParams::default())
+                .transcribe_samples(&[0.0; 16_000])
                 .map_err(|e| VoiceError::Bridge(format!("Parakeet warmup failed: {e}")))?;
-            Ok(model)
-        })?;
-        Ok(Self { model, accelerator })
+            Ok::<_, VoiceError>(model)
+        }))
+        .map_err(|_| VoiceError::Bridge("ONNX model initialization panicked".into()))??;
+
+        Ok(Self {
+            model: ParakeetBackend::FastCpu(Box::new(fast)),
+            accelerator: "CPU",
+        })
     }
 }
 
@@ -301,15 +366,19 @@ impl SkyStrikeSpeechEngine for ParakeetV3Engine {
         _language: Option<&str>,
     ) -> Result<String, VoiceError> {
         let audio = prepare_stt_audio(samples_16k);
-        let params = ParakeetParams {
-            timestamp_granularity: Some(TimestampGranularity::Word),
-            ..Default::default()
-        };
-        let out = self
-            .model
-            .transcribe_with(&audio, &params)
-            .map_err(|e| VoiceError::Bridge(format!("Parakeet V3 inference error: {e}")))?;
-        Ok(out.text.trim().to_string())
+        match &mut self.model {
+            ParakeetBackend::FastCpu(model) => model.transcribe_samples(&audio),
+            ParakeetBackend::DirectMl(model) => {
+                let params = ParakeetParams {
+                    timestamp_granularity: Some(TimestampGranularity::Word),
+                    ..Default::default()
+                };
+                let out = model
+                    .transcribe_with(&audio, &params)
+                    .map_err(|e| VoiceError::Bridge(format!("Parakeet V3 inference error: {e}")))?;
+                Ok(out.text.trim().to_string())
+            }
+        }
     }
 }
 

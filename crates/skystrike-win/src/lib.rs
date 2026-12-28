@@ -11,6 +11,7 @@
 //!   `ClipCursor` 1x1 dual-pointer coexistence, UIPI `TokenIntegrityLevel` check, and Background delivery.
 //! - [`hooks`]: `THREAD_PRIORITY_HIGHEST` LL hooks (`<=600 ms` `Esc×2`, `let_go_records`, physical `F8`).
 
+pub mod app_index;
 pub mod capture;
 pub mod ff_app_names;
 pub mod ff_capture_ring;

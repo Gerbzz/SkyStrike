@@ -18,6 +18,7 @@ use skystrike_core::{
     SnapDirection, UiElement, WindowIdentity,
     instant::{
         InstantContext, is_cursor_click, is_fast_shortcut_safe, is_stop_command, match_instant,
+        split_leading_live_clause,
     },
     numbers::{
         BADGE_HELP, BadgeTarget, NumberCommand, NumbersIndex, parse_number_command,
@@ -97,6 +98,8 @@ const NO_WINDOW: &str =
 const MAX_TURN_LOG: usize = 32;
 const MAX_VU_HISTORY: usize = 28;
 const MAX_AGENT_ROUNDS: u8 = 12;
+const MAX_TASK_QUEUE: usize = 16;
+const SMART_ENDPOINT_SILENCE_MS: u32 = 600;
 const DRIFT: &str = "The target changed. I stopped before sending input.";
 const TYPING_REVIEW_ERROR: &str =
     "Text too long or contains undisplayable characters for safe F8 review";
@@ -758,6 +761,7 @@ pub struct LiveSessionSnapshot {
     pub thinking_summary: Option<String>,
     pub stream_preview: String,
     pub busy: bool,
+    pub queued_tasks: Vec<String>,
     pub safe_check: bool,
     pub check_result: Option<String>,
     pub sample_played: bool,
@@ -911,6 +915,7 @@ impl LiveSessionSnapshot {
             thinking_summary: None,
             stream_preview: String::new(),
             busy: false,
+            queued_tasks: Vec::new(),
             safe_check: false,
             check_result: None,
             sample_played: false,
@@ -1128,6 +1133,9 @@ impl LiveSessionHandle {
             std::thread::Builder::new()
                 .name("skystrike-session".into())
                 .spawn(move || {
+                    let _ = std::thread::Builder::new()
+                        .name("skystrike-app-index-warmup".into())
+                        .spawn(skystrike_win::app_index::warmup_app_index);
                     match tokio::runtime::Builder::new_multi_thread()
                         .worker_threads(3)
                         .enable_all()
@@ -1588,6 +1596,7 @@ enum Event {
     MicOpened(u64, Result<WasapiCaptureStream, String>),
     Heard(u64, Result<TranscriptionOutput, String>),
     EarlyHeard(u64, Result<TranscriptionOutput, String>),
+    PartialLiveHeard(u64, Result<TranscriptionOutput, String>),
     PreCapturedVision(Option<DesktopVisionCapture>),
     LiveBridge(u64, LiveBridgeEvent),
     LiveBridgeFrame(u64, DesktopVisionCapture),
@@ -1617,13 +1626,18 @@ struct Audio {
     stop_rx: mpsc::UnboundedReceiver<String>,
     mic_epoch: u64,
     transcription: u64,
+    utterance_gen: u64,
     early_stt_id: u64,
     early_stt_gen: u64,
     early_stt_in_flight: bool,
     early_stt_result: Option<(u64, TranscriptionOutput)>,
     early_stt_fired_for_utterance: bool,
+    partial_live_fired_for_utterance: bool,
+    live_dispatched_clause: Option<(String, ActionCommand)>,
+    pending_heard_live_clause: Option<(u64, ActionCommand)>,
     shortcut_pause_reached_gen: Option<u64>,
     vad_silence_active: bool,
+    vad_silence_ms: u32,
     pre_captured_vision: Option<(Instant, DesktopVisionCapture)>,
     pre_capture_in_flight: bool,
     playback: u64,
@@ -1683,13 +1697,18 @@ impl Audio {
             stop_rx,
             mic_epoch: 0,
             transcription: 0,
+            utterance_gen: 0,
             early_stt_id: 0,
             early_stt_gen: 0,
             early_stt_in_flight: false,
             early_stt_result: None,
             early_stt_fired_for_utterance: false,
+            partial_live_fired_for_utterance: false,
+            live_dispatched_clause: None,
+            pending_heard_live_clause: None,
             shortcut_pause_reached_gen: None,
             vad_silence_active: false,
+            vad_silence_ms: 0,
             pre_captured_vision: None,
             pre_capture_in_flight: false,
             playback: 0,
@@ -1701,12 +1720,16 @@ impl Audio {
     }
 
     fn reset_early_stt(&mut self) {
+        self.utterance_gen = self.utterance_gen.wrapping_add(1);
         self.early_stt_gen = self.early_stt_gen.wrapping_add(1);
         self.early_stt_in_flight = false;
         self.early_stt_result = None;
         self.early_stt_fired_for_utterance = false;
+        self.partial_live_fired_for_utterance = false;
+        self.live_dispatched_clause = None;
         self.shortcut_pause_reached_gen = None;
         self.vad_silence_active = false;
+        self.vad_silence_ms = 0;
     }
 
     fn invalidate_early_stt_on_resume(&mut self) {
@@ -1715,6 +1738,7 @@ impl Audio {
         self.early_stt_result = None;
         self.shortcut_pause_reached_gen = None;
         self.vad_silence_active = false;
+        self.vad_silence_ms = 0;
     }
     fn abort_setup(&mut self) {
         self.setup_generation += 1;
@@ -2022,6 +2046,14 @@ impl Drop for WarmAntigravityGuard {
     }
 }
 
+#[derive(Debug, Clone)]
+struct QueuedTask {
+    text: String,
+    source: String,
+    stt_ms: f64,
+    displayed: Option<BadgeTarget>,
+}
+
 struct Session {
     s: LiveSessionSnapshot,
     live: bool,
@@ -2077,6 +2109,7 @@ struct Session {
     spoken_reply_override: Option<String>,
     history: VecDeque<ChatMessage>,
     instant: InstantContext,
+    task_queue: VecDeque<QueuedTask>,
 }
 
 impl Session {
@@ -2145,7 +2178,50 @@ impl Session {
             spoken_reply_override: None,
             history: VecDeque::new(),
             instant: InstantContext::default(),
+            task_queue: VecDeque::new(),
         }
+    }
+
+    fn sync_queued_tasks_snapshot(&mut self) {
+        self.s.queued_tasks = self.task_queue.iter().map(|t| t.text.clone()).collect();
+    }
+
+    fn enqueue_task(
+        &mut self,
+        text: &str,
+        source: &str,
+        stt_ms: f64,
+        displayed: Option<BadgeTarget>,
+    ) -> bool {
+        let text = text.trim();
+        if text.is_empty() {
+            return false;
+        }
+        if self.task_queue.len() >= MAX_TASK_QUEUE {
+            self.s.status_message = format!("Task queue full ({MAX_TASK_QUEUE} pending).");
+            return false;
+        }
+        self.task_queue.push_back(QueuedTask {
+            text: text.to_owned(),
+            source: source.to_owned(),
+            stt_ms,
+            displayed,
+        });
+        self.sync_queued_tasks_snapshot();
+        true
+    }
+
+    fn clear_task_queue(&mut self) {
+        if !self.task_queue.is_empty() || !self.s.queued_tasks.is_empty() {
+            self.task_queue.clear();
+            self.s.queued_tasks.clear();
+        }
+    }
+
+    fn refresh_instant_context(&mut self) {
+        self.instant.cursor_pos = current_cursor_pos();
+        self.instant.now_secs = self.epoch.elapsed().as_secs_f64();
+        self.instant.active_app = self.desktop.target.as_ref().map(|t| t.process_name.clone());
     }
 
     fn maybe_prewarm_antigravity(&self) {
@@ -2271,7 +2347,7 @@ impl Session {
                     loop {
                         interval.tick().await;
                         if let Ok(Ok(cap)) =
-                            tokio::task::spawn_blocking(|| capture_desktop_vision(1280, 72)).await
+                            tokio::task::spawn_blocking(|| capture_desktop_vision(1024, 72)).await
                             && tx_vid
                                 .send(Event::LiveBridgeFrame(bridge_gen, cap))
                                 .is_err()
@@ -2847,11 +2923,17 @@ impl Session {
         self.s.candidate = Some(candidate.clone());
         self.probe = Some(
             tokio::spawn(async move {
-                let client = StreamingProviderClient::new()
-                    .with_reasoning_effort(candidate.reasoning_effort);
-                let _ = client
-                    .refresh_locality(&mut candidate, key.as_deref())
-                    .await;
+                let client = (!route.is_subscription()).then(|| {
+                    StreamingProviderClient::new().with_reasoning_effort(candidate.reasoning_effort)
+                });
+                if let Some(client) = &client {
+                    let _ = client
+                        .refresh_locality(&mut candidate, key.as_deref())
+                        .await;
+                } else {
+                    candidate.remote_origin = None;
+                    candidate.locality = candidate.effective_locality();
+                }
                 let locality = candidate.effective_locality();
                 let result = if locality != ModelLocality::Local
                     && !consents.contains(&destination(&candidate))
@@ -2880,6 +2962,8 @@ impl Session {
                     }
                 } else {
                     client
+                        .as_ref()
+                        .expect("HTTP client initialized for non-subscription route")
                         .verify_model_identity(
                             route,
                             candidate.base_url.as_deref(),
@@ -3889,9 +3973,20 @@ impl Session {
                             self.origin = None;
                             // The old window's numbered controls cannot name controls in the new one.
                             self.original_elements.clear();
-                            // ShellExecuteW supplies no browser identity. Only a verified
-                            // launch or focus can rebind subsequent input in this turn.
-                            if !matches!(cmd, ActionCommand::OpenUrl { .. }) {
+                            // Single-step instant LaunchApp / OpenUrl has no queued follow-up step
+                            // needing HWND rebinding, so finish immediately without stalling on
+                            // poll_transition().
+                            let single_step_instant_launch = !self.model_turn
+                                && self.plan.is_empty()
+                                && matches!(
+                                    cmd,
+                                    ActionCommand::LaunchApp { .. } | ActionCommand::OpenUrl { .. }
+                                );
+                            if single_step_instant_launch {
+                                self.desktop.launch = None;
+                            } else if !matches!(cmd, ActionCommand::OpenUrl { .. }) {
+                                // ShellExecuteW supplies no browser identity. Only a verified
+                                // launch or focus can rebind subsequent input in this turn.
                                 self.desktop.transition = Some((cmd, Instant::now()));
                                 self.s.status_message = "Waiting for the target window…".into();
                                 self.poll_transition();
@@ -3921,6 +4016,9 @@ impl Session {
                             .as_deref()
                             .unwrap_or("the target");
                         let message = match &cmd {
+                            ActionCommand::LaunchApp { .. } | ActionCommand::OpenUrl { .. } => {
+                                humanize_command(&cmd)
+                            }
                             ActionCommand::Wait { .. } => humanize_command(&cmd),
                             ActionCommand::ExpectWindow { title, .. } => {
                                 format!("Verified window “{title}”")
@@ -4037,26 +4135,51 @@ impl Session {
                     Err(e) => self.mic_error(e),
                 }
             }
-            Event::Heard(_, Ok(output)) if is_stop_command(&output.text) => self.heard(output),
-            Event::Heard(id, result) if id == self.audio.transcription => match result {
-                Ok(output) => self.heard(output),
-                Err(e) => {
-                    self.s.status_message = format!("Could not transcribe: {e}");
+            Event::Heard(_, Ok(output)) if is_stop_command(&output.text) => {
+                self.audio.pending_heard_live_clause = None;
+                self.heard(output);
+            }
+            Event::Heard(id, result) if id == self.audio.transcription => {
+                let live_clause = self
+                    .audio
+                    .pending_heard_live_clause
+                    .take()
+                    .filter(|(tid, _)| *tid == id)
+                    .map(|(_, cmd)| cmd);
+                match result {
+                    Ok(output) => self.heard_with_live_clause(output, live_clause),
+                    Err(e) => {
+                        self.s.status_message = format!("Could not transcribe: {e}");
+                    }
                 }
-            },
+            }
             Event::EarlyHeard(_, Ok(output)) if is_stop_command(&output.text) => {
                 self.audio.vad.reset();
                 self.audio.reset_early_stt();
+                self.audio.pending_heard_live_clause = None;
                 self.heard(output);
             }
             Event::EarlyHeard(early_gen, result) if early_gen == self.audio.early_stt_gen => {
                 self.audio.early_stt_in_flight = false;
                 if let Ok(output) = result {
                     self.audio.early_stt_result = Some((early_gen, output));
-                    if self.audio.shortcut_pause_reached_gen == Some(early_gen) {
-                        let _ = self.try_dispatch_early_shortcut();
+                    if self.audio.shortcut_pause_reached_gen == Some(early_gen)
+                        && self.try_dispatch_early_shortcut()
+                    {
+                        return;
                     }
+                    let _ = self.try_dispatch_live_leading_clause_from_early(early_gen);
+                    let _ = self.try_dispatch_smart_endpoint();
                 }
+            }
+            Event::PartialLiveHeard(_, Ok(output)) if is_stop_command(&output.text) => {
+                self.audio.vad.reset();
+                self.audio.reset_early_stt();
+                self.audio.pending_heard_live_clause = None;
+                self.heard(output);
+            }
+            Event::PartialLiveHeard(utt_gen, Ok(output)) if utt_gen == self.audio.utterance_gen => {
+                let _ = self.try_dispatch_live_leading_clause(&output);
             }
             Event::PreCapturedVision(cap) => {
                 self.audio.pre_capture_in_flight = false;
@@ -4282,6 +4405,7 @@ impl Session {
         self.audio.mic_epoch += 1;
         self.audio.transcription += 1;
         self.audio.reset_early_stt();
+        self.audio.pending_heard_live_clause = None;
         self.audio.pre_captured_vision = None;
         if let Some(stop) = self.audio.opening.take() {
             stop.signal();
@@ -4322,6 +4446,7 @@ impl Session {
                 self.audio.resume_after_ptt = self.s.listening || self.s.safe_check;
                 self.audio.vad.reset();
                 self.audio.reset_early_stt();
+                self.audio.pending_heard_live_clause = None;
                 self.audio.held_pcm.clear();
                 self.listen();
                 self.s.ptt_pressed = self.audio.opening.is_some() || self.s.listening;
@@ -4338,6 +4463,7 @@ impl Session {
                 let pcm = std::mem::take(&mut self.audio.held_pcm);
                 self.audio.vad.reset();
                 self.audio.reset_early_stt();
+                self.audio.pending_heard_live_clause = None;
                 if !self.audio.resume_after_ptt {
                     self.close_mic();
                 }
@@ -4382,8 +4508,187 @@ impl Session {
         }
     }
 
-    fn try_dispatch_early_shortcut(&mut self) -> bool {
+    fn spawn_partial_live_stt(&mut self, pcm_so_far: Vec<i16>) {
+        let utt_gen = self.audio.utterance_gen;
+        let recognizer = self.audio.recognizer.clone();
+        let events = self.events.clone();
+        let stop = self.audio.stop_tx.clone();
+        let hooks = self.hooks.clone();
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            rt.spawn_blocking(move || {
+                let output = recognizer
+                    .lock()
+                    .transcribe_16k_pcm16(&pcm_so_far)
+                    .map_err(|e| e.to_string());
+                if let Ok(out) = &output
+                    && is_stop_command(&out.text)
+                {
+                    hooks.abort_with(AbortReason::StopRequested);
+                    let _ = stop.send(out.text.clone());
+                } else {
+                    let _ = events.send(Event::PartialLiveHeard(utt_gen, output));
+                }
+            });
+        }
+    }
+
+    fn try_dispatch_live_leading_clause_from_early(&mut self, early_gen: u64) -> bool {
+        let Some((result_gen, out)) = self.audio.early_stt_result.as_ref() else {
+            return false;
+        };
+        if *result_gen != early_gen {
+            return false;
+        }
+        let cloned = out.clone();
+        self.try_dispatch_live_leading_clause(&cloned)
+    }
+
+    fn try_dispatch_live_leading_clause(&mut self, out: &TranscriptionOutput) -> bool {
         if self.s.safe_check || self.s.ptt_pressed {
+            return false;
+        }
+        if self.audio.live_dispatched_clause.is_some() || self.s.busy {
+            return false;
+        }
+        if !matches!(self.s.mode, AgentMode::Drive | AgentMode::DryRun) {
+            return false;
+        }
+        if self.s.mode == AgentMode::Drive && self.s.hook_error.is_some() {
+            return false;
+        }
+        if self.hooks.is_aborted()
+            || self.hooks.physical_takeover_detected()
+            || self.hooks.emergency_stop_seq() != self.desktop.emergency_seq
+        {
+            return false;
+        }
+        let text = out.text.trim();
+        if text.is_empty() || is_ambient_stt_noise(text) || is_stop_command(text) {
+            return false;
+        }
+        if self
+            .audio
+            .echo
+            .lock()
+            .is_ok_and(|mut e| e.is_self_echo(text, self.epoch.elapsed().as_secs_f64()))
+        {
+            return false;
+        }
+        self.refresh_instant_context();
+        let Some((leading_cmd, _remainder)) = split_leading_live_clause(text, &self.instant) else {
+            return false;
+        };
+        let decision = self.action_policy(&leading_cmd);
+        let allowed = match self.s.mode {
+            AgentMode::Drive => matches!(decision, SafetyDecision::Allow),
+            AgentMode::DryRun => !matches!(decision, SafetyDecision::Block { .. }),
+            _ => false,
+        };
+        if !allowed {
+            return false;
+        }
+        let label = humanize_command(&leading_cmd);
+        self.audio.live_dispatched_clause = Some((label, leading_cmd.clone()));
+        self.s.actual_engine_label = engine_name(out.engine_used).into();
+        self.s.actual_accelerator_label = out.accelerator_label.clone();
+        self.s.last_transcribe_ms = Some(out.stt_ms.round() as u32);
+        self.dispatch_live_leading_command(
+            leading_cmd,
+            short_engine_name(out.engine_used),
+            out.stt_ms,
+        );
+        true
+    }
+
+    fn dispatch_live_leading_command(&mut self, cmd: ActionCommand, source: &str, stt_ms: f64) {
+        if self.hooks.emergency_stop_seq() != self.desktop.emergency_seq {
+            self.tick();
+            return;
+        }
+        self.interrupt_speech();
+        self.s.speaking = false;
+        self.hooks.take_physical_takeover();
+        self.desktop.driving = matches!(self.s.mode, AgentMode::Drive | AgentMode::Background);
+        self.turn_cancel_gen = if self.desktop.driving {
+            self.hooks.begin_input_turn(false)
+        } else {
+            self.hooks.turn_cancel_gen()
+        };
+        if !self.check_binding() {
+            self.hooks.set_driving(false);
+            self.desktop.driving = false;
+            return;
+        }
+        let label = humanize_command(&cmd);
+        self.turn += 1;
+        self.model_turn = false;
+        self.turn_request = label.clone();
+        self.round = 0;
+        self.round_mutated = false;
+        self.round_saw_done = false;
+        self.round_steps.clear();
+        self.last_vision = None;
+        self.reset_stream_state();
+        self.replies.clear();
+        self.spoken_reply_override = None;
+        self.started = Instant::now();
+        self.s.busy = true;
+        self.clear_annotations();
+        self.desktop.poll(&mut self.s);
+        self.origin = self.desktop.target.as_ref().map(target_id);
+        self.original_elements = self.s.latest_ui_elements.clone();
+        self.s.last_transcript = label.clone();
+        let latency = TurnLatencyMetrics {
+            stt_ms,
+            engine_used: source.into(),
+            uia_ms: self.started.elapsed().as_secs_f64() * 1000.,
+            fast_path: true,
+            ..Default::default()
+        };
+        self.s.turn_log.push_front(SessionTurnRecord {
+            id: self.turn,
+            transcript: label,
+            action_summary: String::new(),
+            path_summary: "Instant local command (live)".into(),
+            commands_executed: 0,
+            latency,
+            spoken_reply: None,
+            speech: SpeechState::Muted,
+            served_model: None,
+            attribution_line: String::new(),
+        });
+        self.s.turn_log.truncate(MAX_TURN_LOG);
+        self.plan.push_back(cmd);
+        self.advance();
+    }
+
+    fn try_dispatch_smart_endpoint(&mut self) -> bool {
+        if self.s.safe_check || self.s.ptt_pressed {
+            return false;
+        }
+        if !self.audio.vad_silence_active || self.audio.vad_silence_ms < SMART_ENDPOINT_SILENCE_MS {
+            return false;
+        }
+        let Some((early_gen, out)) = self.audio.early_stt_result.as_ref() else {
+            return false;
+        };
+        if *early_gen != self.audio.early_stt_gen || !is_complete_spoken_sentence(&out.text) {
+            return false;
+        }
+        let (_, out) = self
+            .audio
+            .early_stt_result
+            .take()
+            .expect("validated smart-endpoint early_stt_result");
+        let live_clause = self.audio.live_dispatched_clause.take().map(|(_, cmd)| cmd);
+        self.audio.vad.reset();
+        self.audio.reset_early_stt();
+        self.heard_with_live_clause(out, live_clause);
+        true
+    }
+
+    fn try_dispatch_early_shortcut(&mut self) -> bool {
+        if self.s.safe_check || self.s.ptt_pressed || self.audio.live_dispatched_clause.is_some() {
             return false;
         }
         if self.audio.shortcut_pause_reached_gen != Some(self.audio.early_stt_gen) {
@@ -4395,36 +4700,30 @@ impl Session {
         if *early_gen != self.audio.early_stt_gen {
             return false;
         }
-        let text = out.text.trim();
-        if text.is_empty() || is_ambient_stt_noise(text) {
+        let text = out.text.trim().to_owned();
+        if text.is_empty() || is_ambient_stt_noise(&text) {
             return false;
         }
-        if is_stop_command(text) {
-            let text_owned = text.to_owned();
+        if is_stop_command(&text) {
             self.audio.vad.reset();
             self.audio.reset_early_stt();
-            self.s.last_transcript = text_owned;
+            self.s.last_transcript = text;
             self.stop("Stopped by voice");
             return true;
-        }
-        if self.s.busy && !self.s.ptt_mode {
-            return false;
         }
         if self
             .audio
             .echo
             .lock()
-            .is_ok_and(|mut e| e.is_self_echo(text, self.epoch.elapsed().as_secs_f64()))
+            .is_ok_and(|mut e| e.is_self_echo(&text, self.epoch.elapsed().as_secs_f64()))
         {
             return false;
         }
-        self.instant.cursor_pos = current_cursor_pos();
-        self.instant.now_secs = self.epoch.elapsed().as_secs_f64();
-        self.instant.active_app = self.desktop.target.as_ref().map(|t| t.process_name.clone());
-        let Some(cmd) = match_instant(text, &self.instant) else {
+        self.refresh_instant_context();
+        let Some(cmd) = match_instant(&text, &self.instant) else {
             return false;
         };
-        if !is_fast_shortcut_safe(text, &cmd) {
+        if !is_fast_shortcut_safe(&text, &cmd) {
             return false;
         }
         let (_, out) = self
@@ -4456,7 +4755,7 @@ impl Session {
             self.audio.pre_capture_in_flight = true;
             let tx = self.events.clone();
             rt.spawn_blocking(move || {
-                let cap = capture_desktop_vision(1280, 78).ok();
+                let cap = capture_desktop_vision(1024, 72).ok();
                 let _ = tx.send(Event::PreCapturedVision(cap));
             });
         }
@@ -4514,6 +4813,14 @@ impl Session {
             let _ = bridge.send_mic_pcm16(&pcm);
             return;
         }
+        let chunk_ms = (((pcm.len() as u64) * 1000) / 16_000).max(1) as u32;
+        if vad_active {
+            if chunk_voiced {
+                self.audio.vad_silence_ms = 0;
+            } else {
+                self.audio.vad_silence_ms = self.audio.vad_silence_ms.saturating_add(chunk_ms);
+            }
+        }
         for signal in signals {
             match signal {
                 VadSignal::SpeechStart => {
@@ -4524,6 +4831,20 @@ impl Session {
                         self.s.speaking = false;
                     }
                 }
+                VadSignal::PartialIntentTrigger { pcm_so_far, .. } => {
+                    if !self.s.safe_check
+                        && !self.s.ptt_pressed
+                        && !self.audio.partial_live_fired_for_utterance
+                        && !self.audio.early_stt_in_flight
+                        && self.audio.live_dispatched_clause.is_none()
+                        && !self.s.busy
+                        && matches!(self.s.mode, AgentMode::Drive | AgentMode::DryRun)
+                        && pcm_so_far.len() <= 16_000 * 6
+                    {
+                        self.audio.partial_live_fired_for_utterance = true;
+                        self.spawn_partial_live_stt(pcm_so_far);
+                    }
+                }
                 VadSignal::EarlySttTrigger { pcm_so_far } => {
                     if !self.s.safe_check && !self.s.ptt_pressed {
                         if self.audio.early_stt_fired_for_utterance {
@@ -4531,6 +4852,7 @@ impl Session {
                         } else if pcm_so_far.len() <= 16_000 * 6 {
                             self.audio.early_stt_fired_for_utterance = true;
                             self.audio.vad_silence_active = true;
+                            self.audio.vad_silence_ms = self.audio.vad_silence_ms.max(120);
                             self.spawn_early_stt(pcm_so_far);
                         }
                     }
@@ -4538,6 +4860,7 @@ impl Session {
                 VadSignal::ShortcutPauseReached { pcm: _ } => {
                     if !self.s.safe_check && !self.s.ptt_pressed {
                         self.audio.vad_silence_active = true;
+                        self.audio.vad_silence_ms = self.audio.vad_silence_ms.max(260);
                         self.audio.shortcut_pause_reached_gen = Some(self.audio.early_stt_gen);
                         if self.try_dispatch_early_shortcut() {
                             return;
@@ -4546,6 +4869,7 @@ impl Session {
                     }
                 }
                 VadSignal::SpeechEnd { pcm } => {
+                    let live_clause = self.audio.live_dispatched_clause.take().map(|(_, cmd)| cmd);
                     let reused = if !self.s.safe_check && !self.s.ptt_pressed {
                         self.audio
                             .early_stt_result
@@ -4560,16 +4884,21 @@ impl Session {
                     };
                     self.audio.reset_early_stt();
                     if let Some(out) = reused {
-                        self.heard(out);
+                        self.heard_with_live_clause(out, live_clause);
                     } else {
                         self.transcribe(pcm);
+                        self.audio.pending_heard_live_clause =
+                            live_clause.map(|cmd| (self.audio.transcription, cmd));
                     }
                 }
-                _ => {}
             }
         }
-        if self.audio.vad_silence_active && vad_active && chunk_voiced {
-            self.audio.invalidate_early_stt_on_resume();
+        if self.audio.vad_silence_active && vad_active {
+            if chunk_voiced {
+                self.audio.invalidate_early_stt_on_resume();
+            } else if self.audio.vad_silence_ms >= SMART_ENDPOINT_SILENCE_MS {
+                let _ = self.try_dispatch_smart_endpoint();
+            }
         }
     }
 
@@ -4599,6 +4928,15 @@ impl Session {
     }
 
     fn heard(&mut self, out: TranscriptionOutput) {
+        let live_clause = self.audio.live_dispatched_clause.take().map(|(_, cmd)| cmd);
+        self.heard_with_live_clause(out, live_clause);
+    }
+
+    fn heard_with_live_clause(
+        &mut self,
+        out: TranscriptionOutput,
+        live_clause: Option<ActionCommand>,
+    ) {
         let text = out.text.trim();
         self.s.actual_engine_label = engine_name(out.engine_used).into();
         self.s.actual_accelerator_label = out.accelerator_label;
@@ -4645,12 +4983,26 @@ impl Session {
         if is_ambient_stt_noise(text) {
             return;
         }
-        // In continuous hands-free mic mode, never let background speech or noise blips
-        // kill an in-flight model/action turn; explicit "stop" is already handled above.
-        if self.s.busy && !self.s.ptt_mode {
-            return;
+        let mut effective_text = text.to_owned();
+        if let Some(dispatched_cmd) = live_clause {
+            self.refresh_instant_context();
+            if let Some((leading_cmd, remainder)) = split_leading_live_clause(text, &self.instant)
+                && leading_cmd == dispatched_cmd
+            {
+                let rem = remainder.trim();
+                if rem.is_empty() || is_ambient_stt_noise(rem) {
+                    return;
+                }
+                effective_text = rem.to_owned();
+            } else if match_instant(text, &self.instant).as_ref() == Some(&dispatched_cmd) {
+                return;
+            }
         }
-        self.submit(text, short_engine_name(out.engine_used), out.stt_ms);
+        self.submit(
+            &effective_text,
+            short_engine_name(out.engine_used),
+            out.stt_ms,
+        );
     }
 
     fn interrupt_speech(&mut self) {
@@ -4908,6 +5260,7 @@ impl Session {
     }
 
     fn stop(&mut self, message: &str) {
+        self.clear_task_queue();
         self.hooks.abort_with(AbortReason::StopRequested);
         self.invalidate_probe();
         self.desktop.gate.emergency_stop();
@@ -4961,6 +5314,7 @@ impl Session {
     }
 
     fn cancel_turn(&mut self, message: &str) {
+        self.clear_task_queue();
         self.reset_stream_state();
         if self.s.busy {
             self.hooks.abort_with(AbortReason::StopRequested);
@@ -5032,7 +5386,8 @@ impl Session {
             return;
         }
         if self.s.busy {
-            self.cancel_turn("Superseded by a new command");
+            self.enqueue_task(text, source, stt_ms, displayed);
+            return;
         }
         self.interrupt_speech();
         self.s.speaking = false;
@@ -5344,20 +5699,7 @@ impl Session {
                 format!("Step {round}...")
             }),
         );
-        let ui: Vec<_> = self
-            .original_elements
-            .iter()
-            .enumerate()
-            .filter(|(_, e)| !e.is_password && e.is_enabled)
-            .take(48)
-            .map(|(i, e)| {
-                serde_json::json!({
-                    "id": i + 1,
-                    "role": e.control_type,
-                    "name": truncate_preview(&e.name, 100)
-                })
-            })
-            .collect();
+        let ui_controls = format_compact_ui_controls(&self.original_elements);
         let foreground_summary = self.desktop.target.as_ref().map(|t| {
             let title = truncate_preview(t.title.trim(), 120);
             if title.is_empty() {
@@ -5391,11 +5733,17 @@ impl Session {
         let (id, tx) = (self.turn, self.events.clone());
         self.task = Some(
             tokio::spawn(async move {
-                let client =
-                    StreamingProviderClient::new().with_reasoning_effort(model.reasoning_effort);
+                let client = (!route.is_subscription()).then(|| {
+                    StreamingProviderClient::new().with_reasoning_effort(model.reasoning_effort)
+                });
                 let previous_origin = model.remote_origin.clone();
                 let previous_locality = model.effective_locality();
-                let _ = client.refresh_locality(&mut model, key.as_deref()).await;
+                if let Some(client) = &client {
+                    let _ = client.refresh_locality(&mut model, key.as_deref()).await;
+                } else {
+                    model.remote_origin = None;
+                    model.locality = model.effective_locality();
+                }
                 let locality = model.effective_locality();
                 if model.remote_origin != previous_origin
                     || locality != previous_locality
@@ -5408,7 +5756,7 @@ impl Session {
                 let captured = if let Some(cap) = pre_captured {
                     Some(cap)
                 } else if capture_live_vision {
-                    tokio::task::spawn_blocking(|| capture_desktop_vision(1280, 78).ok())
+                    tokio::task::spawn_blocking(|| capture_desktop_vision(1024, 72).ok())
                         .await
                         .ok()
                         .flatten()
@@ -5444,10 +5792,7 @@ impl Session {
                 if let Some(app) = &foreground_summary {
                     prompt.push_str(&format!("\nForeground app: {app}"));
                 }
-                prompt.push_str(&format!(
-                    "\nVisible controls: {}",
-                    serde_json::Value::Array(ui)
-                ));
+                prompt.push_str(&ui_controls);
                 let result = if route.is_subscription() {
                     let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
                     for message in history {
@@ -5500,6 +5845,8 @@ impl Session {
                     }
                 } else {
                     client
+                        .as_ref()
+                        .expect("HTTP client initialized for non-subscription route")
                         .stream_sse_chat_completion_with_vision(
                             route,
                             model.base_url.as_deref(),
@@ -5598,9 +5945,27 @@ impl Session {
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| reply.clone());
         let tts_muted = self.s.tts_muted || self.s.settings.tts_muted == Some(true);
+        let can_drain_queue = speak
+            && !self.hooks.is_aborted()
+            && !self.hooks.physical_takeover_detected()
+            && self.hooks.emergency_stop_seq() == self.desktop.emergency_seq;
+        if !can_drain_queue {
+            self.clear_task_queue();
+        }
+        let next_queued = if can_drain_queue {
+            let popped = self.task_queue.pop_front();
+            if popped.is_some() {
+                self.sync_queued_tasks_snapshot();
+            }
+            popped
+        } else {
+            None
+        };
         if speak
             && !tts_muted
             && !tts_text.is_empty()
+            && !self.audio.vad.is_active()
+            && next_queued.is_none()
             && (!already_spoke || has_new_spoken_override)
         {
             self.speak(tts_text, Some(self.turn), None);
@@ -5617,6 +5982,9 @@ impl Session {
             self.buddy_done_until = Some(Instant::now() + Duration::from_secs(2));
         } else {
             self.set_buddy_mode(BuddyMode::Idle, None);
+        }
+        if let Some(next) = next_queued {
+            self.submit_with_badge(&next.text, &next.source, next.stt_ms, next.displayed);
         }
     }
 
@@ -6527,6 +6895,83 @@ fn is_ambient_stt_noise(text: &str) -> bool {
             | "tsk"
             | "shh"
     )
+}
+
+/// Returns `true` when an early STT transcript looks like a finished spoken sentence
+/// (`>= 3` words, terminal `.` / `?` / `!`, not ellipsis, and not ending on a dangling
+/// connector/article/preposition) so endpointing can finalize at `600 ms` instead of `1,050 ms`.
+pub(crate) fn is_complete_spoken_sentence(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.ends_with("...") || trimmed.ends_with('…') {
+        return false;
+    }
+    if !matches!(trimmed.chars().last(), Some('.' | '?' | '!')) {
+        return false;
+    }
+    let words: Vec<&str> = trimmed
+        .split_whitespace()
+        .filter(|w| w.chars().any(char::is_alphanumeric))
+        .collect();
+    if words.len() < 3 {
+        return false;
+    }
+    let last_word = words
+        .last()
+        .copied()
+        .unwrap_or_default()
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase();
+    if last_word.is_empty() {
+        return false;
+    }
+    !matches!(
+        last_word.as_str(),
+        "and"
+            | "or"
+            | "but"
+            | "so"
+            | "then"
+            | "to"
+            | "for"
+            | "with"
+            | "from"
+            | "of"
+            | "in"
+            | "on"
+            | "at"
+            | "the"
+            | "a"
+            | "an"
+            | "my"
+            | "your"
+            | "this"
+            | "that"
+    )
+}
+
+pub(crate) fn format_compact_ui_controls(elements: &[UiElement]) -> String {
+    let mut lines = Vec::new();
+    for (i, e) in elements
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| !e.is_password && e.is_enabled)
+        .take(48)
+    {
+        let role = e.control_type.replace(['|', '\r', '\n'], " ");
+        let name = truncate_preview(&e.name, 100).replace(['|', '\r', '\n'], " ");
+        let [x1, y1, x2, y2] = e.bounds;
+        let w = (x2 - x1).max(0);
+        let h = (y2 - y1).max(0);
+        lines.push(format!("{}|{role}|{name}|{x1},{y1},{w},{h}", i + 1));
+    }
+    if lines.is_empty() {
+        "\nVisible controls: none".into()
+    } else {
+        format!(
+            "\nVisible controls (id|role|name|x,y,w,h):\n{}",
+            lines.join("\n")
+        )
+    }
 }
 
 fn target_element<'a>(cmd: &ActionCommand, elements: &'a [UiElement]) -> Option<&'a UiElement> {
@@ -10935,5 +11380,405 @@ mod tests {
 
         session.event(Event::LiveBridge(bridge_gen, LiveBridgeEvent::Disconnected));
         assert!(!session.s.live_stream_connected);
+    }
+
+    #[test]
+    fn is_complete_spoken_sentence_distinguishes_finished_sentences_from_mid_thought_pauses() {
+        for complete in [
+            "Highlight the orange button.",
+            "Where is the settings icon?",
+            "Close the sidebar now!",
+            "Open up Chrome and search for Path of Exile.",
+            "Can you click the submit button?",
+        ] {
+            assert!(
+                is_complete_spoken_sentence(complete),
+                "expected complete sentence: {complete}"
+            );
+        }
+
+        for incomplete in [
+            "",
+            "   ",
+            "Open Chrome.",
+            "Scroll down!",
+            "Wait?",
+            "Highlight the orange plus button",
+            "Open up Chrome...",
+            "Highlight the button…",
+            "Open up Chrome and.",
+            "Click on the.",
+            "Search Google for?",
+            "Switch to my!",
+            "Look at that.",
+            "Open Chrome then.",
+            "Move the cursor to.",
+            "Open the settings in.",
+        ] {
+            assert!(
+                !is_complete_spoken_sentence(incomplete),
+                "expected incomplete sentence: {incomplete}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn smart_600ms_endpointing_finalizes_complete_sentences_early_and_preserves_1050ms_mid_thought()
+     {
+        let speech = vec![8_000i16; 320]; // 20 ms voiced chunk
+        let silence = vec![0i16; 320]; // 20 ms silence chunk
+
+        // (1) Complete spoken sentence finalizes at 600 ms silence instead of 1,050 ms.
+        let mut complete_session = actor();
+        complete_session.s.listening = true;
+        complete_session.s.mode = AgentMode::DryRun;
+        complete_session.s.settings.active_model = verified(ProviderRoute::Ollama);
+
+        for _ in 0..10 {
+            complete_session.audio_chunk(speech.clone());
+        }
+        let early_gen = complete_session.audio.early_stt_gen;
+        for _ in 0..6 {
+            complete_session.audio_chunk(silence.clone()); // 120 ms -> EarlySttTrigger
+        }
+        complete_session.event(Event::EarlyHeard(
+            early_gen,
+            Ok(TranscriptionOutput {
+                text: "Highlight the orange button.".into(),
+                engine_used: SpeechEngineKind::ParakeetV3,
+                stt_ms: 42.0,
+                accelerator_label: "CPU".into(),
+            }),
+        ));
+        assert!(complete_session.audio.vad.is_active());
+        assert!(complete_session.s.turn_log.is_empty());
+
+        // +23 silence chunks = 580 ms total: still waiting.
+        for _ in 0..23 {
+            complete_session.audio_chunk(silence.clone());
+        }
+        assert!(complete_session.audio.vad.is_active());
+        assert!(complete_session.s.turn_log.is_empty());
+
+        // 30th silence chunk = 600 ms total: dispatches immediately without waiting 1,050 ms.
+        complete_session.audio_chunk(silence.clone());
+        assert!(!complete_session.audio.vad.is_active());
+        assert_eq!(complete_session.s.turn_log.len(), 1);
+        assert_eq!(
+            complete_session.s.turn_log[0].transcript,
+            "Highlight the orange button."
+        );
+        assert_eq!(complete_session.s.last_transcribe_ms, Some(42));
+
+        // (2) Mid-thought sentence ending on connector ("and.") MUST wait beyond 600 ms (until 1,050 ms).
+        let mut mid_thought = actor();
+        mid_thought.s.listening = true;
+        mid_thought.s.mode = AgentMode::DryRun;
+        mid_thought.s.settings.active_model = verified(ProviderRoute::Ollama);
+
+        for _ in 0..10 {
+            mid_thought.audio_chunk(speech.clone());
+        }
+        let gen2 = mid_thought.audio.early_stt_gen;
+        for _ in 0..6 {
+            mid_thought.audio_chunk(silence.clone()); // 120 ms
+        }
+        mid_thought.event(Event::EarlyHeard(
+            gen2,
+            Ok(TranscriptionOutput {
+                text: "Highlight the orange button and.".into(),
+                engine_used: SpeechEngineKind::ParakeetV3,
+                stt_ms: 40.0,
+                accelerator_label: "CPU".into(),
+            }),
+        ));
+        for _ in 0..30 {
+            mid_thought.audio_chunk(silence.clone()); // 720 ms total -> still below 1,050 ms
+        }
+        assert!(mid_thought.audio.vad.is_active());
+        assert!(mid_thought.s.turn_log.is_empty());
+    }
+
+    #[tokio::test]
+    async fn act_while_talking_dispatches_leading_clause_live_and_deduplicates_final_remainder() {
+        let speech = vec![8_000i16; 320]; // 20 ms voiced chunk
+        let silence = vec![0i16; 320]; // 20 ms silence chunk
+
+        // (1) "open up Chrome and search for Path of Exile" launches Chrome on EarlyHeard
+        // while keeping the utterance alive, then only runs "search for Path of Exile" on SpeechEnd.
+        let mut session = actor();
+        session.s.listening = true;
+        session.s.mode = AgentMode::DryRun;
+
+        for _ in 0..10 {
+            session.audio_chunk(speech.clone());
+        }
+        let early_gen = session.audio.early_stt_gen;
+        for _ in 0..6 {
+            session.audio_chunk(silence.clone()); // 120 ms
+        }
+        session.event(Event::EarlyHeard(
+            early_gen,
+            Ok(TranscriptionOutput {
+                text: "open up Chrome and search for Path of Exile".into(),
+                engine_used: SpeechEngineKind::ParakeetV3,
+                stt_ms: 44.0,
+                accelerator_label: "CPU".into(),
+            }),
+        ));
+        assert!(session.audio.vad.is_active());
+        assert_eq!(
+            session
+                .audio
+                .live_dispatched_clause
+                .as_ref()
+                .map(|(_, cmd)| cmd),
+            Some(&ActionCommand::LaunchApp {
+                target: "chrome".into(),
+            })
+        );
+        assert_eq!(session.s.turn_log.len(), 1);
+        assert!(session.s.turn_log[0].latency.fast_path);
+        assert!(session.s.turn_log[0].action_summary.contains("open chrome"));
+
+        // Finish the utterance via SpeechEnd -> deduplicates Chrome and runs ONLY the search remainder.
+        for _ in 0..50 {
+            session.audio_chunk(silence.clone());
+        }
+        assert!(!session.audio.vad.is_active());
+        assert!(session.audio.live_dispatched_clause.is_none());
+        assert_eq!(session.s.turn_log.len(), 2);
+        assert_eq!(session.s.turn_log[0].transcript, "search for Path of Exile");
+        assert!(!session.s.turn_log[0].action_summary.contains("open chrome"));
+
+        // (2) Resumed speech after live leading clause hands off deduplication to async Event::Heard.
+        let mut resumed = actor();
+        resumed.s.listening = true;
+        resumed.s.mode = AgentMode::DryRun;
+
+        for _ in 0..10 {
+            resumed.audio_chunk(speech.clone());
+        }
+        let gen2 = resumed.audio.early_stt_gen;
+        for _ in 0..6 {
+            resumed.audio_chunk(silence.clone());
+        }
+        resumed.event(Event::EarlyHeard(
+            gen2,
+            Ok(TranscriptionOutput {
+                text: "open up Chrome and google Path".into(),
+                engine_used: SpeechEngineKind::ParakeetV3,
+                stt_ms: 38.0,
+                accelerator_label: "CPU".into(),
+            }),
+        ));
+        assert_eq!(resumed.s.turn_log.len(), 1);
+        assert!(resumed.audio.live_dispatched_clause.is_some());
+
+        // User resumes speaking ("...of Exile 2"): early_stt_result clears, live clause stays!
+        for _ in 0..5 {
+            resumed.audio_chunk(speech.clone());
+        }
+        assert!(resumed.audio.early_stt_result.is_none());
+        assert!(resumed.audio.live_dispatched_clause.is_some());
+
+        // SpeechEnd kicks off async transcribe(pcm) and binds pending_heard_live_clause to transcription ID.
+        for _ in 0..56 {
+            resumed.audio_chunk(silence.clone());
+        }
+        let heard_id = resumed.audio.transcription;
+        assert!(resumed.audio.pending_heard_live_clause.is_some());
+        resumed.event(Event::Heard(
+            heard_id,
+            Ok(TranscriptionOutput {
+                text: "open up Chrome and google Path of Exile 2".into(),
+                engine_used: SpeechEngineKind::ParakeetV3,
+                stt_ms: 52.0,
+                accelerator_label: "CPU".into(),
+            }),
+        ));
+        assert!(resumed.audio.pending_heard_live_clause.is_none());
+        assert_eq!(resumed.s.turn_log.len(), 2);
+        assert_eq!(resumed.s.turn_log[0].transcript, "google Path of Exile 2");
+        assert!(
+            resumed.s.turn_log[0]
+                .action_summary
+                .contains("https://www.google.com/search?q=Path")
+        );
+        assert!(!resumed.s.turn_log[0].action_summary.contains("open chrome"));
+
+        // (3) Safety policy gate is NEVER bypassed: Guide mode and Tier 3 PowerShell do NOT live-dispatch.
+        let mut guide = actor();
+        guide.s.listening = true;
+        guide.s.mode = AgentMode::Guide;
+        for _ in 0..10 {
+            guide.audio_chunk(speech.clone());
+        }
+        let guide_gen = guide.audio.early_stt_gen;
+        for _ in 0..6 {
+            guide.audio_chunk(silence.clone());
+        }
+        guide.event(Event::EarlyHeard(
+            guide_gen,
+            Ok(TranscriptionOutput {
+                text: "open up Chrome and search for Path of Exile".into(),
+                engine_used: SpeechEngineKind::ParakeetV3,
+                stt_ms: 35.0,
+                accelerator_label: "CPU".into(),
+            }),
+        ));
+        assert!(guide.audio.live_dispatched_clause.is_none());
+        assert!(guide.s.turn_log.is_empty());
+
+        let mut drive_ps = actor();
+        drive_ps.s.listening = true;
+        drive_ps.s.mode = AgentMode::Drive;
+        drive_ps.s.permission = PermissionMode::Auto;
+        for _ in 0..10 {
+            drive_ps.audio_chunk(speech.clone());
+        }
+        let ps_gen = drive_ps.audio.early_stt_gen;
+        for _ in 0..6 {
+            drive_ps.audio_chunk(silence.clone());
+        }
+        drive_ps.event(Event::EarlyHeard(
+            ps_gen,
+            Ok(TranscriptionOutput {
+                text: "open powershell and list files".into(),
+                engine_used: SpeechEngineKind::ParakeetV3,
+                stt_ms: 35.0,
+                accelerator_label: "CPU".into(),
+            }),
+        ));
+        assert!(drive_ps.audio.live_dispatched_clause.is_none());
+        assert!(drive_ps.s.turn_log.is_empty());
+    }
+
+    #[test]
+    fn fifo_task_queue_enqueues_while_busy_drains_sequentially_and_clears_on_stop_all() {
+        // (1) Enqueue while busy -> mirrors into snapshot.queued_tasks -> drains FIFO on finish.
+        let mut session = actor();
+        session.s.mode = AgentMode::DryRun;
+        session.submit("say first", "Typed", 0.);
+        session.s.busy = true;
+
+        session.command(LiveSessionCommand::SubmitTextTurn("open Chrome".into()));
+        session.command(LiveSessionCommand::SubmitTextTurn("scroll down".into()));
+        assert!(session.s.busy);
+        assert_eq!(
+            session.s.queued_tasks,
+            vec!["open Chrome".to_owned(), "scroll down".to_owned()]
+        );
+        assert_eq!(session.s.turn_log.len(), 1);
+        assert_eq!(session.s.turn_log[0].transcript, "say first");
+
+        // Completing the active turn cleanly drains both queued items in strict FIFO order.
+        session.finish("Finished first".into(), true);
+        assert!(!session.s.busy);
+        assert!(session.s.queued_tasks.is_empty());
+        assert_eq!(session.s.turn_log.len(), 3);
+        assert_eq!(session.s.turn_log[2].transcript, "say first");
+        assert_eq!(session.s.turn_log[1].transcript, "open Chrome");
+        assert_eq!(session.s.turn_log[0].transcript, "scroll down");
+
+        // (2) Queue cap of 16 is respected cleanly.
+        session.s.busy = true;
+        for idx in 1..=20 {
+            session.submit(&format!("say item {idx}"), "Typed", 0.);
+        }
+        assert_eq!(session.s.queued_tasks.len(), MAX_TASK_QUEUE);
+        assert_eq!(session.s.queued_tasks[0], "say item 1");
+        assert_eq!(session.s.queued_tasks[MAX_TASK_QUEUE - 1], "say item 16");
+
+        // (3) StopAll clears task_queue and snapshot.queued_tasks immediately without executing them.
+        let log_len_before_stop = session.s.turn_log.len();
+        session.command(LiveSessionCommand::StopAll);
+        assert!(!session.s.busy);
+        assert!(session.s.queued_tasks.is_empty());
+        assert!(session.task_queue.is_empty());
+        assert_eq!(session.s.turn_log.len(), log_len_before_stop);
+    }
+
+    #[test]
+    fn single_step_instant_launch_finishes_without_poll_transition_and_drains_queued_followup() {
+        let mut session = actor();
+        session.submit("say init", "Typed", 0.);
+        session.s.mode = AgentMode::Drive;
+        session.s.busy = true;
+        session.model_turn = false;
+        session.s.turn_log[0].action_summary.clear();
+        session.plan = VecDeque::from([ActionCommand::LaunchApp {
+            target: "chrome".into(),
+        }]);
+        session.command(LiveSessionCommand::SubmitTextTurn("say queued next".into()));
+        assert_eq!(session.s.queued_tasks, vec!["say queued next".to_owned()]);
+
+        session.event(Event::Executed(session.turn, Ok(None)));
+        assert!(session.desktop.transition.is_none());
+        assert!(!session.s.busy);
+        assert!(session.s.queued_tasks.is_empty());
+        assert_eq!(session.s.turn_log.len(), 2);
+        assert_eq!(session.s.turn_log[1].commands_executed, 1);
+        assert_eq!(session.s.turn_log[1].action_summary, "Opened chrome");
+        assert_eq!(session.s.turn_log[0].transcript, "say queued next");
+        assert_eq!(session.s.turn_log[0].action_summary, "queued next");
+    }
+
+    #[test]
+    fn compact_ui_controls_formats_tsv_preserving_id_role_name_and_bounds() {
+        assert_eq!(format_compact_ui_controls(&[]), "\nVisible controls: none");
+
+        let elements = vec![
+            UiElement {
+                runtime_id: vec![1],
+                name: "Send | Now\nFast".into(),
+                control_type: "Button".into(),
+                bounds: [100, 200, 180, 232],
+                is_enabled: true,
+                is_password: false,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            },
+            UiElement {
+                runtime_id: vec![2],
+                name: "Secret".into(),
+                control_type: "Edit".into(),
+                bounds: [0, 0, 100, 20],
+                is_enabled: true,
+                is_password: true,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            },
+            UiElement {
+                runtime_id: vec![3],
+                name: "Disabled".into(),
+                control_type: "Button".into(),
+                bounds: [0, 0, 50, 20],
+                is_enabled: false,
+                is_password: false,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            },
+            UiElement {
+                runtime_id: vec![4],
+                name: "Search".into(),
+                control_type: "Edit".into(),
+                bounds: [10, 20, 410, 48],
+                is_enabled: true,
+                is_password: false,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            },
+        ];
+        let rendered = format_compact_ui_controls(&elements);
+        assert!(rendered.starts_with("\nVisible controls (id|role|name|x,y,w,h):\n"));
+        assert!(rendered.contains("1|Button|Send   Now Fast|100,200,80,32"));
+        assert!(rendered.contains("4|Edit|Search|10,20,400,28"));
+        assert!(!rendered.contains("Secret"));
+        assert!(!rendered.contains("Disabled"));
     }
 }

@@ -36,13 +36,17 @@ const MAX_ACP_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Preferred model ranking for Antigravity live discovery (fastest vision-accurate models first).
 const PRIORITY_MODELS: &[&str] = &[
+    "gemini-helium-low",
     "gemini-4-hydrogen-low",
+    "gemini-helium-medium",
     "gemini-4-neon-low",
     "gemini-4-neon-medium",
+    "gemini-helium-high",
+    "gemini-4-neon-high",
     "gemini-4-hydrogen-medium",
     "gemini-4-carbon-low",
-    "gemini-4-neon-high",
     "gemini-4-carbon-medium",
+    "gemini-4-carbon-high",
     "gemini-pro-orchestrator-neon",
 ];
 
@@ -226,14 +230,12 @@ fn is_excluded_antigravity_model(id: &str, display_name: &str) -> bool {
     let name_l = display_name.to_ascii_lowercase();
     id_l.contains("deprecated")
         || name_l.contains("deprecated")
-        || id_l.contains("helium")
-        || name_l.contains("helium")
         || id_l.contains("opus-5-5")
         || name_l.contains("opus 5.5")
 }
 
-/// Parses `agy models` output (`<id>\t<name>`), excluding deprecated / helium / opus-5-5 entries
-/// and ranking SkyStrike's recommended Gemini 4 Neon / Carbon / Hydrogen / Orchestrator models first.
+/// Parses `agy models` output (`<id>\t<name>`), excluding deprecated / opus-5-5 entries
+/// and ranking SkyStrike's recommended Gemini Helium / Hydrogen / Neon / Carbon / Orchestrator models first.
 pub(crate) fn parse_antigravity_models(stdout: &str) -> Vec<String> {
     let mut parsed = Vec::new();
     for line in stdout.lines() {
@@ -1815,7 +1817,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parses_and_ranks_antigravity_models_excluding_deprecated_helium_and_opus_5_5() {
+    fn parses_and_ranks_antigravity_models_including_helium_and_excluding_deprecated_and_opus_5_5()
+    {
         let sample = "\
 Fetching available models...
 gemini-4-neon-high\tGemini Neon (High)
@@ -1825,8 +1828,10 @@ gemini-4-neon-low\tGemini Neon (Low)
 gemini-4-carbon-medium\tGemini Carbon (Medium)
 gemini-4-carbon-low\tGemini Carbon (Low)
 gemini-4-carbon-high\tGemini Carbon (High)
+gemini-helium-xhigh\tGemini Helium (XHigh)
 gemini-helium-high\tGemini Helium (High)
 gemini-helium-medium\tGemini Helium (Medium)
+gemini-helium-low\tGemini Helium (Low)
 gemini-4-hydrogen-medium\tGemini Hydrogen (Medium)
 gemini-4-hydrogen-low\tGemini Hydrogen (Low)
 gemini-pro-orchestrator-neon\tOrchestrator (Neon)
@@ -1836,19 +1841,37 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
 ";
         let models = parse_antigravity_models(sample);
         assert_eq!(
-            &models[..8],
+            &models[..12],
             &[
+                "gemini-helium-low",
                 "gemini-4-hydrogen-low",
+                "gemini-helium-medium",
                 "gemini-4-neon-low",
                 "gemini-4-neon-medium",
+                "gemini-helium-high",
+                "gemini-4-neon-high",
                 "gemini-4-hydrogen-medium",
                 "gemini-4-carbon-low",
-                "gemini-4-neon-high",
                 "gemini-4-carbon-medium",
+                "gemini-4-carbon-high",
                 "gemini-pro-orchestrator-neon",
             ]
         );
-        assert!(!models.iter().any(|m| m.contains("helium")));
+        for expected in [
+            "gemini-helium-low",
+            "gemini-helium-medium",
+            "gemini-helium-high",
+            "gemini-helium-xhigh",
+        ] {
+            assert!(
+                models.iter().any(|m| m == expected),
+                "expected {expected} to be included in {models:?}"
+            );
+        }
+        let pos = |id: &str| models.iter().position(|m| m == id).unwrap();
+        assert_eq!(pos("gemini-helium-low"), 0);
+        assert!(pos("gemini-helium-low") < pos("gemini-4-hydrogen-low"));
+        assert!(pos("gemini-helium-low") < pos("gemini-4-neon-medium"));
         assert!(!models.iter().any(|m| m.contains("opus-5-5")));
         assert!(!models.iter().any(|m| m == "gemini-old"));
         assert!(models.iter().any(|m| m == "claude-sonnet-5-5-medium"));
@@ -2282,7 +2305,7 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
         let models = discover_antigravity_models();
         assert_eq!(
             models.first().map(String::as_str),
-            Some("gemini-4-hydrogen-low")
+            Some("gemini-helium-low")
         );
 
         let jpg_path =

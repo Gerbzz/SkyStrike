@@ -36,6 +36,7 @@ struct InstantPatterns {
     click: Regex,
     press_chord: Regex,
     type_cmd: Regex,
+    search_web_cmd: Regex,
     open_cmd: Regex,
     stop: Regex,
     undo: Regex,
@@ -49,11 +50,13 @@ fn patterns() -> &'static InstantPatterns {
         let rx = |pat: &str| Regex::new(pat).expect("valid static instant regex-automata pattern");
         InstantPatterns {
             polite_prefix: rx(
-                r"(?i)^(?:please\s+|hey\s+skystrike[,\s]+|skystrike[,\s]+|can\s+you\s+|could\s+you\s+)+",
+                r"(?i)^(?:hey\s+skystrike[,\s]+|skystrike[,\s]+|hey[,\s]+|hi[,\s]+|yo[,\s]+|okay[,\s]+|ok[,\s]+|alright[,\s]+|please[,\s]+|can\s+you\s+|could\s+you\s+|would\s+you\s+|will\s+you\s+|go\s+ahead\s+and\s+|just\s+)+",
             ),
-            polite_suffix: rx(r"(?i)\s+please[.!]*$"),
+            polite_suffix: rx(
+                r"(?i)(?:[,\s]+(?:please|for\s+me|right\s+now|now|real\s+quick|quickly|thanks|thank\s+you|buddy))+[.!?]*$",
+            ),
             scroll: rx(
-                r"(?i)^(?:scroll|desplazar|desplaza|faire\s+défiler|scrollen)\s+(up|down|arriba|abajo|haut|bas|hoch|runter)(?:\s+(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?)?$",
+                r"(?i)^(?:scroll|desplazar|desplaza|faire\s+défiler|scrollen)\s+(up|down|arriba|abajo|haut|bas|hoch|runter)(?:\s+(?:(a\s+(?:little(?:\s+bit)?|bit))|(a\s+lot)|(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?))?$",
             ),
             page_scroll: rx(
                 r"(?i)^(?:scroll|go|move)\s+(up|down)\s+(?:by\s+)?(?:(half)\s+(?:a\s+|of\s+a\s+)?|(a|one|two|three|four|five|\d{1,2})\s+(?:full\s+|whole\s+|entire\s+)?)(?:page|screen)s?$",
@@ -64,7 +67,7 @@ fn patterns() -> &'static InstantPatterns {
                 r"(?i)^(?:(again|once\s+more|one\s+more\s+time|keep\s+going|keep\s+scrolling|scroll\s+more|otra\s+vez|encore)|((?:a\s+)?(?:little|tiny|bit)(?:\s+bit)?\s+more|un\s+poco\s+m[aá]s))$",
             ),
             tab_nav: rx(
-                r"(?i)^(?:(?:open(?:\s+up)?|go\s+to|switch\s+to)\s+)?(?:a\s+|the\s+)?(?:(reopen)(?:\s+(?:the\s+|my\s+)?(?:last\s+)?closed)?|(next|previous|prev|new|close))\s+(?:browser\s+)?tab$|^nueva\s+pesta[nñ]a$|^n[aä]chster\s+tab$|^nouvel\s+onglet$",
+                r"(?i)^(?:(?:open(?:\s+up)?|go\s+to|switch\s+to)\s+)?(?:a\s+|the\s+)?(?:(reopen)(?:\s+(?:the\s+|my\s+)?(?:last\s+)?closed)?|(next|previous|prev|new)|(close)(?:\s+(?:this|the))?)\s+(?:browser\s+)?tab$|^nueva\s+pesta[nñ]a$|^n[aä]chster\s+tab$|^nouvel\s+onglet$",
             ),
             tab_num: rx(r"(?i)^(?:(?:go|switch)\s+to\s+)?tab\s+([1-9])$"),
             window_cmd: rx(
@@ -76,6 +79,9 @@ fn patterns() -> &'static InstantPatterns {
             click: rx(r"(?i)^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$"),
             press_chord: rx(r"(?i)^(?:press|hit|hotkey)\s+([a-z0-9_+ -]{1,40})$"),
             type_cmd: rx(r#"(?i)^type\s+"?(.+?)"?$"#),
+            search_web_cmd: rx(
+                r"(?i)^(?:(search\s+youtube\s+for|youtube)|(google|search\s+google\s+for|look\s+up|search\s+the\s+web\s+for))\s+(.+)$",
+            ),
             open_cmd: rx(
                 r"(?i)^(?:open(?:\s+up)?|launch|switch\s+to|abrir|ouvrir|[oö]ffnen)\s+(?:the\s+|my\s+)?([a-z0-9 ._'&/-]{1,60})$",
             ),
@@ -132,7 +138,9 @@ fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> &'a str {
 /// (App Paths executables, System32 executables, or registered URI protocols).
 fn canonical_launch_target(lower: &str) -> Option<&'static str> {
     match lower {
-        "google chrome" | "chrome" | "chrome browser" => Some("chrome"),
+        "google" | "google chrome" | "chrome" | "chrome browser" | "google browser" => {
+            Some("chrome")
+        }
         "microsoft edge" | "ms edge" | "msedge" | "edge" => Some("msedge"),
         "mozilla firefox" | "firefox" => Some("firefox"),
         "discord" => Some("discord:"),
@@ -146,6 +154,43 @@ fn canonical_launch_target(lower: &str) -> Option<&'static str> {
         "vscode" | "vs code" | "visual studio code" | "code" => Some("code"),
         _ => None,
     }
+}
+
+fn bare_domain_url(lower: &str) -> Option<String> {
+    const TLDS: &[&str] = &[".com", ".org", ".net", ".io", ".gg", ".tv", ".ai", ".dev"];
+    if lower.contains(char::is_whitespace) || !TLDS.iter().any(|tld| lower.ends_with(tld)) {
+        return None;
+    }
+    let candidate = format!("https://{lower}");
+    crate::safety::validate_open_url(&candidate)
+        .ok()
+        .map(|()| candidate)
+}
+
+fn encode_query_component(input: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let trimmed = input.trim();
+    let mut out = String::with_capacity(trimmed.len().saturating_mul(2));
+    for b in trimmed.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => {
+                out.push('%');
+                out.push(HEX[(b >> 4) as usize] as char);
+                out.push(HEX[(b & 0x0F) as usize] as char);
+            }
+        }
+    }
+    out
+}
+
+fn validated_open_url(url: String) -> Option<ActionCommand> {
+    crate::safety::validate_open_url(&url)
+        .ok()
+        .map(|()| ActionCommand::OpenUrl { url })
 }
 
 pub(crate) fn trim_command(input: &str) -> &str {
@@ -196,7 +241,7 @@ fn strip_polite(input: &str, pats: &InstantPatterns) -> String {
     if let Some(m) = pats.polite_prefix.find(s) {
         s = trim_command(&s[m.end()..]);
     }
-    if let Some(m) = pats.polite_suffix.find(s) {
+    while let Some(m) = pats.polite_suffix.find(s) {
         s = trim_command(&s[..m.start()]);
     }
     s.to_owned()
@@ -241,9 +286,19 @@ pub fn is_fast_shortcut_safe(text: &str, cmd: &ActionCommand) -> bool {
     let first_word = lower.split_whitespace().next().unwrap_or_default();
     if matches!(
         first_word,
-        "click" | "double" | "right" | "type" | "press" | "hit" | "hotkey" | "search"
+        "click"
+            | "double"
+            | "right"
+            | "type"
+            | "press"
+            | "hit"
+            | "hotkey"
+            | "search"
+            | "google"
+            | "youtube"
     ) || lower.starts_with("double-click")
         || lower.starts_with("right-click")
+        || lower.starts_with("look up ")
     {
         return false;
     }
@@ -346,11 +401,16 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         let dir = caps
             .get_group(1)
             .map(|sp| clean[sp.range()].to_ascii_lowercase())?;
-        let notches = caps
-            .get_group(2)
-            .and_then(|sp| clean[sp.range()].parse::<i32>().ok())
-            .unwrap_or(DEFAULT_NOTCHES)
-            .clamp(1, MAX_NOTCHES);
+        let notches = if caps.get_group(2).is_some() {
+            2
+        } else if caps.get_group(3).is_some() {
+            8
+        } else {
+            caps.get_group(4)
+                .and_then(|sp| clean[sp.range()].parse::<i32>().ok())
+                .unwrap_or(DEFAULT_NOTCHES)
+                .clamp(1, MAX_NOTCHES)
+        };
         let sign = match dir.as_str() {
             "up" | "arriba" | "haut" | "hoch" => 1,
             _ => -1,
@@ -448,12 +508,13 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
     if caps.is_match() {
         let combo = if caps.get_group(1).is_some() {
             "ctrl+shift+t"
+        } else if caps.get_group(3).is_some() {
+            "ctrl+w"
         } else if let Some(sp) = caps.get_group(2) {
             match clean[sp.range()].to_ascii_lowercase().as_str() {
                 "next" => "ctrl+tab",
                 "previous" | "prev" => "ctrl+shift+tab",
                 "new" => "ctrl+t",
-                "close" => "ctrl+w",
                 _ => "ctrl+tab",
             }
         } else if clean.to_ascii_lowercase().contains("pesta")
@@ -580,6 +641,25 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         let lower = body.to_ascii_lowercase();
         if !lower.starts_with("a ") && !lower.starts_with("an ") && !lower.starts_with("the ") {
             return crate::parser::parse_action_line(&clean).ok();
+        }
+    }
+
+    let mut caps = pats.search_web_cmd.create_captures();
+    pats.search_web_cmd.captures(&clean, &mut caps);
+    if caps.is_match()
+        && let Some(query_span) = caps.get_group(3)
+    {
+        let query = clean[query_span.range()].trim();
+        if !query.is_empty() {
+            let encoded = encode_query_component(query);
+            if !encoded.is_empty() {
+                let url = if caps.get_group(1).is_some() {
+                    format!("https://www.youtube.com/results?search_query={encoded}")
+                } else {
+                    format!("https://www.google.com/search?q={encoded}")
+                };
+                return validated_open_url(url);
+            }
         }
     }
 
@@ -720,16 +800,22 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
                 });
             }
             return match lower.as_str() {
-                "youtube" => Some(ActionCommand::OpenUrl {
-                    url: "https://www.youtube.com".into(),
-                }),
-                "gmail" | "mail" => Some(ActionCommand::OpenUrl {
-                    url: "https://mail.google.com".into(),
-                }),
-                "github" => Some(ActionCommand::OpenUrl {
-                    url: "https://github.com".into(),
-                }),
+                "youtube" => validated_open_url("https://www.youtube.com".into()),
+                "gmail" | "mail" => validated_open_url("https://mail.google.com".into()),
+                "github" => validated_open_url("https://github.com".into()),
+                "reddit" => validated_open_url("https://www.reddit.com".into()),
+                "twitch" => validated_open_url("https://www.twitch.tv".into()),
+                "twitter" | "x" => validated_open_url("https://x.com".into()),
+                "chatgpt" => validated_open_url("https://chatgpt.com".into()),
+                "amazon" => validated_open_url("https://www.amazon.com".into()),
+                "netflix" => validated_open_url("https://www.netflix.com".into()),
                 _ => {
+                    if let Some(url) = bare_domain_url(&lower) {
+                        return Some(ActionCommand::OpenUrl { url });
+                    }
+                    if lower.starts_with('.') {
+                        return None;
+                    }
                     let launch_target = canonical_launch_target(&lower)
                         .map(str::to_owned)
                         .unwrap_or_else(|| target.to_string());
@@ -742,6 +828,72 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
     }
 
     None
+}
+
+/// Splits an unambiguous leading live clause (e.g. `"Hey, open up Chrome and search for Path of Exile"`)
+/// so Act-While-Talking streaming can execute the opening navigation/scroll immediately while returning
+/// the remaining clause (`"search for Path of Exile"`) for downstream parsing/planning.
+pub fn split_leading_live_clause(
+    text: &str,
+    ctx: &InstantContext,
+) -> Option<(ActionCommand, String)> {
+    const DELIMS: &[&str] = &[
+        ", and then ",
+        " and then ",
+        ", then ",
+        ", and ",
+        " then ",
+        " and ",
+        ", ",
+    ];
+
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let pats = patterns();
+    let body = match pats.polite_prefix.find(trimmed) {
+        Some(m) => trimmed[m.end()..].trim(),
+        None => trimmed,
+    };
+    if body.is_empty() {
+        return None;
+    }
+
+    let body_lower = body.to_ascii_lowercase();
+    if body_lower.starts_with("type ")
+        || body_lower.starts_with("google ")
+        || body_lower.starts_with("search ")
+        || body_lower.starts_with("look up ")
+        || body_lower.starts_with("youtube ")
+    {
+        return None;
+    }
+
+    let (leading, remainder) = body.char_indices().skip(1).find_map(|(idx, _)| {
+        let delim = DELIMS.iter().find(|d| {
+            body.get(idx..idx + d.len())
+                .is_some_and(|slice| slice.eq_ignore_ascii_case(d))
+        })?;
+        let lead = body[..idx].trim();
+        let rem = body[idx + delim.len()..].trim();
+        (!lead.is_empty() && rem.chars().count() >= 2).then_some((lead, rem))
+    })?;
+
+    let cmd = match_instant(leading, ctx)?;
+    if !is_fast_shortcut_safe(leading, &cmd) {
+        return None;
+    }
+    if !matches!(
+        cmd,
+        ActionCommand::LaunchApp { .. }
+            | ActionCommand::OpenUrl { .. }
+            | ActionCommand::FocusWindow { .. }
+            | ActionCommand::Scroll { .. }
+    ) {
+        return None;
+    }
+    Some((cmd, remainder.to_owned()))
 }
 
 #[cfg(test)]
@@ -1221,7 +1373,6 @@ mod tests {
             "paste on discord",
             "cut and paste",
             "undo then redo",
-            "redo for me",
             "select all and delete",
             "save file to desktop",
             "save for later",
@@ -1237,7 +1388,6 @@ mod tests {
             "next track on spotify",
             "next song with bass",
             "previous track then pause",
-            "previous song for me",
         ] {
             assert_eq!(match_instant(phrase, &chrome_ctx), None, "{phrase}");
         }
@@ -1481,5 +1631,317 @@ mod tests {
                 title: "Chrome".into()
             }
         ));
+    }
+
+    #[test]
+    fn polite_wrappers_and_aliases_match_naturally() {
+        let ctx = InstantContext::default();
+        assert_eq!(
+            match_instant("Hey, can you open up Google Chrome for me?", &ctx),
+            Some(ActionCommand::LaunchApp {
+                target: "chrome".into()
+            })
+        );
+        for phrase in [
+            "open up Google",
+            "open google",
+            "open google browser",
+            "open chrome browser",
+            "Hi, could you open Google Chrome right now?",
+            "Yo, just open Google real quick!",
+            "OK, would you open up Google Chrome, thanks!",
+            "Okay, will you go ahead and open Chrome, thank you?",
+            "Alright, hey SkyStrike, open Chrome, buddy.",
+            "SkyStrike, open Google quickly please?",
+            "Hey, please just go ahead and open up Google Chrome for me, thanks!",
+        ] {
+            assert_eq!(
+                match_instant(phrase, &ctx),
+                Some(ActionCommand::LaunchApp {
+                    target: "chrome".into()
+                }),
+                "{phrase}"
+            );
+        }
+
+        // Trailing "for me" now resolves standalone editing/media commands.
+        assert_eq!(
+            match_instant("redo for me", &ctx),
+            Some(ActionCommand::Press {
+                combo: "ctrl+y".into()
+            })
+        );
+        assert_eq!(
+            match_instant("previous song for me", &ctx),
+            Some(ActionCommand::MediaKey {
+                action: MediaAction::Prev
+            })
+        );
+        assert_eq!(
+            match_instant("Hey, stop for me. Thanks!", &ctx),
+            Some(ActionCommand::Done {
+                summary: "Stopped.".into()
+            })
+        );
+
+        // Dictation payloads keep polite/punctuation words intact.
+        assert_eq!(
+            match_instant("Hey, please type \"please thanks buddy!\"", &ctx),
+            Some(ActionCommand::Type {
+                text: "please thanks buddy!".into()
+            })
+        );
+
+        // Unknown apps pass through cleanly for dynamic AppIndex fuzzy matching.
+        for (phrase, expected) in [
+            ("open up Blender", "Blender"),
+            ("open obs", "obs"),
+            ("open photoshop", "photoshop"),
+            ("open path of exile", "path of exile"),
+        ] {
+            assert_eq!(
+                match_instant(phrase, &ctx),
+                Some(ActionCommand::LaunchApp {
+                    target: expected.into()
+                }),
+                "{phrase}"
+            );
+        }
+    }
+
+    #[test]
+    fn matches_websites_domains_and_web_searches() {
+        let ctx = InstantContext::default();
+        for (phrase, expected_url) in [
+            ("open youtube", "https://www.youtube.com"),
+            ("open gmail", "https://mail.google.com"),
+            ("open mail", "https://mail.google.com"),
+            ("open github", "https://github.com"),
+            ("open reddit", "https://www.reddit.com"),
+            ("open twitch", "https://www.twitch.tv"),
+            ("open twitter", "https://x.com"),
+            ("open x", "https://x.com"),
+            ("open chatgpt", "https://chatgpt.com"),
+            ("open amazon", "https://www.amazon.com"),
+            ("open netflix", "https://www.netflix.com"),
+            ("open reddit.com", "https://reddit.com"),
+            ("open maxroll.gg", "https://maxroll.gg"),
+            ("open docs.dev", "https://docs.dev"),
+            ("open rust-lang.org", "https://rust-lang.org"),
+            ("open example.net", "https://example.net"),
+            ("open linear.io", "https://linear.io"),
+            ("open kick.tv", "https://kick.tv"),
+            ("open openai.ai", "https://openai.ai"),
+            (
+                "google path of exile 2",
+                "https://www.google.com/search?q=path+of+exile+2",
+            ),
+            (
+                "search google for rust async",
+                "https://www.google.com/search?q=rust+async",
+            ),
+            (
+                "look up tokio spawn",
+                "https://www.google.com/search?q=tokio+spawn",
+            ),
+            (
+                "search the web for C++ & Rust?",
+                "https://www.google.com/search?q=C%2B%2B+%26+Rust",
+            ),
+            ("google café", "https://www.google.com/search?q=caf%C3%A9"),
+            (
+                "search youtube for rust tutorial",
+                "https://www.youtube.com/results?search_query=rust+tutorial",
+            ),
+            (
+                "youtube lo-fi beats",
+                "https://www.youtube.com/results?search_query=lo-fi+beats",
+            ),
+        ] {
+            assert_eq!(
+                match_instant(phrase, &ctx),
+                Some(ActionCommand::OpenUrl {
+                    url: expected_url.into()
+                }),
+                "{phrase}"
+            );
+        }
+
+        // Bare "search" stays Ctrl+F and bare "google" / "youtube" never emit empty searches.
+        assert_eq!(
+            match_instant("search", &ctx),
+            Some(ActionCommand::Press {
+                combo: "Ctrl+F".into()
+            })
+        );
+        assert_eq!(match_instant("google", &ctx), None);
+        assert_eq!(match_instant("youtube", &ctx), None);
+        assert_eq!(match_instant("search google for", &ctx), None);
+        assert_eq!(match_instant("look up", &ctx), None);
+        assert_eq!(match_instant("open .com", &ctx), None);
+        // Switching to a website name still focuses the window.
+        assert_eq!(
+            match_instant("switch to reddit", &ctx),
+            Some(ActionCommand::FocusWindow {
+                title: "reddit".into()
+            })
+        );
+
+        // Fast-shortcut safety: navigation/apps fire at 260 ms, searches wait for full query.
+        for safe in [
+            "open up Google Chrome for me",
+            "open reddit.com",
+            "open youtube",
+        ] {
+            let cmd = match_instant(safe, &ctx).expect("match");
+            assert!(is_fast_shortcut_safe(safe, &cmd), "{safe}");
+        }
+        for deferred in [
+            "search google for rust async",
+            "search youtube for rust tutorial",
+            "search the web for weather",
+            "google path of exile 2",
+            "look up tokio spawn",
+            "youtube lo-fi beats",
+        ] {
+            let cmd = match_instant(deferred, &ctx).expect("match");
+            assert!(!is_fast_shortcut_safe(deferred, &cmd), "{deferred}");
+        }
+    }
+
+    #[test]
+    fn matches_natural_scroll_and_tab_phrasing() {
+        let ctx = InstantContext::default();
+        for (phrase, expected_dy) in [
+            ("scroll down a little", -240),
+            ("scroll down a bit", -240),
+            ("scroll down a little bit", -240),
+            ("scroll up a little", 240),
+            ("scroll up a bit", 240),
+            ("scroll down a lot", -960),
+            ("scroll up a lot", 960),
+            ("scroll down", -360),
+        ] {
+            assert_eq!(
+                match_instant(phrase, &ctx),
+                Some(ActionCommand::Scroll {
+                    x: None,
+                    y: None,
+                    dx: 0,
+                    dy: expected_dy
+                }),
+                "{phrase}"
+            );
+        }
+
+        for phrase in ["close tab", "close this tab", "close the tab"] {
+            assert_eq!(
+                match_instant(phrase, &ctx),
+                Some(ActionCommand::Press {
+                    combo: "ctrl+w".into()
+                }),
+                "{phrase}"
+            );
+        }
+    }
+
+    #[test]
+    fn split_leading_live_clause_handles_streaming_clauses_safely() {
+        let ctx = InstantContext::default();
+        assert_eq!(
+            split_leading_live_clause("Hey, open up Chrome and search for Path of Exile", &ctx),
+            Some((
+                ActionCommand::LaunchApp {
+                    target: "chrome".into()
+                },
+                "search for Path of Exile".into()
+            ))
+        );
+        assert_eq!(
+            split_leading_live_clause("open up Blender, then click New", &ctx),
+            Some((
+                ActionCommand::LaunchApp {
+                    target: "Blender".into()
+                },
+                "click New".into()
+            ))
+        );
+        assert_eq!(
+            split_leading_live_clause("open up Chrome, and then search for rust", &ctx),
+            Some((
+                ActionCommand::LaunchApp {
+                    target: "chrome".into()
+                },
+                "search for rust".into()
+            ))
+        );
+        assert_eq!(
+            split_leading_live_clause("scroll down and click login", &ctx),
+            Some((
+                ActionCommand::Scroll {
+                    x: None,
+                    y: None,
+                    dx: 0,
+                    dy: -360
+                },
+                "click login".into()
+            ))
+        );
+        assert_eq!(
+            split_leading_live_clause("open reddit.com and scroll down", &ctx),
+            Some((
+                ActionCommand::OpenUrl {
+                    url: "https://reddit.com".into()
+                },
+                "scroll down".into()
+            ))
+        );
+        assert_eq!(
+            split_leading_live_clause("switch to Discord and send hello", &ctx),
+            Some((
+                ActionCommand::FocusWindow {
+                    title: "Discord".into()
+                },
+                "send hello".into()
+            ))
+        );
+        assert_eq!(
+            split_leading_live_clause("Open Chrome AND search for cats and dogs", &ctx),
+            Some((
+                ActionCommand::LaunchApp {
+                    target: "chrome".into()
+                },
+                "search for cats and dogs".into()
+            ))
+        );
+        assert_eq!(
+            split_leading_live_clause("open up Chrome for me, click New", &ctx),
+            Some((
+                ActionCommand::LaunchApp {
+                    target: "chrome".into()
+                },
+                "click New".into()
+            ))
+        );
+
+        // Negative cases: never split dictation, web searches, short remainders, or non-navigation commands.
+        for blocked in [
+            "",
+            "type hello and world",
+            "Hey, type hello and world",
+            "google cats and dogs",
+            "Hey, google cats and dogs",
+            "search google for cats and dogs",
+            "look up cats and dogs",
+            "youtube cats and dogs",
+            "open chrome and a",
+            "open chrome and ",
+            "copy and paste",
+            "close tab and open settings",
+            "stop, and open chrome",
+            "hello, open chrome and click new",
+        ] {
+            assert_eq!(split_leading_live_clause(blocked, &ctx), None, "{blocked}");
+        }
     }
 }
