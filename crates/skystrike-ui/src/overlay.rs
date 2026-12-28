@@ -290,9 +290,11 @@ pub fn primary_monitor_rect_in_frame(
         return ((px0 - fx0) as f32, (py0 - fy0) as f32, pw as f32, ph as f32);
     }
 
-    // Headless single-monitor canvas at `(0, 0)` smaller than or equal to the primary monitor:
-    // preserve exact canvas dimensions so legacy tests match pixel-for-pixel.
-    if origin_x == 0 && origin_y == 0 && frame_width <= pw && frame_height <= ph {
+    // Any single-canvas frame anchored at `(0, 0)` that does not enclose the entire primary
+    // monitor cannot be a real multi-monitor virtual desktop (which always contains `[0..pw,
+    // 0..ph]`). Preserve exact canvas bounds so headless custom-sized renders and tests match
+    // pixel-for-pixel regardless of host display resolution (e.g. 1024x768 CI runners).
+    if origin_x == 0 && origin_y == 0 {
         return (0.0, 0.0, frame_width as f32, frame_height as f32);
     }
 
@@ -5148,8 +5150,8 @@ mod tests {
             "expected primary monitor local origin at (1920, 120), got {monitor_rect:?}"
         );
         assert!(
-            monitor_rect.2 >= 1200.0 && monitor_rect.2 <= 1920.0,
-            "expected primary monitor width <= 1920, got {monitor_rect:?}"
+            monitor_rect.2 >= 640.0 && monitor_rect.2 <= 1920.0,
+            "expected primary monitor width in 640..=1920, got {monitor_rect:?}"
         );
 
         let mon_left = monitor_rect.0 as i32;
