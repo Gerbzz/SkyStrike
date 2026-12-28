@@ -59,7 +59,7 @@ jobs:
 
       - name: Run workspace unit tests
         shell: pwsh
-        run: cargo test --locked
+        run: cargo test --locked --no-fail-fast
 
       - name: Verify live UI Automation hit testing, checkbox state and blocked-call takeover
         shell: pwsh

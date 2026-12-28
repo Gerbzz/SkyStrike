@@ -319,7 +319,7 @@ where
                 });
             }
             if now_ms() - began > patience_ms {
-                break;
+                return ScrollOutcome::Inconclusive;
             }
         }
 
@@ -1024,19 +1024,39 @@ mod tests {
             for shift in [33, 90, 230] {
                 let after = sheet(SheetSpec { shift, ..look });
                 assert!(
-                    scroll_moved(Some(&before.as_frame()), Some(&after.as_frame()), &where_at),
+                    scroll_moved_deterministic(
+                        Some(&before.as_frame()),
+                        Some(&after.as_frame()),
+                        &where_at
+                    ),
                     "{name} {shift}"
                 );
                 assert!(
-                    !scroll_moved(Some(&before.as_frame()), Some(&after.as_frame()), &rev),
+                    !scroll_moved_deterministic(
+                        Some(&before.as_frame()),
+                        Some(&after.as_frame()),
+                        &rev
+                    ),
                     "{name} {shift}, the other way"
                 );
                 assert!(
-                    scroll_moved(Some(&after.as_frame()), Some(&before.as_frame()), &rev),
+                    scroll_moved_deterministic(
+                        Some(&after.as_frame()),
+                        Some(&before.as_frame()),
+                        &rev
+                    ),
                     "{name} {shift}, back up"
                 );
             }
         }
+    }
+
+    fn scroll_moved_deterministic(
+        before: Option<&BitmapFrame<'_>>,
+        after: Option<&BitmapFrame<'_>>,
+        target: &ScrollTarget,
+    ) -> bool {
+        compare_with_clock(before, after, target, DEFAULT_PATIENCE_MS, || 0.0).is_moved()
     }
 
     #[test]
@@ -1094,23 +1114,43 @@ mod tests {
                 });
 
                 assert!(
-                    scroll_moved(Some(&before.as_frame()), Some(&after.as_frame()), &at),
+                    scroll_moved_deterministic(
+                        Some(&before.as_frame()),
+                        Some(&after.as_frame()),
+                        &at
+                    ),
                     "{name} {shift}"
                 );
                 assert!(
-                    !scroll_moved(Some(&after.as_frame()), Some(&before.as_frame()), &at),
+                    !scroll_moved_deterministic(
+                        Some(&after.as_frame()),
+                        Some(&before.as_frame()),
+                        &at
+                    ),
                     "{name} {shift}"
                 );
                 assert!(
-                    !scroll_moved(Some(&before.as_frame()), Some(&after.as_frame()), &up),
+                    !scroll_moved_deterministic(
+                        Some(&before.as_frame()),
+                        Some(&after.as_frame()),
+                        &up
+                    ),
                     "{name} {shift}"
                 );
                 assert!(
-                    scroll_moved(Some(&after.as_frame()), Some(&before.as_frame()), &up),
+                    scroll_moved_deterministic(
+                        Some(&after.as_frame()),
+                        Some(&before.as_frame()),
+                        &up
+                    ),
                     "{name} {shift}"
                 );
                 assert!(
-                    !scroll_moved(Some(&before.as_frame()), Some(&other.as_frame()), &at),
+                    !scroll_moved_deterministic(
+                        Some(&before.as_frame()),
+                        Some(&other.as_frame()),
+                        &at
+                    ),
                     "{name} {shift} other"
                 );
             }
