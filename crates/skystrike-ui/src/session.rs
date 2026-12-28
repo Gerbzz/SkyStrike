@@ -82,7 +82,7 @@ use skystrike_win::{
     hooks::{AbortReason, PttEvent, SafetyHookState, current_cursor_pos, now_epoch_ms},
     input::{
         LaunchReceipt, LaunchResolution, WinInputInjector, click_with_mouse_borrow,
-        resolve_element_by_name, resolve_named_window,
+        resolve_element_by_name, resolve_focus_window, resolve_named_window,
     },
     uia_worker::{
         BoundPrivateWindow, ForegroundTarget, ForegroundWindowTracker, UiaPrefetchSupervisor,
@@ -5608,6 +5608,33 @@ impl Session {
                 },
             };
         }
+        // In live Drive mode, when the user's OWN request explicitly asks to click a chat/prompt
+        // Send or Submit button (e.g. "click the send arrow button"), allow it directly without
+        // stalling on F8 — while STILL strictly blocking passwords, payments, purchases, deletes,
+        // transfers, authorizations, and any unrequested model-initiated Send clicks.
+        if self.live
+            && self.s.mode == AgentMode::Drive
+            && matches!(
+                self.s.permission,
+                PermissionMode::Auto | PermissionMode::Turbo
+            )
+            && matches!(
+                cmd,
+                ActionCommand::Click { .. }
+                    | ActionCommand::DoubleClick { .. }
+                    | ActionCommand::ClickElement { .. }
+                    | ActionCommand::InvokeElement { .. }
+            )
+            && let SafetyDecision::RequireConfirm { ref reason, .. } = decision
+            && is_explicit_user_send_click(
+                &self.turn_request,
+                reason,
+                cmd,
+                &self.s.latest_ui_elements,
+            )
+        {
+            return SafetyDecision::Allow;
+        }
         decision
     }
 
@@ -6322,15 +6349,20 @@ impl Session {
                 self.last_vision,
             );
             self.desktop.named = match &cmd {
-                CloseWindow { title } | FocusWindow { title } if !private => {
-                    match resolve_named_window(title) {
-                        Ok(window) => Some(window),
-                        Err(e) => {
-                            self.finish(format!("Cannot verify window: {e}"), false);
-                            return;
-                        }
+                CloseWindow { title } if !private => match resolve_named_window(title) {
+                    Ok(window) => Some(window),
+                    Err(e) => {
+                        self.finish(format!("Cannot verify window: {e}"), false);
+                        return;
                     }
-                }
+                },
+                FocusWindow { title } if !private => match resolve_focus_window(title) {
+                    Ok(window) => Some(window),
+                    Err(e) => {
+                        self.finish(format!("Cannot verify window: {e}"), false);
+                        return;
+                    }
+                },
                 _ => None,
             };
             let follow_up = fresh.is_some() && self.s.turn_log[0].commands_executed > 0;
@@ -6720,8 +6752,8 @@ impl Session {
                         && mode == AgentMode::Drive
                         && approved.is_none()
                         && matches!(cmd, ActionCommand::Drag { .. });
-                    let strict_pixel_drift =
-                        approved.is_some() || (click_borrow_target.is_none() && !allow_canvas_drag);
+                    let strict_pixel_drift = (approved.is_some() && click_borrow_target.is_none())
+                        || (click_borrow_target.is_none() && !allow_canvas_drag);
                     for (base, point) in baselines.iter().zip(points) {
                         let Some(base) = base else { continue };
                         let patch = capture_target_patch(base.rect)
@@ -7054,6 +7086,64 @@ pub(crate) fn is_complete_spoken_sentence(text: &str) -> bool {
             | "this"
             | "that"
     )
+}
+
+/// Returns `true` when the user's OWN spoken/typed `turn_request` explicitly asked to click
+/// a chat/prompt `Send` or `Submit` button (e.g. `"click the send arrow button"`), while
+/// strictly refusing financial, destructive, password, or unrequested model-initiated clicks.
+pub(crate) fn is_explicit_user_send_click(
+    request: &str,
+    reason: &str,
+    cmd: &ActionCommand,
+    elements: &[UiElement],
+) -> bool {
+    let req = request.trim().to_ascii_lowercase();
+    if req.is_empty() {
+        return false;
+    }
+    let user_asked_send = req.contains("send")
+        || req.contains("submit")
+        || req.contains("arrow button")
+        || req.contains("the arrow");
+    if !user_asked_send {
+        return false;
+    }
+    let control_name = target_element(cmd, elements)
+        .map(|el| {
+            if el.is_password {
+                return Err(());
+            }
+            Ok(el.name.to_ascii_lowercase())
+        })
+        .transpose();
+    let Ok(control_name) = control_name else {
+        return false;
+    };
+    let haystack = format!(
+        "{} {}",
+        reason.to_ascii_lowercase(),
+        control_name.as_deref().unwrap_or("")
+    );
+    const FORBIDDEN: &[&str] = &[
+        "pay",
+        "payment",
+        "buy",
+        "checkout",
+        "purchase",
+        "place order",
+        "delete",
+        "remove",
+        "transfer",
+        "authorize",
+        "password",
+        "format",
+        "shutdown",
+        "confirm",
+    ];
+    if FORBIDDEN.iter().any(|word| haystack.contains(word)) {
+        return false;
+    }
+    haystack.contains("send") || haystack.contains("submit")
 }
 
 pub(crate) fn build_antigravity_prompt(
@@ -12373,5 +12463,56 @@ mod tests {
         let spoken_banner = desired_caption_banner(&active, false).expect("spoken banner");
         assert_eq!(spoken_banner.text, "Opened Blender for you.");
         assert!(spoken_banner.active);
+    }
+
+    #[test]
+    fn explicit_user_send_click_allows_requested_send_and_blocks_prompt_injection() {
+        let send_btn = UiElement {
+            runtime_id: vec![1, 42],
+            name: "Send".into(),
+            control_type: "Button".into(),
+            bounds: [800, 700, 840, 740],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        let pay_btn = UiElement {
+            name: "Send payment".into(),
+            ..send_btn.clone()
+        };
+        let delete_btn = UiElement {
+            name: "Delete".into(),
+            ..send_btn.clone()
+        };
+        let click_send = ActionCommand::ClickElement { id: 1 };
+        // User explicitly asked to click the send arrow button -> allowed!
+        assert!(is_explicit_user_send_click(
+            "click the send arrow button",
+            "Irreversible control: Send",
+            &click_send,
+            std::slice::from_ref(&send_btn),
+        ));
+        // Unrequested model click (prompt injection) when user asked to read -> blocked!
+        assert!(!is_explicit_user_send_click(
+            "summarize this chat for me",
+            "Irreversible control: Send",
+            &click_send,
+            std::slice::from_ref(&send_btn),
+        ));
+        // Financial / destructive buttons stay strictly guarded even if user says "send"!
+        assert!(!is_explicit_user_send_click(
+            "click send",
+            "Irreversible control: Send payment",
+            &click_send,
+            std::slice::from_ref(&pay_btn),
+        ));
+        assert!(!is_explicit_user_send_click(
+            "click the send arrow button",
+            "Irreversible control: Delete",
+            &click_send,
+            std::slice::from_ref(&delete_btn),
+        ));
     }
 }
