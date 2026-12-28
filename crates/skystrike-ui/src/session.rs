@@ -240,7 +240,7 @@ pub fn default_settings_path() -> PathBuf {
 /// when missing or failing closed to `AgentMode::DryRun` when an existing file is malformed.
 pub fn load_user_settings_from(path: &Path) -> UserSettings {
     let mut settings = match std::fs::read_to_string(path) {
-        Ok(raw) => serde_json::from_str::<serde_json::Value>(&raw)
+        Ok(raw) => serde_json::from_str::<serde_json::Value>(raw.trim_start_matches('\u{feff}'))
             .ok()
             .and_then(|mut value| {
                 value.as_object()?;
@@ -3357,6 +3357,23 @@ impl Session {
                         self.s.turn_log[0].commands_executed += 1;
                         self.round_mutated = true;
                         self.round_steps.push(humanize_command(&cmd));
+                        if self.live
+                            && self.s.mode == AgentMode::Drive
+                            && matches!(
+                                cmd,
+                                ActionCommand::Click { .. }
+                                    | ActionCommand::DoubleClick { .. }
+                                    | ActionCommand::RightClick { .. }
+                            )
+                        {
+                            self.desktop.poll(&mut self.s);
+                            if let Some(new_origin) = self.desktop.target.as_ref().map(target_id)
+                                && Some(new_origin) != self.origin
+                            {
+                                self.origin = Some(new_origin);
+                                self.original_elements = self.s.latest_ui_elements.clone();
+                            }
+                        }
                         let app = self
                             .s
                             .target_window_summary
@@ -4971,10 +4988,14 @@ impl Session {
                 self.finish(safety::BACKGROUND_POINTER_HELP.into(), false);
                 return;
             }
+            let allow_desktop_click = self.live
+                && !private
+                && matches!(cmd, Click { .. } | DoubleClick { .. } | RightClick { .. });
             let needs_target = private || !independent(&cmd);
             if fresh.is_none()
                 && self.s.mode == AgentMode::Drive
                 && needs_target
+                && !allow_desktop_click
                 && extract_spoken_reply(&cmd).is_none()
                 && !cmd.is_overlay_annotation()
                 && self.focus().is_err()
@@ -4983,6 +5004,7 @@ impl Session {
                 return;
             }
             if needs_target
+                && !allow_desktop_click
                 && matches!(self.s.mode, AgentMode::Drive | AgentMode::Background)
                 && extract_spoken_reply(&cmd).is_none()
                 && !cmd.is_overlay_annotation()
@@ -5008,12 +5030,9 @@ impl Session {
                 ClickElement { .. } | TypeElement { .. } | InvokeElement { .. }
             );
             let point = click_point(&cmd, element);
-            let allow_empty_uia_canvas_click = self.live
-                && !private
-                && matches!(cmd, Click { .. } | DoubleClick { .. } | RightClick { .. });
             if (needs_element || point.is_some())
-                && ((elements.is_empty() && !allow_empty_uia_canvas_click)
-                    || self.origin.is_none()
+                && ((elements.is_empty() && !allow_desktop_click)
+                    || (self.origin.is_none() && !allow_desktop_click)
                     || needs_element && element.is_none())
             {
                 self.finish(NO_WINDOW.into(), false);
@@ -5078,7 +5097,12 @@ impl Session {
             if !private {
                 for (slot, position) in baselines.iter_mut().zip([point, drop_point(&cmd)]) {
                     let Some((x, y)) = position else { continue };
-                    if !point_on_target(x, y, self.origin) {
+                    let point_ok = if allow_desktop_click {
+                        !point_on_own_process(x, y)
+                    } else {
+                        point_on_target(x, y, self.origin)
+                    };
+                    if !point_ok {
                         self.finish(DRIFT.into(), false);
                         return;
                     }
@@ -5438,19 +5462,36 @@ impl Session {
                         click_point(&cmd, target_element(&cmd, &elements)),
                         drop_point(&cmd),
                     ];
+                    let allow_desktop_click = live
+                        && !private
+                        && approved.is_none()
+                        && matches!(
+                            cmd,
+                            ActionCommand::Click { .. }
+                                | ActionCommand::DoubleClick { .. }
+                                | ActionCommand::RightClick { .. }
+                        );
                     let strict_pixel_drift = approved.is_some() || click_borrow_target.is_none();
                     for (base, point) in baselines.iter().zip(points) {
                         let Some(base) = base else { continue };
                         let patch = capture_target_patch(base.rect)
                             .map_err(|_| WinError::Aborted(DRIFT.into()))?;
+                        let point_ok = point.is_some_and(|(x, y)| {
+                            if allow_desktop_click {
+                                !point_on_own_process(x, y)
+                            } else {
+                                point_on_target(x, y, target)
+                            }
+                        });
                         if patch.redacted
                             || (strict_pixel_drift && !base.matches_patch(&patch))
-                            || !point.is_some_and(|(x, y)| point_on_target(x, y, target))
+                            || !point_ok
                         {
                             return Err(WinError::Aborted(DRIFT.into()));
                         }
                     }
                     if !private
+                        && !allow_desktop_click
                         && target.is_some()
                         && capture_foreground_window(std::process::id())
                             .as_ref()
@@ -5717,6 +5758,31 @@ fn target_element<'a>(cmd: &ActionCommand, elements: &'a [UiElement]) -> Option<
         }
         ActionCommand::InvokeElement { name } => resolve_element_by_name(elements, name).ok(),
         _ => None,
+    }
+}
+fn point_on_own_process(x: i32, y: i32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::POINT,
+            UI::WindowsAndMessaging::{
+                GA_ROOT, GetAncestor, GetWindowThreadProcessId, WindowFromPoint,
+            },
+        };
+        let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+        if root.is_invalid() {
+            return false;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(root, Some(&mut pid));
+        }
+        pid == std::process::id()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y);
+        false
     }
 }
 fn point_on_target(x: i32, y: i32, origin: Option<WindowIdentity>) -> bool {

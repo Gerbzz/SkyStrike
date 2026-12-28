@@ -204,7 +204,11 @@ pub struct AudioEndpointInfo {
     pub is_default: bool,
 }
 
-/// Linearly resamples mono PCM16 audio from `src_rate` to `dst_rate` (`16_000` / `24_000` / `48_000`).
+/// Resamples mono PCM16 audio from `src_rate` to `dst_rate` (`16_000` / `24_000` / `48_000`).
+///
+/// Uses a Hamming-windowed sinc anti-aliasing FIR low-pass filter when downsampling
+/// (e.g. `48 kHz -> 16 kHz`) so high-frequency consonants (`> 7.2 kHz`) never alias into speech
+/// formants, and linear interpolation when upsampling.
 pub fn resample_mono_i16(samples: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> {
     if samples.is_empty() || src_rate == 0 || dst_rate == 0 {
         return Vec::new();
@@ -216,6 +220,45 @@ pub fn resample_mono_i16(samples: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i
         (((samples.len() as u64) * (dst_rate as u64)) / (src_rate as u64)).max(1) as usize;
     let mut out = Vec::with_capacity(out_len);
     let ratio = (src_rate as f64) / (dst_rate as f64);
+
+    if src_rate > dst_rate {
+        // Anti-aliasing low-pass cutoff at 0.45 * dst_rate in source-sample units.
+        let cutoff = 0.45 / ratio;
+        let half_taps = ((ratio * 4.0).ceil() as isize).clamp(8, 24);
+        let len_i = samples.len() as isize;
+        let pi = std::f64::consts::PI;
+
+        for i in 0..out_len {
+            let center = (i as f64) * ratio;
+            let c_idx = center.floor() as isize;
+            let mut acc = 0.0_f64;
+            let mut w_sum = 0.0_f64;
+            for k in -half_taps..=half_taps {
+                let s_idx = (c_idx + k).clamp(0, len_i - 1) as usize;
+                let dist = (c_idx + k) as f64 - center;
+                let x = dist * 2.0 * cutoff;
+                let sinc = if x.abs() < 1e-9 {
+                    1.0
+                } else {
+                    (pi * x).sin() / (pi * x)
+                };
+                // Hamming window over [-half_taps, half_taps].
+                let u = (dist / (half_taps as f64)).clamp(-1.0, 1.0);
+                let win = 0.54 + 0.46 * (pi * u).cos();
+                let w = sinc * win;
+                acc += (samples[s_idx] as f64) * w;
+                w_sum += w;
+            }
+            let val = if w_sum.abs() > 1e-9 {
+                acc / w_sum
+            } else {
+                samples[(c_idx.clamp(0, len_i - 1)) as usize] as f64
+            };
+            out.push(val.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
+        }
+        return out;
+    }
+
     for i in 0..out_len {
         let src_pos = (i as f64) * ratio;
         let idx = (src_pos.floor() as usize).min(samples.len() - 1);
@@ -227,7 +270,108 @@ pub fn resample_mono_i16(samples: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i
     out
 }
 
+/// Phase-continuous anti-aliased streaming resampler for live WASAPI capture packets.
+///
+/// Preserves fractional sample position and FIR filter history across packet boundaries so
+/// `48 kHz -> 16 kHz` (or `44.1 kHz -> 16 kHz`) microphone capture has zero clicks or aliasing.
+#[cfg(any(windows, test))]
+pub(crate) struct StreamingResampler {
+    src_rate: u32,
+    dst_rate: u32,
+    half_taps: usize,
+    buf: Vec<i16>,
+    pos: f64,
+}
+
+#[cfg(any(windows, test))]
+impl StreamingResampler {
+    pub(crate) fn new(src_rate: u32, dst_rate: u32) -> Self {
+        let ratio = (src_rate.max(1) as f64) / (dst_rate.max(1) as f64);
+        let half_taps = if src_rate > dst_rate {
+            ((ratio * 4.0).ceil() as usize).clamp(8, 24)
+        } else {
+            1
+        };
+        Self {
+            src_rate: src_rate.max(1),
+            dst_rate: dst_rate.max(1),
+            half_taps,
+            buf: vec![0i16; half_taps],
+            pos: half_taps as f64,
+        }
+    }
+
+    pub(crate) fn push(&mut self, samples: &[i16]) -> Vec<i16> {
+        if samples.is_empty() {
+            return Vec::new();
+        }
+        if self.src_rate == self.dst_rate {
+            return samples.to_vec();
+        }
+        self.buf.extend_from_slice(samples);
+        let ratio = (self.src_rate as f64) / (self.dst_rate as f64);
+        let limit = (self.buf.len().saturating_sub(self.half_taps + 1)) as f64;
+        if self.pos >= limit {
+            return Vec::new();
+        }
+        let est = (((limit - self.pos) / ratio).ceil() as usize).saturating_add(2);
+        let mut out = Vec::with_capacity(est);
+        let pi = std::f64::consts::PI;
+
+        if self.src_rate > self.dst_rate {
+            let cutoff = 0.45 / ratio;
+            let ht = self.half_taps as isize;
+            while self.pos < limit {
+                let c_idx = self.pos.floor() as isize;
+                let mut acc = 0.0_f64;
+                let mut w_sum = 0.0_f64;
+                for k in -ht..=ht {
+                    let s_idx = (c_idx + k) as usize;
+                    let dist = (c_idx + k) as f64 - self.pos;
+                    let x = dist * 2.0 * cutoff;
+                    let sinc = if x.abs() < 1e-9 {
+                        1.0
+                    } else {
+                        (pi * x).sin() / (pi * x)
+                    };
+                    let u = (dist / (self.half_taps as f64)).clamp(-1.0, 1.0);
+                    let win = 0.54 + 0.46 * (pi * u).cos();
+                    let w = sinc * win;
+                    acc += (self.buf[s_idx] as f64) * w;
+                    w_sum += w;
+                }
+                let val = if w_sum.abs() > 1e-9 {
+                    acc / w_sum
+                } else {
+                    self.buf[c_idx as usize] as f64
+                };
+                out.push(val.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
+                self.pos += ratio;
+            }
+        } else {
+            while self.pos < limit {
+                let idx = self.pos.floor() as usize;
+                let frac = self.pos - (idx as f64);
+                let val = (self.buf[idx] as f64) * (1.0 - frac) + (self.buf[idx + 1] as f64) * frac;
+                out.push(val.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
+                self.pos += ratio;
+            }
+        }
+
+        let drop_count = (self.pos.floor() as usize).saturating_sub(self.half_taps);
+        if drop_count > 0 && drop_count < self.buf.len() {
+            self.buf.drain(..drop_count);
+            self.pos -= drop_count as f64;
+        }
+        out
+    }
+}
+
 /// Converts interleaved multi-channel IEEE-float32 samples down to mono PCM16.
+///
+/// For 2-channel headset/USB microphones where only one channel carries speech and the other
+/// is silent (`< 1%` energy), preserves the active channel at full gain instead of attenuating
+/// by `-6 dB`.
 pub fn downmix_f32_to_mono_i16(interleaved: &[f32], channels: u16) -> Vec<i16> {
     let ch = (channels as usize).max(1);
     if interleaved.is_empty() {
@@ -235,6 +379,26 @@ pub fn downmix_f32_to_mono_i16(interleaved: &[f32], channels: u16) -> Vec<i16> {
     }
     let frames = interleaved.len() / ch;
     let mut out = Vec::with_capacity(frames);
+    if ch == 2 {
+        let mut e0 = 0.0_f64;
+        let mut e1 = 0.0_f64;
+        for frame in interleaved.as_chunks::<2>().0 {
+            e0 += f64::from(frame[0]) * f64::from(frame[0]);
+            e1 += f64::from(frame[1]) * f64::from(frame[1]);
+        }
+        if e0 > 1e-10 && e1 < e0 * 0.01 {
+            for frame in interleaved.as_chunks::<2>().0 {
+                out.push((frame[0].clamp(-1.0, 1.0) * 32767.0).round() as i16);
+            }
+            return out;
+        }
+        if e1 > 1e-10 && e0 < e1 * 0.01 {
+            for frame in interleaved.as_chunks::<2>().0 {
+                out.push((frame[1].clamp(-1.0, 1.0) * 32767.0).round() as i16);
+            }
+            return out;
+        }
+    }
     let inv = 1.0 / (ch as f32);
     for frame in interleaved.chunks_exact(ch) {
         let sum: f32 = frame.iter().copied().sum();
@@ -255,9 +419,68 @@ pub fn downmix_i16_to_mono_i16(interleaved: &[i16], channels: u16) -> Vec<i16> {
     }
     let frames = interleaved.len() / ch;
     let mut out = Vec::with_capacity(frames);
+    if ch == 2 {
+        let mut e0 = 0_u128;
+        let mut e1 = 0_u128;
+        for frame in interleaved.as_chunks::<2>().0 {
+            e0 += (i64::from(frame[0]) * i64::from(frame[0])) as u128;
+            e1 += (i64::from(frame[1]) * i64::from(frame[1])) as u128;
+        }
+        if e0 > 0 && e1 * 100 < e0 {
+            for frame in interleaved.as_chunks::<2>().0 {
+                out.push(frame[0]);
+            }
+            return out;
+        }
+        if e1 > 0 && e0 * 100 < e1 {
+            for frame in interleaved.as_chunks::<2>().0 {
+                out.push(frame[1]);
+            }
+            return out;
+        }
+    }
     for frame in interleaved.chunks_exact(ch) {
         let sum: i32 = frame.iter().map(|&s| i32::from(s)).sum();
         out.push((sum / (ch as i32)).clamp(i16::MIN as i32, i16::MAX as i32) as i16);
+    }
+    out
+}
+
+/// Converts interleaved multi-channel signed 32-bit integer PCM samples down to mono PCM16.
+#[cfg(windows)]
+fn downmix_i32_to_mono_i16(interleaved: &[i32], channels: u16) -> Vec<i16> {
+    let ch = (channels as usize).max(1);
+    if interleaved.is_empty() {
+        return Vec::new();
+    }
+    let frames = interleaved.len() / ch;
+    let mut out = Vec::with_capacity(frames);
+    for frame in interleaved.chunks_exact(ch) {
+        let sum: i64 = frame.iter().map(|&s| i64::from(s)).sum();
+        let avg = sum / (ch as i64);
+        out.push((avg >> 16).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16);
+    }
+    out
+}
+
+/// Converts interleaved multi-channel packed 24-bit signed little-endian PCM bytes to mono PCM16.
+#[cfg(windows)]
+fn downmix_i24_to_mono_i16(bytes: &[u8], channels: u16) -> Vec<i16> {
+    let ch = (channels as usize).max(1);
+    let stride = ch * 3;
+    if bytes.len() < stride {
+        return Vec::new();
+    }
+    let frames = bytes.len() / stride;
+    let mut out = Vec::with_capacity(frames);
+    for frame in bytes.chunks_exact(stride) {
+        let mut sum: i64 = 0;
+        for sample in frame.as_chunks::<3>().0 {
+            let v = i32::from_le_bytes([0, sample[0], sample[1], sample[2]]) >> 8;
+            sum += i64::from(v);
+        }
+        let avg = sum / (ch as i64);
+        out.push((avg >> 8).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16);
     }
     out
 }
@@ -498,6 +721,8 @@ pub fn probe_default_wasapi_mix_format() -> Result<(u32, u16), VoiceError> {
 enum WasapiSampleFormat {
     Float32,
     Pcm16,
+    Pcm24,
+    Pcm32,
 }
 
 #[cfg(windows)]
@@ -507,6 +732,8 @@ unsafe fn inspect_mix_format(
     use windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE;
     use windows::core::GUID;
 
+    // `KSDATAFORMAT_SUBTYPE_PCM`: {00000001-0000-0010-8000-00AA00389B71}
+    const KSDATAFORMAT_SUBTYPE_PCM: GUID = GUID::from_u128(0x00000001_0000_0010_8000_00AA00389B71);
     // `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`: {00000003-0000-0010-8000-00AA00389B71}
     const KSDATAFORMAT_SUBTYPE_IEEE_FLOAT: GUID =
         GUID::from_u128(0x00000003_0000_0010_8000_00AA00389B71);
@@ -522,11 +749,17 @@ unsafe fn inspect_mix_format(
     let sample_fmt = match (fmt.wFormatTag, bits) {
         (WAVE_FORMAT_IEEE_FLOAT, 32) => WasapiSampleFormat::Float32,
         (WAVE_FORMAT_PCM, 16) => WasapiSampleFormat::Pcm16,
+        (WAVE_FORMAT_PCM, 24) => WasapiSampleFormat::Pcm24,
+        (WAVE_FORMAT_PCM, 32) => WasapiSampleFormat::Pcm32,
         (WAVE_FORMAT_EXTENSIBLE, _) if fmt.cbSize >= 22 => {
             let ext = unsafe { std::ptr::read_unaligned(fmt_ptr as *const WAVEFORMATEXTENSIBLE) };
             let subformat = ext.SubFormat;
             if subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT && bits == 32 {
                 WasapiSampleFormat::Float32
+            } else if subformat == KSDATAFORMAT_SUBTYPE_PCM && bits == 32 {
+                WasapiSampleFormat::Pcm32
+            } else if subformat == KSDATAFORMAT_SUBTYPE_PCM && bits == 24 {
+                WasapiSampleFormat::Pcm24
             } else if bits == 16 {
                 WasapiSampleFormat::Pcm16
             } else {
@@ -534,6 +767,7 @@ unsafe fn inspect_mix_format(
             }
         }
         (_, 32) => WasapiSampleFormat::Float32,
+        (_, 24) => WasapiSampleFormat::Pcm24,
         (_, 16) => WasapiSampleFormat::Pcm16,
         (tag, b) => {
             return Err(VoiceError::AudioDevice(format!(
@@ -634,6 +868,8 @@ impl WasapiCaptureStream {
                             }
                         };
 
+                        let mut resampler = StreamingResampler::new(mix_rate, 16_000);
+
                         'capture: while !stop_worker.is_stopped() {
                             let mut processed_any = false;
                             loop {
@@ -683,9 +919,23 @@ impl WasapiCaptureStream {
                                                 );
                                                 downmix_i16_to_mono_i16(pcm, mix_ch)
                                             }
+                                            WasapiSampleFormat::Pcm24 => {
+                                                let bytes = std::slice::from_raw_parts(
+                                                    data_ptr as *const u8,
+                                                    total_samples * 3,
+                                                );
+                                                downmix_i24_to_mono_i16(bytes, mix_ch)
+                                            }
+                                            WasapiSampleFormat::Pcm32 => {
+                                                let pcm = std::slice::from_raw_parts(
+                                                    data_ptr as *const i32,
+                                                    total_samples,
+                                                );
+                                                downmix_i32_to_mono_i16(pcm, mix_ch)
+                                            }
                                         }
                                     };
-                                    let mono_16k = resample_mono_i16(&mono_mix, mix_rate, 16_000);
+                                    let mono_16k = resampler.push(&mono_mix);
                                     if !mono_16k.is_empty() && tx.send(mono_16k).is_err() {
                                         let _ = capture.ReleaseBuffer(num_frames);
                                         let _ = client.Stop();
@@ -943,6 +1193,32 @@ impl WasapiRenderStream {
                                                     out.chunks_exact_mut(ch).zip(to_write.iter())
                                                 {
                                                     frame.fill(s);
+                                                }
+                                            }
+                                            WasapiSampleFormat::Pcm24 => {
+                                                let out = std::slice::from_raw_parts_mut(
+                                                    dst_ptr,
+                                                    to_write.len() * ch * 3,
+                                                );
+                                                for (frame, &s) in out
+                                                    .chunks_exact_mut(ch * 3)
+                                                    .zip(to_write.iter())
+                                                {
+                                                    let bytes = (i32::from(s) << 8).to_le_bytes();
+                                                    for sample in frame.as_chunks_mut::<3>().0 {
+                                                        sample.copy_from_slice(&bytes[..3]);
+                                                    }
+                                                }
+                                            }
+                                            WasapiSampleFormat::Pcm32 => {
+                                                let out = std::slice::from_raw_parts_mut(
+                                                    dst_ptr as *mut i32,
+                                                    to_write.len() * ch,
+                                                );
+                                                for (frame, &s) in
+                                                    out.chunks_exact_mut(ch).zip(to_write.iter())
+                                                {
+                                                    frame.fill(i32::from(s) << 16);
                                                 }
                                             }
                                         }
@@ -1242,6 +1518,37 @@ mod tests {
         assert_eq!(mono.len(), 2);
         assert_eq!(mono[0], 0);
         assert!(mono[1] > 8000);
+
+        // Single-active-channel headset mic preserves full gain instead of halving (-6 dB).
+        let one_side = vec![0.5_f32, 0.0, 0.5_f32, 0.0];
+        let full = downmix_f32_to_mono_i16(&one_side, 2);
+        assert!(
+            full[0] > 15_000,
+            "expected full-gain active channel, got {}",
+            full[0]
+        );
+
+        // Phase-continuous streaming resampler attenuates >8 kHz Nyquist-aliasing tone (16 kHz @ 48 kHz).
+        let mut sr = StreamingResampler::new(48_000, 16_000);
+        let mut aliased_tone = Vec::with_capacity(4800);
+        for n in 0..4800 {
+            let v = ((2.0 * std::f64::consts::PI * 16_000.0 * (n as f64) / 48_000.0).sin()
+                * 20_000.0) as i16;
+            aliased_tone.push(v);
+        }
+        let mut out_all = Vec::new();
+        for chunk in aliased_tone.chunks(480) {
+            out_all.extend(sr.push(chunk));
+        }
+        let peak_after = out_all[16..]
+            .iter()
+            .map(|s| s.unsigned_abs())
+            .max()
+            .unwrap_or(0);
+        assert!(
+            peak_after < 1_500,
+            "expected strong anti-aliasing attenuation, got peak={peak_after}"
+        );
     }
 
     #[test]

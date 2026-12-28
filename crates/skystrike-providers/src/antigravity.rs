@@ -8,7 +8,10 @@ use std::{
     env, fs,
     path::{Path, PathBuf},
     process::{Command as StdCommand, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -428,44 +431,35 @@ pub async fn run_hardened_antigravity_turn(
     run_hardened_antigravity_turn_streaming(binary, model, prompt, image, |_| {}).await
 }
 
-/// Streaming variant of [`run_hardened_antigravity_turn`] that invokes `on_delta` for each
-/// `agent_message_chunk` text fragment as it arrives over ACP stdio.
-pub async fn run_hardened_antigravity_turn_streaming<F>(
-    binary: &Path,
-    model: &str,
-    prompt: &str,
-    image: Option<&VisionAttachment>,
-    mut on_delta: F,
-) -> Result<StreamCompletionResult, ProviderError>
-where
-    F: FnMut(&str),
-{
-    validate_model_id(model)?;
-    if let Some(frame) = image
-        && !frame.is_valid()
-    {
-        return Err(ProviderError::Config(
-            "Empty or invalid screenshot attachment".into(),
-        ));
-    }
+struct WarmAcpClient {
+    binary: PathBuf,
+    work: AcpScratch,
+    child: tokio::process::Child,
+    stdin: tokio::process::ChildStdin,
+    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    stderr_task: tokio::task::JoinHandle<String>,
+    supports_image: bool,
+    next_id: u64,
+}
 
-    let start = Instant::now();
-    let io_error =
-        |e: std::io::Error| ProviderError::Transport(format!("Antigravity CLI I/O failed: {e}"));
-    let work = AcpScratch::new().map_err(io_error)?;
-    let mut cmd = build_tokio_command(binary)?;
-    cmd.current_dir(&work.0)
-        .args([
-            "acp",
-            "--stdio",
-            "--disable-telemetry",
-            "--include-default-customizations=false",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+impl WarmAcpClient {
+    async fn spawn(binary: &Path) -> Result<Self, ProviderError> {
+        let io_error = |e: std::io::Error| {
+            ProviderError::Transport(format!("Antigravity CLI I/O failed: {e}"))
+        };
+        let work = AcpScratch::new().map_err(io_error)?;
+        let mut cmd = build_tokio_command(binary)?;
+        cmd.current_dir(&work.0)
+            .args([
+                "acp",
+                "--stdio",
+                "--disable-telemetry",
+                "--include-default-customizations=false",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
 
-    let task = async {
         let mut child = cmd.spawn().map_err(io_error)?;
         let mut stdin = child
             .stdin
@@ -480,17 +474,14 @@ where
             .take()
             .ok_or_else(|| ProviderError::Transport("Antigravity stderr unavailable".into()))?;
 
-        // Drain stderr concurrently on a bounded cap so the child can never block on pipe writes.
-        let stderr_task =
-            tokio::spawn(crate::cli_agents::read_capped(stderr, MAX_ACP_STDERR_BYTES));
+        let stderr_task = tokio::spawn(async move {
+            crate::cli_agents::read_capped(stderr, MAX_ACP_STDERR_BYTES)
+                .await
+                .map(|b| String::from_utf8_lossy(&b).into_owned())
+                .unwrap_or_default()
+        });
         let mut lines = BufReader::new(stdout).lines();
 
-        let mut total_bytes: usize = 0;
-        let mut confirmed_base: Option<String> = None;
-        let mut confirmed_level: Option<String> = None;
-        let mut reply_text = String::new();
-
-        // Step 1: initialize
         write_json_line(
             &mut stdin,
             &json!({
@@ -500,12 +491,17 @@ where
                 "params": {
                     "protocolVersion": 1,
                     "clientCapabilities": {},
-                    "clientInfo": { "name": "skystrike", "version": "0.4.0" }
+                    "clientInfo": { "name": "skystrike", "version": env!("CARGO_PKG_VERSION") }
                 }
             }),
         )
         .await?;
 
+        let mut total_bytes = 0usize;
+        let mut confirmed_base = None;
+        let mut confirmed_level = None;
+        let mut reply_text = String::new();
+        let mut noop = |_: &str| {};
         let init_res = wait_for_response(
             &mut lines,
             &mut stdin,
@@ -514,30 +510,70 @@ where
             &mut confirmed_base,
             &mut confirmed_level,
             &mut reply_text,
-            &mut on_delta,
+            &mut noop,
         )
         .await?;
 
-        if image.is_some()
-            && init_res
-                .pointer("/agentCapabilities/promptCapabilities/image")
-                .and_then(Value::as_bool)
-                != Some(true)
-        {
+        let supports_image = init_res
+            .pointer("/agentCapabilities/promptCapabilities/image")
+            .and_then(Value::as_bool)
+            == Some(true);
+
+        Ok(Self {
+            binary: binary.to_path_buf(),
+            work,
+            child,
+            stdin,
+            lines,
+            stderr_task,
+            supports_image,
+            next_id: 2,
+        })
+    }
+
+    fn is_alive(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(None))
+    }
+
+    async fn shutdown(mut self) {
+        let _ = self.stdin.shutdown().await;
+        let _ = self.child.kill().await;
+        let _ = self.stderr_task.await;
+    }
+
+    async fn run_turn<F>(
+        &mut self,
+        model: &str,
+        prompt: &str,
+        image: Option<&VisionAttachment>,
+        start: Instant,
+        on_delta: &mut F,
+    ) -> Result<StreamCompletionResult, ProviderError>
+    where
+        F: FnMut(&str),
+    {
+        if image.is_some() && !self.supports_image {
             return Err(ProviderError::Config(
                 "Installed Antigravity CLI does not advertise image vision support.".into(),
             ));
         }
 
-        // Step 2: session/new with zero MCP servers in an empty temp working directory.
+        let mut total_bytes: usize = 0;
+        let mut confirmed_base: Option<String> = None;
+        let mut confirmed_level: Option<String> = None;
+        let mut reply_text = String::new();
+
+        // Fresh clean zero-MCP session on the already-warm ACP process.
+        let new_id = self.next_id;
+        self.next_id += 1;
         write_json_line(
-            &mut stdin,
+            &mut self.stdin,
             &json!({
                 "jsonrpc": "2.0",
-                "id": 2,
+                "id": new_id,
                 "method": "session/new",
                 "params": {
-                    "cwd": work.0.to_string_lossy(),
+                    "cwd": self.work.0.to_string_lossy(),
                     "mcpServers": []
                 }
             }),
@@ -545,14 +581,14 @@ where
         .await?;
 
         let session_res = wait_for_response(
-            &mut lines,
-            &mut stdin,
-            2,
+            &mut self.lines,
+            &mut self.stdin,
+            new_id,
             &mut total_bytes,
             &mut confirmed_base,
             &mut confirmed_level,
             &mut reply_text,
-            &mut on_delta,
+            on_delta,
         )
         .await?;
 
@@ -586,12 +622,13 @@ where
             ));
         }
 
-        // Step 3: session/set_model
+        let set_id = self.next_id;
+        self.next_id += 1;
         write_json_line(
-            &mut stdin,
+            &mut self.stdin,
             &json!({
                 "jsonrpc": "2.0",
-                "id": 3,
+                "id": set_id,
                 "method": "session/set_model",
                 "params": {
                     "sessionId": session_id,
@@ -602,18 +639,17 @@ where
         .await?;
 
         let _ = wait_for_response(
-            &mut lines,
-            &mut stdin,
-            3,
+            &mut self.lines,
+            &mut self.stdin,
+            set_id,
             &mut total_bytes,
             &mut confirmed_base,
             &mut confirmed_level,
             &mut reply_text,
-            &mut on_delta,
+            on_delta,
         )
         .await?;
 
-        // Step 4: session/prompt with text + optional real JPEG image block.
         let mut blocks = vec![json!({
             "type": "text",
             "text": prompt
@@ -626,11 +662,13 @@ where
             }));
         }
 
+        let prompt_id = self.next_id;
+        self.next_id += 1;
         write_json_line(
-            &mut stdin,
+            &mut self.stdin,
             &json!({
                 "jsonrpc": "2.0",
-                "id": 4,
+                "id": prompt_id,
                 "method": "session/prompt",
                 "params": {
                     "sessionId": session_id,
@@ -641,24 +679,19 @@ where
         .await?;
 
         let prompt_res = wait_for_response(
-            &mut lines,
-            &mut stdin,
-            4,
+            &mut self.lines,
+            &mut self.stdin,
+            prompt_id,
             &mut total_bytes,
             &mut confirmed_base,
             &mut confirmed_level,
             &mut reply_text,
-            &mut on_delta,
+            on_delta,
         )
         .await?;
 
         let stop_reason = prompt_res["stopReason"].as_str();
         let completed_cleanly = stop_reason == Some("end_turn") && !reply_text.trim().is_empty();
-
-        // Shut down ACP child cleanly now that the turn is complete.
-        let _ = stdin.shutdown().await;
-        let _ = child.kill().await;
-        let _ = stderr_task.await;
 
         let served_model =
             resolve_confirmed_model(model, confirmed_base.as_deref(), confirmed_level.as_deref());
@@ -681,11 +714,100 @@ where
             latency_ms: start.elapsed().as_millis().min(u32::MAX as u128) as u32,
             served_model,
         })
+    }
+}
+
+fn warm_acp_pool() -> &'static tokio::sync::Mutex<Option<WarmAcpClient>> {
+    static POOL: OnceLock<tokio::sync::Mutex<Option<WarmAcpClient>>> = OnceLock::new();
+    POOL.get_or_init(|| tokio::sync::Mutex::new(None))
+}
+
+/// Streaming variant of [`run_hardened_antigravity_turn`] that invokes `on_delta` for each
+/// `agent_message_chunk` text fragment as it arrives over ACP stdio.
+///
+/// Reuses one persistent warm `agy acp --stdio` child process across turns (still opening a
+/// fresh zero-MCP `session/new` per turn) to eliminate multi-second cold-start overhead.
+pub async fn run_hardened_antigravity_turn_streaming<F>(
+    binary: &Path,
+    model: &str,
+    prompt: &str,
+    image: Option<&VisionAttachment>,
+    mut on_delta: F,
+) -> Result<StreamCompletionResult, ProviderError>
+where
+    F: FnMut(&str),
+{
+    validate_model_id(model)?;
+    if let Some(frame) = image
+        && !frame.is_valid()
+    {
+        return Err(ProviderError::Config(
+            "Empty or invalid screenshot attachment".into(),
+        ));
+    }
+
+    let start = Instant::now();
+    let task = async {
+        let mut slot = warm_acp_pool().lock().await;
+        let reused = if let Some(existing) = slot.as_mut() {
+            if existing.binary == binary && existing.is_alive() {
+                true
+            } else {
+                if let Some(stale) = slot.take() {
+                    stale.shutdown().await;
+                }
+                false
+            }
+        } else {
+            false
+        };
+
+        if slot.is_none() {
+            *slot = Some(WarmAcpClient::spawn(binary).await?);
+        }
+
+        let attempt = slot
+            .as_mut()
+            .expect("warm ACP client")
+            .run_turn(model, prompt, image, start, &mut on_delta)
+            .await;
+
+        match attempt {
+            Ok(res) => Ok(res),
+            Err(first_err) => {
+                if let Some(broken) = slot.take() {
+                    broken.shutdown().await;
+                }
+                // If a reused persistent process died mid-idle, transparently respawn once.
+                if reused && matches!(first_err, ProviderError::Transport(_)) {
+                    let mut fresh = WarmAcpClient::spawn(binary).await?;
+                    let retry = fresh
+                        .run_turn(model, prompt, image, start, &mut on_delta)
+                        .await;
+                    if retry.is_ok() {
+                        *slot = Some(fresh);
+                    } else {
+                        fresh.shutdown().await;
+                    }
+                    retry
+                } else {
+                    Err(first_err)
+                }
+            }
+        }
     };
 
-    tokio::time::timeout(ACP_TURN_TIMEOUT, task)
-        .await
-        .map_err(|_| ProviderError::Transport("Antigravity CLI timed out".into()))?
+    match tokio::time::timeout(ACP_TURN_TIMEOUT, task).await {
+        Ok(res) => res,
+        Err(_) => {
+            if let Ok(mut slot) = warm_acp_pool().try_lock()
+                && let Some(hung) = slot.take()
+            {
+                hung.shutdown().await;
+            }
+            Err(ProviderError::Transport("Antigravity CLI timed out".into()))
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

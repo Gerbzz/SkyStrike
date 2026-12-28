@@ -67,6 +67,106 @@ pub fn pcm16_to_f32(samples: &[i16]) -> Vec<f32> {
     samples.iter().map(|&s| (s as f32) * INV_SCALE).collect()
 }
 
+/// Conditions `16 kHz` mono PCM16 speech audio for local ONNX ASR models:
+/// 1. First-order ~80 Hz high-pass filter removing DC offset and PC fan/desk rumble.
+/// 2. Trims excessive leading/trailing silence (such as the `1,450 ms` VAD hangover) down to
+///    `220 ms` padding so encoder-decoder models like Moonshine don't spiral on dead air.
+/// 3. Gentle bounded peak normalization (max `4×` boost) for quiet headset microphones without
+///    amplifying pure room silence.
+pub fn prepare_stt_audio(samples_16k: &[i16]) -> Vec<f32> {
+    if samples_16k.is_empty() {
+        return Vec::new();
+    }
+    let raw = pcm16_to_f32(samples_16k);
+    // 1. ~80 Hz first-order high-pass filter @ 16 kHz (alpha = 0.969).
+    const HP_ALPHA: f32 = 0.969;
+    let mut hp = Vec::with_capacity(raw.len());
+    let mut prev_x = 0.0_f32;
+    let mut prev_y = 0.0_f32;
+    let mut peak = 0.0_f32;
+    for &x in &raw {
+        let y = HP_ALPHA * (prev_y + x - prev_x);
+        prev_x = x;
+        prev_y = y;
+        let a = y.abs();
+        if a > peak {
+            peak = a;
+        }
+        hp.push(y);
+    }
+
+    // 2. Trim excessive leading/trailing silence beyond 220 ms (3,520 samples @ 16 kHz)
+    //    when real speech is present, keeping at least 0.5 s for short commands.
+    let pad = 3_520usize;
+    let frame = 320usize; // 20 ms
+    let trimmed: &[f32] = if hp.len() > pad * 2 + frame && peak > 0.015 {
+        let energy_thresh = (peak * 0.08).max(0.008);
+        let mut first_active = None;
+        let mut last_active = None;
+        for (idx, chunk) in hp.chunks(frame).enumerate() {
+            let rms = (chunk.iter().map(|&s| s * s).sum::<f32>() / (chunk.len() as f32)).sqrt();
+            if rms >= energy_thresh {
+                if first_active.is_none() {
+                    first_active = Some(idx * frame);
+                }
+                last_active = Some((idx + 1) * frame);
+            }
+        }
+        if let (Some(start), Some(end)) = (first_active, last_active) {
+            let s = start.saturating_sub(pad);
+            let e = (end + pad).min(hp.len());
+            if e > s { &hp[s..e] } else { &hp }
+        } else {
+            &hp
+        }
+    } else {
+        &hp
+    };
+
+    // 3. Gentle bounded gain normalization for quiet headset microphones (peak 0.02..0.55 -> 0.72).
+    let trimmed_peak = trimmed.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+    if trimmed_peak > 0.02 && trimmed_peak < 0.55 {
+        let gain = (0.72 / trimmed_peak).min(4.0);
+        trimmed
+            .iter()
+            .map(|&s| (s * gain).clamp(-1.0, 1.0))
+            .collect()
+    } else {
+        trimmed.to_vec()
+    }
+}
+
+/// Guards against autoregressive decoder repetition loops (e.g. Moonshine repeating
+/// `"open open open open open..."` on trailing noise/silence).
+pub fn collapse_decoder_repetition(text: &str) -> String {
+    let words: Vec<&str> = text.split_whitespace().collect();
+    if words.len() < 4 {
+        return text.trim().to_string();
+    }
+    let mut out: Vec<&str> = Vec::with_capacity(words.len());
+    let mut run_word = "";
+    let mut run_len = 0usize;
+    for &w in &words {
+        let norm = w.trim_matches(|c: char| !c.is_alphanumeric());
+        if !norm.is_empty() && norm.eq_ignore_ascii_case(run_word) {
+            run_len += 1;
+            if run_len <= 2 {
+                out.push(w);
+            }
+        } else {
+            run_word = norm;
+            run_len = 1;
+            out.push(w);
+        }
+    }
+    // If a single word repeated >= 4 times at the tail, collapse down to one occurrence
+    // instead of keeping a stuttered pair ("open open").
+    if run_len >= 4 && out.len() >= 2 {
+        out.pop();
+    }
+    out.join(" ")
+}
+
 /// Backwards-compatible CLI entry point. A missing download can be retried.
 pub fn ensure_ort_initialized(
     models_root: &Path,
@@ -206,7 +306,7 @@ impl SkyStrikeSpeechEngine for ParakeetV3Engine {
         samples_16k: &[i16],
         _language: Option<&str>,
     ) -> Result<String, VoiceError> {
-        let audio = pcm16_to_f32(samples_16k);
+        let audio = prepare_stt_audio(samples_16k);
         let params = ParakeetParams {
             timestamp_granularity: Some(TimestampGranularity::Word),
             ..Default::default()
@@ -266,16 +366,20 @@ impl SkyStrikeSpeechEngine for MoonshineEngine {
         samples_16k: &[i16],
         language: Option<&str>,
     ) -> Result<String, VoiceError> {
-        let audio = pcm16_to_f32(samples_16k);
+        let audio = prepare_stt_audio(samples_16k);
+        // Moonshine's autoregressive decoder can enter infinite repetition loops
+        // ("open open open...") if max_length is unconstrained; cap at ~8 tok/s.
+        let duration_secs = (audio.len() as f32) / 16_000.0;
+        let max_tokens = (duration_secs * 8.0).ceil().clamp(16.0, 224.0) as usize;
         let params = MoonshineParams {
             language: language.map(str::to_string),
-            max_length: None,
+            max_length: Some(max_tokens),
         };
         let out = self
             .model
             .transcribe_with(&audio, &params)
             .map_err(|e| VoiceError::Bridge(format!("Moonshine inference error: {e}")))?;
-        Ok(out.text.trim().to_string())
+        Ok(collapse_decoder_repetition(&out.text))
     }
 }
 
@@ -828,6 +932,34 @@ mod tests {
             eprintln!("CPU test: {cpu_result:?}");
             assert!(cpu_result.text.to_lowercase().contains("scroll down"));
         }
+    }
+
+    #[test]
+    fn prepare_stt_audio_trims_hangover_silence_and_collapses_decoder_loops() {
+        // 0.5 s speech + 1.5 s trailing hangover silence -> trimmed well below 2.0 s.
+        let mut pcm = vec![0i16; 4_800]; // 300 ms leading silence
+        for i in 0..8_000 {
+            let s = ((i as f32 * 0.25).sin() * 4_000.0) as i16;
+            pcm.push(s);
+        }
+        pcm.extend(vec![0i16; 24_000]); // 1,500 ms trailing hangover silence
+        let prepared = prepare_stt_audio(&pcm);
+        assert!(
+            prepared.len() < 18_000,
+            "expected trailing hangover silence to be trimmed, len={}",
+            prepared.len()
+        );
+        let peak = prepared.iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+        assert!(peak > 0.4, "expected quiet mic boost, peak={peak}");
+
+        assert_eq!(
+            collapse_decoder_repetition("open open open open open open open open"),
+            "open"
+        );
+        assert_eq!(
+            collapse_decoder_repetition("open google chrome"),
+            "open google chrome"
+        );
     }
 
     #[test]
