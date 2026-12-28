@@ -1051,12 +1051,20 @@ mod tests {
         }
     }
 
+    fn compare_deterministic(
+        before: Option<&BitmapFrame<'_>>,
+        after: Option<&BitmapFrame<'_>>,
+        target: &ScrollTarget,
+    ) -> ScrollOutcome {
+        compare_with_clock(before, after, target, DEFAULT_PATIENCE_MS, || 0.0)
+    }
+
     fn scroll_moved_deterministic(
         before: Option<&BitmapFrame<'_>>,
         after: Option<&BitmapFrame<'_>>,
         target: &ScrollTarget,
     ) -> bool {
-        compare_with_clock(before, after, target, DEFAULT_PATIENCE_MS, || 0.0).is_moved()
+        compare_deterministic(before, after, target).is_moved()
     }
 
     #[test]
@@ -1268,14 +1276,14 @@ mod tests {
         for shift in [33, 90, 150] {
             let b = page(shift, 9000);
             for dy in [300.0, -300.0] {
-                assert!(!scroll_moved(
+                assert!(!scroll_moved_deterministic(
                     Some(&a.as_frame()),
                     Some(&b.as_frame()),
                     &ScrollTarget::new(500.0, 500.0, dy)
                 ));
             }
         }
-        assert!(scroll_moved(
+        assert!(scroll_moved_deterministic(
             Some(&a.as_frame()),
             Some(&page(90, 9000).as_frame()),
             &ScrollTarget::new(850.0, 500.0, 300.0)
@@ -1307,22 +1315,22 @@ mod tests {
                 for x in [400.0, 600.0] {
                     let down = ScrollTarget::new(x, 500.0, 60.0);
                     let up = ScrollTarget::new(x, 500.0, -60.0);
-                    assert!(scroll_moved(
+                    assert!(scroll_moved_deterministic(
                         Some(&before.as_frame()),
                         Some(&after.as_frame()),
                         &down
                     ));
-                    assert!(!scroll_moved(
+                    assert!(!scroll_moved_deterministic(
                         Some(&after.as_frame()),
                         Some(&before.as_frame()),
                         &down
                     ));
-                    assert!(!scroll_moved(
+                    assert!(!scroll_moved_deterministic(
                         Some(&before.as_frame()),
                         Some(&after.as_frame()),
                         &up
                     ));
-                    assert!(scroll_moved(
+                    assert!(scroll_moved_deterministic(
                         Some(&after.as_frame()),
                         Some(&before.as_frame()),
                         &up
@@ -1334,7 +1342,7 @@ mod tests {
                     (150.0, 500.0),
                     (900.0, 500.0),
                 ] {
-                    assert!(!scroll_moved(
+                    assert!(!scroll_moved_deterministic(
                         Some(&before.as_frame()),
                         Some(&after.as_frame()),
                         &ScrollTarget::new(x, y, 60.0)
@@ -1349,7 +1357,7 @@ mod tests {
                 page(None),
             ] {
                 for dy in [60.0, -60.0] {
-                    assert!(!scroll_moved(
+                    assert!(!scroll_moved_deterministic(
                         Some(&before.as_frame()),
                         Some(&after.as_frame()),
                         &ScrollTarget::new(400.0, 500.0, dy)
@@ -1382,17 +1390,17 @@ mod tests {
             } else {
                 page(60)
             };
-            assert!(scroll_moved(
+            assert!(scroll_moved_deterministic(
                 Some(&before.as_frame()),
                 Some(&after.as_frame()),
                 &at
             ));
-            assert!(!scroll_moved(
+            assert!(!scroll_moved_deterministic(
                 Some(&after.as_frame()),
                 Some(&before.as_frame()),
                 &at
             ));
-            assert!(!scroll_moved(
+            assert!(!scroll_moved_deterministic(
                 Some(&before.as_frame()),
                 Some(&before.as_frame()),
                 &at
@@ -1432,17 +1440,17 @@ mod tests {
             for shift in [24, 50] {
                 let before = page(0);
                 let after = page(shift);
-                assert!(scroll_moved(
+                assert!(scroll_moved_deterministic(
                     Some(&before.as_frame()),
                     Some(&after.as_frame()),
                     &at
                 ));
-                assert!(!scroll_moved(
+                assert!(!scroll_moved_deterministic(
                     Some(&after.as_frame()),
                     Some(&before.as_frame()),
                     &at
                 ));
-                assert!(!scroll_moved(
+                assert!(!scroll_moved_deterministic(
                     Some(&before.as_frame()),
                     Some(&before.as_frame()),
                     &at
@@ -1456,7 +1464,7 @@ mod tests {
         let both = |a: &OwnedBitmapFrame, b: &OwnedBitmapFrame, x: f64, y: f64, why: &str| {
             for dy in [300.0, -300.0] {
                 assert!(
-                    !scroll_moved(
+                    !scroll_moved_deterministic(
                         Some(&a.as_frame()),
                         Some(&b.as_frame()),
                         &ScrollTarget::new(x, y, dy)
@@ -1522,7 +1530,7 @@ mod tests {
                     }
                 }
             }
-            assert!(scroll_moved(
+            assert!(scroll_moved_deterministic(
                 Some(&before.as_frame()),
                 Some(&sheet(SheetSpec { shift: 90, ..parts }).as_frame()),
                 &ScrollTarget::new(800.0, 500.0, 300.0)
@@ -1560,7 +1568,7 @@ mod tests {
         let before = sheet(page);
 
         assert_eq!(
-            compare(
+            compare_deterministic(
                 Some(&before.as_frame()),
                 Some(
                     &sheet(SheetSpec {
@@ -1574,7 +1582,7 @@ mod tests {
             ScrollOutcome::Inconclusive
         );
         assert_eq!(
-            compare(
+            compare_deterministic(
                 Some(&before.as_frame()),
                 Some(&sheet(SheetSpec { shift: 90, ..page }).as_frame()),
                 &at
@@ -1582,11 +1590,11 @@ mod tests {
             ScrollOutcome::Moved
         );
         assert_eq!(
-            compare(Some(&before.as_frame()), Some(&sheet(page).as_frame()), &at),
+            compare_deterministic(Some(&before.as_frame()), Some(&sheet(page).as_frame()), &at),
             ScrollOutcome::NotMoved
         );
         assert_eq!(
-            compare(
+            compare_deterministic(
                 Some(&before.as_frame()),
                 Some(&sheet(SheetSpec { shift: 90, ..page }).as_frame()),
                 &ScrollTarget::new(500.0, 500.0, -300.0)
@@ -1594,7 +1602,7 @@ mod tests {
             ScrollOutcome::NotMoved
         );
         assert_eq!(
-            compare(
+            compare_deterministic(
                 Some(
                     &sheet(SheetSpec {
                         list: Some(list),
