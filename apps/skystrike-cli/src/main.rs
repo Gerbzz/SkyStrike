@@ -144,6 +144,18 @@ enum Command {
         #[arg(long)]
         output: Option<PathBuf>,
     },
+    /// Benchmark local KittenTTS-2 Nano CPU neural synthesis latency and RTF.
+    KittenBench {
+        /// Kitten voice ID (e.g. kitten:danny, kitten:serena, kitten:grace, kitten:max).
+        #[arg(long, default_value = "kitten:danny")]
+        voice: String,
+        /// Text to synthesize.
+        #[arg(
+            long,
+            default_value = "Hello from SkyStrike. Kitten neural voice is running locally on your CPU with zero GPU overhead."
+        )]
+        phrase: String,
+    },
 }
 
 fn run_bench_ipc(iterations: usize) -> serde_json::Value {
@@ -771,6 +783,67 @@ fn main() {
                 std::process::exit(1);
             }
         },
+        Command::KittenBench { voice, phrase } => {
+            let root = default_models_root();
+            let load_start = Instant::now();
+            let mut engine =
+                match skystrike_voice::kitten_tts::KittenTtsEngine::load_from_root(&root) {
+                    Ok(e) => e,
+                    Err(e) => {
+                        eprintln!("kitten-bench load failed: {e}");
+                        std::process::exit(1);
+                    }
+                };
+            let load_ms = load_start.elapsed().as_secs_f64() * 1000.0;
+            let key =
+                skystrike_voice::kitten_tts::parse_kitten_voice_key(&voice).unwrap_or("danny");
+            let mut runs = Vec::new();
+            let mut last_pcm = Vec::new();
+            let mut last_audio_ms = 0.0;
+            for _ in 0..3 {
+                match engine.synthesize_pcm16(&phrase, key, 1.0) {
+                    Ok((pcm, m)) => {
+                        runs.push(m.synth_ms);
+                        last_audio_ms = m.audio_ms;
+                        last_pcm = pcm;
+                    }
+                    Err(e) => {
+                        eprintln!("kitten-bench synthesis failed: {e}");
+                        std::process::exit(1);
+                    }
+                }
+            }
+            let sum_sq: f64 = last_pcm
+                .iter()
+                .map(|&s| {
+                    let v = f64::from(s) / 32768.0;
+                    v * v
+                })
+                .sum();
+            let rms = if last_pcm.is_empty() {
+                0.0
+            } else {
+                (sum_sq / last_pcm.len() as f64).sqrt()
+            };
+            let warm_ms = runs.last().copied().unwrap_or(0.0);
+            let rtf = if last_audio_ms > 0.0 {
+                warm_ms / last_audio_ms
+            } else {
+                0.0
+            };
+            let report = json!({
+                "voice": voice,
+                "sample_rate_hz": skystrike_voice::kitten_tts::KITTEN_SAMPLE_RATE_HZ,
+                "load_ms": (load_ms * 10.0).round() / 10.0,
+                "run_synth_ms": runs.iter().map(|v| (v * 10.0).round() / 10.0).collect::<Vec<_>>(),
+                "warm_synth_ms": (warm_ms * 10.0).round() / 10.0,
+                "audio_ms": (last_audio_ms * 10.0).round() / 10.0,
+                "rtf": (rtf * 1000.0).round() / 1000.0,
+                "samples": last_pcm.len(),
+                "rms": (rms * 10000.0).round() / 10000.0,
+            });
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        }
     }
 }
 

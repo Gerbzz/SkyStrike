@@ -63,7 +63,7 @@ fn patterns() -> &'static InstantPatterns {
                 r"(?i)^(?:(again|once\s+more|one\s+more\s+time|keep\s+going|keep\s+scrolling|scroll\s+more|otra\s+vez|encore)|((?:a\s+)?(?:little|tiny|bit)(?:\s+bit)?\s+more|un\s+poco\s+m[aá]s))$",
             ),
             tab_nav: rx(
-                r"(?i)^(?:(?:go|switch)\s+to\s+)?(?:the\s+)?(next|previous|prev|new|close|reopen)\s+tab$|^nueva\s+pesta[nñ]a$|^n[aä]chster\s+tab$|^nouvel\s+onglet$",
+                r"(?i)^(?:(?:open(?:\s+up)?|go\s+to|switch\s+to)\s+)?(?:a\s+|the\s+)?(next|previous|prev|new|close|reopen)\s+(?:browser\s+)?tab$|^nueva\s+pesta[nñ]a$|^n[aä]chster\s+tab$|^nouvel\s+onglet$",
             ),
             tab_num: rx(r"(?i)^(?:(?:go|switch)\s+to\s+)?tab\s+([1-9])$"),
             zoom: rx(r"(?i)^zoom\s+(in|out|reset)$|^acercar$|^alejar$|^heranzoomen$|^herauszoomen$"),

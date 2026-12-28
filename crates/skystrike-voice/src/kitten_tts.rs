@@ -1,0 +1,1526 @@
+//! Pure-Rust **KittenTTS-2 Nano** neural Text-to-Speech engine (`24 kHz`, 17M params, INT8 ONNX).
+//!
+//! Runs 100% locally on CPU via ONNX Runtime (`ort`, `load-dynamic`) with **zero `espeak-ng`**,
+//! **zero Python**, and **zero GPU contention** during gaming. Uses KittenML's official
+//! `KittenML/kitten-tts-2-nano` English package (`kitten_tts_2_nano_en.onnx`, `voices_en.npz`,
+//! `vocab.json`, `cmu_misaki_us.json`), verified with pinned SHA-256 digests.
+
+use std::collections::HashMap;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
+
+use flate2::read::DeflateDecoder;
+use ort::session::Session;
+use ort::value::Tensor;
+use sha2::{Digest, Sha256};
+use skyproto::transport::HttpKeepAlivePool;
+
+use crate::VoiceError;
+use crate::models::{default_models_root, ensure_ort_for_root, resolve_onnxruntime_dylib};
+use crate::tts::TtsVoiceInfo;
+
+/// Output PCM sample rate of KittenTTS-2 Nano (`24 kHz` mono).
+pub const KITTEN_SAMPLE_RATE_HZ: u32 = 24_000;
+/// Voice ID prefix distinguishing KittenTTS neural voices from Windows WinRT voice IDs.
+pub const KITTEN_VOICE_PREFIX: &str = "kitten:";
+/// Subdirectory under `%LOCALAPPDATA%\PWDS\SkyStrike\models\`.
+pub const KITTEN_MODEL_SUBDIR: &str = "kitten-tts-2-nano";
+/// Default natural neural voice selected when KittenTTS is installed.
+pub const DEFAULT_KITTEN_VOICE_ID: &str = "kitten:danny";
+
+const END_TOKEN_ID: i64 = 10;
+const STYLE_DIM: usize = 256;
+const MAX_TOKENS_PER_CHUNK: usize = 420;
+const MAX_STYLE_ROWS: usize = 510;
+const FADE_SAMPLES: usize = 120; // 5 ms @ 24 kHz
+const INTER_CHUNK_GAP_SAMPLES: usize = 3_600; // 150 ms @ 24 kHz
+
+/// Artifact descriptor for SHA-256 verified KittenTTS-2 Nano downloads.
+#[derive(Debug, Clone, Copy)]
+pub struct KittenArtifact {
+    pub filename: &'static str,
+    pub url: &'static str,
+    pub expected_bytes: u64,
+    pub expected_sha256: &'static str,
+}
+
+/// Official `KittenML/kitten-tts-2-nano` English INT8 files (~24.8 MiB total, Apache-2.0).
+pub const KITTEN_EN_ARTIFACTS: &[KittenArtifact] = &[
+    KittenArtifact {
+        filename: "kitten_tts_2_nano_en.onnx",
+        url: "https://huggingface.co/KittenML/kitten-tts-2-nano/resolve/main/kitten_tts_2_nano_en.onnx",
+        expected_bytes: 17_364_795,
+        expected_sha256: "3a63a18b3f5cb1dbd99d7f53cb60fdb995e23a21e98d21f9f32d378668dab98e",
+    },
+    KittenArtifact {
+        filename: "voices_en.npz",
+        url: "https://huggingface.co/KittenML/kitten-tts-2-nano/resolve/main/voices_en.npz",
+        expected_bytes: 5_224_846,
+        expected_sha256: "8dd673489b0130f23dd32d8c8b7cd49cf454cad029eaa6f0cd8c0f386c374e3e",
+    },
+    KittenArtifact {
+        filename: "vocab.json",
+        url: "https://huggingface.co/KittenML/kitten-tts-2-nano/resolve/main/vocab.json",
+        expected_bytes: 1_313,
+        expected_sha256: "f96ba7baac25095152c28d9d23bca33685cd7411aad802f9fb1c9a3d2b06d046",
+    },
+    KittenArtifact {
+        filename: "cmu_misaki_us.json",
+        url: "https://huggingface.co/KittenML/kitten-tts-2-nano/resolve/main/g2p/cmu_misaki_us.json",
+        expected_bytes: 3_418_388,
+        expected_sha256: "ae564e1a76df3501058a5ec99d135d016759c9475042fb6c3811374daee1ef04",
+    },
+];
+
+/// Built-in English neural voices bundled inside `voices_en.npz`.
+#[derive(Debug, Clone, Copy)]
+pub struct KittenVoiceSpec {
+    pub key: &'static str,
+    pub display_name: &'static str,
+    pub tagline: &'static str,
+}
+
+pub const KITTEN_EN_VOICES: &[KittenVoiceSpec] = &[
+    KittenVoiceSpec {
+        key: "danny",
+        display_name: "Kitten · Danny",
+        tagline: "Cheerful host · Male",
+    },
+    KittenVoiceSpec {
+        key: "serena",
+        display_name: "Kitten · Serena",
+        tagline: "Gentle & clear · Female",
+    },
+    KittenVoiceSpec {
+        key: "grace",
+        display_name: "Kitten · Grace",
+        tagline: "Warm & soothing · Female",
+    },
+    KittenVoiceSpec {
+        key: "max",
+        display_name: "Kitten · Max",
+        tagline: "Energetic · Male",
+    },
+    KittenVoiceSpec {
+        key: "iris",
+        display_name: "Kitten · Iris",
+        tagline: "Calm guide · Female",
+    },
+    KittenVoiceSpec {
+        key: "vincent",
+        display_name: "Kitten · Vincent",
+        tagline: "Calm guide · Male",
+    },
+    KittenVoiceSpec {
+        key: "martha",
+        display_name: "Kitten · Martha",
+        tagline: "Journalist · Female",
+    },
+    KittenVoiceSpec {
+        key: "eleanor",
+        display_name: "Kitten · Eleanor",
+        tagline: "Storyteller · Female",
+    },
+    KittenVoiceSpec {
+        key: "otis",
+        display_name: "Kitten · Otis",
+        tagline: "Deep & warm · Male",
+    },
+    KittenVoiceSpec {
+        key: "edith",
+        display_name: "Kitten · Edith",
+        tagline: "Soft · Female",
+    },
+];
+
+/// Returns `true` when `voice_id` addresses a KittenTTS neural voice (`kitten:<key>`).
+pub fn is_kitten_voice_id(voice_id: &str) -> bool {
+    voice_id.starts_with(KITTEN_VOICE_PREFIX)
+}
+
+/// Extracts the normalized KittenTTS voice key (`danny`, `serena`, ...) from `kitten:<key>`.
+pub fn parse_kitten_voice_key(voice_id: &str) -> Option<&'static str> {
+    let raw = voice_id.strip_prefix(KITTEN_VOICE_PREFIX)?;
+    KITTEN_EN_VOICES
+        .iter()
+        .find(|v| v.key.eq_ignore_ascii_case(raw))
+        .map(|v| v.key)
+}
+
+/// Returns the catalog of all 10 KittenTTS-2 Nano English neural voices.
+pub fn kitten_voice_catalog() -> Vec<TtsVoiceInfo> {
+    KITTEN_EN_VOICES
+        .iter()
+        .map(|v| TtsVoiceInfo {
+            id: format!("{KITTEN_VOICE_PREFIX}{}", v.key),
+            display_name: v.display_name.to_owned(),
+            language: format!("Neural · {}", v.tagline),
+        })
+        .collect()
+}
+
+/// Canonical model directory: `<models_root>/kitten-tts-2-nano`.
+pub fn kitten_model_dir(models_root: &Path) -> PathBuf {
+    models_root.join(KITTEN_MODEL_SUBDIR)
+}
+
+/// Total expected download footprint in bytes (~24.8 MiB).
+pub fn total_download_bytes() -> u64 {
+    KITTEN_EN_ARTIFACTS.iter().map(|a| a.expected_bytes).sum()
+}
+
+/// Checks whether all required KittenTTS-2 Nano English artifacts are present on disk.
+pub fn is_installed_in(models_root: &Path) -> bool {
+    let dir = kitten_model_dir(models_root);
+    KITTEN_EN_ARTIFACTS.iter().all(|a| {
+        fs::metadata(dir.join(a.filename))
+            .is_ok_and(|meta| meta.is_file() && meta.len() == a.expected_bytes)
+    })
+}
+
+/// Checks whether KittenTTS-2 Nano AND ONNX Runtime are ready to run immediately.
+pub fn is_ready_in(models_root: &Path) -> bool {
+    is_installed_in(models_root) && resolve_onnxruntime_dylib(models_root).is_some()
+}
+
+/// Removes cached KittenTTS-2 Nano model files and drops any loaded ONNX session.
+pub fn remove_installed_in(models_root: &Path) -> Result<(), VoiceError> {
+    reset_cached_engine();
+    let dir = kitten_model_dir(models_root);
+    if dir.exists() {
+        fs::remove_dir_all(&dir)
+            .map_err(|e| VoiceError::Bridge(format!("Cannot remove KittenTTS files: {e}")))?;
+    }
+    Ok(())
+}
+
+/// Downloads and SHA-256 verifies all 4 KittenTTS-2 Nano English files into `models_root`.
+/// Also ensures ONNX Runtime (`onnxruntime.dll`) is provisioned if not yet present.
+pub async fn install_kitten_tts_to(models_root: &Path) -> Result<PathBuf, VoiceError> {
+    if resolve_onnxruntime_dylib(models_root).is_none() {
+        crate::models::download_onnxruntime_to(models_root, |_| {}).await?;
+    }
+    let dir = kitten_model_dir(models_root);
+    fs::create_dir_all(&dir)
+        .map_err(|e| VoiceError::Bridge(format!("Cannot create KittenTTS directory: {e}")))?;
+
+    let pool = HttpKeepAlivePool::new();
+
+    for art in KITTEN_EN_ARTIFACTS {
+        let dst = dir.join(art.filename);
+        if verify_file_sha256(&dst, art.expected_bytes, art.expected_sha256).is_ok() {
+            continue;
+        }
+        let tmp = dir.join(format!("{}.part", art.filename));
+        let client = pool
+            .client_for(art.url)
+            .await
+            .map_err(|e| VoiceError::Bridge(format!("Cannot initialize HTTP client: {e}")))?;
+        let resp =
+            client.get(art.url).send().await.map_err(|e| {
+                VoiceError::Bridge(format!("Download {} failed: {e}", art.filename))
+            })?;
+        if !resp.status().is_success() {
+            return Err(VoiceError::Bridge(format!(
+                "Download {} returned HTTP {}",
+                art.filename,
+                resp.status()
+            )));
+        }
+        let bytes = resp
+            .bytes()
+            .await
+            .map_err(|e| VoiceError::Bridge(format!("Read {} failed: {e}", art.filename)))?;
+        if bytes.len() as u64 != art.expected_bytes {
+            return Err(VoiceError::Bridge(format!(
+                "Size mismatch for {}: got {} expected {}",
+                art.filename,
+                bytes.len(),
+                art.expected_bytes
+            )));
+        }
+        let digest = sha256_hex(&bytes);
+        if digest != art.expected_sha256 {
+            return Err(VoiceError::Bridge(format!(
+                "SHA-256 mismatch for {}: got {digest}",
+                art.filename
+            )));
+        }
+        let mut f = File::create(&tmp)
+            .map_err(|e| VoiceError::Bridge(format!("Cannot create {}: {e}", tmp.display())))?;
+        f.write_all(&bytes)
+            .and_then(|()| f.flush())
+            .map_err(|e| VoiceError::Bridge(format!("Cannot write {}: {e}", tmp.display())))?;
+        drop(f);
+        if dst.exists() {
+            let _ = fs::remove_file(&dst);
+        }
+        fs::rename(&tmp, &dst)
+            .map_err(|e| VoiceError::Bridge(format!("Cannot finalize {}: {e}", dst.display())))?;
+    }
+    reset_cached_engine();
+    Ok(dir)
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let digest = Sha256::digest(data);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        out.push_str(&format!("{b:02x}"));
+    }
+    out
+}
+
+fn verify_file_sha256(path: &Path, expected_bytes: u64, expected_hex: &str) -> Result<(), String> {
+    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() || meta.len() != expected_bytes {
+        return Err("size mismatch".into());
+    }
+    let mut f = File::open(path).map_err(|e| e.to_string())?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65_536];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    let got: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if got == expected_hex {
+        Ok(())
+    } else {
+        Err("sha256 mismatch".into())
+    }
+}
+
+/// Synthesis telemetry returned alongside generated PCM16 samples.
+#[derive(Debug, Clone, Copy)]
+pub struct KittenSynthMetrics {
+    pub synth_ms: f64,
+    pub audio_ms: f64,
+    pub chunks: usize,
+}
+
+struct VoicePack {
+    rows: usize,
+    data: Vec<f32>, // rows * STYLE_DIM
+}
+
+impl VoicePack {
+    fn style_for_token_len(&self, token_len: usize) -> &[f32] {
+        let row = token_len
+            .saturating_sub(1)
+            .min(self.rows.saturating_sub(1))
+            .min(MAX_STYLE_ROWS - 1);
+        let start = row * STYLE_DIM;
+        &self.data[start..start + STYLE_DIM]
+    }
+}
+
+/// Loaded KittenTTS-2 Nano ONNX inference engine (CPU-only, zero GPU contention).
+pub struct KittenTtsEngine {
+    session: Session,
+    voices: HashMap<String, VoicePack>,
+    vocab: HashMap<char, i64>,
+    cmu: HashMap<String, String>,
+    model_dir: PathBuf,
+}
+
+impl KittenTtsEngine {
+    /// Loads `kitten_tts_2_nano_en.onnx`, `voices_en.npz`, `vocab.json`, and `cmu_misaki_us.json`
+    /// from `models_root/kitten-tts-2-nano` using CPUExecutionProvider (`4` intra-op threads).
+    pub fn load_from_root(models_root: &Path) -> Result<Self, VoiceError> {
+        let dir = kitten_model_dir(models_root);
+        if !is_installed_in(models_root) {
+            return Err(VoiceError::Bridge(
+                "KittenTTS-2 Nano model files are not installed yet".into(),
+            ));
+        }
+        ensure_ort_for_root(models_root)?;
+
+        let vocab_raw = fs::read_to_string(dir.join("vocab.json"))
+            .map_err(|e| VoiceError::Bridge(format!("Cannot read KittenTTS vocab.json: {e}")))?;
+        let vocab = parse_vocab_json(&vocab_raw)?;
+
+        let cmu_raw = fs::read_to_string(dir.join("cmu_misaki_us.json")).map_err(|e| {
+            VoiceError::Bridge(format!("Cannot read KittenTTS cmu_misaki_us.json: {e}"))
+        })?;
+        let cmu: HashMap<String, String> = serde_json::from_str(&cmu_raw)
+            .map_err(|e| VoiceError::Bridge(format!("Invalid cmu_misaki_us.json: {e}")))?;
+
+        let npz_bytes = fs::read(dir.join("voices_en.npz"))
+            .map_err(|e| VoiceError::Bridge(format!("Cannot read voices_en.npz: {e}")))?;
+        let voices = parse_voices_npz(&npz_bytes)?;
+
+        let model_path = dir.join("kitten_tts_2_nano_en.onnx");
+        let mut builder = Session::builder()
+            .map_err(|e| VoiceError::Bridge(format!("Cannot create KittenTTS ORT builder: {e}")))?
+            .with_intra_threads(4)
+            .map_err(|e| VoiceError::Bridge(format!("Cannot configure KittenTTS threads: {e}")))?;
+        let session = builder.commit_from_file(&model_path).map_err(|e| {
+            VoiceError::Bridge(format!(
+                "Cannot initialize KittenTTS ONNX session from {}: {e}",
+                model_path.display()
+            ))
+        })?;
+
+        Ok(Self {
+            session,
+            voices,
+            vocab,
+            cmu,
+            model_dir: dir,
+        })
+    }
+
+    /// Synthesizes English `text` using `voice_key` (`"danny"`, `"serena"`, ...) at `speed` (`1.0` default).
+    pub fn synthesize_pcm16(
+        &mut self,
+        text: &str,
+        voice_key: &str,
+        speed: f32,
+    ) -> Result<(Vec<i16>, KittenSynthMetrics), VoiceError> {
+        let started = Instant::now();
+        let key = voice_key.to_ascii_lowercase();
+        if !self.voices.contains_key(&key) {
+            return Err(VoiceError::AudioDevice(format!(
+                "Unknown KittenTTS voice '{voice_key}'"
+            )));
+        }
+        let speed = speed.clamp(0.65, 1.5);
+        let chunks = phonemize_and_chunk(text, &self.cmu, &self.vocab);
+        if chunks.is_empty() {
+            return Ok((
+                Vec::new(),
+                KittenSynthMetrics {
+                    synth_ms: 0.0,
+                    audio_ms: 0.0,
+                    chunks: 0,
+                },
+            ));
+        }
+
+        let mut all_f32: Vec<f32> = Vec::new();
+        let chunk_count = chunks.len();
+        for (idx, token_ids) in chunks.into_iter().enumerate() {
+            let chunk_audio = self.run_chunk(&key, token_ids, speed, idx == 0)?;
+            if !all_f32.is_empty() && !chunk_audio.is_empty() {
+                all_f32.resize(all_f32.len() + INTER_CHUNK_GAP_SAMPLES, 0.0);
+            }
+            all_f32.extend_from_slice(&chunk_audio);
+        }
+
+        let pcm16: Vec<i16> = all_f32
+            .into_iter()
+            .map(|s| (s.clamp(-1.0, 1.0) * 32_767.0).round() as i16)
+            .collect();
+        let audio_ms = (pcm16.len() as f64 / f64::from(KITTEN_SAMPLE_RATE_HZ)) * 1000.0;
+        let synth_ms = started.elapsed().as_secs_f64() * 1000.0;
+        Ok((
+            pcm16,
+            KittenSynthMetrics {
+                synth_ms,
+                audio_ms,
+                chunks: chunk_count,
+            },
+        ))
+    }
+
+    fn run_chunk(
+        &mut self,
+        voice_key: &str,
+        mut phoneme_ids: Vec<i64>,
+        speed: f32,
+        keep_start: bool,
+    ) -> Result<Vec<f32>, VoiceError> {
+        if phoneme_ids.len() > MAX_STYLE_ROWS - 3 {
+            phoneme_ids.truncate(MAX_STYLE_ROWS - 3);
+        }
+        let mut tokens = Vec::with_capacity(phoneme_ids.len() + 3);
+        tokens.push(0);
+        tokens.extend_from_slice(&phoneme_ids);
+        tokens.push(END_TOKEN_ID);
+        tokens.push(0);
+
+        let style_vec = self
+            .voices
+            .get(voice_key)
+            .ok_or_else(|| VoiceError::AudioDevice(format!("Missing voice pack '{voice_key}'")))?
+            .style_for_token_len(tokens.len())
+            .to_vec();
+
+        let ids_tensor = Tensor::from_array(([1usize, tokens.len()], tokens))
+            .map_err(|e| VoiceError::Bridge(format!("KittenTTS input_ids tensor error: {e}")))?;
+        let style_tensor = Tensor::from_array(([1usize, STYLE_DIM], style_vec))
+            .map_err(|e| VoiceError::Bridge(format!("KittenTTS style tensor error: {e}")))?;
+        let speed_tensor = Tensor::from_array(([1usize], vec![speed]))
+            .map_err(|e| VoiceError::Bridge(format!("KittenTTS speed tensor error: {e}")))?;
+
+        let outputs = self
+            .session
+            .run(ort::inputs![
+                "input_ids" => ids_tensor,
+                "style" => style_tensor,
+                "speed" => speed_tensor,
+            ])
+            .map_err(|e| VoiceError::Bridge(format!("KittenTTS inference failed: {e}")))?;
+
+        let (_, wav_slice) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| VoiceError::Bridge(format!("KittenTTS waveform output error: {e}")))?;
+
+        let durations: Vec<i64> = if outputs.len() > 1 {
+            if let Ok((_, d_i64)) = outputs[1].try_extract_tensor::<i64>() {
+                d_i64.to_vec()
+            } else if let Ok((_, d_f32)) = outputs[1].try_extract_tensor::<f32>() {
+                d_f32.iter().map(|&v| v.round() as i64).collect()
+            } else {
+                Vec::new()
+            }
+        } else {
+            Vec::new()
+        };
+
+        Ok(postprocess_chunk(wav_slice, &durations, keep_start))
+    }
+}
+
+fn postprocess_chunk(raw: &[f32], durations: &[i64], keep_start: bool) -> Vec<f32> {
+    if raw.is_empty() {
+        return Vec::new();
+    }
+    let mut start = 0usize;
+    let mut end = raw.len();
+    if durations.len() >= 2 {
+        let total: i64 = durations.iter().copied().sum::<i64>().max(1);
+        let spf = ((raw.len() as f64 / total as f64).round() as usize).max(1);
+        let lead = if keep_start {
+            0
+        } else {
+            (durations[0] - 1).max(0) as usize * spf
+        };
+        let trail = (durations[durations.len() - 1] - 1).max(0) as usize * spf;
+        if lead + trail + spf < raw.len() {
+            start = lead;
+            end = raw.len() - trail;
+        }
+    }
+    let mut out: Vec<f32> = raw[start..end]
+        .iter()
+        .map(|&s| {
+            if s.is_finite() {
+                s.clamp(-1.0, 1.0)
+            } else {
+                0.0
+            }
+        })
+        .collect();
+
+    let fade = FADE_SAMPLES.min(out.len() / 8);
+    if fade > 1 {
+        let denom = (fade - 1) as f32;
+        for i in 0..fade {
+            let gain = i as f32 / denom;
+            out[i] *= gain;
+            let tail = out.len() - 1 - i;
+            out[tail] *= gain;
+        }
+    }
+    out
+}
+
+fn global_engine_slot() -> &'static Mutex<Option<KittenTtsEngine>> {
+    static ENGINE: OnceLock<Mutex<Option<KittenTtsEngine>>> = OnceLock::new();
+    ENGINE.get_or_init(|| Mutex::new(None))
+}
+
+/// Drops the cached ONNX session (e.g. after model reinstall or removal).
+pub fn reset_cached_engine() {
+    if let Ok(mut guard) = global_engine_slot().lock() {
+        *guard = None;
+    }
+}
+
+/// Pre-loads the KittenTTS-2 Nano ONNX session and voice pack on a low-priority background
+/// thread at app startup so the very first spoken reply or voice preview has zero load wait.
+pub fn prewarm_background(models_root: PathBuf) {
+    if !is_ready_in(&models_root) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("skystrike-kitten-prewarm".into())
+        .spawn(move || {
+            let expected_dir = kitten_model_dir(&models_root);
+            let Ok(mut guard) = global_engine_slot().lock() else {
+                return;
+            };
+            if guard
+                .as_ref()
+                .is_some_and(|engine| engine.model_dir == expected_dir)
+            {
+                return;
+            }
+            if let Ok(engine) = KittenTtsEngine::load_from_root(&models_root) {
+                *guard = Some(engine);
+            }
+        });
+}
+
+/// Synthesizes `text` via the process-cached KittenTTS-2 Nano engine, lazy-loading once on first use.
+pub fn synthesize_pcm16_cached(
+    text: &str,
+    voice_id: &str,
+    speed: f32,
+) -> Result<(u32, Vec<i16>, KittenSynthMetrics), VoiceError> {
+    let voice_key = parse_kitten_voice_key(voice_id).unwrap_or("danny");
+    let root = default_models_root();
+    let expected_dir = kitten_model_dir(&root);
+
+    let mut guard = global_engine_slot()
+        .lock()
+        .map_err(|_| VoiceError::Bridge("KittenTTS engine lock poisoned".into()))?;
+    let need_reload = guard
+        .as_ref()
+        .is_none_or(|engine| engine.model_dir != expected_dir);
+    if need_reload {
+        *guard = Some(KittenTtsEngine::load_from_root(&root)?);
+    }
+    let engine = guard
+        .as_mut()
+        .ok_or_else(|| VoiceError::Bridge("KittenTTS engine unavailable".into()))?;
+    let (pcm, metrics) = engine.synthesize_pcm16(text, voice_key, speed)?;
+    Ok((KITTEN_SAMPLE_RATE_HZ, pcm, metrics))
+}
+
+fn parse_vocab_json(raw: &str) -> Result<HashMap<char, i64>, VoiceError> {
+    let map: HashMap<String, i64> = serde_json::from_str(raw)
+        .map_err(|e| VoiceError::Bridge(format!("Invalid KittenTTS vocab.json: {e}")))?;
+    let mut out = HashMap::with_capacity(map.len());
+    for (k, v) in map {
+        let mut chars = k.chars();
+        if let (Some(c), None) = (chars.next(), chars.next()) {
+            out.insert(c, v);
+        }
+    }
+    Ok(out)
+}
+
+/// Parses a NumPy `.npz` (ZIP of `.npy` float32 `[rows, 256]` arrays) without external zip crates.
+fn parse_voices_npz(bytes: &[u8]) -> Result<HashMap<String, VoicePack>, VoiceError> {
+    let mut out = HashMap::new();
+    let eocd_pos = find_eocd(bytes)
+        .ok_or_else(|| VoiceError::Bridge("Invalid voices_en.npz: missing ZIP EOCD".into()))?;
+    let cd_size = read_u32_le(bytes, eocd_pos + 12)? as usize;
+    let cd_offset = read_u32_le(bytes, eocd_pos + 16)? as usize;
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= bytes.len())
+        .ok_or_else(|| VoiceError::Bridge("Invalid voices_en.npz central directory".into()))?;
+
+    let mut cursor = cd_offset;
+    while cursor + 46 <= cd_end {
+        if &bytes[cursor..cursor + 4] != b"PK\x01\x02" {
+            break;
+        }
+        let method = read_u16_le(bytes, cursor + 10)?;
+        let comp_size = read_u32_le(bytes, cursor + 20)? as usize;
+        let name_len = read_u16_le(bytes, cursor + 28)? as usize;
+        let extra_len = read_u16_le(bytes, cursor + 30)? as usize;
+        let comment_len = read_u16_le(bytes, cursor + 32)? as usize;
+        let local_offset = read_u32_le(bytes, cursor + 42)? as usize;
+
+        let name_start = cursor + 46;
+        let name_end = name_start + name_len;
+        if name_end > cd_end {
+            break;
+        }
+        let name = std::str::from_utf8(&bytes[name_start..name_end]).unwrap_or("");
+        cursor = name_end + extra_len + comment_len;
+
+        let Some(stem) = name.strip_suffix(".npy") else {
+            continue;
+        };
+        if local_offset + 30 > bytes.len()
+            || &bytes[local_offset..local_offset + 4] != b"PK\x03\x04"
+        {
+            return Err(VoiceError::Bridge(format!(
+                "Corrupt ZIP local header for {name}"
+            )));
+        }
+        let l_name_len = read_u16_le(bytes, local_offset + 26)? as usize;
+        let l_extra_len = read_u16_le(bytes, local_offset + 28)? as usize;
+        let data_start = local_offset + 30 + l_name_len + l_extra_len;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .filter(|&end| end <= bytes.len())
+            .ok_or_else(|| VoiceError::Bridge(format!("Truncated ZIP payload for {name}")))?;
+
+        let raw_npy = match method {
+            0 => bytes[data_start..data_end].to_vec(),
+            8 => {
+                let mut dec = DeflateDecoder::new(&bytes[data_start..data_end]);
+                let mut buf = Vec::new();
+                dec.read_to_end(&mut buf)
+                    .map_err(|e| VoiceError::Bridge(format!("DEFLATE error in {name}: {e}")))?;
+                buf
+            }
+            other => {
+                return Err(VoiceError::Bridge(format!(
+                    "Unsupported ZIP compression method {other} for {name}"
+                )));
+            }
+        };
+        let pack = parse_npy_f32_style(&raw_npy, name)?;
+        out.insert(stem.to_ascii_lowercase(), pack);
+    }
+
+    if out.is_empty() {
+        return Err(VoiceError::Bridge(
+            "voices_en.npz contained no voices".into(),
+        ));
+    }
+    Ok(out)
+}
+
+fn find_eocd(bytes: &[u8]) -> Option<usize> {
+    if bytes.len() < 22 {
+        return None;
+    }
+    let min_pos = bytes.len().saturating_sub(65_557);
+    for pos in (min_pos..=bytes.len() - 22).rev() {
+        if &bytes[pos..pos + 4] == b"PK\x05\x06" {
+            return Some(pos);
+        }
+    }
+    None
+}
+
+fn read_u16_le(bytes: &[u8], off: usize) -> Result<u16, VoiceError> {
+    let slice = bytes
+        .get(off..off + 2)
+        .ok_or_else(|| VoiceError::Bridge("Unexpected EOF reading u16".into()))?;
+    Ok(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], off: usize) -> Result<u32, VoiceError> {
+    let slice = bytes
+        .get(off..off + 4)
+        .ok_or_else(|| VoiceError::Bridge("Unexpected EOF reading u32".into()))?;
+    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn parse_npy_f32_style(npy: &[u8], name: &str) -> Result<VoicePack, VoiceError> {
+    if npy.len() < 12 || &npy[0..6] != b"\x93NUMPY" {
+        return Err(VoiceError::Bridge(format!("Invalid .npy magic in {name}")));
+    }
+    let major = npy[6];
+    let (header_len, header_start) = match major {
+        1 => (read_u16_le(npy, 8)? as usize, 10usize),
+        2 | 3 => (read_u32_le(npy, 8)? as usize, 12usize),
+        v => {
+            return Err(VoiceError::Bridge(format!(
+                "Unsupported .npy version {v} in {name}"
+            )));
+        }
+    };
+    let data_start = header_start
+        .checked_add(header_len)
+        .filter(|&end| end <= npy.len())
+        .ok_or_else(|| VoiceError::Bridge(format!("Truncated .npy header in {name}")))?;
+    let header = std::str::from_utf8(&npy[header_start..data_start]).unwrap_or("");
+    if !header.contains("<f4") && !header.contains("float32") {
+        return Err(VoiceError::Bridge(format!(
+            "Unsupported dtype in {name} (expected <f4): {header}"
+        )));
+    }
+    let payload = &npy[data_start..];
+    if !payload.len().is_multiple_of(4) {
+        return Err(VoiceError::Bridge(format!(
+            "Unaligned float32 payload in {name}"
+        )));
+    }
+    let mut data = Vec::with_capacity(payload.len() / 4);
+    for chunk in payload.as_chunks::<4>().0 {
+        data.push(f32::from_le_bytes(*chunk));
+    }
+    if data.len() < STYLE_DIM || !data.len().is_multiple_of(STYLE_DIM) {
+        return Err(VoiceError::Bridge(format!(
+            "Unexpected style vector size {} in {name}",
+            data.len()
+        )));
+    }
+    let rows = data.len() / STYLE_DIM;
+    Ok(VoicePack { rows, data })
+}
+
+// ---------------------------------------------------------------------------
+// Zero-espeak pure-Rust English Text Normalization & Misaki IPA Phonemizer
+// ---------------------------------------------------------------------------
+
+fn phonemize_and_chunk(
+    text: &str,
+    cmu: &HashMap<String, String>,
+    vocab: &HashMap<char, i64>,
+) -> Vec<Vec<i64>> {
+    let normalized = normalize_english_text(text);
+    let sentences = split_sentences(&normalized);
+    let mut chunks = Vec::new();
+    let comma_id = vocab.get(&',').copied().unwrap_or(3);
+
+    for sentence in sentences {
+        let phonemes = phonemize_sentence(&sentence, cmu);
+        let mut ids = Vec::with_capacity(phonemes.chars().count());
+        for ch in phonemes.chars() {
+            if let Some(&id) = vocab.get(&ch) {
+                ids.push(id);
+            } else if matches!(ch, '(' | ')') {
+                ids.push(comma_id);
+            }
+        }
+        if ids.is_empty() {
+            continue;
+        }
+        if ids.len() <= MAX_TOKENS_PER_CHUNK {
+            chunks.push(ids);
+        } else {
+            let space_id = vocab.get(&' ').copied().unwrap_or(16);
+            let mut start = 0usize;
+            while start < ids.len() {
+                let mut end = (start + MAX_TOKENS_PER_CHUNK).min(ids.len());
+                if end < ids.len()
+                    && let Some(split) = ids[start..end].iter().rposition(|&id| id == space_id)
+                    && split > 20
+                {
+                    end = start + split;
+                }
+                let slice = ids[start..end].to_vec();
+                if !slice.is_empty() {
+                    chunks.push(slice);
+                }
+                start = end;
+                while start < ids.len() && ids[start] == space_id {
+                    start += 1;
+                }
+            }
+        }
+    }
+    chunks
+}
+
+pub(crate) fn normalize_english_text(raw: &str) -> String {
+    let mut cleaned = String::with_capacity(raw.len() + 16);
+    for ch in raw.chars() {
+        match ch {
+            '\u{2018}' | '\u{2019}' => cleaned.push('\''),
+            '\u{201C}' | '\u{201D}' => cleaned.push('"'),
+            '\u{2013}' | '\u{2014}' => cleaned.push_str(", "),
+            '\u{2026}' => cleaned.push_str("..."),
+            '*' | '`' | '_' | '#' | '~' => {}
+            '&' => cleaned.push_str(" and "),
+            '%' => cleaned.push_str(" percent"),
+            '+' => cleaned.push_str(" plus "),
+            '/' => cleaned.push(' '),
+            '\n' | '\r' | '\t' => cleaned.push(' '),
+            c => cleaned.push(c),
+        }
+    }
+
+    // Expand common technical / version / currency / number tokens cleanly.
+    let mut out = Vec::new();
+    for raw_tok in cleaned.split_whitespace() {
+        let tok = raw_tok.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if let Some(rest) = tok.strip_prefix('$') {
+            let clean_num = rest.trim_end_matches(['.', ',', '!', '?']);
+            if let Ok(val) = clean_num.replace(',', "").parse::<u64>() {
+                out.push(number_to_words(val));
+                out.push(if val == 1 {
+                    "dollar".into()
+                } else {
+                    "dollars".into()
+                });
+                continue;
+            }
+        }
+        if let Some(ver) = tok
+            .strip_prefix('v')
+            .or_else(|| tok.strip_prefix('V'))
+            .filter(|s| s.contains('.') && s.chars().all(|c| c.is_ascii_digit() || c == '.'))
+        {
+            out.push("version".into());
+            let parts: Vec<String> = ver
+                .split('.')
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    p.parse::<u64>()
+                        .map(number_to_words)
+                        .unwrap_or_else(|_| p.to_owned())
+                })
+                .collect();
+            out.push(parts.join(" point "));
+            continue;
+        }
+        match tok.to_ascii_lowercase().as_str() {
+            "mr." => out.push("mister".into()),
+            "mrs." => out.push("missus".into()),
+            "ms." => out.push("miz".into()),
+            "dr." => out.push("doctor".into()),
+            "vs." | "vs" => out.push("versus".into()),
+            "e.g." => out.push("for example".into()),
+            "i.e." => out.push("that is".into()),
+            "etc." => out.push("et cetera".into()),
+            _ => out.push(expand_numbers_in_token(tok)),
+        }
+    }
+    out.join(" ")
+}
+
+fn expand_numbers_in_token(tok: &str) -> String {
+    let lead_end = tok.find(|c: char| c.is_alphanumeric()).unwrap_or(tok.len());
+    let trail_start = tok
+        .rfind(|c: char| c.is_alphanumeric())
+        .map_or(lead_end, |i| {
+            i + tok[i..].chars().next().map_or(0, char::len_utf8)
+        });
+    if lead_end >= trail_start {
+        return tok.to_owned();
+    }
+    let prefix = &tok[..lead_end];
+    let core = &tok[lead_end..trail_start];
+    let suffix = &tok[trail_start..];
+
+    let no_commas = core.replace(',', "");
+    if let Ok(n) = no_commas.parse::<u64>() {
+        return format!("{prefix}{}{suffix}", number_to_words(n));
+    }
+    if let Some((a, b)) = no_commas.split_once('.')
+        && let (Ok(int_part), true) = (
+            a.parse::<u64>(),
+            !b.is_empty() && b.chars().all(|c| c.is_ascii_digit()),
+        )
+    {
+        let frac: Vec<&str> = b.chars().map(digit_word).collect();
+        return format!(
+            "{prefix}{} point {}{suffix}",
+            number_to_words(int_part),
+            frac.join(" ")
+        );
+    }
+    if let Some(stem) = core.strip_suffix("ms")
+        && let Ok(n) = stem.parse::<u64>()
+    {
+        return format!("{prefix}{} milliseconds{suffix}", number_to_words(n));
+    }
+    if let Some(stem) = core.strip_suffix("MB")
+        && let Ok(n) = stem.parse::<u64>()
+    {
+        return format!("{prefix}{} megabytes{suffix}", number_to_words(n));
+    }
+    if let Some(stem) = core.strip_suffix("kHz")
+        && let Ok(n) = stem.parse::<u64>()
+    {
+        return format!("{prefix}{} kilohertz{suffix}", number_to_words(n));
+    }
+    tok.to_owned()
+}
+
+fn digit_word(d: char) -> &'static str {
+    match d {
+        '0' => "zero",
+        '1' => "one",
+        '2' => "two",
+        '3' => "three",
+        '4' => "four",
+        '5' => "five",
+        '6' => "six",
+        '7' => "seven",
+        '8' => "eight",
+        '9' => "nine",
+        _ => "",
+    }
+}
+
+fn number_to_words(n: u64) -> String {
+    const ONES: [&str; 20] = [
+        "zero",
+        "one",
+        "two",
+        "three",
+        "four",
+        "five",
+        "six",
+        "seven",
+        "eight",
+        "nine",
+        "ten",
+        "eleven",
+        "twelve",
+        "thirteen",
+        "fourteen",
+        "fifteen",
+        "sixteen",
+        "seventeen",
+        "eighteen",
+        "nineteen",
+    ];
+    const TENS: [&str; 10] = [
+        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
+    ];
+
+    if n < 20 {
+        return ONES[n as usize].to_owned();
+    }
+    if n < 100 {
+        let t = (n / 10) as usize;
+        let r = (n % 10) as usize;
+        return if r == 0 {
+            TENS[t].to_owned()
+        } else {
+            format!("{} {}", TENS[t], ONES[r])
+        };
+    }
+    if n < 1_000 {
+        let h = n / 100;
+        let r = n % 100;
+        return if r == 0 {
+            format!("{} hundred", ONES[h as usize])
+        } else {
+            format!("{} hundred {}", ONES[h as usize], number_to_words(r))
+        };
+    }
+    if n < 1_000_000 {
+        let th = n / 1_000;
+        let r = n % 1_000;
+        return if r == 0 {
+            format!("{} thousand", number_to_words(th))
+        } else {
+            format!("{} thousand {}", number_to_words(th), number_to_words(r))
+        };
+    }
+    // Large numbers: pronounce digit-by-digit cleanly.
+    n.to_string()
+        .chars()
+        .map(digit_word)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn split_sentences(text: &str) -> Vec<String> {
+    let mut sentences = Vec::new();
+    let mut cur = String::new();
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        cur.push(c);
+        if matches!(c, '.' | '!' | '?' | ';') {
+            while chars
+                .peek()
+                .is_some_and(|&nc| matches!(nc, '.' | '!' | '?'))
+            {
+                if let Some(nc) = chars.next() {
+                    cur.push(nc);
+                }
+            }
+            let trimmed = cur.trim();
+            if !trimmed.is_empty() {
+                sentences.push(trimmed.to_owned());
+            }
+            cur.clear();
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        sentences.push(tail.to_owned());
+    }
+    sentences
+}
+
+fn phonemize_sentence(sentence: &str, cmu: &HashMap<String, String>) -> String {
+    let mut out = String::with_capacity(sentence.len() * 2);
+    let mut word = String::new();
+
+    let flush_word = |w: &mut String, out: &mut String| {
+        if w.is_empty() {
+            return;
+        }
+        let ph = phonemize_word(w, cmu);
+        if !ph.is_empty() {
+            if !out.is_empty() && !out.ends_with([' ', '(', '"', '“']) {
+                out.push(' ');
+            }
+            out.push_str(&ph);
+        }
+        w.clear();
+    };
+
+    for ch in sentence.chars() {
+        if ch.is_alphabetic() || ch == '\'' || ch == '-' {
+            word.push(ch);
+        } else {
+            flush_word(&mut word, &mut out);
+            if matches!(ch, ',' | '.' | '!' | '?' | ';' | ':' | '—' | '…') {
+                out.push(ch);
+            }
+        }
+    }
+    flush_word(&mut word, &mut out);
+    out
+}
+
+fn tech_override(lower: &str) -> Option<&'static str> {
+    match lower {
+        "skystrike" => Some("skˈIstɹIk"),
+        "demostrike" => Some("dˈɛmO stɹˈIk"),
+        "filmstrike" => Some("fˈɪlm stɹˈIk"),
+        "antigravity" => Some("ˌæntiɡɹˈævɪti"),
+        "gemini" => Some("ʤˈɛmɪnˌI"),
+        "kittentts" => Some("kˈɪtən tˈi tˈi ˈɛs"),
+        "kitten" => Some("kˈɪtən"),
+        "tts" => Some("tˈi tˈi ˈɛs"),
+        "stt" => Some("ˈɛs tˈi tˈi"),
+        "vad" => Some("vˈi ˈA dˈi"),
+        "hud" => Some("hˈʌd"),
+        "ui" => Some("jˈu ˈI"),
+        "ux" => Some("jˈu ˈɛks"),
+        "api" => Some("ˈA pˈi ˈI"),
+        "url" => Some("jˈu ɑɹ ˈɛl"),
+        "cpu" => Some("sˈi pˈi jˈu"),
+        "gpu" => Some("ʤˈi pˈi jˈu"),
+        "onnx" => Some("ˈɑnɪks"),
+        "poe" => Some("pˈi ˈO ˈi"),
+        "chrome" => Some("kɹˈOm"),
+        "exile" => Some("ˈɛkzIl"),
+        "cyclone" => Some("sˈIklOn"),
+        "ok" | "okay" => Some("ˌOkˈA"),
+        "i'm" => Some("ˈIm"),
+        "don't" => Some("dˈOnt"),
+        "can't" => Some("kˈænt"),
+        "won't" => Some("wˈOnt"),
+        "it's" => Some("ˈɪts"),
+        "that's" => Some("ðˈæts"),
+        "you're" => Some("jˈʊɹ"),
+        "we're" => Some("wˈɪɹ"),
+        "isn't" => Some("ˈɪzənt"),
+        "didn't" => Some("dˈɪdənt"),
+        "couldn't" => Some("kˈʊdənt"),
+        "wouldn't" => Some("wˈʊdənt"),
+        "shouldn't" => Some("ʃˈʊdənt"),
+        "let's" => Some("lˈɛts"),
+        _ => None,
+    }
+}
+
+fn phonemize_word(raw_word: &str, cmu: &HashMap<String, String>) -> String {
+    let trimmed = raw_word.trim_matches(|c| c == '\'' || c == '-');
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+
+    if let Some(ov) = tech_override(&lower) {
+        return ov.to_owned();
+    }
+    if let Some(hit) = lookup_cmu(&lower, cmu) {
+        return hit;
+    }
+
+    // Split hyphenated compounds (e.g. "voice-back", "dry-run").
+    if trimmed.contains('-') {
+        let parts: Vec<String> = trimmed
+            .split('-')
+            .filter(|p| !p.is_empty())
+            .map(|p| phonemize_word(p, cmu))
+            .filter(|p| !p.is_empty())
+            .collect();
+        if !parts.is_empty() {
+            return parts.join(" ");
+        }
+    }
+
+    // Split CamelCase identifiers (e.g. "SkyStrike", "OpenSky").
+    if trimmed.chars().skip(1).any(|c| c.is_ascii_uppercase())
+        && trimmed.chars().any(|c| c.is_ascii_lowercase())
+    {
+        let mut camel_parts = Vec::new();
+        let mut cur = String::new();
+        for ch in trimmed.chars() {
+            if ch.is_ascii_uppercase() && !cur.is_empty() {
+                camel_parts.push(cur);
+                cur = String::new();
+            }
+            cur.push(ch);
+        }
+        if !cur.is_empty() {
+            camel_parts.push(cur);
+        }
+        if camel_parts.len() > 1 {
+            let parts: Vec<String> = camel_parts
+                .iter()
+                .map(|p| phonemize_word(p, cmu))
+                .filter(|p| !p.is_empty())
+                .collect();
+            if !parts.is_empty() {
+                return parts.join(" ");
+            }
+        }
+    }
+
+    // Short all-caps acronyms (2..=4 letters not found in CMUdict) -> spell letters.
+    if trimmed.len() >= 2 && trimmed.len() <= 4 && trimmed.chars().all(|c| c.is_ascii_uppercase()) {
+        return trimmed
+            .chars()
+            .filter_map(letter_phoneme)
+            .collect::<Vec<_>>()
+            .join(" ");
+    }
+
+    // Fallback English grapheme-to-phoneme rules in Misaki IPA alphabet.
+    fallback_g2p_en(&lower)
+}
+
+fn lookup_cmu(lower: &str, cmu: &HashMap<String, String>) -> Option<String> {
+    if let Some(p) = cmu.get(lower) {
+        return Some(p.clone());
+    }
+    if let Some(stem) = lower.strip_suffix("'s")
+        && let Some(base) = cmu.get(stem)
+    {
+        return Some(append_plural_s(base));
+    }
+    if let Some(stem) = lower.strip_suffix("es")
+        && stem.len() > 2
+        && let Some(base) = cmu.get(stem)
+    {
+        return Some(append_plural_s(base));
+    }
+    if let Some(stem) = lower.strip_suffix('s')
+        && stem.len() > 2
+        && !lower.ends_with("ss")
+        && let Some(base) = cmu.get(stem)
+    {
+        return Some(append_plural_s(base));
+    }
+    if let Some(stem) = lower.strip_suffix("ed")
+        && stem.len() > 2
+        && let Some(base) = cmu.get(stem)
+    {
+        return Some(append_past_ed(base));
+    }
+    if let Some(stem) = lower.strip_suffix("ing")
+        && stem.len() > 2
+        && let Some(base) = cmu.get(stem)
+    {
+        return Some(format!("{base}ɪŋ"));
+    }
+    None
+}
+
+fn append_plural_s(base: &str) -> String {
+    match base.chars().last() {
+        Some('p' | 't' | 'k' | 'f' | 'θ') => format!("{base}s"),
+        Some('s' | 'z' | 'ʃ' | 'ʒ' | 'ʧ' | 'ʤ') => format!("{base}ᵻz"),
+        _ => format!("{base}z"),
+    }
+}
+
+fn append_past_ed(base: &str) -> String {
+    match base.chars().last() {
+        Some('t' | 'd') => format!("{base}ᵻd"),
+        Some('p' | 'k' | 'f' | 's' | 'ʃ' | 'ʧ' | 'θ') => format!("{base}t"),
+        _ => format!("{base}d"),
+    }
+}
+
+fn letter_phoneme(c: char) -> Option<&'static str> {
+    match c.to_ascii_uppercase() {
+        'A' => Some("ˈA"),
+        'B' => Some("bˈi"),
+        'C' => Some("sˈi"),
+        'D' => Some("dˈi"),
+        'E' => Some("ˈi"),
+        'F' => Some("ˈɛf"),
+        'G' => Some("ʤˈi"),
+        'H' => Some("ˈAʧ"),
+        'I' => Some("ˈI"),
+        'J' => Some("ʤˈA"),
+        'K' => Some("kˈA"),
+        'L' => Some("ˈɛl"),
+        'M' => Some("ˈɛm"),
+        'N' => Some("ˈɛn"),
+        'O' => Some("ˈO"),
+        'P' => Some("pˈi"),
+        'Q' => Some("kjˈu"),
+        'R' => Some("ˈɑɹ"),
+        'S' => Some("ˈɛs"),
+        'T' => Some("tˈi"),
+        'U' => Some("jˈu"),
+        'V' => Some("vˈi"),
+        'W' => Some("dˈʌbəljˌu"),
+        'X' => Some("ˈɛks"),
+        'Y' => Some("wˈI"),
+        'Z' => Some("zˈi"),
+        _ => None,
+    }
+}
+
+fn fallback_g2p_en(word: &str) -> String {
+    let bytes = word.as_bytes();
+    let mut out = String::with_capacity(word.len() * 2);
+    let mut i = 0usize;
+    let n = bytes.len();
+
+    while i < n {
+        let rem = &word[i..];
+        if rem.starts_with("tion") {
+            out.push_str("ʃən");
+            i += 4;
+        } else if rem.starts_with("sion") {
+            out.push_str("ʒən");
+            i += 4;
+        } else if rem.starts_with("tch") {
+            out.push('ʧ');
+            i += 3;
+        } else if rem.starts_with("igh") {
+            out.push('I');
+            i += 3;
+        } else if rem.starts_with("sh") {
+            out.push('ʃ');
+            i += 2;
+        } else if rem.starts_with("ch") {
+            out.push('ʧ');
+            i += 2;
+        } else if rem.starts_with("th") {
+            out.push('θ');
+            i += 2;
+        } else if rem.starts_with("ph") {
+            out.push('f');
+            i += 2;
+        } else if rem.starts_with("ng") {
+            out.push('ŋ');
+            i += 2;
+        } else if rem.starts_with("ck") {
+            out.push('k');
+            i += 2;
+        } else if rem.starts_with("qu") {
+            out.push_str("kw");
+            i += 2;
+        } else if rem.starts_with("wh") {
+            out.push('w');
+            i += 2;
+        } else if rem.starts_with("ee") || rem.starts_with("ea") {
+            out.push('i');
+            i += 2;
+        } else if rem.starts_with("oo") {
+            out.push('u');
+            i += 2;
+        } else if rem.starts_with("ai") || rem.starts_with("ay") {
+            out.push('A');
+            i += 2;
+        } else if rem.starts_with("oa") {
+            out.push('O');
+            i += 2;
+        } else if rem.starts_with("ou") || rem.starts_with("ow") {
+            out.push('W');
+            i += 2;
+        } else if rem.starts_with("oi") || rem.starts_with("oy") {
+            out.push('Y');
+            i += 2;
+        } else if rem.starts_with("ar") {
+            out.push_str("ɑɹ");
+            i += 2;
+        } else if rem.starts_with("er") || rem.starts_with("ir") || rem.starts_with("ur") {
+            out.push('ɚ');
+            i += 2;
+        } else if rem.starts_with("or") {
+            out.push_str("ɔɹ");
+            i += 2;
+        } else {
+            let c = bytes[i] as char;
+            // Skip duplicate adjacent consonants (e.g. "tt" -> "t").
+            if i + 1 < n && bytes[i + 1] == bytes[i] && !"aeiou".contains(c) {
+                i += 1;
+                continue;
+            }
+            match c {
+                'a' => out.push('æ'),
+                'b' => out.push('b'),
+                'c' => {
+                    if i + 1 < n && matches!(bytes[i + 1] as char, 'e' | 'i' | 'y') {
+                        out.push('s');
+                    } else {
+                        out.push('k');
+                    }
+                }
+                'd' => out.push('d'),
+                'e' => {
+                    if i + 1 < n {
+                        out.push('ɛ');
+                    }
+                }
+                'f' => out.push('f'),
+                'g' => out.push('ɡ'),
+                'h' => out.push('h'),
+                'i' => out.push('ɪ'),
+                'j' => out.push('ʤ'),
+                'k' => out.push('k'),
+                'l' => out.push('l'),
+                'm' => out.push('m'),
+                'n' => out.push('n'),
+                'o' => out.push('ɑ'),
+                'p' => out.push('p'),
+                'q' => out.push('k'),
+                'r' => out.push('ɹ'),
+                's' => out.push('s'),
+                't' => out.push('t'),
+                'u' => out.push('ʌ'),
+                'v' => out.push('v'),
+                'w' => out.push('w'),
+                'x' => out.push_str("ks"),
+                'y' => out.push(if i == 0 { 'j' } else { 'i' }),
+                'z' => out.push('z'),
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn voice_catalog_and_ids_are_well_formed() {
+        let voices = kitten_voice_catalog();
+        assert_eq!(voices.len(), 10);
+        assert_eq!(voices[0].id, DEFAULT_KITTEN_VOICE_ID);
+        for v in &voices {
+            assert!(is_kitten_voice_id(&v.id));
+            assert!(parse_kitten_voice_key(&v.id).is_some());
+        }
+        assert!(!is_kitten_voice_id("HKEY_LOCAL_MACHINE\\David"));
+        assert_eq!(parse_kitten_voice_key("kitten:SERENA"), Some("serena"));
+    }
+
+    #[test]
+    fn normalizer_expands_versions_numbers_and_strips_markdown() {
+        let norm = normalize_english_text("**SkyStrike** v0.4.2 ran in 45ms for $12!");
+        assert!(norm.contains("SkyStrike"));
+        assert!(norm.contains("version zero point four point two"));
+        assert!(norm.contains("forty five milliseconds"));
+        assert!(norm.contains("twelve dollars"));
+        assert!(!norm.contains('*'));
+    }
+
+    #[test]
+    fn phonemizer_uses_cmu_overrides_and_splits_camel_case() {
+        let mut cmu = HashMap::new();
+        cmu.insert("hello".into(), "həlˈO".into());
+        cmu.insert("world".into(), "wˈɜɹld".into());
+        cmu.insert("open".into(), "ˈOpən".into());
+        cmu.insert("sky".into(), "skˈI".into());
+
+        let mut vocab = HashMap::new();
+        for (idx, ch) in " ,.!?;:həlˈOwɜɹdskIɪtən".chars().enumerate() {
+            vocab.insert(ch, idx as i64 + 1);
+        }
+
+        let chunks = phonemize_and_chunk("Hello OpenSky, SkyStrike!", &cmu, &vocab);
+        assert_eq!(chunks.len(), 1);
+        assert!(chunks[0].len() > 8);
+    }
+
+    #[test]
+    fn postprocess_trims_end_frames_and_applies_smooth_fades() {
+        let raw = vec![0.8f32; 2400];
+        let durations = vec![2i64, 10, 10, 2]; // total 24 -> 100 samples/frame
+        let first = postprocess_chunk(&raw, &durations, true);
+        // keep_start=true keeps lead; trail=(2-1)*100=100 trimmed -> 2300 samples
+        assert_eq!(first.len(), 2300);
+        assert!(first[0].abs() < 1e-4);
+        assert!(first[first.len() - 1].abs() < 1e-4);
+        assert!((first[500] - 0.8).abs() < 1e-4);
+
+        let second = postprocess_chunk(&raw, &durations, false);
+        // lead=100, trail=100 -> 2200 samples
+        assert_eq!(second.len(), 2200);
+    }
+
+    #[test]
+    fn parses_stored_npz_voice_pack() {
+        // Build minimal valid uncompressed ZIP containing one 2x256 float32 .npy entry.
+        let mut npy = Vec::new();
+        npy.extend_from_slice(b"\x93NUMPY\x01\x00");
+        let hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': (2, 256), }   \n";
+        npy.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+        npy.extend_from_slice(hdr.as_bytes());
+        for i in 0..(2 * STYLE_DIM) {
+            npy.extend_from_slice(&(i as f32 * 0.001).to_le_bytes());
+        }
+
+        let name = b"danny.npy";
+        let mut zip = Vec::new();
+        // Local file header
+        zip.extend_from_slice(b"PK\x03\x04");
+        zip.extend_from_slice(&20u16.to_le_bytes()); // version
+        zip.extend_from_slice(&0u16.to_le_bytes()); // flags
+        zip.extend_from_slice(&0u16.to_le_bytes()); // STORE
+        zip.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        zip.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        zip.extend_from_slice(&0u32.to_le_bytes()); // crc
+        zip.extend_from_slice(&(npy.len() as u32).to_le_bytes()); // comp
+        zip.extend_from_slice(&(npy.len() as u32).to_le_bytes()); // uncomp
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(name);
+        zip.extend_from_slice(&npy);
+
+        let cd_offset = zip.len() as u32;
+        // Central directory header
+        zip.extend_from_slice(b"PK\x01\x02");
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&20u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes()); // STORE
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&(npy.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(npy.len() as u32).to_le_bytes());
+        zip.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes());
+        zip.extend_from_slice(&0u32.to_le_bytes()); // local_offset
+        zip.extend_from_slice(name);
+        let cd_size = (zip.len() as u32) - cd_offset;
+
+        // EOCD
+        zip.extend_from_slice(b"PK\x05\x06");
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&1u16.to_le_bytes());
+        zip.extend_from_slice(&cd_size.to_le_bytes());
+        zip.extend_from_slice(&cd_offset.to_le_bytes());
+        zip.extend_from_slice(&0u16.to_le_bytes());
+
+        let voices = parse_voices_npz(&zip).unwrap();
+        let pack = voices.get("danny").unwrap();
+        assert_eq!(pack.rows, 2);
+        assert_eq!(pack.style_for_token_len(1).len(), STYLE_DIM);
+        assert!((pack.style_for_token_len(2)[0] - 0.256).abs() < 1e-4);
+    }
+}

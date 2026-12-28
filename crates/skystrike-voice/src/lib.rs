@@ -16,6 +16,7 @@ pub mod ff_utterance;
 pub mod ff_vad_state;
 pub mod ff_voice_bargein;
 pub mod ff_voice_loop;
+pub mod kitten_tts;
 pub mod local_bridge;
 pub mod models;
 pub mod neural_vad;

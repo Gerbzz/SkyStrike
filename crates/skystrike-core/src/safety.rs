@@ -746,7 +746,7 @@ fn classify_text_risk(text: &str) -> Option<(RiskTier, String)> {
     None
 }
 
-fn classify_risk(cmd: &ActionCommand) -> (RiskTier, String) {
+pub fn classify_risk(cmd: &ActionCommand) -> (RiskTier, String) {
     match cmd {
         ActionCommand::Press { combo } => {
             let tokens: Vec<String> = combo

@@ -3678,42 +3678,121 @@ impl SkyStrikeApp {
 
     fn speaking_menu(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
         let mut muted = s.tts_muted;
-        if ui
-            .scope(|ui| {
-                if ui.visuals().dark_mode && !muted {
-                    ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1., p.weak_text);
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .scope(|ui| {
+                    if ui.visuals().dark_mode && !muted {
+                        ui.visuals_mut().widgets.inactive.bg_stroke = Stroke::new(1., p.weak_text);
+                    }
+                    ui.checkbox(&mut muted, "Muted").changed()
+                })
+                .inner
+            {
+                self.session.send(LiveSessionCommand::SetTtsMuted(muted));
+            }
+            if s.kitten_tts_busy {
+                ui.spinner();
+                ui.label(
+                    RichText::new("Installing KittenTTS-2 Nano (~25 MB)…")
+                        .font(font_body(12.))
+                        .color(p.text_secondary),
+                );
+            } else if s.kitten_tts_installed {
+                ui.label(
+                    RichText::new("KittenTTS-2 Nano · 24 kHz Neural CPU")
+                        .font(font_semibold(12.))
+                        .color(p.accent),
+                );
+                if ui.button("Remove neural pack").clicked() {
+                    self.session.send(LiveSessionCommand::RemoveKittenTts);
                 }
-                ui.checkbox(&mut muted, "Muted").changed()
-            })
-            .inner
-        {
-            self.session.send(LiveSessionCommand::SetTtsMuted(muted));
+            } else if ui.button("Install KittenTTS Neural (~25 MB)").clicked() {
+                self.session.send(LiveSessionCommand::InstallKittenTts);
+            }
+        });
+        if let Some(status) = &s.kitten_tts_status {
+            ui.label(
+                RichText::new(status)
+                    .font(font_body(11.5))
+                    .color(p.text_secondary),
+            );
         }
         if s.available_voices.is_empty() {
-            ui.label("No Windows voices found.");
+            ui.label("No voices found.");
+            return;
         }
-        for v in &s.available_voices {
-            ui.horizontal_wrapped(|ui| {
-                if quiet_pill_button(
-                    ui,
-                    p,
-                    &format!("{} · {}", v.display_name, v.language),
-                    s.selected_voice_id.as_ref() == Some(&v.id),
-                )
-                .clicked()
-                {
-                    self.session
-                        .send(LiveSessionCommand::SetTtsVoice(Some(v.id.clone())));
-                    self.close_switcher();
-                }
-                if ui
-                    .add_enabled(!muted, egui::Button::new("Preview"))
+        let kitten_voices: Vec<_> = s
+            .available_voices
+            .iter()
+            .filter(|v| skystrike_voice::kitten_tts::is_kitten_voice_id(&v.id))
+            .collect();
+        let native_voices: Vec<_> = s
+            .available_voices
+            .iter()
+            .filter(|v| !skystrike_voice::kitten_tts::is_kitten_voice_id(&v.id))
+            .collect();
+
+        if !kitten_voices.is_empty() {
+            ui.add_space(4.);
+            ui.label(
+                RichText::new("KittenTTS Neural Voices (24 kHz · Zero GPU)")
+                    .font(font_semibold(12.5))
+                    .color(p.text),
+            );
+            for v in kitten_voices {
+                ui.horizontal_wrapped(|ui| {
+                    if quiet_pill_button(
+                        ui,
+                        p,
+                        &format!("{} · {}", v.display_name, v.language),
+                        s.selected_voice_id.as_ref() == Some(&v.id),
+                    )
                     .clicked()
-                {
-                    self.session
-                        .send(LiveSessionCommand::PreviewVoice(v.id.clone()));
-                }
-            });
+                    {
+                        self.session
+                            .send(LiveSessionCommand::SetTtsVoice(Some(v.id.clone())));
+                        self.close_switcher();
+                    }
+                    if ui
+                        .add_enabled(!muted, egui::Button::new("Preview"))
+                        .clicked()
+                    {
+                        self.session
+                            .send(LiveSessionCommand::PreviewVoice(v.id.clone()));
+                    }
+                });
+            }
+        }
+        if !native_voices.is_empty() {
+            ui.add_space(6.);
+            ui.label(
+                RichText::new("Windows Built-In Voices")
+                    .font(font_semibold(12.))
+                    .color(p.text_secondary),
+            );
+            for v in native_voices {
+                ui.horizontal_wrapped(|ui| {
+                    if quiet_pill_button(
+                        ui,
+                        p,
+                        &format!("{} · {}", v.display_name, v.language),
+                        s.selected_voice_id.as_ref() == Some(&v.id),
+                    )
+                    .clicked()
+                    {
+                        self.session
+                            .send(LiveSessionCommand::SetTtsVoice(Some(v.id.clone())));
+                        self.close_switcher();
+                    }
+                    if ui
+                        .add_enabled(!muted, egui::Button::new("Preview"))
+                        .clicked()
+                    {
+                        self.session
+                            .send(LiveSessionCommand::PreviewVoice(v.id.clone()));
+                    }
+                });
+            }
         }
     }
 
