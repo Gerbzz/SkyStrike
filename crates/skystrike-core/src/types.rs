@@ -170,6 +170,10 @@ pub enum ActionCommand {
         x2: i32,
         y2: i32,
     },
+    /// Continuous multi-point freehand canvas/brush/eraser stroke (`2..=64` waypoints).
+    Stroke {
+        points: Vec<(i32, i32)>,
+    },
     ClickElement {
         id: usize,
     },

@@ -137,6 +137,17 @@ impl SafetyGate {
         let targets = ActionTargets::for_review(&action, elements, focused_element)?;
         let summary = if let Action::Drag { x1, y1, x2, y2 } = action {
             targets.drag_summary((x1, y1), (x2, y2), usize::MAX)?
+        } else if let Action::Stroke { ref points } = action {
+            let start = *points.first()?;
+            let end = *points.last()?;
+            format!(
+                "stroke ({} pts: {},{} -> {},{})",
+                points.len(),
+                start.0,
+                start.1,
+                end.0,
+                end.1
+            )
         } else {
             let element = targets.primary.as_ref()?;
             if element.name.trim().is_empty() {
@@ -207,7 +218,8 @@ impl SafetyGate {
         if pending.window != window {
             return None;
         }
-        if (pending.targets.primary.is_some() || matches!(pending.action, Action::Drag { .. }))
+        if (pending.targets.primary.is_some()
+            || matches!(pending.action, Action::Drag { .. } | Action::Stroke { .. }))
             && ActionTargets::for_review(&pending.action, elements, focused_element)?
                 != pending.targets
         {
@@ -522,6 +534,7 @@ pub fn is_coordinate_gesture(cmd: &Action) -> bool {
             | Action::DoubleClick { .. }
             | Action::RightClick { .. }
             | Action::Drag { .. }
+            | Action::Stroke { .. }
     )
 }
 
@@ -581,7 +594,9 @@ impl ActionTargets {
             });
         }
         let targets = action_targets(cmd, elements).ok()?;
-        if !matches!(cmd, Action::Drag { .. }) && targets.primary.as_ref()?.runtime_id.is_empty() {
+        if !matches!(cmd, Action::Drag { .. } | Action::Stroke { .. })
+            && targets.primary.as_ref()?.runtime_id.is_empty()
+        {
             return None;
         }
         Some(targets)
@@ -662,6 +677,19 @@ pub fn action_targets(cmd: &Action, elements: &[UiElement]) -> Result<ActionTarg
             } else {
                 (None, None)
             }
+        }
+        Action::Stroke { ref points } => {
+            if points.len() < 2 {
+                return Err("A stroke requires at least two points".into());
+            }
+            let mut sensitive = None;
+            for &(px, py) in points {
+                if let Some(hit) = point_element(elements, px, py, false)? {
+                    sensitive = Some(hit);
+                    break;
+                }
+            }
+            (sensitive, None)
         }
         _ => (action_element(cmd, elements)?.cloned(), None),
     };
@@ -917,6 +945,7 @@ pub fn classify_risk(cmd: &ActionCommand) -> (RiskTier, String) {
         | ActionCommand::DoubleClick { .. }
         | ActionCommand::RightClick { .. }
         | ActionCommand::Drag { .. }
+        | ActionCommand::Stroke { .. }
         | ActionCommand::ClickElement { .. }
         | ActionCommand::Move { .. }
         | ActionCommand::Scroll { .. }

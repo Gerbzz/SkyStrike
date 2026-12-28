@@ -703,6 +703,8 @@ impl WinInputInjector {
                 } else {
                     live.needs_drag_review()
                 }
+            } else if matches!(cmd, ActionCommand::Stroke { .. }) {
+                live.primary.is_some() || live.destination.is_some()
             } else {
                 live.primary.is_some()
             };
@@ -865,6 +867,7 @@ impl WinInputInjector {
             ActionCommand::Drag { x1, y1, x2, y2 } => {
                 self.drag_pointer(hwnd, *x1, *y1, *x2, *y2, &targets).await
             }
+            ActionCommand::Stroke { points } => self.stroke_pointer(hwnd, points).await,
             ActionCommand::Scroll { x, y, dx, dy } => self.send_scroll(hwnd, *x, *y, *dx, *dy),
             _ => Err("Command requires coordinator handling".into()),
         };
@@ -1420,6 +1423,69 @@ impl WinInputInjector {
         #[cfg(not(windows))]
         {
             let _ = (hwnd, x1, y1, x2, y2, targets);
+            Err("Input requires Windows".into())
+        }
+    }
+
+    async fn stroke_pointer(&self, hwnd: isize, points: &[(i32, i32)]) -> Result<(), String> {
+        if points.len() < 2 {
+            return Err("Stroke requires at least two points".into());
+        }
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_LEFTDOWN;
+            if self.window.is_some_and(|w| w.pid == std::process::id())
+                || points
+                    .iter()
+                    .any(|&(px, py)| point_hits_own_process(px, py))
+            {
+                return Err("Cannot stroke on SkyStrike's own window".into());
+            }
+            if self.baselines.iter().flatten().any(|patch| patch.redacted) {
+                return Err("Masked stroke baseline".into());
+            }
+            let masks = crate::capture::visible_password_manager_rects_win()?;
+            let check_freehand_point = |px: i32, py: i32| -> Result<(), String> {
+                self.ensure_safe()?;
+                if point_hits_own_process(px, py) {
+                    return Err("Cannot stroke on SkyStrike's own window".into());
+                }
+                if point_in_padded_rects(px, py, &masks, crate::capture::PASSWORD_REDACT_PADDING_PX)
+                {
+                    return Err("Pointer destination is inside a masked window".into());
+                }
+                self.check_point(hwnd, px, py)
+            };
+            for &(px, py) in points {
+                check_freehand_point(px, py)?;
+            }
+            let (x0, y0) = points[0];
+            let mut guard = PointerGuard::save(self)?;
+            self.move_pointer(hwnd, x0, y0)?;
+            check_freehand_point(x0, y0)?;
+            self.check_cursor(hwnd, Some((x0, y0)))?;
+            send_exact(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])?;
+            guard.begin_drag(self.generation, x0, y0);
+            guard
+                .finish_drag(
+                    async { check_freehand_point(x0, y0) },
+                    run_freehand_stroke_points_with(
+                        points,
+                        2,
+                        check_freehand_point,
+                        |ix, iy| self.move_pointer(hwnd, ix, iy),
+                        |ms| tokio::time::sleep(Duration::from_millis(ms)),
+                    ),
+                    async { Err("No cursor rollback on freehand canvas stroke".into()) },
+                    || Ok(()),
+                    crate::hooks::send_inputs,
+                    crate::hooks::release_cursor,
+                )
+                .await
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (hwnd, points);
             Err("Input requires Windows".into())
         }
     }
@@ -1988,6 +2054,34 @@ async fn run_freehand_drag_steps_with<F: std::future::Future<Output = ()>>(
         sleep_ms(step_ms).await;
     }
     check_step(x2, y2)
+}
+
+#[cfg(any(windows, test))]
+async fn run_freehand_stroke_points_with<F: std::future::Future<Output = ()>>(
+    points: &[(i32, i32)],
+    step_ms: u64,
+    mut check_step: impl FnMut(i32, i32) -> Result<(), String>,
+    mut move_to: impl FnMut(i32, i32) -> Result<(), String>,
+    mut sleep_ms: impl FnMut(u64) -> F,
+) -> Result<(), String> {
+    if points.len() < 2 {
+        return Err("Stroke requires at least two points".into());
+    }
+    for segment in points.windows(2) {
+        let (x1, y1) = segment[0];
+        let (x2, y2) = segment[1];
+        let dist =
+            ((i64::from(x2) - i64::from(x1)) as f64).hypot((i64::from(y2) - i64::from(y1)) as f64);
+        let steps = ((dist / 16.0).ceil() as usize).clamp(3, 12);
+        for step in 1..=steps {
+            let (ix, iy) = interpolate_drag_point(x1, y1, x2, y2, step, steps);
+            check_step(ix, iy)?;
+            move_to(ix, iy)?;
+            sleep_ms(step_ms).await;
+        }
+    }
+    let &(last_x, last_y) = points.last().expect("points.len() >= 2");
+    check_step(last_x, last_y)
 }
 
 #[cfg(windows)]
@@ -3503,6 +3597,44 @@ pub const MOUSE_BORROW_MAX_HAND_DELTA_PX: i64 = 200;
 
 /// Returns `[left, top, right, bottom]` in physical Win32 virtual-screen pixels for the monitor
 /// currently containing the mouse cursor, falling back to the primary monitor.
+pub fn monitor_rect_for_window(hwnd: Option<isize>) -> [i32; 4] {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::HWND,
+            Graphics::Gdi::{
+                GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+            },
+        };
+        if let Some(raw_hwnd) = hwnd.filter(|&h| h != 0) {
+            unsafe {
+                let hmon = MonitorFromWindow(
+                    HWND(raw_hwnd as *mut core::ffi::c_void),
+                    MONITOR_DEFAULTTONEAREST,
+                );
+                if !hmon.is_invalid() {
+                    let mut info = MONITORINFO {
+                        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                        ..Default::default()
+                    };
+                    if GetMonitorInfoW(hmon, &mut info).as_bool() {
+                        let r = info.rcMonitor;
+                        if r.right > r.left && r.bottom > r.top {
+                            return [r.left, r.top, r.right, r.bottom];
+                        }
+                    }
+                }
+            }
+        }
+        primary_or_cursor_monitor_rect()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        primary_or_cursor_monitor_rect()
+    }
+}
+
 pub fn primary_or_cursor_monitor_rect() -> [i32; 4] {
     #[cfg(windows)]
     {
@@ -6207,6 +6339,25 @@ mod tests {
             &masks,
             crate::capture::PASSWORD_REDACT_PADDING_PX
         ));
+
+        // 4. Multi-point freehand polyline stroke traces every waypoint continuously and aborts on takeover.
+        let poly_moves = RefCell::new(Vec::new());
+        run_freehand_stroke_points_with(
+            &[(100, 100), (200, 100), (200, 140), (100, 140)],
+            2,
+            |_, _| Ok(()),
+            |x, y| {
+                poly_moves.borrow_mut().push((x, y));
+                Ok(())
+            },
+            |_| async {},
+        )
+        .await
+        .unwrap();
+        let traced = poly_moves.borrow();
+        assert!(traced.contains(&(200, 100)));
+        assert!(traced.contains(&(200, 140)));
+        assert_eq!(traced.last().copied(), Some((100, 140)));
     }
 
     #[tokio::test]

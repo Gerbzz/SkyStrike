@@ -33,8 +33,8 @@ use skystrike_core::{
 use skystrike_providers::{
     VisionAttachment,
     antigravity::{
-        prewarm_antigravity_session_background, run_hardened_antigravity_turn_streaming_with_reuse,
-        shutdown_warm_antigravity_pool,
+        prewarm_antigravity_session_background,
+        run_hardened_antigravity_turn_streaming_with_fallback, shutdown_warm_antigravity_pool,
     },
     cli_agents::{
         self, antigravity_signed_in, discover_antigravity_models, find_antigravity_binary,
@@ -76,8 +76,8 @@ use skystrike_win::{
     WinError,
     capture::{
         DesktopVisionCapture, PatchDigest, capture_click_drift_patch, capture_desktop_vision,
-        capture_settle_baseline_hash, capture_target_patch, map_frame_px_to_monitor_rect,
-        map_norm1000_to_monitor_rect, wait_for_visual_settle,
+        capture_desktop_vision_for_window, capture_settle_baseline_hash, capture_target_patch,
+        map_frame_px_to_monitor_rect, map_norm1000_to_monitor_rect, wait_for_visual_settle,
     },
     hooks::{AbortReason, PttEvent, SafetyHookState, current_cursor_pos, now_epoch_ms},
     input::{
@@ -1097,6 +1097,17 @@ impl VisionGeometry {
             CoordinateSpace::Pixels => self.map_frame_px_to_screen(x, y),
         }
     }
+
+    fn map_screen_to_norm1000(self, sx: i32, sy: i32) -> (i32, i32) {
+        let (mw, mh) = self.monitor_size();
+        let nx = (((f64::from(sx) - f64::from(self.monitor_rect[0])) / f64::from(mw)) * 1000.0)
+            .round()
+            .clamp(0.0, 1000.0) as i32;
+        let ny = (((f64::from(sy) - f64::from(self.monitor_rect[1])) / f64::from(mh)) * 1000.0)
+            .round()
+            .clamp(0.0, 1000.0) as i32;
+        (nx, ny)
+    }
 }
 
 #[derive(Default)]
@@ -2102,6 +2113,7 @@ struct Session {
     turn_request: String,
     round: u8,
     round_mutated: bool,
+    round_had_canvas_mutation: bool,
     round_saw_done: bool,
     round_steps: Vec<String>,
     last_vision: Option<VisionGeometry>,
@@ -2172,6 +2184,7 @@ impl Session {
             turn_request: String::new(),
             round: 0,
             round_mutated: false,
+            round_had_canvas_mutation: false,
             round_saw_done: false,
             round_steps: Vec::new(),
             last_vision: None,
@@ -4029,7 +4042,14 @@ impl Session {
                         // Any executed action (including hover `Move` over unlabeled icons)
                         // marks the round mutated so Round 2+ captures a fresh screenshot.
                         self.round_mutated = true;
-                        self.round_steps.push(humanize_command(&cmd));
+                        if matches!(
+                            cmd,
+                            ActionCommand::Drag { .. } | ActionCommand::Stroke { .. }
+                        ) {
+                            self.round_had_canvas_mutation = true;
+                        }
+                        self.round_steps
+                            .push(format_step_for_planner(&cmd, self.last_vision));
                         if self.live
                             && self.s.mode == AgentMode::Drive
                             && matches!(
@@ -4076,11 +4096,25 @@ impl Session {
                             _ => format!("Input dispatched · {}", plain_action(&cmd)),
                         };
                         self.append(message);
-                        if self.plan.front().is_some_and(|next| {
-                            !independent(next)
-                                && extract_spoken_reply(next).is_none()
-                                && !allows_desktop_click(self.live, self.s.mode, next, false)
-                        }) && !independent(&cmd)
+                        let consecutive_canvas_stroke = self.live
+                            && self.s.mode == AgentMode::Drive
+                            && matches!(
+                                cmd,
+                                ActionCommand::Drag { .. } | ActionCommand::Stroke { .. }
+                            )
+                            && self.plan.front().is_some_and(|next| {
+                                matches!(
+                                    next,
+                                    ActionCommand::Drag { .. } | ActionCommand::Stroke { .. }
+                                )
+                            });
+                        if !consecutive_canvas_stroke
+                            && self.plan.front().is_some_and(|next| {
+                                !independent(next)
+                                    && extract_spoken_reply(next).is_none()
+                                    && !allows_desktop_click(self.live, self.s.mode, next, false)
+                            })
+                            && !independent(&cmd)
                             && let Some(WindowIdentity { hwnd, .. }) = self.origin
                         {
                             self.desktop.refreshing = self.desktop.request(hwnd);
@@ -4661,6 +4695,7 @@ impl Session {
         self.turn_request = label.clone();
         self.round = 0;
         self.round_mutated = false;
+        self.round_had_canvas_mutation = false;
         self.round_saw_done = false;
         self.round_steps.clear();
         self.last_vision = None;
@@ -5457,6 +5492,7 @@ impl Session {
         self.turn_request = text.to_owned();
         self.round = 0;
         self.round_mutated = false;
+        self.round_had_canvas_mutation = false;
         self.round_saw_done = false;
         self.round_steps.clear();
         self.last_vision = None;
@@ -5794,6 +5830,7 @@ impl Session {
         }
         let capture_live_vision =
             self.live && self.s.mode != AgentMode::Background && self.s.private_target.is_none();
+        let target_hwnd = self.origin.map(|w| w.hwnd);
         let pre_captured = if round <= 1 && capture_live_vision {
             self.audio
                 .pre_captured_vision
@@ -5830,10 +5867,12 @@ impl Session {
                 let captured = if let Some(cap) = pre_captured {
                     Some(cap)
                 } else if capture_live_vision {
-                    tokio::task::spawn_blocking(|| capture_desktop_vision(1024, 72).ok())
-                        .await
-                        .ok()
-                        .flatten()
+                    tokio::task::spawn_blocking(move || {
+                        capture_desktop_vision_for_window(target_hwnd, 1024, 72).ok()
+                    })
+                    .await
+                    .ok()
+                    .flatten()
                 } else {
                     None
                 };
@@ -5877,7 +5916,7 @@ impl Session {
                     if let Some(bin) = subscription_binary(route) {
                         match route {
                             ProviderRoute::AntigravityCli => {
-                                let input = build_antigravity_prompt(
+                                let delta_input = build_antigravity_prompt(
                                     round,
                                     &request_text,
                                     &prior_steps,
@@ -5886,10 +5925,24 @@ impl Session {
                                     &ui_controls,
                                     &history,
                                 );
-                                run_hardened_antigravity_turn_streaming_with_reuse(
+                                let full_input = if round > 1 {
+                                    build_antigravity_full_prompt(
+                                        round,
+                                        &request_text,
+                                        &prior_steps,
+                                        monitor_line.as_deref(),
+                                        foreground_summary.as_deref(),
+                                        &ui_controls,
+                                        &history,
+                                    )
+                                } else {
+                                    delta_input.clone()
+                                };
+                                run_hardened_antigravity_turn_streaming_with_fallback(
                                     &bin,
                                     &name,
-                                    &input,
+                                    &full_input,
+                                    &delta_input,
                                     vision.as_ref(),
                                     round > 1,
                                     |delta| {
@@ -6254,8 +6307,13 @@ impl Session {
                 return;
             }
             let allow_desktop_click = allows_desktop_click(self.live, self.s.mode, &cmd, false);
+            let skip_canvas_uia_refresh = self.live
+                && self.s.mode == AgentMode::Drive
+                && self.s.turn_log[0].commands_executed > 0
+                && matches!(cmd, Drag { .. } | Stroke { .. });
             let needs_target = private || !independent(&cmd);
             if fresh.is_none()
+                && !skip_canvas_uia_refresh
                 && self.s.mode == AgentMode::Drive
                 && needs_target
                 && !allow_desktop_click
@@ -6268,6 +6326,7 @@ impl Session {
             }
             if needs_target
                 && !allow_desktop_click
+                && !skip_canvas_uia_refresh
                 && matches!(self.s.mode, AgentMode::Drive | AgentMode::Background)
                 && extract_spoken_reply(&cmd).is_none()
                 && !cmd.is_overlay_annotation()
@@ -6295,7 +6354,7 @@ impl Session {
             let point = click_point(&cmd, element);
             let allow_canvas_drag = self.live
                 && self.s.mode == AgentMode::Drive
-                && matches!(cmd, Drag { .. })
+                && matches!(cmd, Drag { .. } | Stroke { .. })
                 && self.origin.is_some()
                 && matches!(decision, SafetyDecision::Allow);
             if (needs_element || point.is_some())
@@ -6311,7 +6370,26 @@ impl Session {
                 return;
             }
             if let Some(reply) = extract_spoken_reply(&cmd) {
-                if matches!(cmd, Done { .. } | AskUser { .. }) {
+                if matches!(cmd, AskUser { .. }) {
+                    self.round_saw_done = true;
+                } else if matches!(cmd, Done { .. }) {
+                    if self.model_turn
+                        && self.live
+                        && matches!(self.s.mode, AgentMode::Drive | AgentMode::Background)
+                        && should_defer_premature_done(
+                            &self.turn_request,
+                            self.round,
+                            self.round_mutated,
+                            self.round_had_canvas_mutation,
+                        )
+                    {
+                        self.round_steps.push(
+                            "Premature done deferred — capturing fresh screenshot to verify goal"
+                                .into(),
+                        );
+                        self.plan.pop_front();
+                        continue;
+                    }
                     self.round_saw_done = true;
                 }
                 // Never publish a model's success claim before every action succeeds.
@@ -6452,6 +6530,7 @@ impl Session {
         {
             self.round += 1;
             self.round_mutated = false;
+            self.round_had_canvas_mutation = false;
             self.desktop.poll(&mut self.s);
             self.rebind_drive_origin_from_target(false);
             self.original_elements = self.s.latest_ui_elements.clone();
@@ -6722,6 +6801,10 @@ impl Session {
             self.fly_buddy_to(*x as f32, *y as f32, Some(plain_action(&cmd)));
         } else if let ActionCommand::Drag { x2, y2, .. } = &cmd {
             self.fly_buddy_to(*x2 as f32, *y2 as f32, Some(plain_action(&cmd)));
+        } else if let ActionCommand::Stroke { points } = &cmd
+            && let Some(&(lx, ly)) = points.last()
+        {
+            self.fly_buddy_to(lx as f32, ly as f32, Some(plain_action(&cmd)));
         } else {
             self.set_buddy_mode(BuddyMode::Working, Some(plain_action(&cmd)));
         }
@@ -6751,7 +6834,10 @@ impl Session {
                     let allow_canvas_drag = live
                         && mode == AgentMode::Drive
                         && approved.is_none()
-                        && matches!(cmd, ActionCommand::Drag { .. });
+                        && matches!(
+                            cmd,
+                            ActionCommand::Drag { .. } | ActionCommand::Stroke { .. }
+                        );
                     let strict_pixel_drift = (approved.is_some() && click_borrow_target.is_none())
                         || (click_borrow_target.is_none() && !allow_canvas_drag);
                     for (base, point) in baselines.iter().zip(points) {
@@ -6956,7 +7042,10 @@ fn matches_plan_target(
     elements: &[UiElement],
     fresh_follow_up: bool,
 ) -> bool {
-    if matches!(cmd, ActionCommand::Drag { .. }) {
+    if matches!(
+        cmd,
+        ActionCommand::Drag { .. } | ActionCommand::Stroke { .. }
+    ) {
         return matches!(
             (safety::action_targets(cmd, original), safety::action_targets(cmd, elements)),
             (Ok(planned), Ok(live)) if planned == live
@@ -7146,6 +7235,133 @@ pub(crate) fn is_explicit_user_send_click(
     haystack.contains("send") || haystack.contains("submit")
 }
 
+pub(crate) fn request_implies_visual_verification(request: &str) -> bool {
+    let lower = request.to_ascii_lowercase();
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if tokens.iter().any(|&t| {
+        matches!(
+            t,
+            "draw"
+                | "sketch"
+                | "paint"
+                | "doodle"
+                | "erase"
+                | "eraser"
+                | "delete"
+                | "clear"
+                | "wipe"
+                | "create"
+                | "make"
+                | "build"
+                | "model"
+                | "sculpt"
+                | "hover"
+                | "find"
+                | "locate"
+                | "and"
+                | "then"
+        )
+    }) {
+        return true;
+    }
+    lower.contains(" and ") || lower.contains(" then ")
+}
+
+/// Prevents the planner from terminating a canvas or multi-step turn in the SAME round it
+/// emitted mutating actions without first inspecting a fresh post-action screenshot.
+pub(crate) fn should_defer_premature_done(
+    request: &str,
+    round: u8,
+    round_mutated: bool,
+    round_had_canvas_mutation: bool,
+) -> bool {
+    if round >= MAX_AGENT_ROUNDS || !round_mutated {
+        return false;
+    }
+    round_had_canvas_mutation || request_implies_visual_verification(request)
+}
+
+fn format_step_for_planner(cmd: &ActionCommand, vision: Option<VisionGeometry>) -> String {
+    let to_norm = |x: i32, y: i32| -> (i32, i32) {
+        vision.map_or((x, y), |v| v.map_screen_to_norm1000(x, y))
+    };
+    match cmd {
+        ActionCommand::Click {
+            x,
+            y,
+            button,
+            count,
+        } => {
+            let (nx, ny) = to_norm(*x, *y);
+            format!("{} ({nx}, {ny})", click_gesture(*button, *count, true))
+        }
+        ActionCommand::DoubleClick { x, y } => {
+            let (nx, ny) = to_norm(*x, *y);
+            format!("Double-clicked ({nx}, {ny})")
+        }
+        ActionCommand::RightClick { x, y } => {
+            let (nx, ny) = to_norm(*x, *y);
+            format!("Right-clicked ({nx}, {ny})")
+        }
+        ActionCommand::Move { x, y } => {
+            let (nx, ny) = to_norm(*x, *y);
+            format!("Moved cursor to ({nx}, {ny})")
+        }
+        ActionCommand::Drag { x1, y1, x2, y2 } => {
+            let (nx1, ny1) = to_norm(*x1, *y1);
+            let (nx2, ny2) = to_norm(*x2, *y2);
+            format!("Dragged ({nx1}, {ny1}) -> ({nx2}, {ny2})")
+        }
+        ActionCommand::Stroke { points } => {
+            if let (Some(&(x1, y1)), Some(&(x2, y2))) = (points.first(), points.last()) {
+                let (nx1, ny1) = to_norm(x1, y1);
+                let (nx2, ny2) = to_norm(x2, y2);
+                format!(
+                    "Stroked {} pts ({nx1}, {ny1}) -> ({nx2}, {ny2})",
+                    points.len()
+                )
+            } else {
+                "Stroked canvas".into()
+            }
+        }
+        other => humanize_command(other),
+    }
+}
+
+pub(crate) fn build_antigravity_full_prompt(
+    round: u8,
+    request_text: &str,
+    prior_steps: &[String],
+    monitor_line: Option<&str>,
+    foreground_summary: Option<&str>,
+    ui_controls: &str,
+    history: &[ChatMessage],
+) -> String {
+    let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
+    for message in history {
+        input.push_str(&format!("\n{}: {}", message.role, message.content));
+    }
+    input.push_str(&format!("\nUser request: {request_text}"));
+    if round > 1 && !prior_steps.is_empty() {
+        input.push_str(&format!(
+            "\nCompleted steps so far (round {round}/{MAX_AGENT_ROUNDS}): {}\nInspect the fresh screenshot carefully. If ANY part of the goal is unfinished, partial, or still needs drawing/erasing/fixing, emit the next <actions> WITHOUT done. Emit standalone done \"...\" (no other actions) ONLY once visually verified complete.",
+            prior_steps.join(" -> ")
+        ));
+    }
+    if let Some(line) = monitor_line {
+        input.push('\n');
+        input.push_str(line);
+    }
+    if let Some(app) = foreground_summary {
+        input.push_str(&format!("\nForeground app: {app}"));
+    }
+    input.push_str(ui_controls);
+    input
+}
+
 pub(crate) fn build_antigravity_prompt(
     round: u8,
     request_text: &str,
@@ -7162,7 +7378,7 @@ pub(crate) fn build_antigravity_prompt(
             prior_steps.join(" -> ")
         };
         let mut delta = format!(
-            "Completed steps so far (round {round}/{MAX_AGENT_ROUNDS}): {steps}\nInspect the fresh screenshot and emit the next <actions> or done \"...\" if finished."
+            "Completed steps so far (round {round}/{MAX_AGENT_ROUNDS}): {steps}\nGoal: {request_text}\nInspect the fresh screenshot carefully. If ANY part of the goal is unfinished, partial, or still needs drawing/erasing/fixing, emit the next <actions> WITHOUT done. Emit standalone done \"...\" (no other actions) ONLY once visually verified complete."
         );
         if let Some(line) = monitor_line {
             delta.push('\n');
@@ -7174,20 +7390,15 @@ pub(crate) fn build_antigravity_prompt(
         delta.push_str(ui_controls);
         return delta;
     }
-    let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
-    for message in history {
-        input.push_str(&format!("\n{}: {}", message.role, message.content));
-    }
-    input.push_str(&format!("\nUser request: {request_text}"));
-    if let Some(line) = monitor_line {
-        input.push('\n');
-        input.push_str(line);
-    }
-    if let Some(app) = foreground_summary {
-        input.push_str(&format!("\nForeground app: {app}"));
-    }
-    input.push_str(ui_controls);
-    input
+    build_antigravity_full_prompt(
+        round,
+        request_text,
+        prior_steps,
+        monitor_line,
+        foreground_summary,
+        ui_controls,
+        history,
+    )
 }
 
 pub(crate) fn desired_caption_banner(
@@ -7503,6 +7714,7 @@ fn point_on_target(x: i32, y: i32, origin: Option<WindowIdentity>) -> bool {
 fn drop_point(cmd: &ActionCommand) -> Option<(i32, i32)> {
     match cmd {
         ActionCommand::Drag { x2, y2, .. } => Some((*x2, *y2)),
+        ActionCommand::Stroke { points } => points.last().copied(),
         _ => None,
     }
 }
@@ -7514,6 +7726,7 @@ fn click_point(cmd: &ActionCommand, el: Option<&UiElement>) -> Option<(i32, i32)
         | DoubleClick { x, y }
         | RightClick { x, y }
         | Drag { x1: x, y1: y, .. } => Some((*x, *y)),
+        Stroke { points } => points.first().copied(),
         _ => el.map(UiElement::center),
     }
 }
@@ -7564,6 +7777,7 @@ fn plain_action(cmd: &ActionCommand) -> String {
         ("Double-clicked", "double-click"),
         ("Right-clicked", "right-click"),
         ("Dragged", "drag"),
+        ("Stroked", "stroke"),
         ("Typed", "type"),
         ("Moved", "move"),
         ("Pressed", "press"),
@@ -7724,6 +7938,16 @@ pub fn humanize_command(cmd: &ActionCommand) -> String {
         ActionCommand::Drag { x1, y1, x2, y2 } => {
             format!("Dragged from ({x1}, {y1}) to ({x2}, {y2})")
         }
+        ActionCommand::Stroke { points } => {
+            if let (Some(&(x1, y1)), Some(&(x2, y2))) = (points.first(), points.last()) {
+                format!(
+                    "Stroked {} points ({x1}, {y1}) -> ({x2}, {y2})",
+                    points.len()
+                )
+            } else {
+                "Stroked canvas".into()
+            }
+        }
         ActionCommand::ClickElement { id } => format!("Clicked item #{id}"),
         ActionCommand::TypeElement { id, text } => {
             format!("Typed \"{}\" into #{id}", truncate_preview(text, 28))
@@ -7877,6 +8101,12 @@ fn translate_vision_command(cmd: ActionCommand, cap: VisionGeometry) -> ActionCo
                 y2: sy2,
             }
         }
+        ActionCommand::Stroke { points } => ActionCommand::Stroke {
+            points: points
+                .into_iter()
+                .map(|(px, py)| cap.map_frame_px_to_screen(px, py))
+                .collect(),
+        },
         ActionCommand::Scroll {
             x: Some(x),
             y: Some(y),
@@ -7929,6 +8159,17 @@ fn annotation_for_command(
             *x2 as f32,
             *y2 as f32,
         )),
+        ActionCommand::Stroke { points } => {
+            let &(x1, y1) = points.first()?;
+            let &(x2, y2) = points.last()?;
+            Some(OverlayAnnotation::strike_arrow(
+                format!("turn-stroke-{idx}"),
+                x1 as f32,
+                y1 as f32,
+                x2 as f32,
+                y2 as f32,
+            ))
+        }
         ActionCommand::DrawArrow {
             x,
             y,
@@ -12310,9 +12551,86 @@ mod tests {
         assert!(r2.starts_with(
             "Completed steps so far (round 2/24): Moved cursor to (40, 200) -> Waited 300 ms"
         ));
+        assert!(r2.contains("Goal: find the gaming server"));
         assert!(r2.contains(monitor));
         assert!(r2.contains("Foreground app: Discord (Discord.exe)"));
         assert!(r2.contains("1|Button|Server|25,200,30,30"));
+
+        let fallback = build_antigravity_full_prompt(
+            2,
+            "find the gaming server",
+            &steps,
+            Some(monitor),
+            Some("Discord (Discord.exe)"),
+            controls,
+            &history,
+        );
+        assert!(fallback.starts_with(SYSTEM_AUTOMATION_PROMPT));
+        assert!(fallback.contains("User request: find the gaming server"));
+        assert!(fallback.contains("Completed steps so far (round 2/24):"));
+    }
+
+    #[test]
+    fn premature_done_after_canvas_or_multi_step_mutation_defers_for_visual_verification() {
+        // Drawing/erasing or multi-step command that mutated in the same round MUST defer `done`
+        // so SkyStrike captures a fresh screenshot and verifies the canvas/result before stopping.
+        assert!(should_defer_premature_done(
+            "create a dog and delete the dog with the erase tool",
+            1,
+            true,
+            true
+        ));
+        assert!(should_defer_premature_done(
+            "draw a dog on paint",
+            2,
+            true,
+            false
+        ));
+        // Standalone `done` in a verification round (round_mutated == false) finishes immediately!
+        assert!(!should_defer_premature_done(
+            "create a dog and delete the dog with the erase tool",
+            3,
+            false,
+            false
+        ));
+        // Simple non-canvas 1-shot actions (`open settings`) do NOT incur an extra round.
+        assert!(!should_defer_premature_done(
+            "open settings",
+            1,
+            true,
+            false
+        ));
+        // Hitting MAX_AGENT_ROUNDS always allows termination.
+        assert!(!should_defer_premature_done(
+            "draw a dog",
+            MAX_AGENT_ROUNDS,
+            true,
+            true
+        ));
+
+        // Planner step summaries map physical pixels back to 0..=1000 so Round 2+ never drifts.
+        let vision = VisionGeometry {
+            monitor_rect: [0, 0, 2560, 1440],
+            frame_w: 1024,
+            frame_h: 576,
+        };
+        let drag_step = format_step_for_planner(
+            &ActionCommand::Drag {
+                x1: 640,
+                y1: 360,
+                x2: 1280,
+                y2: 720,
+            },
+            Some(vision),
+        );
+        assert_eq!(drag_step, "Dragged (250, 250) -> (500, 500)");
+        let stroke_step = format_step_for_planner(
+            &ActionCommand::Stroke {
+                points: vec![(640, 360), (1280, 360), (1280, 720)],
+            },
+            Some(vision),
+        );
+        assert_eq!(stroke_step, "Stroked 3 pts (250, 250) -> (500, 500)");
     }
 
     #[test]

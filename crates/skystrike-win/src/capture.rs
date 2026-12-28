@@ -1306,9 +1306,19 @@ pub fn capture_desktop_vision(
     max_width: u32,
     jpeg_quality: u8,
 ) -> Result<DesktopVisionCapture, WinError> {
+    capture_desktop_vision_for_window(None, max_width, jpeg_quality)
+}
+
+/// Captures the monitor containing `target_hwnd` (falling back to cursor/primary monitor) into
+/// a redacted, aspect-preserving downscaled JPEG frame paired with its monitor bounds.
+pub fn capture_desktop_vision_for_window(
+    target_hwnd: Option<isize>,
+    max_width: u32,
+    jpeg_quality: u8,
+) -> Result<DesktopVisionCapture, WinError> {
     #[cfg(windows)]
     {
-        let monitor_rect = crate::input::primary_or_cursor_monitor_rect();
+        let monitor_rect = crate::input::monitor_rect_for_window(target_hwnd);
         let (mon_w, mon_h) = monitor_rect_size(monitor_rect);
         let region = CaptureRect {
             x: monitor_rect[0],
@@ -1379,7 +1389,7 @@ pub fn capture_desktop_vision(
     }
     #[cfg(not(windows))]
     {
-        let _ = (max_width, jpeg_quality);
+        let _ = (target_hwnd, max_width, jpeg_quality);
         Err(WinError::Os(
             "capture_desktop_vision requires Windows".into(),
         ))

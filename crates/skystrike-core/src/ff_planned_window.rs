@@ -840,6 +840,7 @@ pub fn keeps_window_action(cmd: &ActionCommand, platform: Platform) -> bool {
         | ActionCommand::DoubleClick { .. }
         | ActionCommand::RightClick { .. }
         | ActionCommand::Drag { .. }
+        | ActionCommand::Stroke { .. }
         | ActionCommand::ClickElement { .. }
         | ActionCommand::TypeElement { .. }
         | ActionCommand::InvokeElement { .. }
@@ -892,6 +893,7 @@ pub const fn is_mutating_action(cmd: &ActionCommand) -> bool {
         | ActionCommand::DoubleClick { .. }
         | ActionCommand::RightClick { .. }
         | ActionCommand::Drag { .. }
+        | ActionCommand::Stroke { .. }
         | ActionCommand::ClickElement { .. }
         | ActionCommand::TypeElement { .. }
         | ActionCommand::Scroll { .. }
