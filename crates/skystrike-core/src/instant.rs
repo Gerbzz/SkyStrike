@@ -70,7 +70,9 @@ fn patterns() -> &'static InstantPatterns {
             window_cmd: rx(
                 r"(?i)^(?:(minimize|maximize)(?:\s+(?:the|this|active|current))?\s+window|(switch)\s+windows?|snap(?:\s+(?:the|this))?\s+window\s+(left|right))$",
             ),
-            zoom: rx(r"(?i)^zoom\s+(in|out|reset)$|^acercar$|^alejar$|^heranzoomen$|^herauszoomen$"),
+            zoom: rx(
+                r"(?i)^zoom\s+(in|out|reset)$|^reset\s+zoom$|^acercar$|^alejar$|^heranzoomen$|^herauszoomen$",
+            ),
             click: rx(r"(?i)^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$"),
             press_chord: rx(r"(?i)^(?:press|hit|hotkey)\s+([a-z0-9_+ -]{1,40})$"),
             type_cmd: rx(r#"(?i)^type\s+"?(.+?)"?$"#),
@@ -83,7 +85,7 @@ fn patterns() -> &'static InstantPatterns {
             undo: rx(r"(?i)^(?:undo(?:\s+(?:that|it|this))?|deshac(?:er|e)|annuler|r[uü]ckg[aä]ngig|元に戻す)$"),
             redo: rx(r"(?i)^(?:redo(?:\s+(?:that|it|this))?|rehacer|r[eé]tablir|wiederherstellen)$"),
             shortcut: rx(
-                r"(?i)^(?P<kind>find|find\s+text|search|find\s+(?:on|in)\s+(?:this\s+|the\s+)?page|go\s+back|back|go\s+forward|hard\s+(?:reload|refresh)(?:\s+(?:the\s+)?page)?|reload|refresh(?:\s+page)?|(?:(?:focus|select)\s+)?(?:the\s+)?address\s+bar|copy(?:\s+that)?|paste(?:\s+it)?|cut(?:\s+that)?|select\s+all|save(?:\s+file)?|(?:mute|unmute)(?:\s+(?:the\s+)?(?:volume|audio|sound))?|volume\s+(?:up|down)|(?:turn|bump)\s+(?:(?:the\s+)?volume\s+(?:up|down)|(?:up|down)\s+(?:the\s+)?volume)|(?:increase|raise|decrease|lower)\s+(?:the\s+)?volume)$",
+                r"(?i)^(?P<kind>find|find\s+text|search|find\s+(?:on|in)\s+(?:this\s+|the\s+)?page|go\s+back|back|go\s+forward|hard\s+(?:reload|refresh)(?:\s+(?:the\s+)?page)?|reload|refresh(?:\s+page)?|(?:(?:focus|select)\s+)?(?:the\s+)?address\s+bar|copy(?:\s+that)?|paste(?:\s+it)?|cut(?:\s+that)?|select\s+all|save(?:\s+file)?|(?:mute|unmute)(?:\s+(?:the\s+)?(?:volume|audio|sound))?|volume\s+(?:up|down)|(?:turn|bump)\s+(?:(?:the\s+)?volume\s+(?:up|down)|(?:up|down)\s+(?:the\s+)?volume)|(?:increase|raise|decrease|lower)\s+(?:the\s+)?volume|play(?:[\s/-]+pause)?|pause|next\s+(?:track|song)|(?:previous|prev)\s+(?:track|song))$",
             ),
         }
     })
@@ -215,6 +217,93 @@ pub fn is_stop_command(text: &str) -> bool {
 pub fn is_cursor_click(text: &str) -> bool {
     let pats = patterns();
     pats.click.is_match(&strip_polite(text, pats))
+}
+
+/// Returns `true` when `(text, cmd)` is an unambiguous standalone instant command
+/// that is safe to dispatch immediately at the 260 ms `ShortcutPauseReached` pause.
+///
+/// Allows scrolls, tab navigation, app launches/switches, media/volume controls,
+/// window snaps, undo/redo/copy/paste/cut/select-all/save/find, zoom, refresh, and
+/// back/forward, while rejecting bare or potentially incomplete phrases such as
+/// `"click"`, `"double click"`, `"right click"`, `"type ..."`, `"press ..."`, or
+/// `"search"` where the speaker may continue with a target or payload.
+pub fn is_fast_shortcut_safe(text: &str, cmd: &ActionCommand) -> bool {
+    let raw = text.trim();
+    if raw.is_empty() {
+        return false;
+    }
+    let pats = patterns();
+    let clean = strip_polite(raw, pats);
+    if clean.is_empty() {
+        return false;
+    }
+    let lower = clean.to_ascii_lowercase();
+    let first_word = lower.split_whitespace().next().unwrap_or_default();
+    if matches!(
+        first_word,
+        "click" | "double" | "right" | "type" | "press" | "hit" | "hotkey" | "search"
+    ) || lower.starts_with("double-click")
+        || lower.starts_with("right-click")
+    {
+        return false;
+    }
+
+    match cmd {
+        ActionCommand::Scroll { .. }
+        | ActionCommand::WindowSnap { .. }
+        | ActionCommand::MediaKey { .. }
+        | ActionCommand::ToggleMute
+        | ActionCommand::LaunchApp { .. }
+        | ActionCommand::OpenUrl { .. }
+        | ActionCommand::FocusWindow { .. }
+        | ActionCommand::Done { .. } => true,
+        ActionCommand::Press { combo } => {
+            let norm = combo.to_ascii_lowercase();
+            matches!(
+                norm.as_str(),
+                "ctrl+tab"
+                    | "ctrl+shift+tab"
+                    | "ctrl+t"
+                    | "ctrl+w"
+                    | "ctrl+shift+t"
+                    | "ctrl+1"
+                    | "ctrl+2"
+                    | "ctrl+3"
+                    | "ctrl+4"
+                    | "ctrl+5"
+                    | "ctrl+6"
+                    | "ctrl+7"
+                    | "ctrl+8"
+                    | "ctrl+9"
+                    | "pageup"
+                    | "pagedown"
+                    | "alt+tab"
+                    | "ctrl+z"
+                    | "ctrl+y"
+                    | "ctrl+c"
+                    | "ctrl+v"
+                    | "ctrl+x"
+                    | "ctrl+a"
+                    | "ctrl+s"
+                    | "ctrl+f"
+                    | "ctrl+r"
+                    | "ctrl+shift+r"
+                    | "ctrl+l"
+                    | "alt+left"
+                    | "alt+right"
+                    | "ctrl+equal"
+                    | "ctrl+="
+                    | "ctrl+minus"
+                    | "ctrl+-"
+                    | "ctrl+0"
+                    | "volume_up"
+                    | "volume_down"
+                    | "volume_mute"
+            )
+        }
+        // Never fast-dispatch clicks, typing, or other non-shortcut actions at 260 ms.
+        _ => false,
+    }
 }
 
 /// Precompiled `<10 µs` zero-LLM fast-path grammar (`instant.match`).
@@ -424,6 +513,8 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
                 "out" => "ctrl+minus",
                 _ => "ctrl+0",
             }
+        } else if lower.contains("reset") {
+            "ctrl+0"
         } else if lower.contains("acercar") || lower.contains("heranzoomen") {
             "ctrl+equal"
         } else {
@@ -580,6 +671,24 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
             };
             return Some(ActionCommand::Press {
                 combo: combo.into(),
+            });
+        }
+        if matches!(
+            words.as_slice(),
+            ["play"] | ["pause"] | ["play", "pause"] | ["play-pause"] | ["play/pause"]
+        ) {
+            return Some(ActionCommand::MediaKey {
+                action: MediaAction::PlayPause,
+            });
+        }
+        if matches!(words.as_slice(), ["next", "track" | "song"]) {
+            return Some(ActionCommand::MediaKey {
+                action: MediaAction::Next,
+            });
+        }
+        if matches!(words.as_slice(), ["previous" | "prev", "track" | "song"]) {
+            return Some(ActionCommand::MediaKey {
+                action: MediaAction::Prev,
             });
         }
     }
@@ -1107,8 +1216,270 @@ mod tests {
             "volume up for spotify",
             "volume down on discord",
             "launch chrome and open settings",
+            "copy and paste",
+            "copy to clipboard",
+            "paste on discord",
+            "cut and paste",
+            "undo then redo",
+            "redo for me",
+            "select all and delete",
+            "save file to desktop",
+            "save for later",
+            "find message from blue",
+            "find with regex",
+            "zoom in on the chart",
+            "zoom out and scroll down",
+            "reset zoom on chrome",
+            "play music on spotify",
+            "play and pause",
+            "pause for a second",
+            "pause video on youtube",
+            "next track on spotify",
+            "next song with bass",
+            "previous track then pause",
+            "previous song for me",
         ] {
             assert_eq!(match_instant(phrase, &chrome_ctx), None, "{phrase}");
         }
+    }
+
+    #[test]
+    fn matches_standalone_editing_zoom_and_media_playback_shortcuts() {
+        let ctx = InstantContext::default();
+        for (phrase, expected) in [
+            (
+                "copy",
+                ActionCommand::Press {
+                    combo: "ctrl+c".into(),
+                },
+            ),
+            (
+                "paste",
+                ActionCommand::Press {
+                    combo: "ctrl+v".into(),
+                },
+            ),
+            (
+                "cut",
+                ActionCommand::Press {
+                    combo: "ctrl+x".into(),
+                },
+            ),
+            (
+                "undo",
+                ActionCommand::Press {
+                    combo: "ctrl+z".into(),
+                },
+            ),
+            (
+                "redo",
+                ActionCommand::Press {
+                    combo: "ctrl+y".into(),
+                },
+            ),
+            (
+                "select all",
+                ActionCommand::Press {
+                    combo: "ctrl+a".into(),
+                },
+            ),
+            (
+                "save",
+                ActionCommand::Press {
+                    combo: "ctrl+s".into(),
+                },
+            ),
+            (
+                "save file",
+                ActionCommand::Press {
+                    combo: "ctrl+s".into(),
+                },
+            ),
+            (
+                "find",
+                ActionCommand::Press {
+                    combo: "Ctrl+F".into(),
+                },
+            ),
+            (
+                "zoom in",
+                ActionCommand::Press {
+                    combo: "ctrl+equal".into(),
+                },
+            ),
+            (
+                "zoom out",
+                ActionCommand::Press {
+                    combo: "ctrl+minus".into(),
+                },
+            ),
+            (
+                "reset zoom",
+                ActionCommand::Press {
+                    combo: "ctrl+0".into(),
+                },
+            ),
+            (
+                "zoom reset",
+                ActionCommand::Press {
+                    combo: "ctrl+0".into(),
+                },
+            ),
+            (
+                "play",
+                ActionCommand::MediaKey {
+                    action: MediaAction::PlayPause,
+                },
+            ),
+            (
+                "pause",
+                ActionCommand::MediaKey {
+                    action: MediaAction::PlayPause,
+                },
+            ),
+            (
+                "play pause",
+                ActionCommand::MediaKey {
+                    action: MediaAction::PlayPause,
+                },
+            ),
+            (
+                "next track",
+                ActionCommand::MediaKey {
+                    action: MediaAction::Next,
+                },
+            ),
+            (
+                "next song",
+                ActionCommand::MediaKey {
+                    action: MediaAction::Next,
+                },
+            ),
+            (
+                "previous track",
+                ActionCommand::MediaKey {
+                    action: MediaAction::Prev,
+                },
+            ),
+            (
+                "previous song",
+                ActionCommand::MediaKey {
+                    action: MediaAction::Prev,
+                },
+            ),
+            (
+                "prev track",
+                ActionCommand::MediaKey {
+                    action: MediaAction::Prev,
+                },
+            ),
+            (
+                "prev song",
+                ActionCommand::MediaKey {
+                    action: MediaAction::Prev,
+                },
+            ),
+        ] {
+            assert_eq!(match_instant(phrase, &ctx), Some(expected), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn fast_shortcut_safety_allows_unambiguous_and_blocks_incomplete_verbs() {
+        let chrome_ctx = InstantContext {
+            active_app: Some("chrome.exe".into()),
+            cursor_pos: Some((500, 500)),
+            ..Default::default()
+        };
+
+        for safe_phrase in [
+            "open google chrome",
+            "Please open Discord.",
+            "scroll down",
+            "scroll up 2",
+            "next tab",
+            "previous tab",
+            "new tab",
+            "close tab",
+            "reopen closed tab",
+            "tab 2",
+            "undo",
+            "redo",
+            "copy",
+            "paste",
+            "cut",
+            "select all",
+            "save",
+            "save file",
+            "find",
+            "refresh",
+            "hard refresh",
+            "go back",
+            "go forward",
+            "zoom in",
+            "zoom out",
+            "reset zoom",
+            "play",
+            "pause",
+            "play pause",
+            "next track",
+            "next song",
+            "previous track",
+            "previous song",
+            "mute",
+            "unmute",
+            "volume up",
+            "volume down",
+            "snap window left",
+            "minimize window",
+            "maximize window",
+            "switch windows",
+            "switch to Discord",
+            "stop",
+        ] {
+            let cmd = match_instant(safe_phrase, &chrome_ctx)
+                .unwrap_or_else(|| panic!("expected instant match for {safe_phrase}"));
+            assert!(
+                is_fast_shortcut_safe(safe_phrase, &cmd),
+                "expected fast-shortcut-safe: {safe_phrase} -> {cmd:?}"
+            );
+        }
+
+        for deferred_phrase in [
+            "click",
+            "Please click.",
+            "click here",
+            "double click",
+            "right click",
+            "click #4",
+            "type hello",
+            "type {ENTER}",
+            "press enter",
+            "press ctrl+c",
+            "hit ctrl+v",
+            "hotkey ctrl+s",
+            "search",
+        ] {
+            let cmd = match_instant(deferred_phrase, &chrome_ctx)
+                .unwrap_or_else(|| panic!("expected instant match for {deferred_phrase}"));
+            assert!(
+                !is_fast_shortcut_safe(deferred_phrase, &cmd),
+                "expected deferred (not fast-shortcut-safe): {deferred_phrase} -> {cmd:?}"
+            );
+        }
+
+        // Empty text and non-shortcut commands always fail closed.
+        assert!(!is_fast_shortcut_safe(
+            "",
+            &ActionCommand::LaunchApp {
+                target: "chrome".into()
+            }
+        ));
+        assert!(!is_fast_shortcut_safe(
+            "close window",
+            &ActionCommand::CloseWindow {
+                title: "Chrome".into()
+            }
+        ));
     }
 }

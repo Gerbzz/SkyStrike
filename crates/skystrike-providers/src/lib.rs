@@ -32,6 +32,7 @@ pub mod ff_openai_resp;
 pub mod ff_openrouter;
 pub mod ff_redact;
 pub mod ff_vercel;
+pub mod live_bridge;
 pub mod mcp;
 pub mod os_ai;
 pub mod os_certs;
@@ -58,8 +59,13 @@ pub mod vault;
 
 pub use antigravity::{
     antigravity_auth_status, antigravity_signed_in, discover_antigravity_models,
-    find_antigravity_binary, run_hardened_antigravity_turn,
-    run_hardened_antigravity_turn_streaming, verify_antigravity_identity,
+    find_antigravity_binary, prewarm_antigravity_acp_background, run_hardened_antigravity_turn,
+    run_hardened_antigravity_turn_streaming, shutdown_warm_antigravity_pool,
+    verify_antigravity_identity,
+};
+pub use live_bridge::{
+    LiveBridgeConfig, LiveBridgeEvent, LiveBridgeHandle, LiveTransportKind, LiveVoiceVisionBridge,
+    detect_live_transport, resolve_live_model, start_live_bridge,
 };
 // Identity-aware result types. Existing module paths remain valid for clients
 // that construct the original results with struct literals.

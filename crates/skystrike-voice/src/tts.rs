@@ -7,7 +7,7 @@
 //! or `Esc×2`.
 
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,123 @@ use serde::{Deserialize, Serialize};
 use crate::VoiceError;
 use crate::echo::{PlaybackMatch, TranscriptEcho};
 use crate::wasapi::WasapiRenderStream;
+
+const SHORT_REPLY_MAX_WORDS: usize = 10;
+const SHORT_REPLY_MAX_CHARS: usize = 64;
+const COMMA_SPLIT_MIN_WORDS: usize = 6;
+const COMMA_SPLIT_MIN_CHARS: usize = 32;
+/// Brief natural breath pause (`80 ms`) inserted before streamed KittenTTS clauses #2..N.
+const STREAM_INTER_CLAUSE_GAP_MS: u64 = 80;
+
+fn has_spoken_content(s: &str) -> bool {
+    s.chars().any(char::is_alphanumeric)
+}
+
+fn ends_with_abbreviation(s: &str) -> bool {
+    let trimmed = s
+        .trim_end()
+        .trim_end_matches(['"', '\'', '\u{201D}', '\u{2019}', ')', ']']);
+    let Some(without_dot) = trimmed.strip_suffix('.') else {
+        return false;
+    };
+    let last_word = without_dot
+        .rsplit(|c: char| {
+            c.is_whitespace() || matches!(c, '(' | '[' | '"' | '\'' | '\u{201C}' | '\u{2018}')
+        })
+        .next()
+        .unwrap_or("");
+    matches!(
+        last_word.to_ascii_lowercase().as_str(),
+        "mr" | "mrs" | "ms" | "dr" | "prof" | "sr" | "jr" | "st" | "vs" | "etc" | "e.g" | "i.e"
+    )
+}
+
+/// Splits multi-sentence or long assistant replies into natural spoken clauses for low-latency
+/// streaming synthesis.
+///
+/// - Short replies (`<= 10` words AND `<= 64` chars) are returned unchanged as a single clause
+///   with zero split overhead.
+/// - Breaks on sentence terminators (`. `, `! `, `? `), newlines, `; `, and `: ` (preserving
+///   common abbreviations, decimals, version numbers, times, and paths).
+/// - Breaks on `, ` once the accumulated clause already has `>= 6` words and `>= 32` chars.
+/// - Never emits empty or punctuation-only fragments.
+pub fn split_tts_clauses(text: &str) -> Vec<String> {
+    let trimmed = text.trim();
+    if !has_spoken_content(trimmed) {
+        return Vec::new();
+    }
+    if trimmed.chars().count() <= SHORT_REPLY_MAX_CHARS
+        && trimmed.split_whitespace().count() <= SHORT_REPLY_MAX_WORDS
+    {
+        return vec![trimmed.to_owned()];
+    }
+
+    let mut clauses = Vec::new();
+    let mut cur = String::new();
+    let mut chars = trimmed.chars().peekable();
+
+    let flush = |clauses: &mut Vec<String>, cur: &mut String| {
+        let part = cur.trim();
+        if has_spoken_content(part) {
+            clauses.push(part.to_owned());
+        }
+        cur.clear();
+    };
+
+    while let Some(c) = chars.next() {
+        match c {
+            '\n' | '\r' => flush(&mut clauses, &mut cur),
+            ch if ch.is_whitespace() => {
+                if !cur.is_empty() {
+                    cur.push(ch);
+                }
+            }
+            '.' | '!' | '?' => {
+                cur.push(c);
+                while chars
+                    .peek()
+                    .is_some_and(|&nc| matches!(nc, '.' | '!' | '?'))
+                {
+                    if let Some(nc) = chars.next() {
+                        cur.push(nc);
+                    }
+                }
+                while chars.peek().is_some_and(|&nc| {
+                    matches!(nc, '"' | '\'' | '\u{201D}' | '\u{2019}' | ')' | ']')
+                }) {
+                    if let Some(nc) = chars.next() {
+                        cur.push(nc);
+                    }
+                }
+                if chars.peek().is_some_and(|nc| nc.is_whitespace())
+                    && !ends_with_abbreviation(&cur)
+                {
+                    flush(&mut clauses, &mut cur);
+                }
+            }
+            ';' | ':' => {
+                cur.push(c);
+                if chars.peek().is_some_and(|nc| nc.is_whitespace()) {
+                    flush(&mut clauses, &mut cur);
+                }
+            }
+            ',' => {
+                let ready_to_break = chars.peek().is_some_and(|nc| nc.is_whitespace()) && {
+                    let candidate = cur.trim();
+                    candidate.chars().count() >= COMMA_SPLIT_MIN_CHARS
+                        && candidate.split_whitespace().count() >= COMMA_SPLIT_MIN_WORDS
+                };
+                cur.push(',');
+                if ready_to_break {
+                    flush(&mut clauses, &mut cur);
+                }
+            }
+            other => cur.push(other),
+        }
+    }
+    flush(&mut clauses, &mut cur);
+    clauses
+}
 
 /// Selectable TTS backend strategy.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -90,7 +207,7 @@ pub fn synthesize_text_to_pcm16(
     }
 
     if let Some(id) = preferred_voice_id.filter(|id| crate::kitten_tts::is_kitten_voice_id(id)) {
-        match crate::kitten_tts::synthesize_pcm16_cached(trimmed, id, 1.0) {
+        match crate::kitten_tts::synthesize_pcm16_with_voice(trimmed, id, 1.0) {
             Ok((rate, pcm, _metrics)) if !pcm.is_empty() => return Ok((rate, pcm)),
             Ok(_) => return Ok((crate::kitten_tts::KITTEN_SAMPLE_RATE_HZ, Vec::new())),
             Err(err) => {
@@ -298,39 +415,46 @@ impl VoiceSpeaker {
         }
         let render = Arc::downgrade(&self.render);
         let muted = Arc::clone(&self.muted);
+        let record_echo = self.echo_recorder(generation);
         let record = self.playback_recorder(generation);
         let voice = self.selected_voice_id();
         let (tx, rx) = tokio::sync::oneshot::channel();
         std::thread::Builder::new()
             .name("skystrike-tts-speak".into())
             .spawn(move || {
-                let cancelled = || VoiceError::AudioDevice("Speech playback interrupted".into());
-                let play = || {
-                    if muted.load(Ordering::Acquire) {
-                        return Err(cancelled());
-                    }
-                    let (rate, pcm) = synthesize_text_to_pcm16(&text, voice.as_deref())?;
-                    if rate == 0 || pcm.is_empty() {
-                        return Err(VoiceError::AudioDevice(
-                            "Speech synthesis returned no audio".into(),
-                        ));
-                    }
-                    if muted.load(Ordering::Acquire) {
-                        return Err(cancelled());
-                    }
-                    let played = render
-                        .upgrade()
-                        .and_then(|stream| stream.enqueue_reply(rate, &pcm, generation))
-                        .ok_or_else(cancelled)?;
-                    // Flushing, render failure and stream shutdown disconnect
-                    // all outstanding replies, without holding the stream open.
-                    played.recv().map_err(|_| cancelled())?;
-                    record(text).then_some(()).ok_or_else(cancelled)
-                };
-                let _ = tx.send(play());
+                let result = speak_reply_blocking(
+                    text,
+                    voice.as_deref(),
+                    generation,
+                    &render,
+                    &muted,
+                    record_echo,
+                    record,
+                );
+                let _ = tx.send(result);
             })
             .map_err(|e| VoiceError::AudioDevice(format!("Cannot start speech worker: {e}")))?;
         Ok(rx)
+    }
+
+    fn echo_recorder(&self, generation: u64) -> impl FnOnce(&str) + Send + 'static {
+        let transcript_echo = Arc::clone(&self.transcript_echo);
+        let epoch = self.epoch;
+        let muted = Arc::clone(&self.muted);
+        let render = Arc::downgrade(&self.render);
+        move |text| {
+            let Ok(mut echo) = transcript_echo.lock() else {
+                return;
+            };
+            if muted.load(Ordering::Acquire)
+                || render
+                    .upgrade()
+                    .is_none_or(|r| r.generation() != generation)
+            {
+                return;
+            }
+            echo.record_tts(text, epoch.elapsed().as_secs_f64());
+        }
     }
 
     fn playback_recorder(&self, generation: u64) -> impl FnOnce(String) -> bool + Send + 'static {
@@ -363,6 +487,151 @@ impl VoiceSpeaker {
     pub fn stop_speaking(&self) {
         self.render.flush_immediate();
     }
+}
+
+fn interrupted_err() -> VoiceError {
+    VoiceError::AudioDevice("Speech playback interrupted".into())
+}
+
+fn speak_reply_blocking(
+    text: String,
+    voice: Option<&str>,
+    generation: u64,
+    render: &Weak<WasapiRenderStream>,
+    muted: &AtomicBool,
+    record_echo: impl FnOnce(&str),
+    record_final: impl FnOnce(String) -> bool,
+) -> Result<(), VoiceError> {
+    let is_cancelled = || {
+        muted.load(Ordering::Acquire)
+            || render
+                .upgrade()
+                .is_none_or(|stream| stream.generation() != generation)
+    };
+    if is_cancelled() {
+        return Err(interrupted_err());
+    }
+
+    // Clause-level streaming synthesis for KittenTTS when >= 2 clauses:
+    // synthesize clause #1 and enqueue immediately for ~150-250 ms TTFA, then
+    // synthesize & enqueue clauses #2..N while clause #1 is already playing.
+    if let Some(kitten_id) = voice.filter(|id| crate::kitten_tts::is_kitten_voice_id(id)) {
+        let clauses = split_tts_clauses(&text);
+        if clauses.len() >= 2 {
+            let mut record_echo = Some(record_echo);
+            let final_played = stream_clauses_with(
+                &text,
+                &clauses,
+                &is_cancelled,
+                |clause| {
+                    crate::kitten_tts::synthesize_pcm16_with_voice(clause, kitten_id, 1.0)
+                        .map(|(rate, pcm, _metrics)| (rate, pcm))
+                },
+                |remaining| synthesize_windows_native_pcm16(remaining, None),
+                |rate, pcm, is_first| {
+                    let receipt = render
+                        .upgrade()
+                        .and_then(|stream| stream.enqueue_reply(rate, pcm, generation))?;
+                    if is_first && let Some(rec) = record_echo.take() {
+                        rec(&text);
+                    }
+                    Some(receipt)
+                },
+            )?;
+            final_played.recv().map_err(|_| interrupted_err())?;
+            return record_final(text).then_some(()).ok_or_else(interrupted_err);
+        }
+    }
+
+    let (rate, pcm) = synthesize_text_to_pcm16(&text, voice)?;
+    if rate == 0 || pcm.is_empty() {
+        return Err(VoiceError::AudioDevice(
+            "Speech synthesis returned no audio".into(),
+        ));
+    }
+    if is_cancelled() {
+        return Err(interrupted_err());
+    }
+    let played = render
+        .upgrade()
+        .and_then(|stream| stream.enqueue_reply(rate, &pcm, generation))
+        .ok_or_else(interrupted_err)?;
+    record_echo(&text);
+    // Flushing, render failure and stream shutdown disconnect
+    // all outstanding replies, without holding the stream open.
+    played.recv().map_err(|_| interrupted_err())?;
+    record_final(text).then_some(()).ok_or_else(interrupted_err)
+}
+
+/// Synthesizes and enqueues `clauses` one-by-one in order, checking `is_cancelled` before and
+/// after every clause so `"stop"` barge-in aborts immediately, and returns the final clause's
+/// playback receipt.
+fn stream_clauses_with<R>(
+    full_text: &str,
+    clauses: &[String],
+    is_cancelled: &impl Fn() -> bool,
+    mut synth_clause: impl FnMut(&str) -> Result<(u32, Vec<i16>), VoiceError>,
+    mut synth_fallback: impl FnMut(&str) -> Result<(u32, Vec<i16>), VoiceError>,
+    mut enqueue: impl FnMut(u32, &[i16], bool) -> Option<R>,
+) -> Result<R, VoiceError> {
+    let mut last_receipt: Option<R> = None;
+
+    for (idx, clause) in clauses.iter().enumerate() {
+        if is_cancelled() {
+            return Err(interrupted_err());
+        }
+
+        match synth_clause(clause) {
+            Ok((rate, pcm)) => {
+                if rate == 0 || pcm.is_empty() {
+                    continue;
+                }
+                if is_cancelled() {
+                    return Err(interrupted_err());
+                }
+                let is_first = last_receipt.is_none();
+                let receipt = if is_first {
+                    enqueue(rate, &pcm, true)
+                } else {
+                    let gap = ((u64::from(rate) * STREAM_INTER_CLAUSE_GAP_MS) / 1000) as usize;
+                    let mut padded = Vec::with_capacity(gap + pcm.len());
+                    padded.resize(gap, 0);
+                    padded.extend_from_slice(&pcm);
+                    enqueue(rate, &padded, false)
+                }
+                .ok_or_else(interrupted_err)?;
+                last_receipt = Some(receipt);
+            }
+            Err(err) => {
+                tracing::warn!(
+                    %err,
+                    clause = idx,
+                    "KittenTTS clause synthesis failed; falling back to Windows native TTS"
+                );
+                if is_cancelled() {
+                    return Err(interrupted_err());
+                }
+                let is_first = last_receipt.is_none();
+                let remaining = if is_first {
+                    full_text.to_owned()
+                } else {
+                    clauses[idx..].join(" ")
+                };
+                let (rate, pcm) = synth_fallback(&remaining)?;
+                if rate == 0 || pcm.is_empty() {
+                    break;
+                }
+                if is_cancelled() {
+                    return Err(interrupted_err());
+                }
+                let receipt = enqueue(rate, &pcm, is_first).ok_or_else(interrupted_err)?;
+                last_receipt = Some(receipt);
+                break;
+            }
+        }
+    }
+
+    last_receipt.ok_or_else(|| VoiceError::AudioDevice("Speech synthesis returned no audio".into()))
 }
 
 #[cfg(test)]
@@ -436,5 +705,173 @@ mod tests {
             let voices = std::thread::spawn(enumerate_tts_voices).join().unwrap();
             assert!(voices.iter().all(|v| !v.id.is_empty() && v.id != "default"));
         }
+    }
+
+    #[test]
+    fn split_tts_clauses_keeps_short_single_clause_unchanged() {
+        let short_one = "Opening Google Chrome now.";
+        assert_eq!(split_tts_clauses(short_one), vec![short_one]);
+
+        let short_two = "Done. Clicked the export button.";
+        assert_eq!(split_tts_clauses(short_two), vec![short_two]);
+
+        let boundary = "One two three four five six seven eight nine ten.";
+        assert_eq!(split_tts_clauses(boundary), vec![boundary]);
+    }
+
+    #[test]
+    fn split_tts_clauses_splits_multi_sentence_and_preserves_special_tokens() {
+        let reply = "Opening Google Chrome now. Let me know what you want to search for.";
+        assert_eq!(
+            split_tts_clauses(reply),
+            vec![
+                "Opening Google Chrome now.",
+                "Let me know what you want to search for.",
+            ]
+        );
+
+        let mixed = "Dr. Smith opened v0.4.4 at 10:30! Did it load cleanly? Next step: verify audio; then save.\nAll checks passed.";
+        let clauses = split_tts_clauses(mixed);
+        assert_eq!(
+            clauses,
+            vec![
+                "Dr. Smith opened v0.4.4 at 10:30!",
+                "Did it load cleanly?",
+                "Next step:",
+                "verify audio;",
+                "then save.",
+                "All checks passed.",
+            ]
+        );
+
+        // Exact word preservation.
+        let original_words: Vec<&str> = mixed.split_whitespace().collect();
+        let clause_words: Vec<&str> = clauses.iter().flat_map(|c| c.split_whitespace()).collect();
+        assert_eq!(clause_words, original_words);
+    }
+
+    #[test]
+    fn split_tts_clauses_breaks_long_comma_clauses_only_past_threshold() {
+        let long_commas = "I scanned your entire desktop window carefully, found the orange upload button near the top right corner, and moved the pointer right onto it.";
+        let clauses = split_tts_clauses(long_commas);
+        assert_eq!(
+            clauses,
+            vec![
+                "I scanned your entire desktop window carefully,",
+                "found the orange upload button near the top right corner,",
+                "and moved the pointer right onto it.",
+            ]
+        );
+        let original_words: Vec<&str> = long_commas.split_whitespace().collect();
+        let clause_words: Vec<&str> = clauses.iter().flat_map(|c| c.split_whitespace()).collect();
+        assert_eq!(clause_words, original_words);
+
+        // Short leading comma (< 6 words / < 32 chars) must NOT split early.
+        let short_lead =
+            "Yes, I am opening your browser window right now so you can review the latest report.";
+        assert_eq!(split_tts_clauses(short_lead), vec![short_lead]);
+    }
+
+    #[test]
+    fn split_tts_clauses_handles_empty_whitespace_and_punctuation_only() {
+        assert!(split_tts_clauses("").is_empty());
+        assert!(split_tts_clauses("   \n\t\r\n  ").is_empty());
+        assert!(split_tts_clauses("... ! ? ; : ,").is_empty());
+
+        let noisy =
+            "Opening Google Chrome now.   ! ?  \n\n  Let me know what you want to search for.";
+        let clauses = split_tts_clauses(noisy);
+        assert_eq!(
+            clauses,
+            vec![
+                "Opening Google Chrome now.",
+                "Let me know what you want to search for.",
+            ]
+        );
+        assert!(clauses.iter().all(|c| has_spoken_content(c)));
+    }
+
+    #[test]
+    fn stream_clauses_enqueues_first_clause_immediately_and_aborts_on_barge_in() {
+        let reply = "Opening Google Chrome now. Let me know what you want to search for. I can also open your bookmarks.";
+        let clauses = split_tts_clauses(reply);
+        assert_eq!(clauses.len(), 3);
+
+        // 1) Verify clause #0 is enqueued BEFORE clause #1 is even synthesized, full reply is
+        //    recorded in TranscriptEcho on clause #0 enqueue, and final receipt is returned.
+        let pm = Arc::new(Mutex::new(PlaybackMatch::new()));
+        let te = Arc::new(Mutex::new(TranscriptEcho::new()));
+        let render = Arc::new(WasapiRenderStream::open_headless(Arc::clone(&pm)));
+        let speaker = VoiceSpeaker::new(Arc::clone(&render), Arc::clone(&pm), Arc::clone(&te));
+        let mut echo_rec = Some(speaker.echo_recorder(render.generation()));
+        let events = std::cell::RefCell::new(Vec::<String>::new());
+        let mut enqueued_lens = Vec::new();
+        let final_idx = stream_clauses_with(
+            reply,
+            &clauses,
+            &|| false,
+            |c| {
+                events.borrow_mut().push(format!("synth:{c}"));
+                Ok((24_000, vec![100i16; 240]))
+            },
+            |_| unreachable!("fallback should not run"),
+            |_rate, pcm, is_first| {
+                if is_first && let Some(rec) = echo_rec.take() {
+                    rec(reply);
+                }
+                events
+                    .borrow_mut()
+                    .push(format!("enqueue:first={is_first}"));
+                enqueued_lens.push(pcm.len());
+                Some(enqueued_lens.len())
+            },
+        )
+        .unwrap();
+        let events = events.into_inner();
+        assert_eq!(final_idx, 3);
+        assert_eq!(events[0], format!("synth:{}", clauses[0]));
+        assert_eq!(events[1], "enqueue:first=true");
+        assert_eq!(events[2], format!("synth:{}", clauses[1]));
+        assert_eq!(events[3], "enqueue:first=false");
+        assert_eq!(enqueued_lens[0], 240);
+        // Clauses #2..N carry the 80 ms inter-clause breath gap (1_920 samples @ 24 kHz).
+        assert_eq!(enqueued_lens[1], 1_920 + 240);
+        assert_eq!(enqueued_lens[2], 1_920 + 240);
+        let now_s = speaker.now_secs();
+        assert!(
+            te.lock()
+                .unwrap()
+                .is_self_echo("let me know what you want to search for", now_s)
+        );
+        assert!(
+            !te.lock()
+                .unwrap()
+                .is_self_echo("stop opening google chrome", now_s)
+        );
+
+        // 2) Verify "stop" barge-in after clause #0 halts synthesis immediately before clause #1.
+        let start_gen = render.generation();
+        let mut synth_count = 0usize;
+        let err = stream_clauses_with(
+            reply,
+            &clauses,
+            &|| render.generation() != start_gen,
+            |_c| {
+                synth_count += 1;
+                Ok((24_000, vec![100i16; 240]))
+            },
+            |_| unreachable!("fallback should not run"),
+            |_rate, _pcm, _is_first| {
+                // Simulate "stop" barge-in right after clause #0 starts playing.
+                render.flush_immediate();
+                Some(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("interrupted"));
+        assert_eq!(
+            synth_count, 1,
+            "barge-in must halt before synthesizing clause #2"
+        );
     }
 }

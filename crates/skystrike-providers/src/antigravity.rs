@@ -30,14 +30,19 @@ use crate::{
 const ACP_TURN_TIMEOUT: Duration = Duration::from_secs(90);
 const ACP_VERIFY_TIMEOUT: Duration = Duration::from_secs(30);
 const ACP_PREWARM_TIMEOUT: Duration = Duration::from_secs(20);
+const ACP_STAGE_TIMEOUT: Duration = Duration::from_secs(10);
+const ACP_CONFIG_CONFIRM_WAIT: Duration = Duration::from_millis(150);
 const MAX_ACP_STDOUT_BYTES: usize = 4 * 1024 * 1024;
 
-/// Preferred model ranking for Antigravity live discovery.
+/// Preferred model ranking for Antigravity live discovery (fastest vision-accurate models first).
 const PRIORITY_MODELS: &[&str] = &[
+    "gemini-4-hydrogen-low",
+    "gemini-4-neon-low",
     "gemini-4-neon-medium",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-carbon-low",
     "gemini-4-neon-high",
     "gemini-4-carbon-medium",
-    "gemini-4-hydrogen-medium",
     "gemini-pro-orchestrator-neon",
 ];
 
@@ -436,6 +441,114 @@ fn extract_session_confirmed_model(
     }
 }
 
+fn extract_available_models(session_res: &Value) -> Vec<String> {
+    session_res
+        .pointer("/models/availableModels")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(|m| m["modelId"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StagedSession {
+    pub(crate) session_id: String,
+    pub(crate) confirmed_base: Option<String>,
+    pub(crate) confirmed_level: Option<String>,
+    pub(crate) available_models: Vec<String>,
+}
+
+impl StagedSession {
+    pub(crate) fn supports_model(&self, requested: &str) -> bool {
+        self.available_models.is_empty()
+            || self
+                .available_models
+                .iter()
+                .any(|id| probe_model_matches(ProviderRoute::AntigravityCli, requested, id))
+    }
+
+    pub(crate) fn matches_model(&self, requested: &str) -> bool {
+        !self.session_id.trim().is_empty()
+            && self.supports_model(requested)
+            && should_skip_set_model(
+                requested,
+                self.confirmed_base.as_deref(),
+                self.confirmed_level.as_deref(),
+            )
+    }
+
+    pub(crate) fn apply_config_update(&mut self, base: Option<String>, level: Option<String>) {
+        if base.is_some() {
+            self.confirmed_base = base;
+        }
+        if level.is_some() {
+            self.confirmed_level = level;
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ActiveSessionKey {
+    pub(crate) binary: PathBuf,
+    pub(crate) model: String,
+    pub(crate) session: StagedSession,
+}
+
+pub(crate) fn can_reuse_active_session(
+    reuse_active_session: bool,
+    active: Option<&ActiveSessionKey>,
+    binary: &Path,
+    model: &str,
+    client_alive: bool,
+) -> bool {
+    if !reuse_active_session || !client_alive {
+        return false;
+    }
+    let Some(active) = active else {
+        return false;
+    };
+    if active.binary != binary || active.session.session_id.trim().is_empty() {
+        return false;
+    }
+    if !probe_model_matches(ProviderRoute::AntigravityCli, model, &active.model) {
+        return false;
+    }
+    if !active.session.supports_model(model) {
+        return false;
+    }
+    if active.session.confirmed_base.is_some() {
+        return should_skip_set_model(
+            model,
+            active.session.confirmed_base.as_deref(),
+            active.session.confirmed_level.as_deref(),
+        );
+    }
+    true
+}
+
+#[derive(Clone, Copy)]
+enum SessionFilter<'a> {
+    IgnoreSessionUpdates,
+    Session(&'a str),
+}
+
+struct ResponseCollector<'a, F> {
+    filter: SessionFilter<'a>,
+    total_bytes: &'a mut usize,
+    confirmed_base: &'a mut Option<String>,
+    confirmed_level: &'a mut Option<String>,
+    reply_text: &'a mut String,
+    other_updates: Vec<(String, Option<String>, Option<String>)>,
+    on_delta: &'a mut F,
+}
+
 async fn write_json_line(
     stdin: &mut tokio::process::ChildStdin,
     payload: &Value,
@@ -476,6 +589,9 @@ struct WarmAcpClient {
     work: AcpScratch,
     supports_image: bool,
     next_id: u64,
+    ready_session: Option<StagedSession>,
+    last_session: Option<ActiveSessionKey>,
+    stdio_healthy: bool,
 }
 
 impl Drop for WarmAcpClient {
@@ -534,15 +650,22 @@ impl WarmAcpClient {
         let mut confirmed_level = None;
         let mut reply_text = String::new();
         let mut noop = |_: &str| {};
+        let mut stdio_healthy = true;
+        let mut collector = ResponseCollector {
+            filter: SessionFilter::IgnoreSessionUpdates,
+            total_bytes: &mut total_bytes,
+            confirmed_base: &mut confirmed_base,
+            confirmed_level: &mut confirmed_level,
+            reply_text: &mut reply_text,
+            other_updates: Vec::new(),
+            on_delta: &mut noop,
+        };
         let init_res = wait_for_response(
             &mut lines,
             &mut stdin,
             1,
-            &mut total_bytes,
-            &mut confirmed_base,
-            &mut confirmed_level,
-            &mut reply_text,
-            &mut noop,
+            &mut stdio_healthy,
+            &mut collector,
         )
         .await?;
 
@@ -559,11 +682,42 @@ impl WarmAcpClient {
             lines,
             supports_image,
             next_id: 2,
+            ready_session: None,
+            last_session: None,
+            stdio_healthy,
         })
     }
 
     fn is_alive(&mut self) -> bool {
         matches!(self.child.try_wait(), Ok(None))
+    }
+
+    fn has_ready_session_for(&self, preferred_model: Option<&str>) -> bool {
+        let Some(ready) = self.ready_session.as_ref() else {
+            return false;
+        };
+        match preferred_model.map(str::trim).filter(|m| !m.is_empty()) {
+            Some(model) => ready.matches_model(model),
+            None => !ready.session_id.trim().is_empty(),
+        }
+    }
+
+    fn apply_deferred_config_updates(
+        &mut self,
+        updates: Vec<(String, Option<String>, Option<String>)>,
+    ) {
+        for (sid, base, level) in updates {
+            if let Some(ready) = self.ready_session.as_mut()
+                && ready.session_id == sid
+            {
+                ready.apply_config_update(base.clone(), level.clone());
+            }
+            if let Some(last) = self.last_session.as_mut()
+                && last.session.session_id == sid
+            {
+                last.session.apply_config_update(base, level);
+            }
+        }
     }
 
     async fn shutdown(mut self) {
@@ -572,12 +726,269 @@ impl WarmAcpClient {
         let _ = self.child.wait().await;
     }
 
+    async fn create_fresh_session(&mut self) -> Result<StagedSession, ProviderError> {
+        let new_id = self.next_id;
+        self.next_id += 1;
+        if let Err(err) = write_json_line(
+            &mut self.stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": new_id,
+                "method": "session/new",
+                "params": {
+                    "cwd": self.work.0.to_string_lossy(),
+                    "mcpServers": []
+                }
+            }),
+        )
+        .await
+        {
+            self.stdio_healthy = false;
+            return Err(err);
+        }
+
+        let mut total_bytes = 0usize;
+        let mut confirmed_base = None;
+        let mut confirmed_level = None;
+        let mut reply_text = String::new();
+        let mut noop = |_: &str| {};
+        let mut collector = ResponseCollector {
+            filter: SessionFilter::IgnoreSessionUpdates,
+            total_bytes: &mut total_bytes,
+            confirmed_base: &mut confirmed_base,
+            confirmed_level: &mut confirmed_level,
+            reply_text: &mut reply_text,
+            other_updates: Vec::new(),
+            on_delta: &mut noop,
+        };
+        let session_res = wait_for_response(
+            &mut self.lines,
+            &mut self.stdin,
+            new_id,
+            &mut self.stdio_healthy,
+            &mut collector,
+        )
+        .await;
+        let other_updates = collector.other_updates;
+        self.apply_deferred_config_updates(other_updates);
+        let session_res = session_res?;
+
+        let session_id = session_res["sessionId"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| ProviderError::Transport("Antigravity ACP missing sessionId".into()))?
+            .to_owned();
+
+        extract_session_confirmed_model(&session_res, &mut confirmed_base, &mut confirmed_level);
+        let available_models = extract_available_models(&session_res);
+
+        Ok(StagedSession {
+            session_id,
+            confirmed_base,
+            confirmed_level,
+            available_models,
+        })
+    }
+
+    async fn set_session_model<F>(
+        &mut self,
+        session: &mut StagedSession,
+        model: &str,
+        total_bytes: &mut usize,
+        reply_text: &mut String,
+        on_delta: &mut F,
+    ) -> Result<(), ProviderError>
+    where
+        F: FnMut(&str),
+    {
+        let set_id = self.next_id;
+        self.next_id += 1;
+        if let Err(err) = write_json_line(
+            &mut self.stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": set_id,
+                "method": "session/set_model",
+                "params": {
+                    "sessionId": session.session_id,
+                    "modelId": model
+                }
+            }),
+        )
+        .await
+        {
+            self.stdio_healthy = false;
+            return Err(err);
+        }
+
+        let mut collector = ResponseCollector {
+            filter: SessionFilter::Session(&session.session_id),
+            total_bytes,
+            confirmed_base: &mut session.confirmed_base,
+            confirmed_level: &mut session.confirmed_level,
+            reply_text,
+            other_updates: Vec::new(),
+            on_delta,
+        };
+        let set_res = wait_for_response(
+            &mut self.lines,
+            &mut self.stdin,
+            set_id,
+            &mut self.stdio_healthy,
+            &mut collector,
+        )
+        .await;
+        let other_updates = collector.other_updates;
+        self.apply_deferred_config_updates(other_updates);
+        let set_res = set_res?;
+
+        extract_session_confirmed_model(
+            &set_res,
+            &mut session.confirmed_base,
+            &mut session.confirmed_level,
+        );
+        Ok(())
+    }
+
+    /// Absorbs the asynchronous `config_option_update` notification that `agy acp` emits
+    /// shortly after acknowledging `session/set_model`, confirming the staged model identity
+    /// while idle so Turn #1 starts `session/prompt` at t = 0 ms.
+    async fn await_staged_config_confirmation(
+        &mut self,
+        session: &mut StagedSession,
+        requested_model: &str,
+    ) -> Result<(), ProviderError> {
+        let deadline = Instant::now() + ACP_CONFIG_CONFIRM_WAIT;
+        let mut total_bytes = 0usize;
+        let mut other_updates = Vec::new();
+
+        while !session.matches_model(requested_model) {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            let next = match tokio::time::timeout(remaining, self.lines.next_line()).await {
+                Ok(Ok(Some(line))) => line,
+                Ok(Ok(None)) => {
+                    self.stdio_healthy = false;
+                    self.apply_deferred_config_updates(other_updates);
+                    return Err(ProviderError::Transport(
+                        "Antigravity ACP closed while confirming staged model".into(),
+                    ));
+                }
+                Ok(Err(e)) => {
+                    self.stdio_healthy = false;
+                    self.apply_deferred_config_updates(other_updates);
+                    return Err(ProviderError::Transport(format!(
+                        "Antigravity ACP read failed: {e}"
+                    )));
+                }
+                Err(_) => break,
+            };
+            total_bytes = total_bytes.saturating_add(next.len());
+            if total_bytes > MAX_ACP_STDOUT_BYTES {
+                self.stdio_healthy = false;
+                self.apply_deferred_config_updates(other_updates);
+                return Err(ProviderError::Transport(
+                    "Antigravity ACP response too large".into(),
+                ));
+            }
+            let trimmed = next.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let Ok(msg) = serde_json::from_str::<Value>(trimmed) else {
+                continue;
+            };
+            if let Some(method) = msg["method"].as_str() {
+                if let Some(req_id) = msg.get("id")
+                    && !req_id.is_null()
+                {
+                    if let Err(err) = deny_server_request(&mut self.stdin, method, req_id).await {
+                        self.stdio_healthy = false;
+                        self.apply_deferred_config_updates(other_updates);
+                        return Err(err);
+                    }
+                    continue;
+                }
+                if method == "session/update" {
+                    let mut reply_text = String::new();
+                    let mut noop = |_: &str| {};
+                    if let Err(err) = handle_session_update(
+                        &msg,
+                        SessionFilter::Session(&session.session_id),
+                        &mut session.confirmed_base,
+                        &mut session.confirmed_level,
+                        &mut reply_text,
+                        &mut other_updates,
+                        &mut noop,
+                    ) {
+                        self.stdio_healthy = false;
+                        self.apply_deferred_config_updates(other_updates);
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        self.apply_deferred_config_updates(other_updates);
+        Ok(())
+    }
+
+    async fn stage_ready_session(
+        &mut self,
+        preferred_model: Option<&str>,
+    ) -> Result<(), ProviderError> {
+        let preferred = preferred_model.map(str::trim).filter(|m| !m.is_empty());
+
+        let mut staged = match self.ready_session.take() {
+            Some(existing) if !existing.session_id.trim().is_empty() => existing,
+            _ => self.create_fresh_session().await?,
+        };
+
+        if let Some(target) = preferred
+            && validate_model_id(target).is_ok()
+            && staged.supports_model(target)
+            && !staged.matches_model(target)
+        {
+            let mut total_bytes = 0usize;
+            let mut reply_text = String::new();
+            let mut noop = |_: &str| {};
+            match self
+                .set_session_model(
+                    &mut staged,
+                    target,
+                    &mut total_bytes,
+                    &mut reply_text,
+                    &mut noop,
+                )
+                .await
+            {
+                Ok(()) => {
+                    if !staged.matches_model(target) {
+                        self.await_staged_config_confirmation(&mut staged, target)
+                            .await?;
+                    }
+                }
+                Err(ProviderError::Config(_)) if self.stdio_healthy => {
+                    // Keep the clean staged session; an actual turn will report Config errors.
+                }
+                Err(err) => return Err(err),
+            }
+        }
+
+        self.ready_session = Some(staged);
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn run_turn<F>(
         &mut self,
         model: &str,
         prompt: &str,
         image: Option<&VisionAttachment>,
+        reuse_active_session: bool,
         start: Instant,
+        used_reused_session: &mut bool,
         on_delta: &mut F,
     ) -> Result<StreamCompletionResult, ProviderError>
     where
@@ -590,90 +1001,46 @@ impl WarmAcpClient {
         }
 
         let mut total_bytes: usize = 0;
-        let mut confirmed_base: Option<String> = None;
-        let mut confirmed_level: Option<String> = None;
         let mut reply_text = String::new();
+        let binary = self.binary.clone();
+        let alive = self.is_alive();
 
-        // Fresh clean zero-MCP session on the already-warm ACP process.
-        let new_id = self.next_id;
-        self.next_id += 1;
-        write_json_line(
-            &mut self.stdin,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": new_id,
-                "method": "session/new",
-                "params": {
-                    "cwd": self.work.0.to_string_lossy(),
-                    "mcpServers": []
-                }
-            }),
-        )
-        .await?;
+        let (mut session, reusing_active) = if can_reuse_active_session(
+            reuse_active_session,
+            self.last_session.as_ref(),
+            &binary,
+            model,
+            alive,
+        ) {
+            let active = self.last_session.take().expect("checked above");
+            (active.session, true)
+        } else {
+            let staged = match self.ready_session.take() {
+                Some(staged) if !staged.session_id.trim().is_empty() => staged,
+                _ => self.create_fresh_session().await?,
+            };
+            (staged, false)
+        };
+        *used_reused_session = reusing_active;
 
-        let session_res = wait_for_response(
-            &mut self.lines,
-            &mut self.stdin,
-            new_id,
-            &mut total_bytes,
-            &mut confirmed_base,
-            &mut confirmed_level,
-            &mut reply_text,
-            on_delta,
-        )
-        .await?;
-
-        let session_id = session_res["sessionId"]
-            .as_str()
-            .filter(|s| !s.trim().is_empty())
-            .ok_or_else(|| ProviderError::Transport("Antigravity ACP missing sessionId".into()))?
-            .to_owned();
-
-        extract_session_confirmed_model(&session_res, &mut confirmed_base, &mut confirmed_level);
-
-        if let Some(available) = session_res
-            .pointer("/models/availableModels")
-            .and_then(Value::as_array)
-            && !available.is_empty()
-            && !available
-                .iter()
-                .filter_map(|m| m["modelId"].as_str())
-                .any(|id| probe_model_matches(ProviderRoute::AntigravityCli, model, id))
-        {
+        if !session.supports_model(model) {
+            if !reusing_active {
+                self.ready_session = Some(session);
+            }
             return Err(ProviderError::Config(
                 "Choose a model available on your Antigravity subscription.".into(),
             ));
         }
 
-        if !should_skip_set_model(model, confirmed_base.as_deref(), confirmed_level.as_deref()) {
-            let set_id = self.next_id;
-            self.next_id += 1;
-            write_json_line(
-                &mut self.stdin,
-                &json!({
-                    "jsonrpc": "2.0",
-                    "id": set_id,
-                    "method": "session/set_model",
-                    "params": {
-                        "sessionId": session_id,
-                        "modelId": model
-                    }
-                }),
-            )
-            .await?;
-
-            let set_res = wait_for_response(
-                &mut self.lines,
-                &mut self.stdin,
-                set_id,
+        if !reusing_active && !session.matches_model(model) {
+            self.set_session_model(
+                &mut session,
+                model,
                 &mut total_bytes,
-                &mut confirmed_base,
-                &mut confirmed_level,
                 &mut reply_text,
                 on_delta,
             )
             .await?;
-            extract_session_confirmed_model(&set_res, &mut confirmed_base, &mut confirmed_level);
         }
 
         let mut blocks = vec![json!({
@@ -690,37 +1057,53 @@ impl WarmAcpClient {
 
         let prompt_id = self.next_id;
         self.next_id += 1;
-        write_json_line(
+        if let Err(err) = write_json_line(
             &mut self.stdin,
             &json!({
                 "jsonrpc": "2.0",
                 "id": prompt_id,
                 "method": "session/prompt",
                 "params": {
-                    "sessionId": session_id,
+                    "sessionId": session.session_id,
                     "prompt": blocks
                 }
             }),
         )
-        .await?;
+        .await
+        {
+            self.stdio_healthy = false;
+            return Err(err);
+        }
 
+        let mut collector = ResponseCollector {
+            filter: SessionFilter::Session(&session.session_id),
+            total_bytes: &mut total_bytes,
+            confirmed_base: &mut session.confirmed_base,
+            confirmed_level: &mut session.confirmed_level,
+            reply_text: &mut reply_text,
+            other_updates: Vec::new(),
+            on_delta,
+        };
         let prompt_res = wait_for_response(
             &mut self.lines,
             &mut self.stdin,
             prompt_id,
-            &mut total_bytes,
-            &mut confirmed_base,
-            &mut confirmed_level,
-            &mut reply_text,
-            on_delta,
+            &mut self.stdio_healthy,
+            &mut collector,
         )
-        .await?;
+        .await;
+        let other_updates = collector.other_updates;
+        self.apply_deferred_config_updates(other_updates);
+        let prompt_res = prompt_res?;
 
         let stop_reason = prompt_res["stopReason"].as_str();
         let completed_cleanly = stop_reason == Some("end_turn") && !reply_text.trim().is_empty();
 
-        let served_model =
-            resolve_confirmed_model(model, confirmed_base.as_deref(), confirmed_level.as_deref());
+        let served_model = resolve_confirmed_model(
+            model,
+            session.confirmed_base.as_deref(),
+            session.confirmed_level.as_deref(),
+        );
         if let Some(ref served) = served_model
             && !probe_model_matches(ProviderRoute::AntigravityCli, model, served)
         {
@@ -734,6 +1117,12 @@ impl WarmAcpClient {
             ));
         }
 
+        self.last_session = Some(ActiveSessionKey {
+            binary: self.binary.clone(),
+            model: model.to_owned(),
+            session,
+        });
+
         Ok(StreamCompletionResult {
             text: reply_text,
             completed_cleanly: true,
@@ -743,8 +1132,18 @@ impl WarmAcpClient {
     }
 }
 
+static TURN_EPOCH: AtomicU64 = AtomicU64::new(0);
+static SHUTDOWN_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+struct InFlightPrewarm {
+    binary: PathBuf,
+    desired_model: Option<String>,
+    generation: u64,
+    join: tokio::task::JoinHandle<()>,
+}
+
 struct PrewarmState {
-    in_flight: Option<(PathBuf, u64, tokio::task::JoinHandle<()>)>,
+    in_flight: Option<InFlightPrewarm>,
     generation: u64,
 }
 
@@ -758,6 +1157,25 @@ fn prewarm_state() -> &'static std::sync::Mutex<PrewarmState> {
     })
 }
 
+fn is_prewarm_generation_current(generation: u64) -> bool {
+    prewarm_state()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .generation
+        == generation
+}
+
+fn current_desired_model(generation: u64, fallback: Option<&str>) -> Option<String> {
+    let state = prewarm_state().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(active) = state.in_flight.as_ref()
+        && active.generation == generation
+        && active.desired_model.is_some()
+    {
+        return active.desired_model.clone();
+    }
+    fallback.map(str::to_owned)
+}
+
 struct PrewarmGuard(u64);
 
 impl Drop for PrewarmGuard {
@@ -766,7 +1184,7 @@ impl Drop for PrewarmGuard {
             && state
                 .in_flight
                 .as_ref()
-                .is_some_and(|(_, generation, _)| *generation == self.0)
+                .is_some_and(|active| active.generation == self.0)
         {
             state.in_flight = None;
         }
@@ -779,74 +1197,107 @@ fn warm_acp_pool() -> &'static tokio::sync::Mutex<Option<WarmAcpClient>> {
 }
 
 /// Spawns a detached background task to start and `initialize` a warm `agy acp --stdio`
-/// worker process so Turn #1 avoids cold-start overhead.
+/// worker process AND pre-stage one clean zero-MCP `session/new` (plus `session/set_model`
+/// when `preferred_model` is provided) so Turn #1 starts `session/prompt` at t = 0 ms.
 ///
-/// Idempotent: returns immediately if a live warm ACP worker for `binary` is already pooled,
-/// if a prewarm for `binary` is already in-flight, if `binary` fails validation, or if no
-/// Tokio runtime is currently active.
-pub fn prewarm_antigravity_acp_background(binary: PathBuf) {
+/// Idempotent: returns immediately if a live warm ACP worker for `binary` already has a
+/// matching staged session, if a prewarm for `binary` is already in-flight (updating its
+/// desired model without restarting), if `binary` fails validation, or if no Tokio runtime
+/// is currently active.
+pub fn prewarm_antigravity_session_background(binary: PathBuf, preferred_model: Option<String>) {
     if validate_antigravity_binary(&binary).is_err() {
         return;
     }
     let Ok(handle) = tokio::runtime::Handle::try_current() else {
         return;
     };
+    let preferred_model = preferred_model
+        .map(|m| m.trim().to_owned())
+        .filter(|m| !m.is_empty() && validate_model_id(m).is_ok());
+
     if let Ok(mut slot) = warm_acp_pool().try_lock()
-        && slot
-            .as_mut()
-            .is_some_and(|existing| existing.binary == binary && existing.is_alive())
+        && slot.as_mut().is_some_and(|existing| {
+            existing.binary == binary
+                && existing.is_alive()
+                && existing.has_ready_session_for(preferred_model.as_deref())
+        })
     {
         return;
     }
 
+    let shutdown_epoch = SHUTDOWN_EPOCH.load(Ordering::Acquire);
     let replaced = {
         let mut state = prewarm_state().lock().unwrap_or_else(|e| e.into_inner());
-        if state
-            .in_flight
-            .as_ref()
-            .is_some_and(|(path, _, join)| path == &binary && !join.is_finished())
+        if let Some(active) = state.in_flight.as_mut()
+            && !active.join.is_finished()
+            && active.binary == binary
         {
+            if preferred_model.is_some() {
+                active.desired_model = preferred_model;
+            }
             return;
         }
-        let previous = state.in_flight.take().map(|(_, _, join)| join);
+        let previous = state.in_flight.take().map(|active| active.join);
         state.generation = state.generation.wrapping_add(1);
         let generation = state.generation;
         let task_binary = binary.clone();
+        let task_model = preferred_model.clone();
         let join = handle.spawn(async move {
             let _guard = PrewarmGuard(generation);
             let mut slot = warm_acp_pool().lock().await;
-            let still_current = prewarm_state()
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .generation
-                == generation;
-            if !still_current {
+            if SHUTDOWN_EPOCH.load(Ordering::Acquire) != shutdown_epoch
+                || !is_prewarm_generation_current(generation)
+            {
                 return;
             }
-            if let Some(existing) = slot.as_mut() {
+            let desired = current_desired_model(generation, task_model.as_deref());
+            if let Some(mut existing) = slot.take() {
                 if existing.binary == task_binary && existing.is_alive() {
+                    if existing.has_ready_session_for(desired.as_deref()) {
+                        *slot = Some(existing);
+                        return;
+                    }
+                    let staged = tokio::time::timeout(
+                        ACP_STAGE_TIMEOUT,
+                        existing.stage_ready_session(desired.as_deref()),
+                    )
+                    .await;
+                    if matches!(staged, Ok(Ok(())))
+                        && SHUTDOWN_EPOCH.load(Ordering::Acquire) == shutdown_epoch
+                    {
+                        *slot = Some(existing);
+                    } else {
+                        existing.shutdown().await;
+                    }
                     return;
                 }
-                if let Some(stale) = slot.take() {
-                    stale.shutdown().await;
-                }
+                existing.shutdown().await;
             }
-            if let Ok(Ok(client)) =
-                tokio::time::timeout(ACP_PREWARM_TIMEOUT, WarmAcpClient::spawn(&task_binary)).await
-            {
-                let still_current = prewarm_state()
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .generation
-                    == generation;
-                if still_current {
+            let spawned = tokio::time::timeout(ACP_PREWARM_TIMEOUT, async {
+                let mut client = WarmAcpClient::spawn(&task_binary).await?;
+                let latest_desired = current_desired_model(generation, desired.as_deref());
+                client
+                    .stage_ready_session(latest_desired.as_deref())
+                    .await?;
+                Ok::<WarmAcpClient, ProviderError>(client)
+            })
+            .await;
+            if let Ok(Ok(client)) = spawned {
+                if SHUTDOWN_EPOCH.load(Ordering::Acquire) == shutdown_epoch
+                    && is_prewarm_generation_current(generation)
+                {
                     *slot = Some(client);
                 } else {
                     client.shutdown().await;
                 }
             }
         });
-        state.in_flight = Some((binary, generation, join));
+        state.in_flight = Some(InFlightPrewarm {
+            binary,
+            desired_model: preferred_model,
+            generation,
+            join,
+        });
         previous
     };
 
@@ -855,13 +1306,104 @@ pub fn prewarm_antigravity_acp_background(binary: PathBuf) {
     }
 }
 
-/// Cleanly terminates any in-flight prewarm task and any cached warm `agy acp --stdio`
+/// Spawns a detached background task to start and `initialize` a warm `agy acp --stdio`
+/// worker process and pre-stage a clean zero-MCP session so Turn #1 avoids cold-start overhead.
+pub fn prewarm_antigravity_acp_background(binary: PathBuf) {
+    prewarm_antigravity_session_background(binary, None);
+}
+
+/// Schedules a lightweight idle background task right after a successful turn to pre-stage the
+/// NEXT clean zero-MCP `session/new` + `session/set_model(model)`. Uses non-blocking `try_lock`
+/// and generation/epoch checks so it never blocks an incoming turn or leaves a stale lock.
+fn schedule_post_turn_stage(binary: PathBuf, model: String, expected_turn_epoch: u64) {
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let shutdown_epoch = SHUTDOWN_EPOCH.load(Ordering::Acquire);
+    let mut state = prewarm_state().lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(active) = state.in_flight.as_mut()
+        && !active.join.is_finished()
+    {
+        if active.binary == binary {
+            active.desired_model = Some(model);
+        }
+        return;
+    }
+
+    state.generation = state.generation.wrapping_add(1);
+    let generation = state.generation;
+    let task_binary = binary.clone();
+    let task_model = model.clone();
+    let join = handle.spawn(async move {
+        let _guard = PrewarmGuard(generation);
+        // Yield once so an immediate back-to-back multi-step round claims the pool first.
+        tokio::task::yield_now().await;
+
+        if SHUTDOWN_EPOCH.load(Ordering::Acquire) != shutdown_epoch
+            || TURN_EPOCH.load(Ordering::Acquire) != expected_turn_epoch
+            || !is_prewarm_generation_current(generation)
+        {
+            return;
+        }
+
+        let mut slot = match warm_acp_pool().try_lock() {
+            Ok(guard) => guard,
+            Err(_) => return,
+        };
+
+        if SHUTDOWN_EPOCH.load(Ordering::Acquire) != shutdown_epoch
+            || TURN_EPOCH.load(Ordering::Acquire) != expected_turn_epoch
+            || !is_prewarm_generation_current(generation)
+        {
+            return;
+        }
+
+        let Some(mut client) = slot.take() else {
+            return;
+        };
+
+        if client.binary != task_binary || !client.is_alive() {
+            client.shutdown().await;
+            return;
+        }
+
+        let desired = current_desired_model(generation, Some(&task_model));
+        if client.has_ready_session_for(desired.as_deref()) {
+            *slot = Some(client);
+            return;
+        }
+
+        let staged = tokio::time::timeout(
+            ACP_STAGE_TIMEOUT,
+            client.stage_ready_session(desired.as_deref()),
+        )
+        .await;
+
+        if matches!(staged, Ok(Ok(()))) && SHUTDOWN_EPOCH.load(Ordering::Acquire) == shutdown_epoch
+        {
+            *slot = Some(client);
+        } else {
+            client.shutdown().await;
+        }
+    });
+
+    state.in_flight = Some(InFlightPrewarm {
+        binary,
+        desired_model: Some(model),
+        generation,
+        join,
+    });
+}
+
+/// Cleanly terminates any in-flight prewarm/staging task and any cached warm `agy acp --stdio`
 /// worker process.
 pub async fn shutdown_warm_antigravity_pool() {
+    SHUTDOWN_EPOCH.fetch_add(1, Ordering::AcqRel);
+    TURN_EPOCH.fetch_add(1, Ordering::AcqRel);
     let in_flight = {
         let mut state = prewarm_state().lock().unwrap_or_else(|e| e.into_inner());
         state.generation = state.generation.wrapping_add(1);
-        state.in_flight.take().map(|(_, _, join)| join)
+        state.in_flight.take().map(|active| active.join)
     };
     if let Some(join) = in_flight {
         join.abort();
@@ -876,13 +1418,36 @@ pub async fn shutdown_warm_antigravity_pool() {
 /// Streaming variant of [`run_hardened_antigravity_turn`] that invokes `on_delta` for each
 /// `agent_message_chunk` text fragment as it arrives over ACP stdio.
 ///
-/// Reuses one persistent warm `agy acp --stdio` child process across turns (still opening a
-/// fresh zero-MCP `session/new` per turn) to eliminate multi-second cold-start overhead.
+/// Reuses one persistent warm `agy acp --stdio` child process across turns with a clean
+/// zero-MCP session per turn (pre-staged while idle for 0 ms critical-path setup).
 pub async fn run_hardened_antigravity_turn_streaming<F>(
     binary: &Path,
     model: &str,
     prompt: &str,
     image: Option<&VisionAttachment>,
+    on_delta: F,
+) -> Result<StreamCompletionResult, ProviderError>
+where
+    F: FnMut(&str),
+{
+    run_hardened_antigravity_turn_streaming_with_reuse(
+        binary, model, prompt, image, false, on_delta,
+    )
+    .await
+}
+
+/// Streaming multimodal turn against `agy acp --stdio` with optional multi-step session reuse.
+///
+/// When `reuse_active_session` is `true` (rounds 2..N of the same multi-step task), reuses the
+/// immediately preceding turn's `sessionId` when it still matches `model` and `binary` and the
+/// warm worker is alive, preserving server KV-cache with zero `session/new` overhead. On any
+/// transport error with a reused session, transparently falls back to a fresh session once.
+pub async fn run_hardened_antigravity_turn_streaming_with_reuse<F>(
+    binary: &Path,
+    model: &str,
+    prompt: &str,
+    image: Option<&VisionAttachment>,
+    reuse_active_session: bool,
     mut on_delta: F,
 ) -> Result<StreamCompletionResult, ProviderError>
 where
@@ -897,14 +1462,38 @@ where
         ));
     }
 
+    let turn_epoch = TURN_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+
+    // Abort any in-flight prewarm for a DIFFERENT binary so this turn never waits on it;
+    // for the SAME binary, hint our target model so in-flight pre-staging aligns with us.
+    let stale_prewarm = {
+        let mut state = prewarm_state().lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(active) = state.in_flight.as_mut()
+            && !active.join.is_finished()
+        {
+            if active.binary == binary {
+                active.desired_model = Some(model.to_owned());
+                None
+            } else {
+                state.generation = state.generation.wrapping_add(1);
+                state.in_flight.take().map(|f| f.join)
+            }
+        } else {
+            None
+        }
+    };
+    if let Some(join) = stale_prewarm {
+        join.abort();
+    }
+
     let start = Instant::now();
     let task = async {
         let mut slot = warm_acp_pool().lock().await;
-        let mut reused = false;
+        let mut reused_client = false;
         let mut client = match slot.take() {
             Some(mut existing) => {
                 if existing.binary == binary && existing.is_alive() {
-                    reused = true;
+                    reused_client = true;
                     existing
                 } else {
                     existing.shutdown().await;
@@ -914,37 +1503,95 @@ where
             None => WarmAcpClient::spawn(binary).await?,
         };
 
+        let mut used_reused_session = false;
         let attempt = client
-            .run_turn(model, prompt, image, start, &mut on_delta)
+            .run_turn(
+                model,
+                prompt,
+                image,
+                reuse_active_session,
+                start,
+                &mut used_reused_session,
+                &mut on_delta,
+            )
             .await;
 
         match attempt {
             Ok(res) => {
+                let needs_stage = !client.has_ready_session_for(Some(model));
                 *slot = Some(client);
-                Ok(res)
+                Ok((res, needs_stage))
             }
             Err(first_err) => {
-                client.shutdown().await;
-                // If a reused persistent process died mid-idle, transparently respawn once.
-                if reused && matches!(first_err, ProviderError::Transport(_)) {
-                    let mut fresh = WarmAcpClient::spawn(binary).await?;
-                    let retry = fresh
-                        .run_turn(model, prompt, image, start, &mut on_delta)
-                        .await;
-                    if retry.is_ok() {
-                        *slot = Some(fresh);
-                    } else {
-                        fresh.shutdown().await;
+                if matches!(first_err, ProviderError::Transport(_)) {
+                    // On a transport/protocol error with a reused session whose warm stdio
+                    // stream is still intact, fall back once to a fresh clean session.
+                    if used_reused_session && client.stdio_healthy && client.is_alive() {
+                        let mut retry_reused = false;
+                        let retry = client
+                            .run_turn(
+                                model,
+                                prompt,
+                                image,
+                                false,
+                                start,
+                                &mut retry_reused,
+                                &mut on_delta,
+                            )
+                            .await;
+                        return match retry {
+                            Ok(res) => {
+                                let needs_stage = !client.has_ready_session_for(Some(model));
+                                *slot = Some(client);
+                                Ok((res, needs_stage))
+                            }
+                            Err(retry_err) => {
+                                client.shutdown().await;
+                                Err(retry_err)
+                            }
+                        };
                     }
-                    retry
+
+                    client.shutdown().await;
+                    // If a reused worker or reused session failed with a transport error,
+                    // transparently respawn and fall back to a fresh session once.
+                    if reused_client || used_reused_session {
+                        let mut fresh = WarmAcpClient::spawn(binary).await?;
+                        let mut retry_reused = false;
+                        let retry = fresh
+                            .run_turn(
+                                model,
+                                prompt,
+                                image,
+                                false,
+                                start,
+                                &mut retry_reused,
+                                &mut on_delta,
+                            )
+                            .await;
+                        match retry {
+                            Ok(res) => {
+                                let needs_stage = !fresh.has_ready_session_for(Some(model));
+                                *slot = Some(fresh);
+                                Ok((res, needs_stage))
+                            }
+                            Err(retry_err) => {
+                                fresh.shutdown().await;
+                                Err(retry_err)
+                            }
+                        }
+                    } else {
+                        Err(first_err)
+                    }
                 } else {
+                    client.shutdown().await;
                     Err(first_err)
                 }
             }
         }
     };
 
-    match tokio::time::timeout(ACP_TURN_TIMEOUT, task).await {
+    let outcome = match tokio::time::timeout(ACP_TURN_TIMEOUT, task).await {
         Ok(res) => res,
         Err(_) => {
             // Any in-flight client was taken out of `warm_acp_pool()` and killed on drop when
@@ -954,37 +1601,138 @@ where
             {
                 hung.shutdown().await;
             }
-            Err(ProviderError::Transport("Antigravity CLI timed out".into()))
+            return Err(ProviderError::Transport("Antigravity CLI timed out".into()));
         }
+    };
+
+    let (res, needs_stage) = outcome?;
+    if needs_stage {
+        schedule_post_turn_stage(binary.to_path_buf(), model.to_owned(), turn_epoch);
+    }
+    Ok(res)
+}
+
+async fn deny_server_request(
+    stdin: &mut tokio::process::ChildStdin,
+    method: &str,
+    req_id: &Value,
+) -> Result<(), ProviderError> {
+    if method == "session/request_permission" {
+        write_json_line(
+            stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "outcome": {
+                        "outcome": "cancelled"
+                    }
+                }
+            }),
+        )
+        .await
+    } else {
+        write_json_line(
+            stdin,
+            &json!({
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {
+                    "code": -32601,
+                    "message": "Tool execution disabled"
+                }
+            }),
+        )
+        .await
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+fn handle_session_update<F>(
+    msg: &Value,
+    filter: SessionFilter<'_>,
+    confirmed_base: &mut Option<String>,
+    confirmed_level: &mut Option<String>,
+    reply_text: &mut String,
+    other_updates: &mut Vec<(String, Option<String>, Option<String>)>,
+    on_delta: &mut F,
+) -> Result<(), ProviderError>
+where
+    F: FnMut(&str),
+{
+    let update = &msg["params"]["update"];
+    let event_sid = msg.pointer("/params/sessionId").and_then(Value::as_str);
+    let matches_target = match filter {
+        SessionFilter::IgnoreSessionUpdates => event_sid.is_none(),
+        SessionFilter::Session(target) => event_sid.is_none_or(|sid| sid == target),
+    };
+
+    match update["sessionUpdate"].as_str() {
+        Some("agent_message_chunk") => {
+            if matches_target
+                && update["content"]["type"] == "text"
+                && let Some(chunk) = update["content"]["text"].as_str()
+                && !chunk.is_empty()
+            {
+                reply_text.push_str(chunk);
+                on_delta(chunk);
+            }
+        }
+        Some("config_option_update") => {
+            if let Some(opts) = update["configOptions"].as_array() {
+                let (b, l) = extract_config_model(opts);
+                if matches_target {
+                    if b.is_some() {
+                        *confirmed_base = b;
+                    }
+                    if l.is_some() {
+                        *confirmed_level = l;
+                    }
+                } else if let Some(sid) = event_sid
+                    && (b.is_some() || l.is_some())
+                {
+                    other_updates.push((sid.to_owned(), b, l));
+                }
+            }
+        }
+        Some("tool_call" | "tool_call_update") => {
+            if matches!(
+                update["status"].as_str(),
+                Some("completed" | "in_progress" | "running")
+            ) {
+                return Err(ProviderError::PolicyRejected(
+                    "Antigravity attempted tool execution during vision-only turn".into(),
+                ));
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 async fn wait_for_response<F>(
     lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
     stdin: &mut tokio::process::ChildStdin,
     expected_id: u64,
-    total_bytes: &mut usize,
-    confirmed_base: &mut Option<String>,
-    confirmed_level: &mut Option<String>,
-    reply_text: &mut String,
-    on_delta: &mut F,
+    stdio_healthy: &mut bool,
+    collector: &mut ResponseCollector<'_, F>,
 ) -> Result<Value, ProviderError>
 where
     F: FnMut(&str),
 {
     loop {
-        let Some(line) = lines
-            .next_line()
-            .await
-            .map_err(|e| ProviderError::Transport(format!("Antigravity ACP read failed: {e}")))?
+        let Some(line) = lines.next_line().await.map_err(|e| {
+            *stdio_healthy = false;
+            ProviderError::Transport(format!("Antigravity ACP read failed: {e}"))
+        })?
         else {
+            *stdio_healthy = false;
             return Err(ProviderError::Transport(
                 "Antigravity ACP closed before completing the turn".into(),
             ));
         };
-        *total_bytes = total_bytes.saturating_add(line.len());
-        if *total_bytes > MAX_ACP_STDOUT_BYTES {
+        *collector.total_bytes = collector.total_bytes.saturating_add(line.len());
+        if *collector.total_bytes > MAX_ACP_STDOUT_BYTES {
+            *stdio_healthy = false;
             return Err(ProviderError::Transport(
                 "Antigravity ACP response too large".into(),
             ));
@@ -1002,73 +1750,26 @@ where
             if let Some(req_id) = msg.get("id")
                 && !req_id.is_null()
             {
-                if method == "session/request_permission" {
-                    write_json_line(
-                        stdin,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "result": {
-                                "outcome": {
-                                    "outcome": "cancelled"
-                                }
-                            }
-                        }),
-                    )
-                    .await?;
-                } else {
-                    write_json_line(
-                        stdin,
-                        &json!({
-                            "jsonrpc": "2.0",
-                            "id": req_id,
-                            "error": {
-                                "code": -32601,
-                                "message": "Tool execution disabled"
-                            }
-                        }),
-                    )
-                    .await?;
+                if let Err(err) = deny_server_request(stdin, method, req_id).await {
+                    *stdio_healthy = false;
+                    return Err(err);
                 }
                 continue;
             }
 
-            if method == "session/update" {
-                let update = &msg["params"]["update"];
-                match update["sessionUpdate"].as_str() {
-                    Some("agent_message_chunk") => {
-                        if update["content"]["type"] == "text"
-                            && let Some(chunk) = update["content"]["text"].as_str()
-                            && !chunk.is_empty()
-                        {
-                            reply_text.push_str(chunk);
-                            on_delta(chunk);
-                        }
-                    }
-                    Some("config_option_update") => {
-                        if let Some(opts) = update["configOptions"].as_array() {
-                            let (b, l) = extract_config_model(opts);
-                            if b.is_some() {
-                                *confirmed_base = b;
-                            }
-                            if l.is_some() {
-                                *confirmed_level = l;
-                            }
-                        }
-                    }
-                    Some("tool_call" | "tool_call_update") => {
-                        if matches!(
-                            update["status"].as_str(),
-                            Some("completed" | "in_progress" | "running")
-                        ) {
-                            return Err(ProviderError::PolicyRejected(
-                                "Antigravity attempted tool execution during vision-only turn"
-                                    .into(),
-                            ));
-                        }
-                    }
-                    _ => {}
-                }
+            if method == "session/update"
+                && let Err(err) = handle_session_update(
+                    &msg,
+                    collector.filter,
+                    collector.confirmed_base,
+                    collector.confirmed_level,
+                    collector.reply_text,
+                    &mut collector.other_updates,
+                    collector.on_delta,
+                )
+            {
+                *stdio_healthy = false;
+                return Err(err);
             }
             continue;
         }
@@ -1122,10 +1823,12 @@ gemini-4-neon-xhigh\tGemini Neon (XHigh)
 gemini-4-neon-medium\tGemini Neon (Medium)
 gemini-4-neon-low\tGemini Neon (Low)
 gemini-4-carbon-medium\tGemini Carbon (Medium)
+gemini-4-carbon-low\tGemini Carbon (Low)
 gemini-4-carbon-high\tGemini Carbon (High)
 gemini-helium-high\tGemini Helium (High)
 gemini-helium-medium\tGemini Helium (Medium)
 gemini-4-hydrogen-medium\tGemini Hydrogen (Medium)
+gemini-4-hydrogen-low\tGemini Hydrogen (Low)
 gemini-pro-orchestrator-neon\tOrchestrator (Neon)
 gemini-old\tLegacy Model (Deprecated)
 claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)
@@ -1133,12 +1836,15 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
 ";
         let models = parse_antigravity_models(sample);
         assert_eq!(
-            &models[..5],
+            &models[..8],
             &[
+                "gemini-4-hydrogen-low",
+                "gemini-4-neon-low",
                 "gemini-4-neon-medium",
+                "gemini-4-hydrogen-medium",
+                "gemini-4-carbon-low",
                 "gemini-4-neon-high",
                 "gemini-4-carbon-medium",
-                "gemini-4-hydrogen-medium",
                 "gemini-pro-orchestrator-neon",
             ]
         );
@@ -1272,15 +1978,289 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
     }
 
     #[test]
+    fn staged_session_matching_and_available_models_checks() {
+        let mut staged = StagedSession {
+            session_id: "sess-ready-1".into(),
+            confirmed_base: Some("gemini-4-hydrogen".into()),
+            confirmed_level: Some("low".into()),
+            available_models: vec![
+                "gemini-4-hydrogen-low".into(),
+                "gemini-4-neon-low".into(),
+                "gemini-4-neon-medium".into(),
+            ],
+        };
+        assert!(staged.supports_model("gemini-4-hydrogen-low"));
+        assert!(staged.supports_model("gemini-4-neon-low"));
+        assert!(!staged.supports_model("gemini-4-carbon-high"));
+
+        assert!(staged.matches_model("gemini-4-hydrogen-low"));
+        assert!(!staged.matches_model("gemini-4-hydrogen-medium"));
+        assert!(!staged.matches_model("gemini-4-neon-low"));
+
+        staged.apply_config_update(Some("gemini-4-neon".into()), None);
+        assert_eq!(staged.confirmed_base.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(staged.confirmed_level.as_deref(), Some("low"));
+        assert!(staged.matches_model("gemini-4-neon-low"));
+        assert!(!staged.matches_model("gemini-4-hydrogen-low"));
+
+        // Empty available_models allows any confirmed match; empty session_id never matches.
+        let open_available = StagedSession {
+            session_id: "sess-open".into(),
+            confirmed_base: Some("gemini-4-hydrogen-low".into()),
+            confirmed_level: None,
+            available_models: Vec::new(),
+        };
+        assert!(open_available.supports_model("gemini-4-hydrogen-low"));
+        assert!(open_available.matches_model("gemini-4-hydrogen-low"));
+
+        let blank_id = StagedSession {
+            session_id: "   ".into(),
+            confirmed_base: Some("gemini-4-hydrogen".into()),
+            confirmed_level: Some("low".into()),
+            available_models: Vec::new(),
+        };
+        assert!(!blank_id.matches_model("gemini-4-hydrogen-low"));
+
+        let session_res = json!({
+            "models": {
+                "availableModels": [
+                    { "modelId": "gemini-4-hydrogen-low" },
+                    { "modelId": "  " },
+                    { "modelId": "gemini-4-neon-low" }
+                ]
+            }
+        });
+        assert_eq!(
+            extract_available_models(&session_res),
+            vec![
+                "gemini-4-hydrogen-low".to_owned(),
+                "gemini-4-neon-low".to_owned(),
+            ]
+        );
+    }
+
+    #[test]
+    fn reuse_active_session_key_checks() {
+        let bin = PathBuf::from(r"C:\Users\tester\AppData\Local\agy\bin\agy.exe");
+        let other_bin = PathBuf::from(r"C:\other\agy.exe");
+        let active = ActiveSessionKey {
+            binary: bin.clone(),
+            model: "gemini-4-hydrogen-low".into(),
+            session: StagedSession {
+                session_id: "sess-active-1".into(),
+                confirmed_base: Some("gemini-4-hydrogen".into()),
+                confirmed_level: Some("low".into()),
+                available_models: vec!["gemini-4-hydrogen-low".into(), "gemini-4-neon-low".into()],
+            },
+        };
+
+        assert!(can_reuse_active_session(
+            true,
+            Some(&active),
+            &bin,
+            "gemini-4-hydrogen-low",
+            true
+        ));
+        assert!(!can_reuse_active_session(
+            false,
+            Some(&active),
+            &bin,
+            "gemini-4-hydrogen-low",
+            true
+        ));
+        assert!(!can_reuse_active_session(
+            true,
+            Some(&active),
+            &bin,
+            "gemini-4-hydrogen-low",
+            false
+        ));
+        assert!(!can_reuse_active_session(
+            true,
+            None,
+            &bin,
+            "gemini-4-hydrogen-low",
+            true
+        ));
+        assert!(!can_reuse_active_session(
+            true,
+            Some(&active),
+            &other_bin,
+            "gemini-4-hydrogen-low",
+            true
+        ));
+        assert!(!can_reuse_active_session(
+            true,
+            Some(&active),
+            &bin,
+            "gemini-4-neon-low",
+            true
+        ));
+
+        let unconfirmed = ActiveSessionKey {
+            binary: bin.clone(),
+            model: "gemini-4-hydrogen-low".into(),
+            session: StagedSession {
+                session_id: "sess-active-2".into(),
+                confirmed_base: None,
+                confirmed_level: None,
+                available_models: Vec::new(),
+            },
+        };
+        assert!(can_reuse_active_session(
+            true,
+            Some(&unconfirmed),
+            &bin,
+            "gemini-4-hydrogen-low",
+            true
+        ));
+
+        let mismatched_confirmed = ActiveSessionKey {
+            binary: bin.clone(),
+            model: "gemini-4-hydrogen-low".into(),
+            session: StagedSession {
+                session_id: "sess-active-3".into(),
+                confirmed_base: Some("gemini-4-neon".into()),
+                confirmed_level: Some("medium".into()),
+                available_models: Vec::new(),
+            },
+        };
+        assert!(!can_reuse_active_session(
+            true,
+            Some(&mismatched_confirmed),
+            &bin,
+            "gemini-4-hydrogen-low",
+            true
+        ));
+    }
+
+    #[test]
+    fn session_update_routing_isolates_other_sessions() {
+        let mut base = Some("gemini-4-neon".to_owned());
+        let mut level = Some("low".to_owned());
+        let mut reply = String::new();
+        let mut other = Vec::new();
+        let mut deltas = Vec::new();
+
+        let other_cfg = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-staged-2",
+                "update": {
+                    "sessionUpdate": "config_option_update",
+                    "configOptions": [
+                        { "id": "model", "currentValue": "gemini-4-hydrogen" },
+                        { "id": "thought_level", "currentValue": "low" }
+                    ]
+                }
+            }
+        });
+        handle_session_update(
+            &other_cfg,
+            SessionFilter::Session("sess-active-1"),
+            &mut base,
+            &mut level,
+            &mut reply,
+            &mut other,
+            &mut |chunk| deltas.push(chunk.to_owned()),
+        )
+        .expect("other session config update should not error");
+        assert_eq!(base.as_deref(), Some("gemini-4-neon"));
+        assert_eq!(level.as_deref(), Some("low"));
+        assert_eq!(
+            other,
+            vec![(
+                "sess-staged-2".to_owned(),
+                Some("gemini-4-hydrogen".to_owned()),
+                Some("low".to_owned())
+            )]
+        );
+
+        let other_chunk = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-staged-2",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "WRONG" }
+                }
+            }
+        });
+        handle_session_update(
+            &other_chunk,
+            SessionFilter::Session("sess-active-1"),
+            &mut base,
+            &mut level,
+            &mut reply,
+            &mut other,
+            &mut |chunk| deltas.push(chunk.to_owned()),
+        )
+        .expect("other session chunk should be ignored");
+        assert!(reply.is_empty());
+        assert!(deltas.is_empty());
+
+        let own_chunk = json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": {
+                "sessionId": "sess-active-1",
+                "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": { "type": "text", "text": "OK" }
+                }
+            }
+        });
+        handle_session_update(
+            &own_chunk,
+            SessionFilter::Session("sess-active-1"),
+            &mut base,
+            &mut level,
+            &mut reply,
+            &mut other,
+            &mut |chunk| deltas.push(chunk.to_owned()),
+        )
+        .expect("matching session chunk should be delivered");
+        assert_eq!(reply, "OK");
+        assert_eq!(deltas, vec!["OK".to_owned()]);
+
+        let mut init_base = None;
+        let mut init_level = None;
+        let mut init_other = Vec::new();
+        handle_session_update(
+            &other_cfg,
+            SessionFilter::IgnoreSessionUpdates,
+            &mut init_base,
+            &mut init_level,
+            &mut reply,
+            &mut init_other,
+            &mut |chunk| deltas.push(chunk.to_owned()),
+        )
+        .expect("ignore filter should route updates to other_updates");
+        assert!(init_base.is_none());
+        assert!(init_level.is_none());
+        assert_eq!(init_other.len(), 1);
+    }
+
+    #[test]
     fn prewarm_outside_tokio_runtime_is_a_safe_noop() {
         prewarm_antigravity_acp_background(PathBuf::from("relative-agy.exe"));
         prewarm_antigravity_acp_background(env::temp_dir().join("nonexistent-skystrike-agy.exe"));
+        prewarm_antigravity_session_background(
+            env::temp_dir().join("nonexistent-skystrike-agy.exe"),
+            Some("gemini-4-hydrogen-low".into()),
+        );
     }
 
     #[tokio::test]
     async fn prewarm_skips_invalid_binary_and_shutdown_handles_idle_pool() {
         prewarm_antigravity_acp_background(PathBuf::from("relative-agy.exe"));
         prewarm_antigravity_acp_background(env::temp_dir().join("nonexistent-skystrike-agy.exe"));
+        prewarm_antigravity_session_background(
+            env::temp_dir().join("nonexistent-skystrike-agy.exe"),
+            Some("gemini-4-hydrogen-low".into()),
+        );
         assert!(
             prewarm_state()
                 .lock()
@@ -1302,7 +2282,7 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
         let models = discover_antigravity_models();
         assert_eq!(
             models.first().map(String::as_str),
-            Some("gemini-4-neon-medium")
+            Some("gemini-4-hydrogen-low")
         );
 
         let jpg_path =
@@ -1315,12 +2295,19 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
         );
 
         let turn1 =
-            run_hardened_antigravity_turn(&bin, "gemini-4-neon-medium", &prompt, Some(&frame))
+            run_hardened_antigravity_turn(&bin, "gemini-4-hydrogen-low", &prompt, Some(&frame))
                 .await;
         let turn2 = if turn1.is_ok() {
             Some(
-                run_hardened_antigravity_turn(&bin, "gemini-4-neon-medium", "Reply with OK.", None)
-                    .await,
+                run_hardened_antigravity_turn_streaming_with_reuse(
+                    &bin,
+                    "gemini-4-hydrogen-low",
+                    "Reply with OK.",
+                    None,
+                    true,
+                    |_| {},
+                )
+                .await,
             )
         } else {
             None
@@ -1333,7 +2320,7 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
             res1.latency_ms, res1.text
         );
         assert!(res1.completed_cleanly);
-        assert_eq!(res1.served_model.as_deref(), Some("gemini-4-neon-medium"));
+        assert_eq!(res1.served_model.as_deref(), Some("gemini-4-hydrogen-low"));
         let parsed = skystrike_core::parser::parse_planner_response_in_space(
             &res1.text,
             skystrike_core::CoordinateSpace::Norm1000,
@@ -1368,6 +2355,6 @@ claude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)
             "expected OK in Turn 2, got {}",
             res2.text
         );
-        assert_eq!(res2.served_model.as_deref(), Some("gemini-4-neon-medium"));
+        assert_eq!(res2.served_model.as_deref(), Some("gemini-4-hydrogen-low"));
     }
 }
