@@ -1787,8 +1787,24 @@ pub fn capture_uia_elements_for_hwnd(hwnd: isize) -> Result<Vec<UiElement>, WinE
             let h = HWND(hwnd as *mut std::ffi::c_void);
             let root = unsafe { automation.ElementFromHandleBuildCache(h, &cache_req) }
                 .map_err(|e| WinError::Os(format!("ElementFromHandleBuildCache: {e}")))?;
+            let mut wr = windows::Win32::Foundation::RECT::default();
+            let clip_rect =
+                if unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(h, &mut wr) }
+                    .is_ok()
+                    && wr.right > wr.left
+                    && wr.bottom > wr.top
+                {
+                    Some([
+                        wr.left.saturating_sub(4),
+                        wr.top.saturating_sub(4),
+                        wr.right.saturating_add(4),
+                        wr.bottom.saturating_add(4),
+                    ])
+                } else {
+                    None
+                };
             let mut elements = Vec::with_capacity(64);
-            unsafe { walk_cached_uia_element(&root, 0, &mut elements, &mut Vec::new()) };
+            unsafe { walk_cached_uia_element(&root, 0, clip_rect, &mut elements, &mut Vec::new()) };
             Ok(elements)
         })();
         if com_init {
@@ -1934,10 +1950,33 @@ pub(crate) fn matches_live_state(
     }
 }
 
+/// Returns `true` when `bounds` (`[left, top, right, bottom]`) overlaps `clip`.
+#[cfg(any(windows, test))]
+pub(crate) fn bounds_intersect_rect(bounds: [i32; 4], clip: [i32; 4]) -> bool {
+    bounds[2] > bounds[0]
+        && bounds[3] > bounds[1]
+        && bounds[2] > clip[0]
+        && bounds[0] < clip[2]
+        && bounds[3] > clip[1]
+        && bounds[1] < clip[3]
+}
+
+/// Leaf/item UIA roles that can be pruned without recursing when their valid bounding box lies
+/// completely outside the visible target window (eliminating thousands of scrolled-out Electron/
+/// Chromium DOM nodes that otherwise starve `MAX_UIA_ELEMENTS`).
+#[cfg(any(windows, test))]
+fn is_prunable_offscreen_role(role: &str) -> bool {
+    matches!(
+        role,
+        "ListItem" | "TreeItem" | "Button" | "Text" | "Link" | "Hyperlink" | "Image"
+    )
+}
+
 #[cfg(windows)]
 unsafe fn walk_cached_uia_element(
     el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
     depth: usize,
+    clip_rect: Option<[i32; 4]>,
     out: &mut Vec<UiElement>,
     focused: &mut Vec<usize>,
 ) -> bool {
@@ -1969,6 +2008,19 @@ unsafe fn walk_cached_uia_element(
     let ct = unsafe { el.CachedControlType() }
         .map(|id| uia_control_type_name(id.0))
         .unwrap_or("Other");
+    let has_focus = unsafe { el.CachedHasKeyboardFocus() }.is_ok_and(|b| b.as_bool());
+    let has_valid_bounds = bounds[2] > bounds[0] && bounds[3] > bounds[1];
+    let in_visible_window =
+        has_valid_bounds && clip_rect.is_none_or(|clip| bounds_intersect_rect(bounds, clip));
+    if !is_password
+        && !has_focus
+        && depth > 0
+        && has_valid_bounds
+        && !in_visible_window
+        && is_prunable_offscreen_role(ct)
+    {
+        return complete;
+    }
     let name = if is_password {
         "[REDACTED]".into()
     } else {
@@ -1979,11 +2031,10 @@ unsafe fn walk_cached_uia_element(
                 String::new()
             })
     };
-    let has_focus = unsafe { el.CachedHasKeyboardFocus() }.is_ok_and(|b| b.as_bool());
     if is_password
         || (!is_offscreen
-            && bounds[2] > bounds[0]
-            && bounds[3] > bounds[1]
+            && has_valid_bounds
+            && (in_visible_window || has_focus)
             && (!name.trim().is_empty() || (has_focus && matches!(ct, "Document" | "Edit"))))
     {
         if has_focus {
@@ -2035,7 +2086,8 @@ unsafe fn walk_cached_uia_element(
             return false;
         }
         if let Ok(child) = unsafe { children.GetElement(i) } {
-            complete &= unsafe { walk_cached_uia_element(&child, depth + 1, out, focused) };
+            complete &=
+                unsafe { walk_cached_uia_element(&child, depth + 1, clip_rect, out, focused) };
         } else {
             complete = false;
         }
@@ -2123,10 +2175,30 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
                                 Ok(root) => {
                                     elements.clear();
                                     focused.clear();
+                                    let mut wr = windows::Win32::Foundation::RECT::default();
+                                    let clip_rect = if unsafe {
+                                        windows::Win32::UI::WindowsAndMessaging::GetWindowRect(
+                                            h, &mut wr,
+                                        )
+                                    }
+                                    .is_ok()
+                                        && wr.right > wr.left
+                                        && wr.bottom > wr.top
+                                    {
+                                        Some([
+                                            wr.left.saturating_sub(4),
+                                            wr.top.saturating_sub(4),
+                                            wr.right.saturating_add(4),
+                                            wr.bottom.saturating_add(4),
+                                        ])
+                                    } else {
+                                        None
+                                    };
                                     let complete = unsafe {
                                         walk_cached_uia_element(
                                             &root,
                                             0,
+                                            clip_rect,
                                             &mut elements,
                                             &mut focused,
                                         )

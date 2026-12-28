@@ -105,6 +105,7 @@ pub(crate) struct DragOrigin {
     y: i32,
     turn_generation: u64,
     pub(crate) clipped: bool,
+    cancel_with_escape: bool,
 }
 
 impl SafetyHookState {
@@ -511,6 +512,28 @@ impl SafetyHookState {
             y,
             turn_generation,
             clipped,
+            cancel_with_escape: true,
+        });
+    }
+
+    /// Records a freehand canvas drag/stroke whose cleanup must release mouse buttons ONLY
+    /// without injecting `VK_ESCAPE` (which cancels/deletes active shapes in Paint/canvas apps).
+    #[cfg(windows)]
+    pub(crate) fn record_freehand_drag_origin(
+        &self,
+        button: u8,
+        x: i32,
+        y: i32,
+        turn_generation: u64,
+        clipped: bool,
+    ) {
+        *self.drag_origin.lock().unwrap_or_else(|e| e.into_inner()) = Some(DragOrigin {
+            button,
+            x,
+            y,
+            turn_generation,
+            clipped,
+            cancel_with_escape: false,
         });
     }
 
@@ -582,10 +605,12 @@ impl SafetyHookState {
             .map(|&vk| key(VIRTUAL_KEY(vk), KEYEVENTF_KEYUP))
             .collect();
         if let Some(origin) = drag {
-            // OLE QueryContinueDrag must see Escape before button-up. Both
-            // edges carry our tag and never count as physical Esc presses.
-            inputs.push(key(VK_ESCAPE, Default::default()));
-            inputs.push(key(VK_ESCAPE, KEYEVENTF_KEYUP));
+            if origin.cancel_with_escape {
+                // OLE QueryContinueDrag must see Escape before button-up. Both
+                // edges carry our tag and never count as physical Esc presses.
+                inputs.push(key(VK_ESCAPE, Default::default()));
+                inputs.push(key(VK_ESCAPE, KEYEVENTF_KEYUP));
+            }
             for (bit, up) in [
                 (1, MOUSEEVENTF_LEFTUP),
                 (2, MOUSEEVENTF_RIGHTUP),
@@ -954,6 +979,7 @@ mod tests {
             y: 30,
             turn_generation: state.turn_cancel_gen(),
             clipped: true,
+            cancel_with_escape: true,
         };
         let mut calls = 0;
         let mut unclipped = false;

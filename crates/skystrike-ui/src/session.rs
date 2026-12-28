@@ -2146,6 +2146,7 @@ struct Session {
     turn_ever_mutated: bool,
     turn_task_tier: TaskTier,
     turn_requested_model: Option<String>,
+    last_cmd_was_type: bool,
     auto_scroll_task: Option<AbortHandle>,
     pending_deictic_target: Option<(Instant, UiElement, Option<WindowIdentity>)>,
     work_verified_ok: bool,
@@ -2232,6 +2233,7 @@ impl Session {
             turn_ever_mutated: false,
             turn_task_tier: TaskTier::FastUi,
             turn_requested_model: None,
+            last_cmd_was_type: false,
             auto_scroll_task: None,
             pending_deictic_target: None,
             work_verified_ok: false,
@@ -4131,6 +4133,10 @@ impl Session {
                             }
                         }
                         self.s.turn_log[0].commands_executed += 1;
+                        self.last_cmd_was_type = matches!(
+                            cmd,
+                            ActionCommand::Type { .. } | ActionCommand::TypeElement { .. }
+                        );
                         // Any executed action (including hover `Move` over unlabeled icons)
                         // marks the round mutated so Round 2+ captures a fresh screenshot.
                         self.round_mutated = true;
@@ -4904,6 +4910,7 @@ impl Session {
         self.round_saw_done = false;
         self.round_saw_ask_user = false;
         self.turn_ever_mutated = false;
+        self.last_cmd_was_type = false;
         self.stop_auto_scroll();
         self.work_verified_ok = false;
         self.verify_attempts = 0;
@@ -5709,6 +5716,9 @@ impl Session {
             return;
         }
         if self.s.busy {
+            if self.try_dispatch_parallel_fast_command(text, source, stt_ms) {
+                return;
+            }
             self.enqueue_task(text, source, stt_ms, displayed);
             return;
         }
@@ -5740,6 +5750,7 @@ impl Session {
         self.round_saw_done = false;
         self.round_saw_ask_user = false;
         self.turn_ever_mutated = false;
+        self.last_cmd_was_type = false;
         self.stop_auto_scroll();
         self.work_verified_ok = false;
         self.verify_attempts = 0;
@@ -5981,34 +5992,110 @@ impl Session {
                 },
             };
         }
-        // In live Drive mode, when the user's OWN request explicitly asks to click a chat/prompt
-        // Send or Submit button (e.g. "click the send arrow button"), allow it directly without
-        // stalling on F8 — while STILL strictly blocking passwords, payments, purchases, deletes,
-        // transfers, authorizations, and any unrequested model-initiated Send clicks.
+        // In live Drive mode, when the user's OWN request explicitly asks to send/submit a chat
+        // message (e.g. "click the send arrow button" or "...and then send that"), allow the
+        // Send/Submit click OR Enter key directly without stalling on F8 — while STILL strictly
+        // blocking passwords, payments, purchases, deletes, transfers, authorizations, and any
+        // unrequested model-initiated Send/Enter actions.
         if self.live
             && self.s.mode == AgentMode::Drive
             && matches!(
                 self.s.permission,
                 PermissionMode::Auto | PermissionMode::Turbo
             )
-            && matches!(
+            && let SafetyDecision::RequireConfirm { ref reason, .. } = decision
+            && ((matches!(
                 cmd,
                 ActionCommand::Click { .. }
                     | ActionCommand::DoubleClick { .. }
                     | ActionCommand::ClickElement { .. }
                     | ActionCommand::InvokeElement { .. }
-            )
-            && let SafetyDecision::RequireConfirm { ref reason, .. } = decision
-            && is_explicit_user_send_click(
+            ) && is_explicit_user_send_click(
                 &self.turn_request,
                 reason,
                 cmd,
                 &self.s.latest_ui_elements,
-            )
+            )) || (matches!(cmd, ActionCommand::Press { .. })
+                && is_explicit_user_send_enter(&self.turn_request, reason, cmd)))
         {
             return SafetyDecision::Allow;
         }
         decision
+    }
+
+    /// Executes conflict-free hardware/media instant commands (volume, mute, media transport)
+    /// IMMEDIATELY in parallel (`0 ms` queue wait) while a slower visual/drawing task is running,
+    /// without touching pointer focus, `self.plan`, or `self.s.turn_log[0]`.
+    fn try_dispatch_parallel_fast_command(
+        &mut self,
+        text: &str,
+        source: &str,
+        stt_ms: f64,
+    ) -> bool {
+        if !matches!(self.s.mode, AgentMode::Drive | AgentMode::Background)
+            || self.hooks.is_aborted()
+        {
+            return false;
+        }
+        self.refresh_instant_context();
+        let Some(cmd) = match_instant(text, &self.instant) else {
+            return false;
+        };
+        if !is_zero_conflict_parallel_command(&cmd) {
+            return false;
+        }
+        let summary = format!("Express · {}", humanize_command(&cmd));
+        if self.live {
+            let hooks = self.hooks.clone();
+            let cmd_bg = cmd.clone();
+            tokio::spawn(async move {
+                let cancelled = || hooks.is_aborted();
+                match cmd_bg {
+                    ActionCommand::SetVolume { percent } => {
+                        let _ = skystrike_voice::wasapi::set_output_volume(percent, cancelled);
+                    }
+                    ActionCommand::MediaKey {
+                        action: action @ (MediaAction::Mute | MediaAction::Unmute),
+                    } => {
+                        let _ = skystrike_voice::wasapi::set_output_mute(
+                            action == MediaAction::Mute,
+                            cancelled,
+                        );
+                    }
+                    other => {
+                        let injector = WinInputInjector::new(hooks);
+                        let _ = injector.execute(&other).await;
+                    }
+                }
+            });
+        }
+        let record = SessionTurnRecord {
+            id: self.turn.saturating_add(100_000),
+            transcript: text.to_owned(),
+            action_summary: summary.clone(),
+            path_summary: "Express parallel (<1 ms)".into(),
+            commands_executed: 1,
+            latency: TurnLatencyMetrics {
+                stt_ms,
+                e2e_ms: stt_ms,
+                fast_path: true,
+                engine_used: source.to_owned(),
+                ..Default::default()
+            },
+            spoken_reply: None,
+            speech: SpeechState::Muted,
+            served_model: None,
+            attribution_line: format!("{source} · Express parallel (<1 ms)"),
+        };
+        if self.s.turn_log.is_empty() {
+            self.s.turn_log.push_front(record);
+        } else {
+            self.s.turn_log.insert(1, record);
+        }
+        self.s.turn_log.truncate(MAX_TURN_LOG);
+        self.s.status_message = summary;
+        self.sync_caption_banner();
+        true
     }
 
     fn preview_action(&mut self, index: usize, cmd: &ActionCommand, decision: &SafetyDecision) {
@@ -6698,6 +6785,7 @@ impl Session {
         self.desktop.transition = None;
         self.desktop.launch = None;
         self.plan.clear();
+        self.last_cmd_was_type = false;
         self.s.busy = false;
         self.s.thinking_summary = None;
         self.s.verifying_summary = None;
@@ -7594,6 +7682,20 @@ impl Session {
         let elements = self.s.latest_ui_elements.clone();
         let live = self.live;
         let wait_for_settle = self.plan.len() <= 1;
+        let post_type_settle_ms: u64 = if live
+            && self.last_cmd_was_type
+            && matches!(
+                cmd,
+                ActionCommand::Click { .. }
+                    | ActionCommand::DoubleClick { .. }
+                    | ActionCommand::ClickElement { .. }
+                    | ActionCommand::InvokeElement { .. }
+                    | ActionCommand::Press { .. }
+            ) {
+            60
+        } else {
+            0
+        };
         let click_borrow_target = (!private && live)
             .then(|| match &cmd {
                 ActionCommand::Click {
@@ -7640,6 +7742,11 @@ impl Session {
         self.task = Some(
             tokio::spawn(async move {
                 let run = async {
+                    if post_type_settle_ms > 0 {
+                        // Give React/Electron/browser editors a moment after typing to enable
+                        // their Send/Submit button before clicking or pressing Enter.
+                        tokio::time::sleep(Duration::from_millis(post_type_settle_ms)).await;
+                    }
                     let points = [
                         click_point(&cmd, target_element(&cmd, &elements)),
                         drop_point(&cmd),
@@ -8019,6 +8126,17 @@ pub(crate) fn is_explicit_user_send_click(
             }
             Ok(el.name.to_ascii_lowercase())
         })
+        .or_else(|| {
+            safety::action_targets(cmd, elements)
+                .ok()
+                .and_then(|t| t.primary)
+                .map(|el| {
+                    if el.is_password {
+                        return Err(());
+                    }
+                    Ok(el.name.to_ascii_lowercase())
+                })
+        })
         .transpose();
     let Ok(control_name) = control_name else {
         return false;
@@ -8048,6 +8166,78 @@ pub(crate) fn is_explicit_user_send_click(
         return false;
     }
     haystack.contains("send") || haystack.contains("submit")
+}
+
+/// Returns `true` when the user's OWN request explicitly asks to send/submit a chat message
+/// and the model presses `enter` or `ctrl+enter`, while strictly refusing destructive,
+/// financial, password, or unrequested submissions.
+pub(crate) fn is_explicit_user_send_enter(
+    request: &str,
+    reason: &str,
+    cmd: &ActionCommand,
+) -> bool {
+    let ActionCommand::Press { combo } = cmd else {
+        return false;
+    };
+    let norm = combo.trim().to_ascii_lowercase();
+    if !matches!(
+        norm.as_str(),
+        "enter" | "return" | "ctrl+enter" | "ctrl+return"
+    ) {
+        return false;
+    }
+    let req = request.trim().to_ascii_lowercase();
+    if !(req.contains("send") || req.contains("submit")) {
+        return false;
+    }
+    let r = reason.to_ascii_lowercase();
+    const FORBIDDEN: &[&str] = &[
+        "pay",
+        "payment",
+        "buy",
+        "checkout",
+        "purchase",
+        "place order",
+        "delete",
+        "remove",
+        "transfer",
+        "authorize",
+        "password",
+        "format",
+        "shutdown",
+        "alt+f4",
+        "close active window",
+    ];
+    if FORBIDDEN.iter().any(|word| r.contains(word)) {
+        return false;
+    }
+    r.contains("submission")
+        || r.contains("activation")
+        || r.contains("send")
+        || r.contains("submit")
+}
+
+/// Returns `true` for hardware/media instant commands that never touch pointer position,
+/// keyboard focus, or the active target window, so they can execute immediately in parallel
+/// without waiting behind a slow multi-step drawing or LLM task in `task_queue`.
+pub(crate) fn is_zero_conflict_parallel_command(cmd: &ActionCommand) -> bool {
+    match cmd {
+        ActionCommand::SetVolume { .. }
+        | ActionCommand::ToggleMute
+        | ActionCommand::MediaKey { .. } => true,
+        ActionCommand::Press { combo } => matches!(
+            combo.to_ascii_lowercase().as_str(),
+            "volume_up"
+                | "volume_down"
+                | "volume_mute"
+                | "mute"
+                | "media_play_pause"
+                | "media_stop"
+                | "media_next"
+                | "media_prev"
+        ),
+        _ => false,
+    }
 }
 
 pub(crate) fn request_implies_visual_verification(request: &str) -> bool {
@@ -8483,13 +8673,41 @@ pub(crate) fn format_compact_ui_controls(
         .unwrap_or_else(|| VisionGeometry::from_primary_or_cursor_monitor().monitor_rect);
     let mw = (i64::from(mr) - i64::from(ml)).max(1) as f64;
     let mh = (i64::from(mb) - i64::from(mt)).max(1) as f64;
-    let mut lines = Vec::new();
-    for (i, e) in elements
+    let mut ranked: Vec<(u8, usize, &UiElement)> = elements
         .iter()
         .enumerate()
         .filter(|(_, e)| !e.is_password && e.is_enabled)
-        .take(80)
-    {
+        .map(|(i, e)| {
+            let prio = if matches!(
+                e.control_type.as_str(),
+                "Button"
+                    | "SplitButton"
+                    | "Edit"
+                    | "ComboBox"
+                    | "CheckBox"
+                    | "RadioButton"
+                    | "TabItem"
+                    | "MenuItem"
+                    | "Slider"
+                    | "Link"
+                    | "Hyperlink"
+            ) || (e.name.starts_with("Using ") && e.name.contains(" on Canvas"))
+            {
+                0
+            } else if matches!(
+                e.control_type.as_str(),
+                "ListItem" | "TreeItem" | "Document" | "Tab"
+            ) {
+                1
+            } else {
+                2
+            };
+            (prio, i, e)
+        })
+        .collect();
+    ranked.sort_by_key(|&(prio, idx, _)| (prio, idx));
+    let mut lines = Vec::new();
+    for (_, i, e) in ranked.into_iter().take(80) {
         let role = e.control_type.replace(['|', '\r', '\n'], " ");
         let name = truncate_preview(&e.name, 100).replace(['|', '\r', '\n'], " ");
         let [x1, y1, x2, y2] = e.bounds;
@@ -13956,5 +14174,97 @@ mod tests {
             antigravity_fast_model_for_tier("gemini-helium-medium", TaskTier::DeepCreative),
             "gemini-helium-medium"
         );
+    }
+
+    #[test]
+    fn explicit_send_enter_and_compact_ui_prioritization_and_express_parallel_lane() {
+        let enter = ActionCommand::Press {
+            combo: "enter".into(),
+        };
+        assert!(is_explicit_user_send_enter(
+            "say hey and then send that",
+            "Possible submission or activation (enter) · Edit “Chat”",
+            &enter
+        ));
+        assert!(!is_explicit_user_send_enter(
+            "type hello in chat",
+            "Possible submission or activation (enter) · Edit “Chat”",
+            &enter
+        ));
+        assert!(!is_explicit_user_send_enter(
+            "send payment",
+            "Possible submission or activation (enter) · Button “Pay now”",
+            &enter
+        ));
+
+        // 110 passive Text rows before a visible Send button + Paint tool status group.
+        let mut els = Vec::new();
+        for i in 0..110 {
+            els.push(UiElement {
+                runtime_id: vec![1, i],
+                name: format!("Chat line {i}"),
+                control_type: "Text".into(),
+                bounds: [100, 100 + i, 500, 120 + i],
+                is_enabled: true,
+                is_password: false,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            });
+        }
+        els.push(UiElement {
+            runtime_id: vec![2, 1],
+            name: "Send".into(),
+            control_type: "Button".into(),
+            bounds: [1800, 970, 1830, 1000],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        });
+        els.push(UiElement {
+            runtime_id: vec![2, 2],
+            name: "Using Brush tool on Canvas".into(),
+            control_type: "Group".into(),
+            bounds: [300, 300, 1600, 900],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        });
+        let compact = format_compact_ui_controls(&els, Some([0, 0, 1920, 1080]));
+        assert!(compact.contains("111|Button|Send|"));
+        assert!(compact.contains("112|Group|Using Brush tool on Canvas|"));
+
+        // Express parallel bypass: volume/media executes immediately while busy without queuing;
+        // pointer/window commands still wait sequentially in task_queue.
+        let mut session = actor();
+        session.s.mode = AgentMode::Drive;
+        session.s.busy = true;
+        session.s.turn_log.push_front(SessionTurnRecord {
+            id: 1,
+            transcript: "draw a dog".into(),
+            action_summary: "Drawing".into(),
+            path_summary: "Antigravity".into(),
+            commands_executed: 0,
+            latency: TurnLatencyMetrics::default(),
+            spoken_reply: None,
+            speech: SpeechState::Muted,
+            served_model: None,
+            attribution_line: String::new(),
+        });
+        session.submit("set volume to 40", "Voice", 12.0);
+        assert!(session.task_queue.is_empty());
+        assert_eq!(session.s.turn_log[0].transcript, "draw a dog");
+        assert_eq!(
+            session.s.turn_log[1].path_summary,
+            "Express parallel (<1 ms)"
+        );
+
+        session.submit("open chrome", "Voice", 12.0);
+        assert_eq!(session.task_queue.len(), 1);
+        assert_eq!(session.task_queue[0].text, "open chrome");
     }
 }

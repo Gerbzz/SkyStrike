@@ -152,10 +152,29 @@ const CANVAS_TYPE_BATCH_DELAY_MS: u64 = 4;
 const LIVELY_SURFACE_PROBE_MS: u64 = 12;
 /// Number of interpolated pointer steps for a smooth freehand canvas/viewport drag stroke.
 #[cfg(any(windows, test))]
-const FREEHAND_DRAG_STEPS: usize = 10;
-/// Per-step interval (ms) for a smooth freehand canvas drag (`10 × 4 ms = 40 ms` per stroke).
+const FREEHAND_DRAG_STEPS: usize = 12;
+/// Per-step interval (ms) for a smooth freehand canvas drag so WinUI 3 / DirectInk canvases
+/// (like Windows 11 Paint) sample every point across distinct 60 Hz frames without coalescing.
 #[cfg(any(windows, test))]
-const FREEHAND_DRAG_STEP_MS: u64 = 4;
+const FREEHAND_DRAG_STEP_MS: u64 = 6;
+/// Per-step interval (ms) for continuous multi-point freehand `stroke` curves.
+#[cfg(any(windows, test))]
+const FREEHAND_STROKE_STEP_MS: u64 = 6;
+/// Pre-press hover settle (ms) before `LEFTDOWN` on a freehand canvas.
+#[cfg(windows)]
+const FREEHAND_HOVER_SETTLE_MS: u64 = 8;
+/// Hold settle (ms) after `LEFTDOWN` before first drag step so canvas apps register pen-down.
+#[cfg(windows)]
+const FREEHAND_PRESS_HOLD_MS: u64 = 16;
+/// Final-point settle (ms) before `LEFTUP` so canvas apps capture the closing coordinate.
+#[cfg(windows)]
+const FREEHAND_RELEASE_SETTLE_MS: u64 = 16;
+/// Post-`LEFTUP` commit settle (ms) so consecutive Paint/canvas strokes never collide in one frame.
+#[cfg(windows)]
+const FREEHAND_COMMIT_SETTLE_MS: u64 = 28;
+/// Settle duration (ms) after activating an unfocused target window before clicking a button.
+#[cfg(windows)]
+const CLICK_ACTIVATE_SETTLE_MS: u64 = 35;
 
 /// Returns `true` when a Win32 control class (`RichEditD2DPT`, `RichEdit*`, legacy `Edit`)
 /// requires single-codepoint `15 ms/char` `VK_PACKET` pacing instead of 32-unit bursts.
@@ -1112,6 +1131,18 @@ impl WinInputInjector {
         {
             self.check_point(hwnd, x, y)?;
             send_exact(&[absolute_move(x, y)])?;
+            // Wait up to 6 ms for the Windows Raw Input Thread to apply `SendInput`
+            // before failing with a false cursor-drift error during rapid canvas strokes.
+            for attempt in 0..=6 {
+                match self.check_cursor(hwnd, Some((x, y))) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if attempt < 6 && e == "Cursor moved off the requested point" => {
+                        self.ensure_safe()?;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             self.check_cursor(hwnd, Some((x, y)))
         }
         #[cfg(not(windows))]
@@ -1391,31 +1422,48 @@ impl WinInputInjector {
 
                     let mut guard = PointerGuard::save(self)?;
                     self.move_pointer(hwnd, x1, y1)?;
+                    tokio::time::sleep(Duration::from_millis(FREEHAND_HOVER_SETTLE_MS)).await;
                     check_freehand_point(x1, y1)?;
                     check_freehand_point(x2, y2)?;
                     self.check_cursor(hwnd, Some((x1, y1)))?;
                     send_exact(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])?;
-                    guard.begin_drag(self.generation, x1, y1);
-                    guard
+                    guard.begin_freehand_drag(self.generation, x1, y1);
+                    let res = guard
                         .finish_drag(
-                            async { check_freehand_point(x1, y1) },
-                            run_freehand_drag_steps_with(
-                                x1,
-                                y1,
-                                x2,
-                                y2,
-                                FREEHAND_DRAG_STEPS,
-                                FREEHAND_DRAG_STEP_MS,
-                                check_freehand_point,
-                                |ix, iy| self.move_pointer(hwnd, ix, iy),
-                                |ms| tokio::time::sleep(Duration::from_millis(ms)),
-                            ),
+                            async {
+                                tokio::time::sleep(Duration::from_millis(FREEHAND_PRESS_HOLD_MS))
+                                    .await;
+                                check_freehand_point(x1, y1)
+                            },
+                            async {
+                                run_freehand_drag_steps_with(
+                                    x1,
+                                    y1,
+                                    x2,
+                                    y2,
+                                    FREEHAND_DRAG_STEPS,
+                                    FREEHAND_DRAG_STEP_MS,
+                                    check_freehand_point,
+                                    |ix, iy| self.move_pointer(hwnd, ix, iy),
+                                    |ms| tokio::time::sleep(Duration::from_millis(ms)),
+                                )
+                                .await?;
+                                tokio::time::sleep(Duration::from_millis(
+                                    FREEHAND_RELEASE_SETTLE_MS,
+                                ))
+                                .await;
+                                check_freehand_point(x2, y2)
+                            },
                             async { Err("No cursor rollback on freehand canvas drag".into()) },
                             || Ok(()),
                             crate::hooks::send_inputs,
                             crate::hooks::release_cursor,
                         )
-                        .await
+                        .await;
+                    if res.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(FREEHAND_COMMIT_SETTLE_MS)).await;
+                    }
+                    res
                 }
                 _ => Err("Cannot drag without two verified controls".into()),
             }
@@ -1460,28 +1508,42 @@ impl WinInputInjector {
                 check_freehand_point(px, py)?;
             }
             let (x0, y0) = points[0];
+            let (x_end, y_end) = *points.last().expect("points.len() >= 2");
             let mut guard = PointerGuard::save(self)?;
             self.move_pointer(hwnd, x0, y0)?;
+            tokio::time::sleep(Duration::from_millis(FREEHAND_HOVER_SETTLE_MS)).await;
             check_freehand_point(x0, y0)?;
             self.check_cursor(hwnd, Some((x0, y0)))?;
             send_exact(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])?;
-            guard.begin_drag(self.generation, x0, y0);
-            guard
+            guard.begin_freehand_drag(self.generation, x0, y0);
+            let res = guard
                 .finish_drag(
-                    async { check_freehand_point(x0, y0) },
-                    run_freehand_stroke_points_with(
-                        points,
-                        2,
-                        check_freehand_point,
-                        |ix, iy| self.move_pointer(hwnd, ix, iy),
-                        |ms| tokio::time::sleep(Duration::from_millis(ms)),
-                    ),
+                    async {
+                        tokio::time::sleep(Duration::from_millis(FREEHAND_PRESS_HOLD_MS)).await;
+                        check_freehand_point(x0, y0)
+                    },
+                    async {
+                        run_freehand_stroke_points_with(
+                            points,
+                            FREEHAND_STROKE_STEP_MS,
+                            check_freehand_point,
+                            |ix, iy| self.move_pointer(hwnd, ix, iy),
+                            |ms| tokio::time::sleep(Duration::from_millis(ms)),
+                        )
+                        .await?;
+                        tokio::time::sleep(Duration::from_millis(FREEHAND_RELEASE_SETTLE_MS)).await;
+                        check_freehand_point(x_end, y_end)
+                    },
                     async { Err("No cursor rollback on freehand canvas stroke".into()) },
                     || Ok(()),
                     crate::hooks::send_inputs,
                     crate::hooks::release_cursor,
                 )
-                .await
+                .await;
+            if res.is_ok() {
+                tokio::time::sleep(Duration::from_millis(FREEHAND_COMMIT_SETTLE_MS)).await;
+            }
+            res
         }
         #[cfg(not(windows))]
         {
@@ -2091,7 +2153,7 @@ async fn run_freehand_stroke_points_with<F: std::future::Future<Output = ()>>(
         let (x2, y2) = segment[1];
         let dist =
             ((i64::from(x2) - i64::from(x1)) as f64).hypot((i64::from(y2) - i64::from(y1)) as f64);
-        let steps = ((dist / 16.0).ceil() as usize).clamp(3, 12);
+        let steps = ((dist / 8.0).ceil() as usize).clamp(4, 24);
         for step in 1..=steps {
             let (ix, iy) = interpolate_drag_point(x1, y1, x2, y2, step, steps);
             check_step(ix, iy)?;
@@ -2990,6 +3052,14 @@ impl<'a> PointerGuard<'a> {
         // An ordinary drag never clips, so it must leave ClipCursor alone.
         let clipped = self.clip.take().is_some();
         self.safety.record_drag_origin(1, x, y, turn, clipped);
+    }
+
+    fn begin_freehand_drag(&mut self, turn: u64, x: i32, y: i32) {
+        self.restore = false;
+        self.drag_turn = Some(turn);
+        let clipped = self.clip.take().is_some();
+        self.safety
+            .record_freehand_drag_origin(1, x, y, turn, clipped);
     }
 
     async fn finish_drag(
@@ -4181,10 +4251,64 @@ fn click_with_mouse_borrow_with(
     action_res
 }
 
+/// Activates an unfocused application window at `(x, y)` before clicking so Electron, Chromium,
+/// VS Code, Antigravity, and WinUI 3 buttons fire `onClick` on the first click instead of only
+/// activating the window. Skips SkyStrike's own windows and desktop/taskbar shell chrome.
+#[cfg(windows)]
+fn activate_unfocused_window_at_point(x: i32, y: i32, abort: &AtomicBool) {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GA_ROOT, GetAncestor, GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+        WindowFromPoint,
+    };
+    if abort.load(Ordering::Acquire) {
+        return;
+    }
+    let root = unsafe {
+        let hit = WindowFromPoint(POINT { x, y });
+        if hit.is_invalid() {
+            return;
+        }
+        let r = GetAncestor(hit, GA_ROOT);
+        if r.is_invalid() { hit } else { r }
+    };
+    if root == unsafe { GetForegroundWindow() } {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(root, Some(&mut pid));
+    }
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    let mut class_buf = [0u16; 96];
+    let n = unsafe { GetClassNameW(root, &mut class_buf) };
+    if n > 0 {
+        let cls = String::from_utf16_lossy(&class_buf[..n as usize]).to_ascii_lowercase();
+        if matches!(
+            cls.as_str(),
+            "shell_traywnd"
+                | "shell_secondarytraywnd"
+                | "progman"
+                | "workerw"
+                | "notifyiconoverflowwindow"
+        ) {
+            return;
+        }
+    }
+    if crate::uia_worker::refocus_target_window(root.0 as isize).is_ok() {
+        let _ = sleep_abortable_with(CLICK_ACTIVATE_SETTLE_MS, abort, |ms| {
+            std::thread::sleep(Duration::from_millis(ms))
+        });
+    }
+}
+
 /// OpenSky-style non-fighting mouse borrow-and-return click:
 /// 1. Waits up to 400 ms if the user is holding a mouse button, yielding cleanly if still dragging.
-/// 2. Records the user's cursor `(home_x, home_y)`.
-/// 3. Moves to `(x, y)`, pauses 15 ms for hover hit-testing, checks `abort`, dispatches `clicks`
+/// 2. Activates the target app window if unfocused so Electron/Chromium/WinUI buttons click on the first hit.
+/// 3. Records the user's cursor `(home_x, home_y)`.
+/// 4. Moves to `(x, y)`, pauses 15 ms for hover hit-testing, checks `abort`, dispatches `clicks`
 ///    click(s) of `button`, pauses 25 ms, and returns the cursor to `(home_x + hand_dx, home_y + hand_dy)`.
 pub fn click_with_mouse_borrow(
     x: i32,
@@ -4196,6 +4320,7 @@ pub fn click_with_mouse_borrow(
     #[cfg(windows)]
     {
         use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+        activate_unfocused_window_at_point(x, y, abort);
         let receipt = AtomicU8::new(0);
         click_with_mouse_borrow_with(
             x,
@@ -6723,12 +6848,20 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(moves.borrow().len(), 10);
-        assert_eq!(moves.borrow().first().copied(), Some((120, 220)));
+        assert_eq!(moves.borrow().len(), FREEHAND_DRAG_STEPS);
+        assert_eq!(moves.borrow().first().copied(), Some((116, 216)));
         assert_eq!(moves.borrow().last().copied(), Some((300, 400)));
-        assert_eq!(checks.borrow().len(), 11); // 10 step checks + final endpoint check
-        assert_eq!(sleeps.borrow().iter().sum::<u64>(), 40);
-        assert!(sleeps.borrow().iter().all(|&ms| ms == 4));
+        assert_eq!(checks.borrow().len(), FREEHAND_DRAG_STEPS + 1); // step checks + final endpoint check
+        assert_eq!(
+            sleeps.borrow().iter().sum::<u64>(),
+            FREEHAND_DRAG_STEPS as u64 * FREEHAND_DRAG_STEP_MS
+        );
+        assert!(
+            sleeps
+                .borrow()
+                .iter()
+                .all(|&ms| ms == FREEHAND_DRAG_STEP_MS)
+        );
 
         // 2. Mid-stroke physical takeover / Esc×2 aborts immediately before completing the stroke.
         let safety = SafetyHookState::new();
