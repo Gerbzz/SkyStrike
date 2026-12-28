@@ -1,101 +1,61 @@
 {
-    "app":  "SkyStrike",
-    "asset":  "assets/branding/SkyStrike.png",
-    "method":  "Approved v3 Strike Orange Liquid-Glass Orbital Badge 512x512 RGBA squircle tile matching the active Orbital Badge companion cursor, with matching 7-size ICO (16, 24, 32, 48, 64, 128, 256) and 128x128 raw RGBA derivative.",
-    "dimensions":  [
-                       512,
-                       512
-                   ],
-    "mode":  "RGBA",
-    "sha256":  "867a5381325a3c9a807955c1aba5835af6317b85def41b16c066050c03690fc2",
-    "decoded_rgba_sha256":  "20429cfcc0dc2878078d5f0fc2b722125f9e86ec0f1ff5b0b19def24d10cf0dc",
-    "alpha_bbox":  [
-                       16,
-                       16,
-                       496,
-                       496
-                   ],
-    "transparent_corners":  true,
-    "ico":  {
-                "asset":  "assets/branding/SkyStrike.ico",
-                "sha256":  "ad937575de11767bce25ca8b858cec7581a08a23b68157a695526fbfd55ddbc0",
-                "sizes":  [
-                              16,
-                              24,
-                              32,
-                              48,
-                              64,
-                              128,
-                              256
-                          ],
-                "frames":  {
-                               "16":  {
-                                          "size":  [
-                                                       16,
-                                                       16
-                                                   ],
-                                          "png_sha256":  "64a3022d10e1bbfc33a9f1091afb5dce0a378e6fd10e1f291eae7414f00e0094",
-                                          "rgba_sha256":  "da2dadd61911ada9153d6387d47460c2dd57d475be4eb2ae508f5adb62146de1"
-                                      },
-                               "24":  {
-                                          "size":  [
-                                                       24,
-                                                       24
-                                                   ],
-                                          "png_sha256":  "d67df5e0b9eaf52e4436660a5297fd0a444dd9927c01fa77d84e86bb848df0dd",
-                                          "rgba_sha256":  "939991c7726e3fbdb35390ef86949380aeb21920e4c97d5d7592b578d320f9e3"
-                                      },
-                               "32":  {
-                                          "size":  [
-                                                       32,
-                                                       32
-                                                   ],
-                                          "png_sha256":  "64ec5183cde9bb4c2a909490f3c95b4f8635eb7bd4feeb978998d2c97022bc58",
-                                          "rgba_sha256":  "94546a25be34fc3c1328e6edbd2bfb4afe964f2d2bbdd30b79013991eb6f47cf"
-                                      },
-                               "48":  {
-                                          "size":  [
-                                                       48,
-                                                       48
-                                                   ],
-                                          "png_sha256":  "883d9296f4cfe46c86eaa33e4050d2f005a98d97e422cc8918a168d5500fa714",
-                                          "rgba_sha256":  "7ac44c1253ad133d8f1af53fa8a97c45a61f64f7e6b6dd13eba303e0428142e3"
-                                      },
-                               "64":  {
-                                          "size":  [
-                                                       64,
-                                                       64
-                                                   ],
-                                          "png_sha256":  "2b2a541350176a93b34e7911b005363aff48a2eaf16809f2d07f902301bfad94",
-                                          "rgba_sha256":  "647e9dbf2647055178ab31757bd0d91c327131cede49a523433a393af1efe713"
-                                      },
-                               "128":  {
-                                           "size":  [
-                                                        128,
-                                                        128
-                                                    ],
-                                           "png_sha256":  "14f9542e9d6d81610dbb1ed2840d86f35a3acdecc19692d7046a7f3e4a0f7237",
-                                           "rgba_sha256":  "16239aca68831eb19b61486361ba3da8129c17fda328fc765928b09bccdfe2da"
-                                       },
-                               "256":  {
-                                           "size":  [
-                                                        256,
-                                                        256
-                                                    ],
-                                           "png_sha256":  "55e33b0561f51b521e820a9008fd9451a3f449a039d1bc14dde697dcf626d213",
-                                           "rgba_sha256":  "5fefb9c265838d8ea8e51f3c705ead194df4bae5b227f7802b724185bf7f78bd"
-                                       }
-                           }
-            },
-    "rgba_128":  {
-                     "asset":  "assets/branding/SkyStrike-128.rgba",
-                     "dimensions":  [
-                                        128,
-                                        128
-                                    ],
-                     "bytes":  65536,
-                     "sha256":  "16239aca68831eb19b61486361ba3da8129c17fda328fc765928b09bccdfe2da"
-                 },
-    "pwds_logo_sha256":  "b4c19554261c06efca0ee81879bc9cccafbef7fde84e92328354324e39670c18",
-    "pwds_logo_orange_svg_sha256":  "7f7558be300ef8b39929b0de7a9f06e324b1ec542703af8115ffbb5acdc6bbae"
+  "app": "SkyStrike",
+  "asset": "assets/branding/SkyStrike.png",
+  "method": "Exact supersampled liquid-glass Orbital Badge cursor (matching crates/skystrike-ui/src/buddy.rs build_orbital_badge_path + cached_orbital_arc_path + Strike bolt) with Gaussian optical bloom inside a dark obsidian squircle tile [16, 16, 496, 496], with matching 7-size ICO (16, 24, 32, 48, 64, 128, 256) and 128x128 raw RGBA derivative.",
+  "dimensions": [512, 512],
+  "mode": "RGBA",
+  "sha256": "5646b890adbc92c1008e1cd46ba33cdbee93d35341ec2c1752a49222d343f8e9",
+  "decoded_rgba_sha256": "f00c1ab2e8d321b26c66622c29ede8c38904884f1e509aee70144008d23c7ee6",
+  "alpha_bbox": [16, 16, 496, 496],
+  "transparent_corners": true,
+  "ico": {
+    "asset": "assets/branding/SkyStrike.ico",
+    "sha256": "5ee0fb658a95ea33deac1c17b2d3fd8f6a14ba51623c5c8775ee69cd34154856",
+    "sizes": [16, 24, 32, 48, 64, 128, 256],
+    "frames": {
+      "16": {
+        "size": [16, 16],
+        "png_sha256": "8a989bea5f785e635701fd8a4b28bce55b5b22ef005047eef0e0dfd3721fe71d",
+        "rgba_sha256": "4c389cebc13a49efa2a11887bbb5282f75b0313812971e209d3c0a8d8ce21164"
+      },
+      "24": {
+        "size": [24, 24],
+        "png_sha256": "094e4373e8049bd110aba04bc9f4c88513964fb91b1fc99f7078a748ea5f737f",
+        "rgba_sha256": "eb06bd8b0dc34f742d4982d0b54905c24c9d9a88a8f7fd8675f0678a051832e4"
+      },
+      "32": {
+        "size": [32, 32],
+        "png_sha256": "e425e6eceb69f207b4461641b6cfbd789a0c1dea5850d872ce5a8ea7e296e63f",
+        "rgba_sha256": "b64afb765d3a1bd8dd3492d3abc95d79e8c44d97f711c4a492540acb998ff2db"
+      },
+      "48": {
+        "size": [48, 48],
+        "png_sha256": "7b97ec8581b4282efc9b78f1e519dadbcf6d913fed7a299dc62fa3d32fdee619",
+        "rgba_sha256": "9a53b57aedbf72ec9142f46cf9747fd2cd3fd42d1256ac3058842375cb8fc5f3"
+      },
+      "64": {
+        "size": [64, 64],
+        "png_sha256": "99d82e2bbf0411eace93512be410e5ea31ec0538418ae61999b52ec419f72bed",
+        "rgba_sha256": "8361620eadbc6e211a6e58fcc77576a41b16591f6c67b1f28bf47e16e7b97238"
+      },
+      "128": {
+        "size": [128, 128],
+        "png_sha256": "84756d65faf74f9d0772170896eea3fbca335ab3af73c418f7215a7abf58370c",
+        "rgba_sha256": "88f99268966209c119b7004e4a56d78c74e89b9dcd96cf0dbad7107c7f9c3e6f"
+      },
+      "256": {
+        "size": [256, 256],
+        "png_sha256": "b21df4a34c8a0dcc0f8f83a910b62cd2a61c75f1285342c571259f78a9973104",
+        "rgba_sha256": "481337e0b5fcca0aee0ab711061dd2fd6988ee91dd042822f9ab95181111e0ca"
+      }
+    }
+  },
+  "rgba_128": {
+    "asset": "assets/branding/SkyStrike-128.rgba",
+    "dimensions": [128, 128],
+    "bytes": 65536,
+    "sha256": "88f99268966209c119b7004e4a56d78c74e89b9dcd96cf0dbad7107c7f9c3e6f"
+  },
+  "pwds_logo_sha256": "b4c19554261c06efca0ee81879bc9cccafbef7fde84e92328354324e39670c18",
+  "pwds_logo_orange_svg_sha256": "7f7558be300ef8b39929b0de7a9f06e324b1ec542703af8115ffbb5acdc6bbae"
 }
