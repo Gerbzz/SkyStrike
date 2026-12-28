@@ -2845,6 +2845,8 @@ pub struct LaunchReceipt {
     before: Vec<(isize, u32)>,
     started_100ns: u64,
     spawned_pid: Option<u32>,
+    #[cfg_attr(not(windows), allow(dead_code))]
+    resolved_exe_stem: Option<String>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -2885,14 +2887,29 @@ impl LaunchReceipt {
         }
     }
 
+    #[cfg(any(windows, test))]
+    fn process_matches_target(&self, process_name: &str, app: &str) -> bool {
+        use std::path::Path;
+        let Some(proc_stem) = Path::new(process_name).file_stem() else {
+            return false;
+        };
+        let app_stem = Path::new(app.trim().trim_matches('"')).file_stem();
+        app_stem.is_some_and(|stem| proc_stem.eq_ignore_ascii_case(stem))
+            || self
+                .resolved_exe_stem
+                .as_deref()
+                .is_some_and(|stem| proc_stem.eq_ignore_ascii_case(stem))
+    }
+
     // Count candidates even while an unrelated window still has focus.
     pub fn resolve(&self, app: &str) -> LaunchResolution {
         #[cfg(windows)]
         {
             use std::path::Path;
-            let Some(stem) = Path::new(app.trim().trim_matches('"')).file_stem() else {
+            let app_stem = Path::new(app.trim().trim_matches('"')).file_stem();
+            if app_stem.is_none() && self.resolved_exe_stem.is_none() {
                 return LaunchResolution::Pending;
-            };
+            }
             let Ok(windows) = top_level_windows() else {
                 return LaunchResolution::Pending;
             };
@@ -2904,11 +2921,8 @@ impl LaunchReceipt {
                     return None;
                 }
                 let w = crate::uia_worker::window_identity(hwnd)?;
-                (w.pid == pid
-                    && Path::new(&w.process_name)
-                        .file_stem()?
-                        .eq_ignore_ascii_case(stem))
-                .then_some(w.identity())
+                (w.pid == pid && self.process_matches_target(&w.process_name, app))
+                    .then_some(w.identity())
             }))
         }
         #[cfg(not(windows))]
@@ -2950,19 +2964,35 @@ impl WinInputInjector {
         }
         #[cfg(windows)]
         {
+            use std::path::Path;
             use windows::Win32::{
                 Foundation::CloseHandle,
                 System::Threading::GetProcessId,
                 UI::{
-                    Shell::{SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW},
+                    Shell::{
+                        SEE_MASK_FLAG_NO_UI, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW,
+                        ShellExecuteExW,
+                    },
                     WindowsAndMessaging::SW_SHOWNORMAL,
                 },
             };
             use windows::core::{HSTRING, PCWSTR, w};
-            let file = HSTRING::from(&clean);
+
+            let resolved = if !Path::new(&clean).is_file() && !clean.contains(':') {
+                crate::app_index::resolve_launch_target(&clean)
+            } else {
+                None
+            };
+            let effective_target = resolved
+                .as_ref()
+                .map(|r| r.launch_target.as_str())
+                .unwrap_or(clean.as_str());
+            let resolved_exe_stem = resolved.as_ref().and_then(|r| r.exe_stem.clone());
+
+            let file = HSTRING::from(effective_target);
             let mut info = SHELLEXECUTEINFOW {
                 cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
-                fMask: SEE_MASK_NOCLOSEPROCESS,
+                fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI,
                 lpVerb: w!("open"),
                 lpFile: PCWSTR(file.as_ptr()),
                 nShow: SW_SHOWNORMAL.0,
@@ -2977,7 +3007,16 @@ impl WinInputInjector {
                     .map_err(|e| e.to_string())?
                     .as_nanos()
                     / 100) as u64;
-            unsafe { ShellExecuteExW(&mut info) }.map_err(|e| e.to_string())?;
+            unsafe { ShellExecuteExW(&mut info) }.map_err(|e| {
+                if let Some(ref res) = resolved {
+                    format!(
+                        "Could not launch '{}' (resolved to '{}'): {e}",
+                        clean, res.display_name
+                    )
+                } else {
+                    format!("Could not find or launch application '{clean}': {e}")
+                }
+            })?;
             let spawned_pid = if info.hProcess.is_invalid() {
                 None
             } else {
@@ -2995,6 +3034,7 @@ impl WinInputInjector {
                 before,
                 started_100ns,
                 spawned_pid,
+                resolved_exe_stem,
             })
         }
         #[cfg(not(windows))]
@@ -4670,6 +4710,7 @@ mod tests {
                 before: vec![],
                 started_100ns: 500,
                 spawned_pid,
+                resolved_exe_stem: None,
             };
             let second = WindowIdentity {
                 hwnd: 41,
@@ -4698,6 +4739,7 @@ mod tests {
             before: vec![(40, 12), (41, 21)],
             started_100ns: 500,
             spawned_pid: Some(22),
+            resolved_exe_stem: None,
         };
         let new = WindowIdentity {
             hwnd: 42,
@@ -4725,6 +4767,40 @@ mod tests {
             creation_time_100ns: 1,
             ..new
         }));
+    }
+
+    #[test]
+    fn launch_receipt_matches_both_spoken_and_resolved_exe_stem() {
+        let receipt = LaunchReceipt {
+            before: vec![],
+            started_100ns: 500,
+            spawned_pid: Some(22),
+            resolved_exe_stem: Some("chrome".to_string()),
+        };
+        assert!(receipt.process_matches_target("chrome.exe", "google"));
+        assert!(receipt.process_matches_target("CHROME.EXE", "google"));
+        assert!(!receipt.process_matches_target("notepad.exe", "google"));
+
+        let direct = LaunchReceipt {
+            resolved_exe_stem: None,
+            ..receipt
+        };
+        assert!(direct.process_matches_target("blender.exe", "blender"));
+        assert!(!direct.process_matches_target("chrome.exe", "blender"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn launch_missing_app_returns_clean_error_without_modal_dialog() {
+        let safety = SafetyHookState::new();
+        let injector = WinInputInjector::new(safety);
+        let err = injector
+            .launch("skystrike_nonexistent_app_zzzzqxj_999")
+            .expect_err("nonexistent app should fail cleanly without OS dialog");
+        assert!(
+            err.contains("skystrike_nonexistent_app_zzzzqxj_999"),
+            "unexpected error: {err}"
+        );
     }
 
     /// Only use UIA on children of this nonactivating fixture. Never send system input.

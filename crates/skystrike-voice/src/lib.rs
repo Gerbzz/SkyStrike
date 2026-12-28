@@ -5,6 +5,7 @@
 
 pub mod echo;
 pub mod engine;
+pub mod fast_parakeet;
 pub mod ff_audio_sources;
 pub mod ff_audio_vad_tests;
 pub mod ff_languages;

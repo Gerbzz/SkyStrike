@@ -192,10 +192,13 @@ impl ProviderRoute {
                 "fable",
             ],
             Self::AntigravityCli => &[
+                "gemini-helium-low",
+                "gemini-4-hydrogen-low",
+                "gemini-helium-medium",
+                "gemini-4-neon-low",
                 "gemini-4-neon-medium",
                 "gemini-4-neon-high",
                 "gemini-4-carbon-medium",
-                "gemini-4-hydrogen-medium",
                 "gemini-pro-orchestrator-neon",
             ],
         }
@@ -767,7 +770,7 @@ mod tests {
         assert_eq!(AntigravityCli.id(), "antigravity_cli");
         assert_eq!(AntigravityCli.display_name(), "Antigravity");
         assert!(AntigravityCli.is_subscription());
-        assert_eq!(AntigravityCli.default_model(), "gemini-4-neon-medium");
+        assert_eq!(AntigravityCli.default_model(), "gemini-helium-low");
         assert_eq!(TrustedRouter.default_model(), "google/gemini-4-neon");
         assert_eq!(OpenRouter.default_model(), "google/gemini-4-neon");
         assert_eq!(DeepSeek.default_base_url(), "https://api.deepseek.com");

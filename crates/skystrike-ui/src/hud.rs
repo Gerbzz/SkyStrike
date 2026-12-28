@@ -1669,6 +1669,10 @@ impl SkyStrikeApp {
                 self.render_live_feedback_strip(ui, p, &glass, s, dark);
             }
 
+            if !s.queued_tasks.is_empty() {
+                render_task_queue_pill(ui, p, &glass, &s.queued_tasks);
+            }
+
             let setup = s.setup_visible() || s.voice_setup.is_downloading();
             if setup {
                 self.render_voice_setup_strip(ui, p, &glass, s);
@@ -5741,6 +5745,91 @@ fn format_turn_caption(turn: &SessionTurnRecord) -> String {
     }
 }
 
+fn format_task_queue_tooltip(queued_tasks: &[String]) -> String {
+    let mut lines = Vec::with_capacity(queued_tasks.len() + 1);
+    lines.push(format!("Queued tasks ({}, FIFO):", queued_tasks.len()));
+    for (idx, item) in queued_tasks.iter().enumerate() {
+        let cleaned = item.split_whitespace().collect::<Vec<_>>().join(" ");
+        lines.push(format!("{}. {}", idx + 1, cleaned));
+    }
+    lines.join("\n")
+}
+
+fn render_task_queue_pill(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    glass: &GlassTokens,
+    queued_tasks: &[String],
+) {
+    if queued_tasks.is_empty() {
+        return;
+    }
+    let dark = ui.visuals().dark_mode;
+    let count_label = format!("Queue · {}", queued_tasks.len());
+    let preview = format_bounded_history_summary(&queued_tasks[0], 42);
+    let tooltip = format_task_queue_tooltip(queued_tasks);
+    let bg = if dark { glass.card_bg } else { p.surface };
+    let border_color = if dark {
+        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 128)
+    } else {
+        p.accent
+    };
+
+    let pill_resp = ui
+        .horizontal(|ui| {
+            let max_w = ui.available_width();
+            ui.set_max_width(max_w);
+            egui::Frame::new()
+                .fill(bg)
+                .stroke(Stroke::new(1.0, border_color))
+                .corner_radius(CornerRadius::same(13))
+                .inner_margin(Margin::symmetric(10, 4))
+                .show(ui, |ui| {
+                    ui.set_max_width((max_w - 22.0).max(80.0));
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        ui.painter().circle_filled(
+                            dot_rect.center(),
+                            4.0,
+                            Color32::from_rgba_unmultiplied(
+                                p.accent.r(),
+                                p.accent.g(),
+                                p.accent.b(),
+                                64,
+                            ),
+                        );
+                        ui.painter().circle_filled(dot_rect.center(), 2.8, p.accent);
+                        ui.label(
+                            RichText::new(&count_label)
+                                .font(font_semibold(12.0))
+                                .color(p.accent_text),
+                        );
+                        if !preview.is_empty() && ui.available_width() > 24.0 {
+                            ui.label(RichText::new("·").font(font_body(12.0)).color(p.weak_text));
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&preview)
+                                        .font(font_body(12.0))
+                                        .color(p.text_secondary),
+                                )
+                                .truncate(),
+                            );
+                        }
+                    });
+                })
+                .response
+        })
+        .inner;
+    ui.interact(
+        pill_resp.rect,
+        ui.id().with("task-queue-pill"),
+        Sense::hover(),
+    )
+    .on_hover_text(tooltip);
+}
+
 fn desired_buddy_state(snap: &LiveSessionSnapshot, aborted: bool) -> (BuddyMode, Option<String>) {
     if aborted {
         (BuddyMode::Paused, Some("Stopped".into()))
@@ -6580,17 +6669,16 @@ mod tests {
                 let egui::Shape::Text(text) = &shape.shape else {
                     return None;
                 };
-                (text.galley.text() == "Gemini 4 Carbon")
-                    .then(|| text.pos + text.galley.size() * 0.5)
+                (text.galley.text() == "Gemini Helium").then(|| text.pos + text.galley.size() * 0.5)
             })
-            .expect("Antigravity Gemini 4 Carbon row visible in 1-click picker");
+            .expect("Antigravity Gemini Helium row visible in 1-click picker");
         let _ = click(&mut app, target_pos);
         assert_eq!(app.switcher, None);
         assert!(matches!(
             commands.try_recv(),
             Ok(LiveSessionCommand::PickModel { pin, .. })
                 if pin.route == ProviderRoute::AntigravityCli
-                    && pin.model_id == "gemini-4-carbon-medium"
+                    && pin.model_id == "gemini-helium-medium"
         ));
         let _ = render(&mut app, vec![egui::Event::Text("Type immediately".into())]);
         assert_eq!(app.composer_input, "Type immediately");
@@ -6665,7 +6753,7 @@ mod tests {
                                 expected.push("Instant Commands");
                                 expected.push("Do you see the plus button?");
                             } else {
-                                expected.push("Antigravity · Gemini 4 Neon");
+                                expected.push("Antigravity · Gemini Helium (Low)");
                                 expected.push("You mean this?");
                             }
                             if demo == DemoState::Switcher {
@@ -6675,7 +6763,7 @@ mod tests {
                                     "Medium",
                                     "High",
                                     "Antigravity (Google Sign-In)",
-                                    "Gemini 4 Neon",
+                                    "Gemini Helium (Low)",
                                 ]);
                             }
                             for label in expected {
@@ -8215,6 +8303,143 @@ mod tests {
                         text_shapes.iter().any(|(txt, _)| txt == expected),
                         "theme={theme:?} history={history_open}: missing speed badge {expected:?}"
                     );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn task_queue_pill_hidden_when_empty_and_cleanly_renders_fifo_queue() {
+        let two_items = vec!["search in taskbar".to_string(), "open notepad".to_string()];
+        assert_eq!(
+            format_task_queue_tooltip(&two_items),
+            "Queued tasks (2, FIFO):\n1. search in taskbar\n2. open notepad"
+        );
+
+        let long_items = vec![
+            "search for the quarterly revenue spreadsheet in taskbar and open it right away"
+                .to_string(),
+            "open notepad".to_string(),
+        ];
+
+        for theme in [ThemeChoice::Dark, ThemeChoice::Light] {
+            for (queued, busy, size, expect_visible, expect_preview) in [
+                (vec![], false, Vec2::new(820.0, 300.0), false, None),
+                (vec![], true, Vec2::new(820.0, 300.0), false, None),
+                (
+                    two_items.clone(),
+                    true,
+                    Vec2::new(820.0, 300.0),
+                    true,
+                    Some("search in taskbar"),
+                ),
+                (
+                    two_items.clone(),
+                    false,
+                    Vec2::new(640.0, 300.0),
+                    true,
+                    Some("search in taskbar"),
+                ),
+                (
+                    long_items.clone(),
+                    true,
+                    Vec2::new(420.0, 300.0),
+                    true,
+                    None,
+                ),
+            ] {
+                let ctx = egui::Context::default();
+                apply_studio_visuals(&ctx);
+                let mut frame = eframe::Frame::_new_kittest();
+                let mut snap = LiveSessionSnapshot::new(default_models_root(), None, None, false);
+                snap.settings.onboarding_completed = true;
+                snap.busy = busy;
+                snap.queued_tasks = queued;
+
+                let mut app = SkyStrikeApp::new(HudLaunchConfig {
+                    initial_theme: Some(theme),
+                    ..Default::default()
+                });
+                app.session =
+                    LiveSessionHandle::start(app.safety_hooks.clone(), snap, false, false);
+
+                let screen = Rect::from_min_size(Pos2::ZERO, size);
+                let mut last_out = None;
+                for _ in 0..3 {
+                    let mut out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            ..Default::default()
+                        },
+                        |ui| eframe::App::ui(&mut app, ui, &mut frame),
+                    );
+                    out.textures_delta.clear();
+                    last_out = Some(out);
+                }
+                let out = last_out.expect("rendered HUD frame");
+                let has_queue_label = out.shapes.iter().any(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else {
+                        return false;
+                    };
+                    text.galley.text().starts_with("Queue ·")
+                });
+                assert_eq!(
+                    has_queue_label, expect_visible,
+                    "theme={theme:?} busy={busy} size={size:?}: unexpected queue pill visibility"
+                );
+                if expect_visible {
+                    let count_ok = out.shapes.iter().any(|shape| {
+                        let egui::Shape::Text(text) = &shape.shape else {
+                            return false;
+                        };
+                        let rect = text.visual_bounding_rect();
+                        text.galley.text() == "Queue · 2"
+                            && !text.galley.elided
+                            && shape
+                                .clip_rect
+                                .intersect(screen)
+                                .expand(1.5)
+                                .contains_rect(rect)
+                    });
+                    assert!(
+                        count_ok,
+                        "theme={theme:?} busy={busy} size={size:?}: Queue · 2 missing or clipped"
+                    );
+                    if let Some(preview) = expect_preview {
+                        let preview_ok = out.shapes.iter().any(|shape| {
+                            let egui::Shape::Text(text) = &shape.shape else {
+                                return false;
+                            };
+                            let rect = text.visual_bounding_rect();
+                            text.galley.text().contains(preview)
+                                && !text.galley.elided
+                                && shape
+                                    .clip_rect
+                                    .intersect(screen)
+                                    .expand(1.5)
+                                    .contains_rect(rect)
+                        });
+                        assert!(
+                            preview_ok,
+                            "theme={theme:?} busy={busy} size={size:?}: preview {preview:?} missing or clipped"
+                        );
+                    }
+                    // Verify no horizontal overflow/clipping on any visible text.
+                    for shape in &out.shapes {
+                        let egui::Shape::Text(text) = &shape.shape else {
+                            continue;
+                        };
+                        let rect = text.visual_bounding_rect();
+                        if rect.top() < screen.bottom() && rect.bottom() > screen.top() {
+                            assert!(
+                                rect.left() >= shape.clip_rect.left() - 1.5
+                                    && rect.right() <= shape.clip_rect.right() + 1.5,
+                                "theme={theme:?} busy={busy} size={size:?}: horizontal clipping on {:?}: rect={rect:?}, clip={:?}",
+                                text.galley.text(),
+                                shape.clip_rect
+                            );
+                        }
+                    }
                 }
             }
         }
