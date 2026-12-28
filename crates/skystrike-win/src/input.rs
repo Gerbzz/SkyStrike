@@ -137,6 +137,19 @@ pub const TYPE_BATCH_YIELD_MS: u64 = 2;
 pub const RICHEDIT_CHAR_DELAY_MS: u64 = 15;
 /// Standard Windows wheel notch delta (`120`).
 pub const WHEEL_DELTA: i32 = 120;
+/// Hover settle duration (ms) after moving the pointer before clicking so frame-polled
+/// DirectX/Vulkan games update hover/hit-test state across frame boundaries.
+pub const CLICK_HOVER_SETTLE_MS: u64 = 30;
+/// Mouse button hold duration (ms) between button-down and button-up so frame-polled
+/// DirectX/Vulkan games observe the pressed state across frame boundaries.
+pub const CLICK_HOLD_MS: u64 = 35;
+/// Inter-batch pacing (ms) for foreground canvas Unicode typing when UIA does not expose a
+/// discrete `Edit` control (e.g., Chrome webpage `<input>`/`<textarea>` or game search bar).
+#[cfg(any(windows, test))]
+const CANVAS_TYPE_BATCH_DELAY_MS: u64 = 4;
+/// Pre-move animation probe interval (ms) used to detect continuously rendering 3D/game surfaces.
+#[cfg(windows)]
+const LIVELY_SURFACE_PROBE_MS: u64 = 25;
 
 /// Returns `true` when a Win32 control class (`RichEditD2DPT`, `RichEdit*`, legacy `Edit`)
 /// requires single-codepoint `15 ms/char` `VK_PACKET` pacing instead of 32-unit bursts.
@@ -387,6 +400,7 @@ pub struct WinInputInjector {
     baselines: [Option<Arc<PatchDigest>>; 2],
     named_window: Option<BoundPrivateWindow>,
     focused_element: Option<UiElement>,
+    interactive_canvas_input: bool,
 }
 
 impl WinInputInjector {
@@ -407,6 +421,7 @@ impl WinInputInjector {
             private_window: None,
             named_window: None,
             focused_element: None,
+            interactive_canvas_input: false,
         }
     }
 
@@ -459,6 +474,29 @@ impl WinInputInjector {
     pub fn with_focused_element(mut self, element: &UiElement) -> Self {
         self.focused_element = Some(element.clone());
         self
+    }
+
+    /// Allows foreground `Type`, `Press`, and `Scroll` on interactive web/game surfaces (such as
+    /// Chrome webpage `<input>`/`<textarea>` elements or DirectX/Vulkan game search bars) when UIA
+    /// does not expose a matching `Edit` control, while still enforcing foreground HWND identity,
+    /// UIPI, takeover/abort safety, typing validation, and password/disabled fail-closed checks.
+    pub fn with_interactive_canvas_input(mut self, allow: bool) -> Self {
+        self.interactive_canvas_input = allow;
+        self
+    }
+
+    fn ensure_canvas_input_safe(&self, ui_elements: &[UiElement]) -> Result<(), String> {
+        if let Some(el) = &self.focused_element {
+            if el.is_password || !el.is_enabled {
+                return Err("Typing requires an enabled, non-password text control".into());
+            }
+            if let Some(live) = safety::verified_focus(el, ui_elements)
+                && (live.is_password || !live.is_enabled)
+            {
+                return Err("Typing requires an enabled, non-password text control".into());
+            }
+        }
+        Ok(())
     }
 
     fn ensure_safe(&self) -> Result<(), String> {
@@ -612,10 +650,12 @@ impl WinInputInjector {
             // Do this before any click can focus (or accidentally activate) a control.
             validate_typing(text).map_err(WinError::Os)?;
         }
+        let allow_canvas_input = self.interactive_canvas_input && !background_mode;
         if matches!(
             cmd,
             ActionCommand::Type { .. } | ActionCommand::Press { .. } | ActionCommand::Scroll { .. }
         ) && ui_elements.is_empty()
+            && !allow_canvas_input
         {
             return Err(WinError::Os(
                 "A live target snapshot is required for keyboard or wheel input".into(),
@@ -684,7 +724,17 @@ impl WinInputInjector {
             }
             ActionCommand::TypeElement { id, text } => {
                 let el = resolve_element_by_id(ui_elements, *id).map_err(WinError::Os)?;
-                validate_text_target(el).map_err(WinError::Os)?;
+                if el.is_password || !el.is_enabled {
+                    return Err(WinError::Os(
+                        "Typing requires an enabled, non-password text control".into(),
+                    ));
+                }
+                let standard_text_target = validate_text_target(el).is_ok();
+                if !standard_text_target && (background_mode || !allow_canvas_input) {
+                    return Err(WinError::Os(
+                        "Typing requires an enabled, non-password text control".into(),
+                    ));
+                }
                 if background_mode {
                     self.dispatch_uia(hwnd, el, ControlOperation::SetValue(text.clone()))
                         .await
@@ -692,7 +742,14 @@ impl WinInputInjector {
                     let (x, y) = el.center();
                     self.borrow_and_click(hwnd, x, y, MouseButton::Left, 1, Some(el))
                         .await?;
-                    self.type_adaptive(hwnd, text, el).await
+                    if standard_text_target {
+                        self.type_adaptive(hwnd, text, el).await
+                    } else {
+                        tokio::time::sleep(Duration::from_millis(CLICK_HOVER_SETTLE_MS)).await;
+                        self.ensure_canvas_input_safe(ui_elements)
+                            .map_err(WinError::Os)?;
+                        self.type_foreground_canvas(hwnd, text).await
+                    }
                 }
             }
             ActionCommand::Type { text } if background_mode => {
@@ -733,17 +790,42 @@ impl WinInputInjector {
                 .await?;
                 Ok(())
             }
-            ActionCommand::Type { text } => {
-                let el = focus()?;
-                validate_text_target(el).map_err(WinError::Os)?;
-                self.type_adaptive(hwnd, text, el).await
-            }
+            ActionCommand::Type { text } => match select_type_dispatch(
+                self.focused_element.as_ref(),
+                ui_elements,
+                allow_canvas_input,
+            )
+            .map_err(WinError::Os)?
+            {
+                TypeDispatch::AdaptiveUia(el) => self.type_adaptive(hwnd, text, el).await,
+                TypeDispatch::ForegroundCanvas => {
+                    self.ensure_canvas_input_safe(ui_elements)
+                        .map_err(WinError::Os)?;
+                    self.type_foreground_canvas(hwnd, text).await
+                }
+            },
             ActionCommand::Press { combo } => {
                 let keys = parse_key_combo(combo).map_err(WinError::Os)?;
-                self.dispatch_uia(hwnd, focus()?, ControlOperation::VerifyFocus)
-                    .await
-                    .map_err(WinError::Os)?;
-                self.send_vk_combo(&keys, Some(hwnd))
+                match select_press_dispatch(
+                    self.focused_element.as_ref(),
+                    ui_elements,
+                    allow_canvas_input,
+                )
+                .map_err(WinError::Os)?
+                {
+                    PressDispatch::VerifiedUia(el) => {
+                        self.dispatch_uia(hwnd, el, ControlOperation::VerifyFocus)
+                            .await
+                            .map_err(WinError::Os)?;
+                        self.send_vk_combo(&keys, Some(hwnd))
+                    }
+                    PressDispatch::ForegroundCanvas => {
+                        self.ensure_canvas_input_safe(ui_elements)
+                            .map_err(WinError::Os)?;
+                        self.foreground(hwnd).map_err(WinError::Aborted)?;
+                        self.send_vk_combo(&keys, None)
+                    }
+                }
             }
             ActionCommand::WindowSnap { direction } => {
                 self.dispatch_uia(hwnd, focus()?, ControlOperation::VerifyFocus)
@@ -1066,19 +1148,39 @@ impl WinInputInjector {
                 .await?;
         }
         let hit = self.coordinate_hit(hwnd, x, y).await?;
-        let baseline = if needs_patch(&hit, approved)? {
+        let (baseline, surface_policy) = if needs_patch(&hit, approved)? {
             let patch = capture_click_drift_patch(x, y).map_err(|e| e.to_string())?;
-            if patch.redacted || baseline.is_some_and(|base| base != &patch) {
-                return Err("Screen changed or was masked before pointer movement".into());
-            }
-            Some(patch)
+            let fullscreen_game = approved.is_none()
+                && is_opaque_game_hit_path(&hit)
+                && is_fullscreen_opaque_game_window(hwnd);
+            let (bound_patch, policy) = bind_surface_patch_with(
+                &hit,
+                approved,
+                baseline,
+                patch,
+                fullscreen_game,
+                |rect| async move {
+                    let mut left = LIVELY_SURFACE_PROBE_MS;
+                    while left > 0 {
+                        self.check_point(hwnd, x, y)?;
+                        let step = left.min(5);
+                        tokio::time::sleep(Duration::from_millis(step)).await;
+                        left = left.saturating_sub(step);
+                    }
+                    self.check_point(hwnd, x, y)?;
+                    capture_target_patch(rect).map_err(|e| e.to_string())
+                },
+            )
+            .await?;
+            (Some(bound_patch), policy)
         } else {
-            None
+            (None, SurfacePixelPolicy::StrictExact)
         };
         Ok(PointerTarget {
             approved,
             hit,
             baseline,
+            surface_policy,
         })
     }
 
@@ -1182,6 +1284,36 @@ impl WinInputInjector {
         }
     }
 
+    #[cfg(windows)]
+    async fn sleep_hover_settle(
+        &self,
+        hwnd: isize,
+        x: i32,
+        y: i32,
+        total_ms: u64,
+    ) -> Result<(), String> {
+        let mut left = total_ms;
+        while left > 0 {
+            self.check_cursor(hwnd, Some((x, y)))?;
+            let step = left.min(5);
+            tokio::time::sleep(Duration::from_millis(step)).await;
+            left = left.saturating_sub(step);
+        }
+        self.check_cursor(hwnd, Some((x, y)))
+    }
+
+    #[cfg(windows)]
+    fn sleep_hold_sync(&self, total_ms: u64) -> Result<(), String> {
+        let mut left = total_ms;
+        while left > 0 {
+            self.ensure_safe()?;
+            let step = left.min(5);
+            std::thread::sleep(Duration::from_millis(step));
+            left = left.saturating_sub(step);
+        }
+        self.ensure_safe()
+    }
+
     async fn borrow_and_click(
         &self,
         hwnd: isize,
@@ -1199,6 +1331,9 @@ impl WinInputInjector {
                 .map_err(WinError::Os)?;
             let mut guard = PointerGuard::save(self).map_err(WinError::Os)?;
             self.move_pointer(hwnd, x, y).map_err(WinError::Os)?;
+            self.sleep_hover_settle(hwnd, x, y, CLICK_HOVER_SETTLE_MS)
+                .await
+                .map_err(WinError::Os)?;
             verified_presses(
                 count,
                 &self.clicks_sent,
@@ -1207,7 +1342,9 @@ impl WinInputInjector {
                     // Never confine the user's pointer while waiting on a provider.
                     guard.clip(x, y)?;
                     self.check_cursor(hwnd, Some((x, y)))?;
-                    send_click_with(button, receipt, crate::hooks::send_inputs)?;
+                    send_held_click_with(button, receipt, crate::hooks::send_inputs, || {
+                        self.sleep_hold_sync(CLICK_HOLD_MS)
+                    })?;
                     guard.unclip()
                 },
             )
@@ -1276,6 +1413,24 @@ impl WinInputInjector {
         #[cfg(not(windows))]
         {
             let _ = (hwnd, text, approved);
+            Err("Input requires Windows".into())
+        }
+    }
+
+    async fn type_foreground_canvas(&self, hwnd: isize, text: &str) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            type_foreground_canvas_with(
+                text,
+                || self.foreground(hwnd),
+                send_exact,
+                |ms| tokio::time::sleep(Duration::from_millis(ms)),
+            )
+            .await
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (hwnd, text);
             Err("Input requires Windows".into())
         }
     }
@@ -1477,6 +1632,94 @@ fn validate_text_target(el: &UiElement) -> Result<(), String> {
     Ok(())
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TypeDispatch<'a> {
+    AdaptiveUia(&'a UiElement),
+    ForegroundCanvas,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PressDispatch<'a> {
+    VerifiedUia(&'a UiElement),
+    ForegroundCanvas,
+}
+
+fn select_type_dispatch<'a>(
+    focused_element: Option<&'a UiElement>,
+    ui_elements: &'a [UiElement],
+    allow_canvas_input: bool,
+) -> Result<TypeDispatch<'a>, String> {
+    if let Some(el) = focused_element
+        && (el.is_password || !el.is_enabled)
+    {
+        return Err("Typing requires an enabled, non-password text control".into());
+    }
+    match focused_element.and_then(|el| safety::verified_focus(el, ui_elements)) {
+        Some(el) if validate_text_target(el).is_ok() => Ok(TypeDispatch::AdaptiveUia(el)),
+        Some(el) if !allow_canvas_input || el.is_password || !el.is_enabled => {
+            Err("Typing requires an enabled, non-password text control".into())
+        }
+        None if !allow_canvas_input => Err("A uniquely verified keyboard focus is required".into()),
+        Some(_) | None => Ok(TypeDispatch::ForegroundCanvas),
+    }
+}
+
+fn select_press_dispatch<'a>(
+    focused_element: Option<&'a UiElement>,
+    ui_elements: &'a [UiElement],
+    allow_canvas_input: bool,
+) -> Result<PressDispatch<'a>, String> {
+    if let Some(el) = focused_element
+        && (el.is_password || !el.is_enabled)
+    {
+        return Err("Typing requires an enabled, non-password text control".into());
+    }
+    match focused_element.and_then(|el| safety::verified_focus(el, ui_elements)) {
+        Some(el) => Ok(PressDispatch::VerifiedUia(el)),
+        None if !allow_canvas_input => Err("A uniquely verified keyboard focus is required".into()),
+        None => Ok(PressDispatch::ForegroundCanvas),
+    }
+}
+
+#[cfg(windows)]
+async fn type_foreground_canvas_with<F: std::future::Future<Output = ()>>(
+    text: &str,
+    mut check_foreground: impl FnMut() -> Result<(), String>,
+    mut send: impl FnMut(&[INPUT]) -> Result<(), String>,
+    mut sleep_ms: impl FnMut(u64) -> F,
+) -> Result<(), String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+    };
+    check_foreground()?;
+    let chunks = typing_batches(text, TYPE_BATCH_UNITS)?;
+    let mut batch = Vec::with_capacity(TYPE_BATCH_UNITS * 2);
+    for (index, chunk) in chunks.iter().enumerate() {
+        batch.clear();
+        for unit in chunk.encode_utf16() {
+            for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+                batch.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 {
+                        ki: KEYBDINPUT {
+                            wScan: unit,
+                            dwFlags: flags,
+                            dwExtraInfo: SKYSTRIKE_EXTRA_INFO,
+                            ..Default::default()
+                        },
+                    },
+                });
+            }
+        }
+        check_foreground()?;
+        send(&batch)?;
+        if index + 1 < chunks.len() {
+            sleep_ms(CANVAS_TYPE_BATCH_DELAY_MS).await;
+        }
+    }
+    check_foreground()
+}
+
 fn validate_typing(text: &str) -> Result<(), String> {
     if text.is_empty()
         || text.contains('\0')
@@ -1544,10 +1787,23 @@ async fn verified_presses<F: std::future::Future<Output = Result<(), String>>>(
 }
 
 #[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum SurfacePixelPolicy {
+    /// Strict exact pixel match after movement (default for all static surfaces and containers).
+    #[default]
+    StrictExact,
+    /// Verified lively/animated 3D game canvas (unapproved opaque surface with no discrete UIA
+    /// controls): still enforces unoccluded HWND, unchanged UIA hit, and non-redacted live capture,
+    /// while tolerating 3D animation and hover-glow/tooltip pixel deltas.
+    LivelyGameCanvas,
+}
+
+#[cfg(windows)]
 struct PointerTarget<'a> {
     approved: Option<&'a UiElement>,
     hit: Vec<PointControl>,
     baseline: Option<PatchDigest>,
+    surface_policy: SurfacePixelPolicy,
 }
 
 #[cfg(windows)]
@@ -1750,6 +2006,131 @@ fn needs_patch(hit: &[PointControl], approved: Option<&UiElement>) -> Result<boo
             .any(|control| control.runtime_id.is_empty() || control.surface()))
 }
 
+/// Returns `true` when `hit` represents a raw, opaque full-window canvas with no discrete UIA
+/// controls, no document/list/table/tree/custom/group containers, and no action or container
+/// patterns — typical of DirectX/Vulkan 3D game windows such as Path of Exile 2.
+#[cfg(windows)]
+fn is_opaque_game_hit_path(hit: &[PointControl]) -> bool {
+    use windows::Win32::UI::Accessibility::{UIA_PaneControlTypeId, UIA_WindowControlTypeId};
+    hit.len() <= 2
+        && hit.iter().all(|control| {
+            control.action_patterns == 0
+                && control.container_patterns == 0
+                && [UIA_WindowControlTypeId, UIA_PaneControlTypeId].contains(&control.role)
+        })
+}
+
+#[cfg(windows)]
+fn is_non_game_window_class(class_name: &str) -> bool {
+    let lower = class_name.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.starts_with("chrome_widgetwin")
+        || lower.starts_with("mozillawindowclass")
+        || lower == "applicationframewindow"
+        || lower == "cabinetwclass"
+        || lower == "progman"
+        || lower == "workerw"
+        || lower == "shell_traywnd"
+        || lower == "shell_secondarytraywnd"
+        || lower == "static"
+        || lower == "#32770"
+}
+
+#[cfg(windows)]
+fn window_covers_monitor(window: [i32; 4], monitor: [i32; 4]) -> bool {
+    let mw = i64::from(monitor[2]) - i64::from(monitor[0]);
+    let mh = i64::from(monitor[3]) - i64::from(monitor[1]);
+    let ww = i64::from(window[2]) - i64::from(window[0]);
+    let wh = i64::from(window[3]) - i64::from(window[1]);
+    mw > 0 && mh > 0 && ww * 10 >= mw * 9 && wh * 10 >= mh * 9
+}
+
+#[cfg(windows)]
+fn is_fullscreen_opaque_game_window(hwnd: isize) -> bool {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GW_CHILD, GetClassNameW, GetWindow, GetWindowRect,
+    };
+
+    let h = HWND(hwnd as _);
+    unsafe {
+        let mut class_buf = [0u16; 128];
+        let class_len = GetClassNameW(h, &mut class_buf);
+        if class_len <= 0 {
+            return false;
+        }
+        let class_name = String::from_utf16_lossy(&class_buf[..class_len as usize]);
+        if is_non_game_window_class(&class_name) {
+            return false;
+        }
+        if GetWindow(h, GW_CHILD).is_ok_and(|child| !child.is_invalid()) {
+            return false;
+        }
+        let mut wrect = RECT::default();
+        if GetWindowRect(h, &mut wrect).is_err() {
+            return false;
+        }
+        let hmon = MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST);
+        if hmon.is_invalid() {
+            return false;
+        }
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if !GetMonitorInfoW(hmon, &mut info).as_bool() {
+            return false;
+        }
+        let mrect = info.rcMonitor;
+        window_covers_monitor(
+            [wrect.left, wrect.top, wrect.right, wrect.bottom],
+            [mrect.left, mrect.top, mrect.right, mrect.bottom],
+        )
+    }
+}
+
+#[cfg(windows)]
+async fn bind_surface_patch_with<F: std::future::Future<Output = Result<PatchDigest, String>>>(
+    hit: &[PointControl],
+    approved: Option<&UiElement>,
+    approval_baseline: Option<&PatchDigest>,
+    first_patch: PatchDigest,
+    is_fullscreen_game_window: bool,
+    capture_probe: impl FnOnce(crate::capture::CaptureRect) -> F,
+) -> Result<(PatchDigest, SurfacePixelPolicy), String> {
+    if approval_baseline.is_some_and(|patch| patch.redacted) || first_patch.redacted {
+        return Err("Screen changed or was masked before pointer movement".into());
+    }
+    if approved.is_some() || !is_opaque_game_hit_path(hit) {
+        if approval_baseline.is_some_and(|base| base != &first_patch) {
+            return Err("Screen changed or was masked before pointer movement".into());
+        }
+        return Ok((first_patch, SurfacePixelPolicy::StrictExact));
+    }
+    let probe = capture_probe(first_patch.rect).await?;
+    if probe.redacted {
+        return Err("Screen changed or was masked before pointer movement".into());
+    }
+    if probe != first_patch {
+        // Confirmed continuously animating opaque surface (e.g., 3D DirectX/Vulkan game canvas)
+        // on an unoccluded, unmasked HWND before pointer movement.
+        return Ok((probe, SurfacePixelPolicy::LivelyGameCanvas));
+    }
+    if approval_baseline.is_some_and(|base| base != &first_patch) {
+        // One-time pre-move screen change that stopped animating (e.g., popup or transition).
+        return Err("Screen changed or was masked before pointer movement".into());
+    }
+    let policy = if is_fullscreen_game_window {
+        SurfacePixelPolicy::LivelyGameCanvas
+    } else {
+        SurfacePixelPolicy::StrictExact
+    };
+    Ok((probe, policy))
+}
+
 #[cfg(windows)]
 fn verify_coordinate_hit(
     target: &PointerTarget<'_>,
@@ -1766,8 +2147,26 @@ fn verify_coordinate_hit(
             return Err("Masked screen baseline".into());
         }
         let current = capture(base)?;
-        if current.redacted || current != *base {
+        if current.redacted {
             return Err("Screen changed or was masked after movement".into());
+        }
+        match target.surface_policy {
+            SurfacePixelPolicy::StrictExact => {
+                if current != *base {
+                    return Err("Screen changed or was masked after movement".into());
+                }
+            }
+            SurfacePixelPolicy::LivelyGameCanvas => {
+                // Only valid for unapproved opaque game canvases without discrete/sensitive UIA
+                // controls. Still requires a live, unmasked capture (`!current.redacted`),
+                // matching capture bounds, unchanged UIA hit, and unoccluded HWND.
+                if target.approved.is_some()
+                    || !is_opaque_game_hit_path(after)
+                    || current.rect != base.rect
+                {
+                    return Err("Screen changed or was masked after movement".into());
+                }
+            }
         }
     }
     Ok(())
@@ -2003,6 +2402,19 @@ fn send_exact(inputs: &[INPUT]) -> Result<(), String> {
     send_with_cleanup(inputs, crate::hooks::send_inputs)
 }
 
+#[cfg(windows)]
+fn mouse_button_flags(button: MouseButton) -> (MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS) {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+    };
+    match button {
+        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+    }
+}
+
 /// Account for a tagged click at the synchronous sender boundary. A short
 /// write followed by successful emergency mouse-up also completes a pair.
 #[cfg(windows)]
@@ -2011,15 +2423,7 @@ pub fn send_click_with(
     receipt: &AtomicU8,
     mut send: impl FnMut(&[INPUT]) -> usize,
 ) -> Result<(), String> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
-        MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
-    };
-    let (down, up) = match button {
-        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
-    };
+    let (down, up) = mouse_button_flags(button);
     let click = [mouse_event(down, 0), mouse_event(up, 0)];
     let mut inserted = 0;
     send_with_cleanup(&click, |events| {
@@ -2031,6 +2435,66 @@ pub fn send_click_with(
         }
         n
     })
+}
+
+/// Dispatches a mouse click as separate button-down and button-up events separated by `hold`
+/// so DirectX/Vulkan games that poll mouse state per frame reliably register the click.
+///
+/// Guarantees button-up cleanup (with retry and panic-drop safety) whenever button-down was
+/// accepted, even if `hold` aborts early. Publishes `receipt` once both edges succeed.
+#[cfg(windows)]
+pub fn send_held_click_with(
+    button: MouseButton,
+    receipt: &AtomicU8,
+    mut send: impl FnMut(&[INPUT]) -> usize,
+    hold: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    struct ReleaseOnDrop<'a, F: FnMut(&[INPUT]) -> usize> {
+        send: &'a mut F,
+        up: INPUT,
+        receipt: &'a AtomicU8,
+        armed: bool,
+    }
+    impl<F: FnMut(&[INPUT]) -> usize> Drop for ReleaseOnDrop<'_, F> {
+        fn drop(&mut self) {
+            if self.armed {
+                let one = std::slice::from_ref(&self.up);
+                if (self.send)(one) == 1 || (self.send)(one) == 1 {
+                    self.receipt.fetch_add(1, Ordering::Release);
+                }
+            }
+        }
+    }
+
+    let (down, up) = mouse_button_flags(button);
+    let down_event = [mouse_event(down, 0)];
+    let sent_down = send(&down_event);
+    if sent_down != 1 {
+        return Err(format!(
+            "SendInput inserted {sent_down}/1 mouse-down events"
+        ));
+    }
+    let mut release_guard = ReleaseOnDrop {
+        send: &mut send,
+        up: mouse_event(up, 0),
+        receipt,
+        armed: true,
+    };
+    let hold_result = hold();
+    release_guard.armed = false;
+    let up_event = [release_guard.up];
+    let released = (release_guard.send)(&up_event) == 1 || (release_guard.send)(&up_event) == 1;
+    if released {
+        receipt.fetch_add(1, Ordering::Release);
+        hold_result
+    } else {
+        match hold_result {
+            Ok(()) => {
+                Err("SendInput inserted 0/1 mouse-up events; emergency release also blocked".into())
+            }
+            Err(reason) => Err(format!("{reason}; emergency release also blocked")),
+        }
+    }
 }
 
 /// All synchronous sequences here are paired in stack order (chords, Unicode
@@ -2644,7 +3108,7 @@ pub const MOUSE_BORROW_FREE_TIMEOUT_MS: u64 = 400;
 /// Polling interval (ms) while waiting for user-held mouse buttons to release.
 const MOUSE_BORROW_FREE_POLL_MS: u64 = 15;
 /// Hover rest pause (ms) after moving to `(x, y)` before dispatching the click(s).
-pub const MOUSE_BORROW_HOVER_MS: u64 = 15;
+pub const MOUSE_BORROW_HOVER_MS: u64 = CLICK_HOVER_SETTLE_MS;
 /// Post-click pause (ms) before returning the cursor to the user's hand position.
 pub const MOUSE_BORROW_POST_CLICK_MS: u64 = 25;
 /// Maximum plausible physical hand displacement (px) during a short mouse borrow (OpenSky `Pointer.borrow`).
@@ -2915,7 +3379,17 @@ pub fn click_with_mouse_borrow(
                     let _ = unsafe { SetCursorPos(rx, ry) };
                 }
             },
-            |btn| send_click_with(btn, &receipt, crate::hooks::send_inputs),
+            |btn| {
+                send_held_click_with(btn, &receipt, crate::hooks::send_inputs, || {
+                    if sleep_abortable_with(CLICK_HOLD_MS, abort, |ms| {
+                        std::thread::sleep(Duration::from_millis(ms))
+                    }) {
+                        Ok(())
+                    } else {
+                        Err("aborted during click hold".into())
+                    }
+                })
+            },
             |ms| std::thread::sleep(Duration::from_millis(ms)),
         )
     }
@@ -3323,6 +3797,7 @@ mod tests {
             approved: None,
             hit: vec![point_control(UIA_ListItemControlTypeId, id, name)],
             baseline: None,
+            surface_policy: SurfacePixelPolicy::StrictExact,
         };
         let source = target(1, "File");
         let destination = target(2, "Folder");
@@ -3543,6 +4018,7 @@ mod tests {
                 approved: None,
                 hit: vec![hit],
                 baseline: None,
+                surface_policy: SurfacePixelPolicy::StrictExact,
             };
             let presses = Cell::new(0);
             let result = verified_presses(
@@ -3601,6 +4077,7 @@ mod tests {
             approved: None,
             hit,
             baseline: Some(base),
+            surface_policy: SurfacePixelPolicy::StrictExact,
         };
         let pressed = Cell::new(false);
         let result = verified_presses(
@@ -3643,6 +4120,7 @@ mod tests {
             hit,
             approved: None,
             baseline: Some(base.clone()),
+            surface_policy: SurfacePixelPolicy::StrictExact,
         };
         for after in [
             Ok(changed),
@@ -3859,6 +4337,7 @@ mod tests {
                 approved: None,
                 baseline: needs_patch(&before, None).unwrap().then_some(patch.clone()),
                 hit: before.clone(),
+                surface_policy: SurfacePixelPolicy::StrictExact,
             };
             let result = move_then_press(
                 || {
@@ -3885,6 +4364,7 @@ mod tests {
             approved: None,
             hit: vec![],
             baseline: None,
+            surface_policy: SurfacePixelPolicy::StrictExact,
         };
         assert!(verify_coordinate_hit(&target, &[], |_| Ok(patch.clone())).is_err());
         target.baseline = Some(patch);
@@ -4669,5 +5149,535 @@ mod tests {
         assert!(matches!(err3, WinError::Aborted(_)));
         assert_eq!(clicked3, 0);
         assert_eq!(restored3.get(), Some((55, 56)));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn held_click_separates_down_and_up_and_always_releases_on_abort_or_retry() {
+        use std::cell::{Cell, RefCell};
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            INPUT_MOUSE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+            MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+        };
+
+        // 1. Happy path across all mouse buttons: down -> hold -> up, each in its own batch.
+        for (button, expected_down, expected_up) in [
+            (MouseButton::Left, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+            (
+                MouseButton::Right,
+                MOUSEEVENTF_RIGHTDOWN,
+                MOUSEEVENTF_RIGHTUP,
+            ),
+            (
+                MouseButton::Middle,
+                MOUSEEVENTF_MIDDLEDOWN,
+                MOUSEEVENTF_MIDDLEUP,
+            ),
+        ] {
+            let log = RefCell::new(Vec::new());
+            let receipt = AtomicU8::new(0);
+            send_held_click_with(
+                button,
+                &receipt,
+                |events| {
+                    assert_eq!(events.len(), 1);
+                    assert_eq!(events[0].r#type, INPUT_MOUSE);
+                    let mi = unsafe { events[0].Anonymous.mi };
+                    assert_eq!(mi.dwExtraInfo, SKYSTRIKE_EXTRA_INFO);
+                    if mi.dwFlags == expected_down {
+                        log.borrow_mut().push("down");
+                    } else if mi.dwFlags == expected_up {
+                        log.borrow_mut().push("up");
+                    } else {
+                        panic!("unexpected mouse flags: {:?}", mi.dwFlags);
+                    }
+                    1
+                },
+                || {
+                    assert_eq!(receipt.load(Ordering::Acquire), 0);
+                    log.borrow_mut().push("hold");
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(*log.borrow(), vec!["down", "hold", "up"]);
+            assert_eq!(receipt.load(Ordering::Acquire), 1);
+        }
+
+        // 2. Blocked mouse-down never sleeps, never sends mouse-up, and never counts a click.
+        let held_called = Cell::new(false);
+        let send_calls = Cell::new(0);
+        let receipt = AtomicU8::new(0);
+        let err = send_held_click_with(
+            MouseButton::Left,
+            &receipt,
+            |_| {
+                send_calls.set(send_calls.get() + 1);
+                0
+            },
+            || {
+                held_called.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(err.contains("mouse-down"));
+        assert!(!held_called.get());
+        assert_eq!(send_calls.get(), 1);
+        assert_eq!(receipt.load(Ordering::Acquire), 0);
+
+        // 3. Abort during hold STILL sends mouse-up immediately and records the completed pair.
+        let log = RefCell::new(Vec::new());
+        let receipt = AtomicU8::new(0);
+        let err = send_held_click_with(
+            MouseButton::Left,
+            &receipt,
+            |events| {
+                let flags = unsafe { events[0].Anonymous.mi.dwFlags };
+                log.borrow_mut().push(if flags == MOUSEEVENTF_LEFTDOWN {
+                    "down"
+                } else {
+                    assert_eq!(flags, MOUSEEVENTF_LEFTUP);
+                    "up"
+                });
+                1
+            },
+            || {
+                log.borrow_mut().push("abort");
+                Err("aborted during hold".into())
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err, "aborted during hold");
+        assert_eq!(*log.borrow(), vec!["down", "abort", "up"]);
+        assert_eq!(receipt.load(Ordering::Acquire), 1);
+
+        // 4. Transient mouse-up failure retries once and succeeds; double failure reports blocked cleanup.
+        for (responses, expected_ok, expected_receipt, expect_blocked_msg) in
+            [([1, 0, 1], true, 1, false), ([1, 0, 0], false, 0, true)]
+        {
+            let mut replies = responses.into_iter();
+            let receipt = AtomicU8::new(0);
+            let res = send_held_click_with(
+                MouseButton::Right,
+                &receipt,
+                |_| replies.next().unwrap(),
+                || Ok(()),
+            );
+            assert_eq!(res.is_ok(), expected_ok);
+            assert_eq!(receipt.load(Ordering::Acquire), expected_receipt);
+            if expect_blocked_msg {
+                assert!(res.unwrap_err().contains("emergency release also blocked"));
+            }
+        }
+
+        // 5. Panic inside hold still fires mouse-up via ReleaseOnDrop so the button is never stuck.
+        let up_sent = AtomicBool::new(false);
+        let receipt = AtomicU8::new(0);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = send_held_click_with(
+                MouseButton::Left,
+                &receipt,
+                |events| {
+                    if unsafe { events[0].Anonymous.mi.dwFlags } == MOUSEEVENTF_LEFTUP {
+                        up_sent.store(true, Ordering::Release);
+                    }
+                    1
+                },
+                || -> Result<(), String> { panic!("simulated hold panic") },
+            );
+        }));
+        assert!(panicked.is_err());
+        assert!(up_sent.load(Ordering::Acquire));
+        assert_eq!(receipt.load(Ordering::Acquire), 1);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn lively_game_canvas_tolerates_hover_glow_while_keeping_static_and_redacted_strict() {
+        use std::cell::Cell;
+        use windows::Win32::UI::Accessibility::*;
+
+        let rect = crate::capture::CaptureRect::centered_around(640, 360, 2, 2);
+        let frame_a = PatchDigest::from_bgra(rect, vec![10; 16]).unwrap();
+        let frame_b = PatchDigest::from_bgra(rect, vec![20; 16]).unwrap();
+        let frame_c = PatchDigest::from_bgra(rect, vec![30; 16]).unwrap();
+        let hover_glow = PatchDigest::from_bgra(rect, vec![240; 16]).unwrap();
+        let mut masked = frame_a.clone();
+        masked.redacted = true;
+
+        // 1. Window class & fullscreen monitor heuristics distinguish game surfaces from browsers/shell.
+        assert!(!is_non_game_window_class("POEWindowClass"));
+        assert!(!is_non_game_window_class("UnrealWindow"));
+        assert!(is_non_game_window_class("Chrome_WidgetWin_1"));
+        assert!(is_non_game_window_class("MozillaWindowClass"));
+        assert!(is_non_game_window_class("ApplicationFrameWindow"));
+        assert!(is_non_game_window_class("CabinetWClass"));
+        assert!(is_non_game_window_class("#32770"));
+        assert!(is_non_game_window_class("STATIC"));
+        assert!(window_covers_monitor(
+            [0, 0, 2560, 1440],
+            [0, 0, 2560, 1440]
+        ));
+        assert!(!window_covers_monitor(
+            [100, 100, 1200, 800],
+            [0, 0, 2560, 1440]
+        ));
+
+        // 2. Continuously animating 3D game canvas (empty UIA hit OR plain top-level Window) is
+        //    classified as LivelyGameCanvas even when pixels moved between approval and pre-move,
+        //    and tolerates hover glow/tooltip pixel changes after move_pointer.
+        let plain_game_window = point_control(UIA_WindowControlTypeId, 1, "Path of Exile 2");
+        for hit in [vec![], vec![plain_game_window.clone()]] {
+            let (bound, policy) = bind_surface_patch_with(
+                &hit,
+                None,
+                Some(&frame_a),
+                frame_b.clone(),
+                false,
+                |_| async { Ok(frame_c.clone()) },
+            )
+            .await
+            .unwrap();
+            assert_eq!(policy, SurfacePixelPolicy::LivelyGameCanvas);
+            assert_eq!(bound, frame_c);
+
+            let target = PointerTarget {
+                approved: None,
+                hit: hit.clone(),
+                baseline: Some(bound),
+                surface_policy: policy,
+            };
+            // Hover glow / tooltip / 3D animation changes pixels after move -> ALLOWED on live
+            // unmasked capture with unchanged hit.
+            assert!(verify_coordinate_hit(&target, &hit, |_| Ok(hover_glow.clone())).is_ok());
+            // Masked/redacted frame after move (e.g. password manager popup) -> BLOCKED!
+            assert!(verify_coordinate_hit(&target, &hit, |_| Ok(masked.clone())).is_err());
+            // Capture failure -> BLOCKED!
+            assert!(
+                verify_coordinate_hit(&target, &hit, |_| Err("capture failed".into())).is_err()
+            );
+            // New UIA control appearing under cursor -> BLOCKED!
+            let popup_btn = vec![point_control(UIA_ButtonControlTypeId, 9, "Confirm")];
+            assert!(
+                verify_coordinate_hit(&target, &popup_btn, |_| Ok(hover_glow.clone())).is_err()
+            );
+        }
+
+        // 3. One-time pre-move screen change that stopped animating (popup) -> BLOCKED!
+        assert!(
+            bind_surface_patch_with(
+                &[],
+                None,
+                Some(&frame_a),
+                frame_b.clone(),
+                true,
+                |_| async { Ok(frame_b.clone()) },
+            )
+            .await
+            .is_err()
+        );
+
+        // 4. Quiet fullscreen game window (zero pre-move change) -> LivelyGameCanvas so hover
+        //    highlight + tooltip works; quiet non-fullscreen pane -> StrictExact so pixel drift blocks!
+        let (fs_bound, fs_policy) = bind_surface_patch_with(
+            std::slice::from_ref(&plain_game_window),
+            None,
+            Some(&frame_a),
+            frame_a.clone(),
+            true,
+            |_| async { Ok(frame_a.clone()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(fs_policy, SurfacePixelPolicy::LivelyGameCanvas);
+        let fs_target = PointerTarget {
+            approved: None,
+            hit: vec![plain_game_window.clone()],
+            baseline: Some(fs_bound),
+            surface_policy: fs_policy,
+        };
+        assert!(
+            verify_coordinate_hit(&fs_target, &fs_target.hit, |_| Ok(hover_glow.clone())).is_ok()
+        );
+
+        let (static_bound, static_policy) = bind_surface_patch_with(
+            std::slice::from_ref(&plain_game_window),
+            None,
+            Some(&frame_a),
+            frame_a.clone(),
+            false,
+            |_| async { Ok(frame_a.clone()) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(static_policy, SurfacePixelPolicy::StrictExact);
+        let static_target = PointerTarget {
+            approved: None,
+            hit: vec![plain_game_window],
+            baseline: Some(static_bound),
+            surface_policy: static_policy,
+        };
+        assert!(
+            verify_coordinate_hit(&static_target, &static_target.hit, |_| Ok(
+                hover_glow.clone()
+            ))
+            .is_err()
+        );
+
+        // 5. Non-game containers (Document, List, Custom, scrollable Pane) NEVER enter
+        //    LivelyGameCanvas, never run the lively probe, and fail closed even if policy were forced.
+        let mut scrollable_pane = point_control(UIA_PaneControlTypeId, 2, "WebView");
+        scrollable_pane.container_patterns = 1;
+        for non_game in [
+            scrollable_pane,
+            point_control(UIA_DocumentControlTypeId, 3, "Browser"),
+            point_control(UIA_ListControlTypeId, 4, "Items"),
+            point_control(UIA_CustomControlTypeId, 5, "Canvas"),
+        ] {
+            let probe_called = Cell::new(false);
+            let (bound, policy) = bind_surface_patch_with(
+                std::slice::from_ref(&non_game),
+                None,
+                Some(&frame_a),
+                frame_a.clone(),
+                true,
+                |_| {
+                    probe_called.set(true);
+                    async { Ok(frame_b.clone()) }
+                },
+            )
+            .await
+            .unwrap();
+            assert!(!probe_called.get());
+            assert_eq!(policy, SurfacePixelPolicy::StrictExact);
+            let forced_target = PointerTarget {
+                approved: None,
+                hit: vec![non_game],
+                baseline: Some(bound),
+                surface_policy: SurfacePixelPolicy::LivelyGameCanvas,
+            };
+            assert!(
+                verify_coordinate_hit(&forced_target, &forced_target.hit, |_| Ok(
+                    hover_glow.clone()
+                ))
+                .is_err()
+            );
+        }
+
+        // 6. Redacted probe before move always fails closed.
+        assert!(
+            bind_surface_patch_with(&[], None, None, frame_a, true, |_| async { Ok(masked) })
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn interactive_canvas_input_allows_non_password_foreground_input_and_rejects_passwords_or_default()
+     {
+        let make_el = |control_type: &str, is_password: bool, is_enabled: bool| UiElement {
+            runtime_id: vec![42, 7],
+            name: "Search".into(),
+            control_type: control_type.into(),
+            bounds: [10, 10, 200, 40],
+            is_enabled,
+            is_password,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        let edit = make_el("Edit", false, true);
+        let pane = make_el("Pane", false, true);
+        let password = make_el("Edit", true, true);
+        let disabled = make_el("Edit", false, false);
+
+        // 1. Default (`interactive_canvas_input == false`): empty UIA / missing focus / Pane focus
+        //    all fail closed, preserving all Wave 9/10 invariants.
+        assert!(select_type_dispatch(None, &[], false).is_err());
+        assert!(select_type_dispatch(Some(&pane), std::slice::from_ref(&pane), false).is_err());
+        assert!(select_press_dispatch(None, &[], false).is_err());
+        assert_eq!(
+            select_type_dispatch(Some(&edit), std::slice::from_ref(&edit), false).unwrap(),
+            TypeDispatch::AdaptiveUia(&edit)
+        );
+        assert_eq!(
+            select_press_dispatch(Some(&edit), std::slice::from_ref(&edit), false).unwrap(),
+            PressDispatch::VerifiedUia(&edit)
+        );
+
+        // 2. With `interactive_canvas_input == true`:
+        //    - Valid UIA Edit still uses the strict AdaptiveUia / VerifiedUia path.
+        assert_eq!(
+            select_type_dispatch(Some(&edit), std::slice::from_ref(&edit), true).unwrap(),
+            TypeDispatch::AdaptiveUia(&edit)
+        );
+        assert_eq!(
+            select_press_dispatch(Some(&edit), std::slice::from_ref(&edit), true).unwrap(),
+            PressDispatch::VerifiedUia(&edit)
+        );
+        //    - Missing UIA Edit (empty snapshot or Chrome webpage Pane) falls back to ForegroundCanvas.
+        assert_eq!(
+            select_type_dispatch(None, &[], true).unwrap(),
+            TypeDispatch::ForegroundCanvas
+        );
+        assert_eq!(
+            select_type_dispatch(Some(&pane), std::slice::from_ref(&pane), true).unwrap(),
+            TypeDispatch::ForegroundCanvas
+        );
+        assert_eq!(
+            select_press_dispatch(None, &[], true).unwrap(),
+            PressDispatch::ForegroundCanvas
+        );
+        //    - Password or disabled fields ALWAYS fail closed even when interactive_canvas_input is true.
+        assert!(select_type_dispatch(Some(&password), &[], true).is_err());
+        assert!(
+            select_type_dispatch(Some(&password), std::slice::from_ref(&password), true).is_err()
+        );
+        assert!(select_type_dispatch(Some(&disabled), &[], true).is_err());
+        assert!(select_press_dispatch(Some(&password), &[], true).is_err());
+        assert!(select_press_dispatch(Some(&disabled), &[], true).is_err());
+
+        // 3. End-to-end injector gate on a real non-foreground Win32 fixture HWND:
+        //    - Default injector rejects Type/Press/Scroll with empty ui_elements at the snapshot gate.
+        //    - `with_interactive_canvas_input(true)` passes the empty snapshot gate and still enforces
+        //      foreground HWND identity (`WinError::Aborted("Foreground target changed")`).
+        //    - `background_mode == true` STILL fails closed even with `with_interactive_canvas_input(true)`.
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, WS_POPUP,
+            };
+            use windows::core::w;
+            let fixture = unsafe {
+                CreateWindowExW(
+                    Default::default(),
+                    w!("STATIC"),
+                    w!("SkyStrike canvas input fixture"),
+                    WS_POPUP,
+                    0,
+                    0,
+                    100,
+                    100,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap()
+            };
+            let hwnd = fixture.0 as isize;
+            let identity = crate::uia_worker::window_identity(hwnd).unwrap();
+            let safety = SafetyHookState::new();
+            let default_injector =
+                WinInputInjector::new(safety.clone()).with_window(identity.identity());
+            let canvas_injector = WinInputInjector::new(safety.clone())
+                .with_window(identity.identity())
+                .with_interactive_canvas_input(true);
+            let private_canvas_injector = WinInputInjector::new(safety)
+                .with_private_window(identity)
+                .with_interactive_canvas_input(true);
+
+            for cmd in [
+                ActionCommand::Type {
+                    text: "poe2".into(),
+                },
+                ActionCommand::Press {
+                    combo: "Enter".into(),
+                },
+                ActionCommand::Scroll {
+                    x: None,
+                    y: None,
+                    dx: 0,
+                    dy: -120,
+                },
+            ] {
+                let err_default = default_injector
+                    .execute_checked(&cmd, &[], Some(hwnd), false)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(&err_default, WinError::Os(msg) if msg.contains("live target snapshot")),
+                    "expected snapshot gate error for default injector, got {err_default:?}"
+                );
+                let err_canvas = canvas_injector
+                    .execute_checked(&cmd, &[], Some(hwnd), false)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(&err_canvas, WinError::Aborted(msg) if msg.contains("Foreground target changed")),
+                    "expected foreground check after passing snapshot gate, got {err_canvas:?}"
+                );
+                assert!(
+                    private_canvas_injector
+                        .execute_checked(&cmd, &[], Some(hwnd), true)
+                        .await
+                        .is_err()
+                );
+            }
+            unsafe {
+                DestroyWindow(fixture).unwrap();
+            }
+
+            // 4. Foreground canvas Unicode typing batches with 4ms pacing and per-batch foreground check.
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                INPUT_KEYBOARD, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
+            };
+            let payload = "a".repeat(TYPE_BATCH_UNITS + 5);
+            let mut sent_batches = Vec::new();
+            let mut delays = Vec::new();
+            let mut fg_checks = 0usize;
+            type_foreground_canvas_with(
+                &payload,
+                || {
+                    fg_checks += 1;
+                    Ok(())
+                },
+                |events| {
+                    for ev in events {
+                        assert_eq!(ev.r#type, INPUT_KEYBOARD);
+                        let ki = unsafe { ev.Anonymous.ki };
+                        assert_eq!(ki.dwExtraInfo, SKYSTRIKE_EXTRA_INFO);
+                        assert!(ki.dwFlags.contains(KEYEVENTF_UNICODE));
+                    }
+                    assert!(unsafe { events[1].Anonymous.ki.dwFlags.contains(KEYEVENTF_KEYUP) });
+                    sent_batches.push(events.len() / 2);
+                    Ok(())
+                },
+                |ms| {
+                    delays.push(ms);
+                    async {}
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(sent_batches, vec![TYPE_BATCH_UNITS, 5]);
+            assert_eq!(delays, vec![CANVAS_TYPE_BATCH_DELAY_MS]);
+            assert_eq!(fg_checks, 4); // initial + before batch 1 + before batch 2 + final
+
+            // 5. Foreground loss before batch 2 aborts before dispatching batch 2.
+            let mut checks = 0usize;
+            let mut batches_dispatched = 0usize;
+            let err = type_foreground_canvas_with(
+                &payload,
+                || {
+                    checks += 1;
+                    if checks >= 3 {
+                        Err("Foreground target changed".into())
+                    } else {
+                        Ok(())
+                    }
+                },
+                |_| {
+                    batches_dispatched += 1;
+                    Ok(())
+                },
+                |_| async {},
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(err, "Foreground target changed");
+            assert_eq!(batches_dispatched, 1);
+        }
     }
 }

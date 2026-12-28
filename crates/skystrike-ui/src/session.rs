@@ -1612,12 +1612,14 @@ impl Audio {
                 ..Default::default()
             },
         )));
+        let mut vad = HybridVoiceDetector::new(16000);
+        vad.set_hangover_ms(1_450, 2_000);
         Self {
             speaker,
             render,
             playback_match,
             echo,
-            vad: HybridVoiceDetector::new(16000),
+            vad,
             recognizer,
             setup: None,
             retry: None,
@@ -3741,7 +3743,9 @@ impl Session {
         self.s.actual_accelerator_label = out.accelerator_label;
         self.s.last_transcribe_ms = Some(out.stt_ms.round() as u32);
         if text.is_empty() {
-            self.s.status_message = "I didn't hear a command. Try again.".into();
+            if self.s.turn_log.is_empty() || self.s.safe_check {
+                self.s.status_message = "I didn't hear a command. Try again.".into();
+            }
             return;
         }
         if is_stop_command(text) {
@@ -4865,8 +4869,11 @@ impl Session {
                 ClickElement { .. } | TypeElement { .. } | InvokeElement { .. }
             );
             let point = click_point(&cmd, element);
+            let allow_empty_uia_canvas_click = self.live
+                && !private
+                && matches!(cmd, Click { .. } | DoubleClick { .. } | RightClick { .. });
             if (needs_element || point.is_some())
-                && (elements.is_empty()
+                && ((elements.is_empty() && !allow_empty_uia_canvas_click)
                     || self.origin.is_none()
                     || needs_element && element.is_none())
             {
@@ -5204,7 +5211,18 @@ impl Session {
             self.cancel_turn(NO_WINDOW);
             return;
         }
-        if baselines[0].is_some() && self.s.latest_ui_elements.is_empty() {
+        let allow_empty_uia_canvas_click = self.live
+            && self.s.mode == AgentMode::Drive
+            && matches!(
+                p.action,
+                ActionCommand::Click { .. }
+                    | ActionCommand::DoubleClick { .. }
+                    | ActionCommand::RightClick { .. }
+            );
+        if baselines[0].is_some()
+            && self.s.latest_ui_elements.is_empty()
+            && !allow_empty_uia_canvas_click
+        {
             self.cancel_turn(NO_WINDOW);
             return;
         }
@@ -5281,11 +5299,13 @@ impl Session {
                         click_point(&cmd, target_element(&cmd, &elements)),
                         drop_point(&cmd),
                     ];
+                    let strict_pixel_drift = approved.is_some() || click_borrow_target.is_none();
                     for (base, point) in baselines.iter().zip(points) {
                         let Some(base) = base else { continue };
                         let patch = capture_target_patch(base.rect)
                             .map_err(|_| WinError::Aborted(DRIFT.into()))?;
-                        if !base.matches_patch(&patch)
+                        if patch.redacted
+                            || (strict_pixel_drift && !base.matches_patch(&patch))
                             || !point.is_some_and(|(x, y)| point_on_target(x, y, target))
                         {
                             return Err(WinError::Aborted(DRIFT.into()));
@@ -5408,6 +5428,9 @@ impl Session {
                     if let Some(window) = named {
                         injector = injector.with_named_window(window);
                     }
+                    if live && !private {
+                        injector = injector.with_interactive_canvas_input(true);
+                    }
                     injector
                         .execute_checked(&cmd, &elements, target.map(|t| t.hwnd), private)
                         .await
@@ -5487,7 +5510,20 @@ fn matches_plan_target(
     {
         return true;
     }
-    planned == current
+    match (planned, current) {
+        (Some(p), Some(c)) => same_plan_element(p, c),
+        (None, None) => true,
+        _ => false,
+    }
+}
+
+fn same_plan_element(planned: &UiElement, current: &UiElement) -> bool {
+    planned.runtime_id == current.runtime_id
+        && planned.name == current.name
+        && planned.control_type == current.control_type
+        && planned.bounds == current.bounds
+        && planned.is_enabled == current.is_enabled
+        && planned.is_password == current.is_password
 }
 
 fn target_element<'a>(cmd: &ActionCommand, elements: &'a [UiElement]) -> Option<&'a UiElement> {
@@ -9144,5 +9180,51 @@ mod tests {
             }),
             "Pointed at \"You mean this?\""
         );
+    }
+
+    #[test]
+    fn matches_plan_target_tolerates_transient_expand_state_while_rejecting_identity_drift() {
+        let planned = UiElement {
+            runtime_id: vec![42, 7, 1],
+            name: "Address and search bar".into(),
+            control_type: "Edit".into(),
+            bounds: [120, 40, 800, 72],
+            is_enabled: true,
+            is_password: false,
+            is_selected: Some(false),
+            is_checked: None,
+            is_expanded: Some(false),
+        };
+        let mut expanded = planned.clone();
+        expanded.is_expanded = Some(true);
+        expanded.is_selected = Some(true);
+        let cmd = ActionCommand::TypeElement {
+            id: 1,
+            text: "Path of Exile 2 Cyclone builds".into(),
+        };
+        assert!(matches_plan_target(
+            &cmd,
+            std::slice::from_ref(&planned),
+            std::slice::from_ref(&expanded),
+            false
+        ));
+
+        let mut drifted_id = planned.clone();
+        drifted_id.runtime_id = vec![42, 7, 99];
+        assert!(!matches_plan_target(
+            &cmd,
+            std::slice::from_ref(&planned),
+            std::slice::from_ref(&drifted_id),
+            false
+        ));
+
+        let mut drifted_password = planned.clone();
+        drifted_password.is_password = true;
+        assert!(!matches_plan_target(
+            &cmd,
+            std::slice::from_ref(&planned),
+            std::slice::from_ref(&drifted_password),
+            false
+        ));
     }
 }
