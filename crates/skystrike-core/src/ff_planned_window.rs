@@ -818,7 +818,9 @@ pub fn keeps_window_action(cmd: &ActionCommand, platform: Platform) -> bool {
         ActionCommand::Type { text } => type_text_keeps_window(text),
         ActionCommand::Press { combo } => press_combo_keeps_window(combo, platform),
         // Pointer movement / scrolling without clicking does not activate a window.
-        ActionCommand::Move { .. } | ActionCommand::Scroll { .. } => true,
+        ActionCommand::Move { .. }
+        | ActionCommand::Scroll { .. }
+        | ActionCommand::AutoScroll { .. } => true,
         // Read-only / observation / status commands cannot activate a window.
         ActionCommand::Wait { .. }
         | ActionCommand::Say { .. }
@@ -900,6 +902,7 @@ pub const fn is_mutating_action(cmd: &ActionCommand) -> bool {
         | ActionCommand::ClickElement { .. }
         | ActionCommand::TypeElement { .. }
         | ActionCommand::Scroll { .. }
+        | ActionCommand::AutoScroll { .. }
         | ActionCommand::Type { .. }
         | ActionCommand::Press { .. }
         | ActionCommand::InvokeElement { .. }

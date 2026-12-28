@@ -17,16 +17,18 @@ use skystrike_core::{
     ActionCommand, AgentMode, CoordinateSpace, MediaAction, MouseButton, SYSTEM_AUTOMATION_PROMPT,
     SnapDirection, UiElement, VISUAL_VERIFIER_PROMPT, VerifierVerdict, WindowIdentity,
     instant::{
-        InstantContext, is_cursor_click, is_fast_shortcut_safe, is_stop_command, match_instant,
-        split_leading_live_clause,
+        InstantContext, UiTargetVerb, is_cursor_click, is_deictic_confirm_click,
+        is_fast_shortcut_safe, is_stop_command, match_instant, parse_ui_target_query,
+        resolve_ui_target_from_elements, split_leading_live_clause,
     },
     numbers::{
         BADGE_HELP, BadgeTarget, NumberCommand, NumbersIndex, parse_number_command,
         resolve_numbered_target,
     },
     parser::{
-        IncrementalActionParser, PlannerResponse, parse_action_line, parse_planner_response,
-        parse_planner_response_in_space, parse_verifier_verdict,
+        IncrementalActionParser, PlannerResponse, TaskTier, classify_task_tier, parse_action_line,
+        parse_planner_response, parse_planner_response_in_space, parse_verifier_verdict,
+        system_prompt_for_tier,
     },
     safety::{self, ActionTargets, PermissionMode, SafetyDecision, SafetyGate},
 };
@@ -85,6 +87,7 @@ use skystrike_win::{
         LaunchReceipt, LaunchResolution, WinInputInjector, click_with_mouse_borrow,
         enumerate_monitors_and_windows, primary_or_cursor_monitor_rect, resolve_element_by_name,
         resolve_focus_window, resolve_monitor_rect_for_request, resolve_named_window,
+        send_smooth_scroll_tick,
     },
     uia_worker::{
         BoundPrivateWindow, ForegroundTarget, ForegroundWindowTracker, UiaPrefetchSupervisor,
@@ -124,6 +127,7 @@ pub struct UserSettings {
     pub private_target: Option<String>,
     pub theme: ThemeChoice,
     pub cursor_style: CursorStyle,
+    pub top_bar_pos: Option<[i32; 2]>,
     pub show_numbers: bool,
     pub reasoning_effort: ReasoningEffort,
     pub pinned_models: Vec<PinnedModel>,
@@ -155,6 +159,7 @@ impl Default for UserSettings {
             private_target: None,
             theme: ThemeChoice::default(),
             cursor_style: CursorStyle::default(),
+            top_bar_pos: None,
             show_numbers: false,
             reasoning_effort: ReasoningEffort::default(),
             pinned_models: Vec::new(),
@@ -601,6 +606,7 @@ pub enum LiveSessionCommand {
         show_numbers: bool,
     },
     RunWebRtcSelfTest,
+    SetTopBarPos(Option<[i32; 2]>),
     Shutdown,
 }
 
@@ -997,6 +1003,7 @@ pub enum OverlayEffect {
         caption: Option<String>,
     },
     SetCursorStyle(CursorStyle),
+    SetTopBarPos(Option<(i32, i32)>),
     SetCaptionBanner(Option<OverlayCaptionBanner>),
     FlyBuddyTo {
         x: f32,
@@ -1019,6 +1026,7 @@ impl OverlayEffect {
         match self {
             Self::SetBuddyMode { mode, caption } => overlay.set_buddy_mode(mode, caption),
             Self::SetCursorStyle(style) => overlay.set_cursor_style(style),
+            Self::SetTopBarPos(pos) => overlay.set_top_bar_pos(pos),
             Self::SetCaptionBanner(banner) => overlay.set_caption_banner(banner),
             Self::FlyBuddyTo { x, y, caption } => overlay.fly_buddy_to(x, y, caption),
             Self::TriggerBuddyClick { x, y } => overlay.trigger_buddy_click(x, y),
@@ -1224,8 +1232,15 @@ impl LiveSessionHandle {
     /// Attaches a shared [`OverlaySession`] so the session actor directly animates the living
     /// Drop companion and timed screen-drawing arrows/circles/boxes in real time.
     pub fn attach_overlay(&self, overlay: Arc<OverlaySession>) {
-        let style = self.snapshot.lock().settings.cursor_style;
+        let (style, top_bar_pos) = {
+            let snap = self.snapshot.lock();
+            (
+                snap.settings.cursor_style,
+                snap.settings.top_bar_pos.map(|[x, y]| (x, y)),
+            )
+        };
         overlay.set_cursor_style(style);
+        overlay.set_top_bar_pos(top_bar_pos);
         let pending: Vec<_> = self.overlay_effects.lock().drain(..).collect();
         if pending.is_empty() {
             overlay.set_buddy_mode(BuddyMode::Idle, None);
@@ -1629,7 +1644,7 @@ enum Event {
     Heard(u64, Result<TranscriptionOutput, String>),
     EarlyHeard(u64, Result<TranscriptionOutput, String>),
     PartialLiveHeard(u64, Result<TranscriptionOutput, String>),
-    PreCapturedVision(Option<DesktopVisionCapture>),
+    PreCapturedVision(Option<(DesktopVisionCapture, Option<Box<VisionFingerprint>>)>),
     LiveBridge(u64, LiveBridgeEvent),
     LiveBridgeFrame(u64, DesktopVisionCapture),
     Playback(u64, Option<u64>, bool, Result<(), String>),
@@ -1670,7 +1685,11 @@ struct Audio {
     shortcut_pause_reached_gen: Option<u64>,
     vad_silence_active: bool,
     vad_silence_ms: u32,
-    pre_captured_vision: Option<(Instant, DesktopVisionCapture)>,
+    pre_captured_vision: Option<(
+        Instant,
+        DesktopVisionCapture,
+        Option<Box<VisionFingerprint>>,
+    )>,
     pre_capture_in_flight: bool,
     playback: u64,
     speech_task: Option<AbortHandle>,
@@ -1699,6 +1718,11 @@ impl Audio {
         speaker.set_muted(s.tts_muted);
         if s.kitten_tts_installed {
             skystrike_voice::kitten_tts::prewarm_background(s.models_root.clone());
+            if let Some(voice) = s.selected_voice_id.as_deref()
+                && voice.starts_with("kitten:")
+            {
+                skystrike_voice::kitten_tts::prewarm_common_kitten_clips(voice);
+            }
         }
         let recognizer = Arc::new(parking_lot::Mutex::new(LocalMultiEngineRecognizer::new(
             SpeechEngineConfig {
@@ -1862,26 +1886,27 @@ fn target_id(t: &ForegroundTarget) -> WindowIdentity {
 }
 fn independent(cmd: &ActionCommand) -> bool {
     use ActionCommand::*;
-    matches!(
-        cmd,
+    match cmd {
         LaunchApp { .. }
-            | OpenUrl { .. }
-            | FocusWindow { .. }
-            | CloseWindow { .. }
-            | ToggleMute
-            | MediaKey { .. }
-            | SetVolume { .. }
-            | Wait { .. }
-            | DrawArrow { .. }
-            | DrawCircle { .. }
-            | DrawBox { .. }
-            | PointAt { .. }
-            | Look { .. }
-            | SetPlan { .. }
-            | CompletePlanStep { .. }
-            | SwitchMonitor { .. }
-            | Zoom { .. }
-    )
+        | OpenUrl { .. }
+        | FocusWindow { .. }
+        | CloseWindow { .. }
+        | ToggleMute
+        | MediaKey { .. }
+        | SetVolume { .. }
+        | Wait { .. }
+        | DrawArrow { .. }
+        | DrawCircle { .. }
+        | DrawBox { .. }
+        | PointAt { .. }
+        | Look { .. }
+        | SetPlan { .. }
+        | CompletePlanStep { .. }
+        | SwitchMonitor { .. }
+        | Zoom { .. } => true,
+        Press { combo } => skystrike_core::parser::is_global_os_press_combo(combo),
+        _ => false,
+    }
 }
 
 fn matches_transition(cmd: &ActionCommand, target: &ForegroundTarget) -> bool {
@@ -2007,7 +2032,9 @@ impl Desktop {
                 self.first_request = Some(request);
             }
         }
-        let capture = uia.latest_live_snapshot();
+        let capture = uia
+            .latest_hot_snapshot_fast()
+            .unwrap_or_else(|| uia.latest_live_snapshot());
         let refresh_ok = uia.last_refresh_error().is_none();
         self.apply_capture(s, &capture, refresh_ok) || changed
     }
@@ -2130,6 +2157,11 @@ struct Session {
     round_saw_done: bool,
     round_saw_ask_user: bool,
     turn_ever_mutated: bool,
+    turn_task_tier: TaskTier,
+    turn_requested_model: Option<String>,
+    last_cmd_was_type: bool,
+    auto_scroll_task: Option<AbortHandle>,
+    pending_deictic_target: Option<(Instant, UiElement, Option<WindowIdentity>)>,
     work_verified_ok: bool,
     verify_attempts: u8,
     pending_done_summary: Option<String>,
@@ -2212,6 +2244,11 @@ impl Session {
             round_saw_done: false,
             round_saw_ask_user: false,
             turn_ever_mutated: false,
+            turn_task_tier: TaskTier::FastUi,
+            turn_requested_model: None,
+            last_cmd_was_type: false,
+            auto_scroll_task: None,
+            pending_deictic_target: None,
             work_verified_ok: false,
             verify_attempts: 0,
             pending_done_summary: None,
@@ -2452,7 +2489,12 @@ impl Session {
                 }
                 if is_stop_command(trimmed) {
                     self.s.last_transcript = trimmed.to_owned();
-                    self.stop("Stopped by voice");
+                    if !self.s.busy && self.stop_auto_scroll() {
+                        self.s.status_message = "Stopped scrolling.".into();
+                        self.sync_caption_banner();
+                    } else {
+                        self.stop("Stopped by voice");
+                    }
                     return;
                 }
                 self.s.last_transcript = trimmed.to_owned();
@@ -3132,6 +3174,10 @@ impl Session {
             SetCursorStyle(style) => {
                 self.s.settings.cursor_style = style;
                 self.emit_overlay(OverlayEffect::SetCursorStyle(style));
+            }
+            SetTopBarPos(pos) => {
+                self.s.settings.top_bar_pos = pos;
+                self.emit_overlay(OverlayEffect::SetTopBarPos(pos.map(|[x, y]| (x, y))));
             }
             SetEffort(level) => {
                 self.s.settings.reasoning_effort = level;
@@ -3909,13 +3955,29 @@ impl Session {
                             self.finish("Model selection changed. No actions ran.".into(), false);
                             return;
                         };
+                        // When FastUi intentionally routes a turn to the lower-effort variant of
+                        // the user's selected Antigravity model (e.g. helium-medium -> helium-low),
+                        // verify against `self.turn_requested_model` while keeping the strict
+                        // serving-model guard intact against any unexpected substitution.
+                        let verification_served = match (
+                            reply.served_model.as_deref(),
+                            self.turn_requested_model.as_deref(),
+                            self.s.active_model.model_id.as_deref(),
+                        ) {
+                            (Some(served), Some(requested), Some(active))
+                                if served == requested && requested != active =>
+                            {
+                                Some(active.to_owned())
+                            }
+                            _ => reply.served_model.clone(),
+                        };
                         self.s
                             .settings
                             .active_model
                             .apply_verification(ProbeResult::completed(
                                 reply.latency_ms,
                                 now_epoch_ms() / 1000,
-                                reply.served_model.clone(),
+                                verification_served,
                             ));
                         if matches!(
                             self.s.active_model.verification,
@@ -4088,10 +4150,23 @@ impl Session {
                             }
                         }
                         self.s.turn_log[0].commands_executed += 1;
+                        self.last_cmd_was_type = matches!(
+                            cmd,
+                            ActionCommand::Type { .. } | ActionCommand::TypeElement { .. }
+                        );
                         // Any executed action (including hover `Move` over unlabeled icons)
                         // marks the round mutated so Round 2+ captures a fresh screenshot.
                         self.round_mutated = true;
                         self.turn_ever_mutated = true;
+                        if matches!(
+                            cmd,
+                            ActionCommand::Drag { .. }
+                                | ActionCommand::Stroke { .. }
+                                | ActionCommand::Zoom { .. }
+                                | ActionCommand::SetPlan { .. }
+                        ) {
+                            self.turn_task_tier = TaskTier::DeepCreative;
+                        }
                         if matches!(
                             cmd,
                             ActionCommand::Drag { .. } | ActionCommand::Stroke { .. }
@@ -4404,8 +4479,8 @@ impl Session {
             }
             Event::PreCapturedVision(cap) => {
                 self.audio.pre_capture_in_flight = false;
-                if let Some(cap) = cap {
-                    self.audio.pre_captured_vision = Some((Instant::now(), cap));
+                if let Some((cap, fp)) = cap {
+                    self.audio.pre_captured_vision = Some((Instant::now(), cap, fp));
                 }
             }
             Event::LiveBridge(bridge_gen, ev) if bridge_gen == self.live_bridge_gen => {
@@ -4852,6 +4927,8 @@ impl Session {
         self.round_saw_done = false;
         self.round_saw_ask_user = false;
         self.turn_ever_mutated = false;
+        self.last_cmd_was_type = false;
+        self.stop_auto_scroll();
         self.work_verified_ok = false;
         self.verify_attempts = 0;
         self.pending_done_summary = None;
@@ -4945,6 +5022,11 @@ impl Session {
             self.audio.vad.reset();
             self.audio.reset_early_stt();
             self.s.last_transcript = text;
+            if !self.s.busy && self.stop_auto_scroll() {
+                self.s.status_message = "Stopped scrolling.".into();
+                self.sync_caption_banner();
+                return true;
+            }
             self.stop("Stopped by voice");
             return true;
         }
@@ -4992,7 +5074,10 @@ impl Session {
             self.audio.pre_capture_in_flight = true;
             let tx = self.events.clone();
             rt.spawn_blocking(move || {
-                let cap = capture_desktop_vision(1024, 72).ok();
+                let rect = primary_or_cursor_monitor_rect();
+                let cap = capture_desktop_vision_with_fingerprint(rect, 1280, 76)
+                    .ok()
+                    .map(|(c, fp)| (c, fp.map(Box::new)));
                 let _ = tx.send(Event::PreCapturedVision(cap));
             });
         }
@@ -5069,6 +5154,9 @@ impl Session {
                         self.interrupt_speech();
                         self.s.speaking = false;
                     }
+                    // Speculative pre-capture on SpeechStart so canonical 1280px vision +
+                    // baseline fingerprint are already hot in RAM before speech even ends.
+                    self.maybe_pre_capture_vision();
                 }
                 VadSignal::PartialIntentTrigger { pcm_so_far, .. } => {
                     if !self.s.safe_check
@@ -5188,6 +5276,11 @@ impl Session {
         }
         if is_stop_command(text) {
             self.s.last_transcript = text.into();
+            if !self.s.busy && self.stop_auto_scroll() {
+                self.s.status_message = "Stopped scrolling.".into();
+                self.sync_caption_banner();
+                return;
+            }
             self.sync_caption_banner();
             self.stop("Stopped by voice");
             return;
@@ -5503,7 +5596,16 @@ impl Session {
         changed
     }
 
+    fn stop_auto_scroll(&mut self) -> bool {
+        if let Some(handle) = self.auto_scroll_task.take() {
+            handle.abort();
+            return true;
+        }
+        false
+    }
+
     fn stop(&mut self, message: &str) {
+        self.stop_auto_scroll();
         self.clear_task_queue();
         self.hooks.abort_with(AbortReason::StopRequested);
         self.invalidate_probe();
@@ -5631,6 +5733,9 @@ impl Session {
             return;
         }
         if self.s.busy {
+            if self.try_dispatch_parallel_fast_command(text, source, stt_ms) {
+                return;
+            }
             self.enqueue_task(text, source, stt_ms, displayed);
             return;
         }
@@ -5662,6 +5767,8 @@ impl Session {
         self.round_saw_done = false;
         self.round_saw_ask_user = false;
         self.turn_ever_mutated = false;
+        self.last_cmd_was_type = false;
+        self.stop_auto_scroll();
         self.work_verified_ok = false;
         self.verify_attempts = 0;
         self.pending_done_summary = None;
@@ -5754,6 +5861,12 @@ impl Session {
         if let Some(cmd) = instant {
             self.s.turn_log[0].latency.fast_path = true;
             self.plan.push_back(cmd);
+        } else if let Some(cmd) = self.try_resolve_deictic_confirm(text) {
+            self.s.turn_log[0].latency.fast_path = true;
+            self.s.turn_log[0].path_summary = "Instant UI confirm (<15 ms)".into();
+            self.plan.push_back(cmd);
+        } else if self.try_dispatch_instant_ui_target(text) {
+            return;
         } else if let Some(plan) = parse_direct_commands(text) {
             self.s.turn_log[0].path_summary = "Direct local command".into();
             self.plan = plan;
@@ -5762,6 +5875,79 @@ impl Session {
             return;
         }
         self.advance();
+    }
+
+    fn try_resolve_deictic_confirm(&mut self, text: &str) -> Option<ActionCommand> {
+        if !is_deictic_confirm_click(text) {
+            return None;
+        }
+        let (pointed_at, el, pointed_origin) = self.pending_deictic_target.take()?;
+        if pointed_at.elapsed() > Duration::from_secs(25) {
+            return None;
+        }
+        if pointed_origin.is_some() && self.origin.is_some() && pointed_origin != self.origin {
+            return None;
+        }
+        let (cx, cy) = el.center();
+        Some(ActionCommand::Click {
+            x: cx,
+            y: cy,
+            button: MouseButton::Left,
+            count: 1,
+        })
+    }
+
+    fn try_dispatch_instant_ui_target(&mut self, text: &str) -> bool {
+        let Some(query) = parse_ui_target_query(text) else {
+            return false;
+        };
+        let Some(resolved) = resolve_ui_target_from_elements(&query, &self.s.latest_ui_elements)
+        else {
+            return false;
+        };
+        let el = resolved.element;
+        let (cx, cy) = el.center();
+        match resolved.verb {
+            UiTargetVerb::Point => {
+                let bw = (el.bounds[2] - el.bounds[0]).max(16) as f32;
+                let bh = (el.bounds[3] - el.bounds[1]).max(16) as f32;
+                let radius = (bw.hypot(bh) * 0.52).clamp(24.0, 96.0);
+                let ann = OverlayAnnotation::strike_circle(
+                    format!("hot-uia-{}", self.turn),
+                    cx as f32,
+                    cy as f32,
+                    radius,
+                )
+                .with_label("This one?");
+                self.s.pending_annotations.clear();
+                self.s.pending_annotations.push(ann.clone());
+                self.show_timed_annotations(vec![ann], DEFAULT_ANNOTATION_DURATION_S);
+                self.fly_buddy_to(cx as f32, cy as f32, Some("This one?".into()));
+                self.pending_deictic_target = Some((Instant::now(), el, self.origin));
+                if let Some(entry) = self.s.turn_log.front_mut() {
+                    entry.latency.fast_path = true;
+                    entry.path_summary = "Instant UI map (<15 ms)".into();
+                }
+                self.spoken_reply_override = Some("This one?".into());
+                self.finish(format!("{} — This one?", resolved.caption), true);
+                true
+            }
+            UiTargetVerb::Click => {
+                self.pending_deictic_target = None;
+                if let Some(entry) = self.s.turn_log.front_mut() {
+                    entry.latency.fast_path = true;
+                    entry.path_summary = "Instant UI click (<15 ms)".into();
+                }
+                self.plan.push_back(ActionCommand::Click {
+                    x: cx,
+                    y: cy,
+                    button: MouseButton::Left,
+                    count: 1,
+                });
+                self.advance();
+                true
+            }
+        }
     }
 
     fn action_policy(&self, cmd: &ActionCommand) -> SafetyDecision {
@@ -5823,34 +6009,110 @@ impl Session {
                 },
             };
         }
-        // In live Drive mode, when the user's OWN request explicitly asks to click a chat/prompt
-        // Send or Submit button (e.g. "click the send arrow button"), allow it directly without
-        // stalling on F8 — while STILL strictly blocking passwords, payments, purchases, deletes,
-        // transfers, authorizations, and any unrequested model-initiated Send clicks.
+        // In live Drive mode, when the user's OWN request explicitly asks to send/submit a chat
+        // message (e.g. "click the send arrow button" or "...and then send that"), allow the
+        // Send/Submit click OR Enter key directly without stalling on F8 — while STILL strictly
+        // blocking passwords, payments, purchases, deletes, transfers, authorizations, and any
+        // unrequested model-initiated Send/Enter actions.
         if self.live
             && self.s.mode == AgentMode::Drive
             && matches!(
                 self.s.permission,
                 PermissionMode::Auto | PermissionMode::Turbo
             )
-            && matches!(
+            && let SafetyDecision::RequireConfirm { ref reason, .. } = decision
+            && ((matches!(
                 cmd,
                 ActionCommand::Click { .. }
                     | ActionCommand::DoubleClick { .. }
                     | ActionCommand::ClickElement { .. }
                     | ActionCommand::InvokeElement { .. }
-            )
-            && let SafetyDecision::RequireConfirm { ref reason, .. } = decision
-            && is_explicit_user_send_click(
+            ) && is_explicit_user_send_click(
                 &self.turn_request,
                 reason,
                 cmd,
                 &self.s.latest_ui_elements,
-            )
+            )) || (matches!(cmd, ActionCommand::Press { .. })
+                && is_explicit_user_send_enter(&self.turn_request, reason, cmd)))
         {
             return SafetyDecision::Allow;
         }
         decision
+    }
+
+    /// Executes conflict-free hardware/media instant commands (volume, mute, media transport)
+    /// IMMEDIATELY in parallel (`0 ms` queue wait) while a slower visual/drawing task is running,
+    /// without touching pointer focus, `self.plan`, or `self.s.turn_log[0]`.
+    fn try_dispatch_parallel_fast_command(
+        &mut self,
+        text: &str,
+        source: &str,
+        stt_ms: f64,
+    ) -> bool {
+        if !matches!(self.s.mode, AgentMode::Drive | AgentMode::Background)
+            || self.hooks.is_aborted()
+        {
+            return false;
+        }
+        self.refresh_instant_context();
+        let Some(cmd) = match_instant(text, &self.instant) else {
+            return false;
+        };
+        if !is_zero_conflict_parallel_command(&cmd) {
+            return false;
+        }
+        let summary = format!("Express · {}", humanize_command(&cmd));
+        if self.live {
+            let hooks = self.hooks.clone();
+            let cmd_bg = cmd.clone();
+            tokio::spawn(async move {
+                let cancelled = || hooks.is_aborted();
+                match cmd_bg {
+                    ActionCommand::SetVolume { percent } => {
+                        let _ = skystrike_voice::wasapi::set_output_volume(percent, cancelled);
+                    }
+                    ActionCommand::MediaKey {
+                        action: action @ (MediaAction::Mute | MediaAction::Unmute),
+                    } => {
+                        let _ = skystrike_voice::wasapi::set_output_mute(
+                            action == MediaAction::Mute,
+                            cancelled,
+                        );
+                    }
+                    other => {
+                        let injector = WinInputInjector::new(hooks);
+                        let _ = injector.execute(&other).await;
+                    }
+                }
+            });
+        }
+        let record = SessionTurnRecord {
+            id: self.turn.saturating_add(100_000),
+            transcript: text.to_owned(),
+            action_summary: summary.clone(),
+            path_summary: "Express parallel (<1 ms)".into(),
+            commands_executed: 1,
+            latency: TurnLatencyMetrics {
+                stt_ms,
+                e2e_ms: stt_ms,
+                fast_path: true,
+                engine_used: source.to_owned(),
+                ..Default::default()
+            },
+            spoken_reply: None,
+            speech: SpeechState::Muted,
+            served_model: None,
+            attribution_line: format!("{source} · Express parallel (<1 ms)"),
+        };
+        if self.s.turn_log.is_empty() {
+            self.s.turn_log.push_front(record);
+        } else {
+            self.s.turn_log.insert(1, record);
+        }
+        self.s.turn_log.truncate(MAX_TURN_LOG);
+        self.s.status_message = summary;
+        self.sync_caption_banner();
+        true
     }
 
     fn preview_action(&mut self, index: usize, cmd: &ActionCommand, decision: &SafetyDecision) {
@@ -5963,9 +6225,31 @@ impl Session {
         self.s.provider_notice = None;
         if self.round == 0 {
             self.round = 1;
+            let fg_app = self
+                .desktop
+                .target
+                .as_ref()
+                .map(|t| t.process_name.as_str());
+            self.turn_task_tier = classify_task_tier(text, fg_app);
+        }
+        if self.no_change_streak >= 1 || !self.s.active_plan_steps.is_empty() {
+            self.turn_task_tier = TaskTier::DeepCreative;
         }
         let round = self.round;
-        let name = model.model_id.clone().unwrap_or_default();
+        let task_tier = self.turn_task_tier;
+        let base_name = model.model_id.clone().unwrap_or_default();
+        let name =
+            if self.live && route == ProviderRoute::AntigravityCli && task_tier == TaskTier::FastUi
+            {
+                antigravity_fast_model_for_tier(&base_name, task_tier)
+            } else {
+                base_name
+            };
+        self.turn_requested_model = Some(name.clone());
+        if self.live && task_tier == TaskTier::FastUi {
+            model.reasoning_effort = ReasoningEffort::Low;
+        }
+        let system_prompt = system_prompt_for_tier(task_tier);
         let path = format!("{} / {name}", provider_name(route));
         self.model_turn = true;
         self.s.turn_log[0].path_summary = path;
@@ -6025,8 +6309,8 @@ impl Session {
             self.audio
                 .pre_captured_vision
                 .take()
-                .filter(|(captured_at, _)| captured_at.elapsed() < Duration::from_millis(1_500))
-                .map(|(_, cap)| cap)
+                .filter(|(captured_at, _, _)| captured_at.elapsed() < Duration::from_millis(1_800))
+                .map(|(_, cap, fp)| (cap, fp))
         } else {
             None
         };
@@ -6104,10 +6388,10 @@ impl Session {
                                 true,
                             );
                         }
-                        if let Some(cap) = pre_captured
+                        if let Some((cap, fp)) = pre_captured
                             && cap.monitor_rect == resolved.1
                         {
-                            return (ctx_str, Some(cap), None, false);
+                            return (ctx_str, Some(cap), fp.map(|b| *b), false);
                         }
                         match capture_desktop_vision_with_fingerprint(resolved.1, 1280, 76) {
                             Ok((cap, fp)) => (ctx_str, Some(cap), fp, false),
@@ -6215,8 +6499,9 @@ impl Session {
                     if let Some(bin) = subscription_binary(route) {
                         match route {
                             ProviderRoute::AntigravityCli => {
-                                let delta_input = build_antigravity_prompt(
+                                let delta_input = build_antigravity_prompt_for_tier(
                                     round,
+                                    task_tier,
                                     &request_text,
                                     &prior_steps,
                                     monitor_line.as_deref(),
@@ -6225,8 +6510,9 @@ impl Session {
                                     &history,
                                 );
                                 let full_input = if round > 1 {
-                                    build_antigravity_full_prompt(
+                                    build_antigravity_full_prompt_for_tier(
                                         round,
+                                        task_tier,
                                         &request_text,
                                         &prior_steps,
                                         monitor_line.as_deref(),
@@ -6251,7 +6537,7 @@ impl Session {
                                 .await
                             }
                             ProviderRoute::ClaudeCode => {
-                                let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
+                                let mut input = system_prompt.to_owned();
                                 for message in &history {
                                     input.push_str(&format!(
                                         "\n{}: {}",
@@ -6270,7 +6556,7 @@ impl Session {
                                 .await
                             }
                             ProviderRoute::GeminiCli => {
-                                let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
+                                let mut input = system_prompt.to_owned();
                                 for message in &history {
                                     input.push_str(&format!(
                                         "\n{}: {}",
@@ -6282,7 +6568,7 @@ impl Session {
                                 run_hardened_gemini_turn(&bin, &name, &input).await
                             }
                             _ => {
-                                let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
+                                let mut input = system_prompt.to_owned();
                                 for message in &history {
                                     input.push_str(&format!(
                                         "\n{}: {}",
@@ -6314,7 +6600,7 @@ impl Session {
                             model.base_url.as_deref(),
                             key.as_deref(),
                             &name,
-                            SYSTEM_AUTOMATION_PROMPT,
+                            system_prompt,
                             &history,
                             &prompt,
                             vision.as_ref(),
@@ -6516,6 +6802,7 @@ impl Session {
         self.desktop.transition = None;
         self.desktop.launch = None;
         self.plan.clear();
+        self.last_cmd_was_type = false;
         self.s.busy = false;
         self.s.thinking_summary = None;
         self.s.verifying_summary = None;
@@ -6774,7 +7061,6 @@ impl Session {
                     || (!self.model_turn && is_instant_zero_uia_shortcut(&cmd)));
             let needs_target = private || !independent(&cmd);
             if fresh.is_none()
-                && !skip_canvas_uia_refresh
                 && self.s.mode == AgentMode::Drive
                 && needs_target
                 && !allow_desktop_click
@@ -6891,6 +7177,62 @@ impl Session {
                 }
                 self.plan.pop_front();
                 continue;
+            }
+            if let AutoScroll {
+                dy_per_tick,
+                interval_ms,
+            } = &cmd
+            {
+                if self.s.mode == AgentMode::DryRun {
+                    self.preview_action(self.s.turn_log[0].commands_executed, &cmd, &decision);
+                    self.plan.pop_front();
+                    continue;
+                }
+                let dy = *dy_per_tick;
+                let step_ms = (*interval_ms).clamp(16, 250) as u64;
+                let dir_word = if dy < 0 { "down" } else { "up" };
+                self.stop_auto_scroll();
+                if self.live
+                    && let Some(WindowIdentity { hwnd, .. }) = self.origin
+                {
+                    let hooks = self.hooks.clone();
+                    let cancel_gen = self.turn_cancel_gen;
+                    let handle = tokio::spawn(async move {
+                        let started = Instant::now();
+                        let mut first = true;
+                        let mut interval = tokio::time::interval(Duration::from_millis(step_ms));
+                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        loop {
+                            interval.tick().await;
+                            if started.elapsed() >= Duration::from_secs(90)
+                                || hooks.is_aborted()
+                                || hooks.physical_takeover_detected()
+                                || hooks.turn_cancel_gen() != cancel_gen
+                            {
+                                break;
+                            }
+                            let move_first = first;
+                            first = false;
+                            let ok = tokio::task::spawn_blocking(move || {
+                                send_smooth_scroll_tick(hwnd, dy, move_first).is_ok()
+                            })
+                            .await
+                            .unwrap_or(false);
+                            if !ok {
+                                break;
+                            }
+                        }
+                    })
+                    .abort_handle();
+                    self.auto_scroll_task = Some(handle);
+                }
+                self.s.turn_log[0].commands_executed += 1;
+                self.plan.pop_front();
+                self.finish(
+                    format!("Auto-scrolling {dir_word} · Say \"stop\" or Esc×2"),
+                    true,
+                );
+                return;
             }
             if let SwitchMonitor { index } = &cmd {
                 let (monitors, _) =
@@ -7023,7 +7365,9 @@ impl Session {
                 }
             }
             self.s.pending_annotations.clear();
-            self.s.pending_annotations.extend(annotation);
+            if !matches!(cmd, Drag { .. } | Stroke { .. }) {
+                self.s.pending_annotations.extend(annotation);
+            }
             if let SafetyDecision::RequireConfirm { reason, .. } = decision {
                 let f8 = self.hooks.f8_approval_seq();
                 let application = if needs_target {
@@ -7087,9 +7431,15 @@ impl Session {
             self.plan_with_model(&request);
             return;
         }
+        let requires_deep_critic = self.turn_task_tier == TaskTier::DeepCreative
+            || self.round_had_canvas_mutation
+            || self.round > 1
+            || self.no_change_streak > 0
+            || !self.s.active_plan_steps.is_empty();
         if self.model_turn
             && self.live
             && self.turn_ever_mutated
+            && requires_deep_critic
             && !self.work_verified_ok
             && !self.round_saw_ask_user
             && self.verify_attempts < MAX_VERIFY_RETRIES
@@ -7351,6 +7701,20 @@ impl Session {
         let elements = self.s.latest_ui_elements.clone();
         let live = self.live;
         let wait_for_settle = self.plan.len() <= 1;
+        let post_type_settle_ms: u64 = if live
+            && self.last_cmd_was_type
+            && matches!(
+                cmd,
+                ActionCommand::Click { .. }
+                    | ActionCommand::DoubleClick { .. }
+                    | ActionCommand::ClickElement { .. }
+                    | ActionCommand::InvokeElement { .. }
+                    | ActionCommand::Press { .. }
+            ) {
+            60
+        } else {
+            0
+        };
         let click_borrow_target = (!private && live)
             .then(|| match &cmd {
                 ActionCommand::Click {
@@ -7372,11 +7736,15 @@ impl Session {
         } else if let ActionCommand::Move { x, y } = &cmd {
             self.fly_buddy_to(*x as f32, *y as f32, Some(plain_action(&cmd)));
         } else if let ActionCommand::Drag { x2, y2, .. } = &cmd {
-            self.fly_buddy_to(*x2 as f32, *y2 as f32, Some(plain_action(&cmd)));
+            self.fly_buddy_to(
+                (*x2 + 48) as f32,
+                (*y2 - 36) as f32,
+                Some(plain_action(&cmd)),
+            );
         } else if let ActionCommand::Stroke { points } = &cmd
             && let Some(&(lx, ly)) = points.last()
         {
-            self.fly_buddy_to(lx as f32, ly as f32, Some(plain_action(&cmd)));
+            self.fly_buddy_to((lx + 48) as f32, (ly - 36) as f32, Some(plain_action(&cmd)));
         } else {
             self.set_buddy_mode(BuddyMode::Working, Some(plain_action(&cmd)));
         }
@@ -7397,6 +7765,11 @@ impl Session {
         self.task = Some(
             tokio::spawn(async move {
                 let run = async {
+                    if post_type_settle_ms > 0 {
+                        // Give React/Electron/browser editors a moment after typing to enable
+                        // their Send/Submit button before clicking or pressing Enter.
+                        tokio::time::sleep(Duration::from_millis(post_type_settle_ms)).await;
+                    }
                     let points = [
                         click_point(&cmd, target_element(&cmd, &elements)),
                         drop_point(&cmd),
@@ -7776,6 +8149,17 @@ pub(crate) fn is_explicit_user_send_click(
             }
             Ok(el.name.to_ascii_lowercase())
         })
+        .or_else(|| {
+            safety::action_targets(cmd, elements)
+                .ok()
+                .and_then(|t| t.primary)
+                .map(|el| {
+                    if el.is_password {
+                        return Err(());
+                    }
+                    Ok(el.name.to_ascii_lowercase())
+                })
+        })
         .transpose();
     let Ok(control_name) = control_name else {
         return false;
@@ -7805,6 +8189,78 @@ pub(crate) fn is_explicit_user_send_click(
         return false;
     }
     haystack.contains("send") || haystack.contains("submit")
+}
+
+/// Returns `true` when the user's OWN request explicitly asks to send/submit a chat message
+/// and the model presses `enter` or `ctrl+enter`, while strictly refusing destructive,
+/// financial, password, or unrequested submissions.
+pub(crate) fn is_explicit_user_send_enter(
+    request: &str,
+    reason: &str,
+    cmd: &ActionCommand,
+) -> bool {
+    let ActionCommand::Press { combo } = cmd else {
+        return false;
+    };
+    let norm = combo.trim().to_ascii_lowercase();
+    if !matches!(
+        norm.as_str(),
+        "enter" | "return" | "ctrl+enter" | "ctrl+return"
+    ) {
+        return false;
+    }
+    let req = request.trim().to_ascii_lowercase();
+    if !(req.contains("send") || req.contains("submit")) {
+        return false;
+    }
+    let r = reason.to_ascii_lowercase();
+    const FORBIDDEN: &[&str] = &[
+        "pay",
+        "payment",
+        "buy",
+        "checkout",
+        "purchase",
+        "place order",
+        "delete",
+        "remove",
+        "transfer",
+        "authorize",
+        "password",
+        "format",
+        "shutdown",
+        "alt+f4",
+        "close active window",
+    ];
+    if FORBIDDEN.iter().any(|word| r.contains(word)) {
+        return false;
+    }
+    r.contains("submission")
+        || r.contains("activation")
+        || r.contains("send")
+        || r.contains("submit")
+}
+
+/// Returns `true` for hardware/media instant commands that never touch pointer position,
+/// keyboard focus, or the active target window, so they can execute immediately in parallel
+/// without waiting behind a slow multi-step drawing or LLM task in `task_queue`.
+pub(crate) fn is_zero_conflict_parallel_command(cmd: &ActionCommand) -> bool {
+    match cmd {
+        ActionCommand::SetVolume { .. }
+        | ActionCommand::ToggleMute
+        | ActionCommand::MediaKey { .. } => true,
+        ActionCommand::Press { combo } => matches!(
+            combo.to_ascii_lowercase().as_str(),
+            "volume_up"
+                | "volume_down"
+                | "volume_mute"
+                | "mute"
+                | "media_play_pause"
+                | "media_stop"
+                | "media_next"
+                | "media_prev"
+        ),
+        _ => false,
+    }
 }
 
 pub(crate) fn request_implies_visual_verification(request: &str) -> bool {
@@ -7903,8 +8359,22 @@ fn format_step_for_planner(cmd: &ActionCommand, vision: Option<VisionGeometry>) 
     }
 }
 
-pub(crate) fn build_antigravity_full_prompt(
+pub(crate) fn antigravity_fast_model_for_tier(model_id: &str, tier: TaskTier) -> String {
+    if tier != TaskTier::FastUi {
+        return model_id.to_owned();
+    }
+    match model_id {
+        "gemini-helium-medium" | "gemini-helium-high" => "gemini-helium-low".to_owned(),
+        "gemini-4-neon-medium" | "gemini-4-neon-high" => "gemini-4-neon-low".to_owned(),
+        "gemini-4-hydrogen-medium" | "gemini-4-hydrogen-high" => "gemini-4-hydrogen-low".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_antigravity_full_prompt_for_tier(
     round: u8,
+    tier: TaskTier,
     request_text: &str,
     prior_steps: &[String],
     monitor_line: Option<&str>,
@@ -7912,7 +8382,7 @@ pub(crate) fn build_antigravity_full_prompt(
     ui_controls: &str,
     history: &[ChatMessage],
 ) -> String {
-    let mut input = SYSTEM_AUTOMATION_PROMPT.to_owned();
+    let mut input = system_prompt_for_tier(tier).to_owned();
     for message in history {
         input.push_str(&format!("\n{}: {}", message.role, message.content));
     }
@@ -7934,8 +8404,32 @@ pub(crate) fn build_antigravity_full_prompt(
     input
 }
 
-pub(crate) fn build_antigravity_prompt(
+#[cfg(test)]
+pub(crate) fn build_antigravity_full_prompt(
     round: u8,
+    request_text: &str,
+    prior_steps: &[String],
+    monitor_line: Option<&str>,
+    foreground_summary: Option<&str>,
+    ui_controls: &str,
+    history: &[ChatMessage],
+) -> String {
+    build_antigravity_full_prompt_for_tier(
+        round,
+        TaskTier::DeepCreative,
+        request_text,
+        prior_steps,
+        monitor_line,
+        foreground_summary,
+        ui_controls,
+        history,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_antigravity_prompt_for_tier(
+    round: u8,
+    tier: TaskTier,
     request_text: &str,
     prior_steps: &[String],
     monitor_line: Option<&str>,
@@ -7962,8 +8456,31 @@ pub(crate) fn build_antigravity_prompt(
         delta.push_str(ui_controls);
         return delta;
     }
-    build_antigravity_full_prompt(
+    build_antigravity_full_prompt_for_tier(
         round,
+        tier,
+        request_text,
+        prior_steps,
+        monitor_line,
+        foreground_summary,
+        ui_controls,
+        history,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn build_antigravity_prompt(
+    round: u8,
+    request_text: &str,
+    prior_steps: &[String],
+    monitor_line: Option<&str>,
+    foreground_summary: Option<&str>,
+    ui_controls: &str,
+    history: &[ChatMessage],
+) -> String {
+    build_antigravity_prompt_for_tier(
+        round,
+        TaskTier::DeepCreative,
         request_text,
         prior_steps,
         monitor_line,
@@ -8042,7 +8559,7 @@ pub(crate) fn desired_caption_banner(
             let detail = if let Some(p) = &plan_tag {
                 format!("{p} · {thinking}")
             } else if !transcript.is_empty() {
-                format!("“{}” · {thinking}", truncate_preview(transcript, 44))
+                format!("“{transcript}” · {thinking}")
             } else {
                 thinking.to_owned()
             };
@@ -8051,13 +8568,13 @@ pub(crate) fn desired_caption_banner(
             let detail = if let Some(p) = &plan_tag {
                 format!("{p} · {action}")
             } else if !transcript.is_empty() {
-                format!("“{}” · {action}", truncate_preview(transcript, 40))
+                format!("“{transcript}” · {action}")
             } else {
                 action.to_owned()
             };
             ("Working", detail)
         } else if !transcript.is_empty() {
-            ("Heard", format!("“{}”", truncate_preview(transcript, 80)))
+            ("Heard", format!("“{transcript}”"))
         } else {
             let status = snap.status_message.trim();
             (
@@ -8093,18 +8610,18 @@ pub(crate) fn desired_caption_banner(
     if snap.listening {
         let text = if snap.vad_speech_active {
             if !transcript.is_empty() {
-                format!("Listening · “{}”", truncate_preview(transcript, 64))
+                format!("Listening · “{transcript}”")
             } else {
                 "Listening...".to_owned()
             }
         } else if let Some(reply) = latest_spoken.or(latest_action) {
             if !transcript.is_empty() && !reply.eq_ignore_ascii_case(transcript) {
-                format!("“{}” · {reply}", truncate_preview(transcript, 40))
+                format!("“{transcript}” · {reply}")
             } else {
                 reply.to_owned()
             }
         } else if !transcript.is_empty() {
-            format!("“{}”", truncate_preview(transcript, 80))
+            format!("“{transcript}”")
         } else {
             "Listening...".to_owned()
         };
@@ -8119,7 +8636,7 @@ pub(crate) fn desired_caption_banner(
     if queue_count > 0 {
         return Some(OverlayCaptionBanner {
             header: "SkyStrike".into(),
-            text: format!("Next: {}", truncate_preview(&snap.queued_tasks[0], 64)),
+            text: format!("Next: {}", snap.queued_tasks[0]),
             queue_count,
             active: true,
         });
@@ -8136,10 +8653,10 @@ pub(crate) fn desired_caption_banner(
             .filter(|s| !s.is_empty());
         let text = match (heard.is_empty(), reply) {
             (false, Some(r)) if !r.eq_ignore_ascii_case(heard) => {
-                format!("“{}” · {r}", truncate_preview(heard, 40))
+                format!("“{heard}” · {r}")
             }
             (_, Some(r)) => r.to_owned(),
-            (false, None) => format!("“{}”", truncate_preview(heard, 80)),
+            (false, None) => format!("“{heard}”"),
             (true, None) => return None,
         };
         return Some(OverlayCaptionBanner {
@@ -8162,7 +8679,7 @@ pub(crate) fn desired_caption_banner(
     if !transcript.is_empty() {
         return Some(OverlayCaptionBanner {
             header: "Heard".into(),
-            text: format!("“{}”", truncate_preview(transcript, 80)),
+            text: format!("“{transcript}”"),
             queue_count: 0,
             active: false,
         });
@@ -8179,13 +8696,41 @@ pub(crate) fn format_compact_ui_controls(
         .unwrap_or_else(|| VisionGeometry::from_primary_or_cursor_monitor().monitor_rect);
     let mw = (i64::from(mr) - i64::from(ml)).max(1) as f64;
     let mh = (i64::from(mb) - i64::from(mt)).max(1) as f64;
-    let mut lines = Vec::new();
-    for (i, e) in elements
+    let mut ranked: Vec<(u8, usize, &UiElement)> = elements
         .iter()
         .enumerate()
         .filter(|(_, e)| !e.is_password && e.is_enabled)
-        .take(80)
-    {
+        .map(|(i, e)| {
+            let prio = if matches!(
+                e.control_type.as_str(),
+                "Button"
+                    | "SplitButton"
+                    | "Edit"
+                    | "ComboBox"
+                    | "CheckBox"
+                    | "RadioButton"
+                    | "TabItem"
+                    | "MenuItem"
+                    | "Slider"
+                    | "Link"
+                    | "Hyperlink"
+            ) || (e.name.starts_with("Using ") && e.name.contains(" on Canvas"))
+            {
+                0
+            } else if matches!(
+                e.control_type.as_str(),
+                "ListItem" | "TreeItem" | "Document" | "Tab"
+            ) {
+                1
+            } else {
+                2
+            };
+            (prio, i, e)
+        })
+        .collect();
+    ranked.sort_by_key(|&(prio, idx, _)| (prio, idx));
+    let mut lines = Vec::new();
+    for (_, i, e) in ranked.into_iter().take(80) {
         let role = e.control_type.replace(['|', '\r', '\n'], " ");
         let name = truncate_preview(&e.name, 100).replace(['|', '\r', '\n'], " ");
         let [x1, y1, x2, y2] = e.bounds;
@@ -8226,7 +8771,8 @@ fn is_instant_zero_uia_shortcut(cmd: &ActionCommand) -> bool {
     match cmd {
         ActionCommand::Scroll {
             x: None, y: None, ..
-        } => true,
+        }
+        | ActionCommand::AutoScroll { .. } => true,
         ActionCommand::Press { combo } => matches!(
             combo.to_ascii_lowercase().as_str(),
             "pageup"
@@ -8286,57 +8832,13 @@ fn check_click_point(
 }
 
 fn point_on_own_process(x: i32, y: i32) -> bool {
-    #[cfg(windows)]
-    {
-        use windows::Win32::{
-            Foundation::POINT,
-            UI::WindowsAndMessaging::{
-                GA_ROOT, GetAncestor, GetWindowThreadProcessId, WindowFromPoint,
-            },
-        };
-        let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
-        if hwnd.is_invalid() {
-            return false;
-        }
-        let own_pid = std::process::id();
-        let mut pid = 0u32;
-        unsafe {
-            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        }
-        if pid == own_pid {
-            return true;
-        }
-        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
-        if root.is_invalid() || root == hwnd {
-            return false;
-        }
-        let mut root_pid = 0u32;
-        unsafe {
-            let _ = GetWindowThreadProcessId(root, Some(&mut root_pid));
-        }
-        root_pid == own_pid
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (x, y);
-        false
-    }
+    skystrike_win::input::point_hits_own_window(x, y)
 }
 fn point_on_target(x: i32, y: i32, origin: Option<WindowIdentity>) -> bool {
-    #[cfg(windows)]
-    {
-        use windows::Win32::{
-            Foundation::POINT,
-            UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint},
-        };
-        let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
-        origin.is_some_and(|w| w.hwnd != 0 && root.0 as isize == w.hwnd)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (x, y, origin);
-        false
-    }
+    let Some(root) = skystrike_win::input::root_window_at_point_raw(x, y) else {
+        return false;
+    };
+    origin.is_some_and(|w| w.hwnd != 0 && root == w.hwnd)
 }
 fn drop_point(cmd: &ActionCommand) -> Option<(i32, i32)> {
     match cmd {
@@ -8612,6 +9114,13 @@ pub fn humanize_command(cmd: &ActionCommand) -> String {
         ActionCommand::SetPlan { steps } => format!("Planned {} steps", steps.len()),
         ActionCommand::CompletePlanStep { step } => format!("Completed step #{step}"),
         ActionCommand::SwitchMonitor { index } => format!("Switched to Monitor {index}"),
+        ActionCommand::AutoScroll { dy_per_tick, .. } => {
+            if *dy_per_tick < 0 {
+                "Auto-scrolling down".into()
+            } else {
+                "Auto-scrolling up".into()
+            }
+        }
         ActionCommand::Say { text } => text.clone(),
         ActionCommand::DrawArrow { label, .. } => match label {
             Some(text) => format!("Pointed at \"{text}\""),
@@ -13566,5 +14075,186 @@ mod tests {
             &click_send,
             std::slice::from_ref(&delete_btn),
         ));
+    }
+
+    #[test]
+    fn hot_uia_deictic_point_circles_instantly_and_yes_followup_clicks_without_llm() {
+        let mut session = actor();
+        session.s.mode = AgentMode::Drive;
+        session.s.latest_ui_elements = vec![
+            UiElement {
+                runtime_id: vec![1, 10],
+                name: "Address and search bar".into(),
+                control_type: "Edit".into(),
+                bounds: [260, 48, 920, 82],
+                is_enabled: true,
+                is_password: false,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            },
+            UiElement {
+                runtime_id: vec![1, 11],
+                name: "Settings".into(),
+                control_type: "Button".into(),
+                bounds: [1840, 48, 1890, 82],
+                is_enabled: true,
+                is_password: false,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            },
+        ];
+
+        session.s.turn_log.push_front(SessionTurnRecord {
+            id: 1,
+            transcript: "hey you see that search bar?".into(),
+            action_summary: String::new(),
+            path_summary: "Instant local command".into(),
+            commands_executed: 0,
+            latency: TurnLatencyMetrics::default(),
+            spoken_reply: None,
+            speech: SpeechState::Muted,
+            served_model: None,
+            attribution_line: String::new(),
+        });
+
+        assert!(session.try_dispatch_instant_ui_target("hey you see that search bar?"));
+        assert!(!session.model_turn);
+        assert!(session.pending_deictic_target.is_some());
+        assert_eq!(session.s.pending_annotations.len(), 1);
+        assert_eq!(
+            session.s.pending_annotations[0].label.as_deref(),
+            Some("This one?")
+        );
+        assert_eq!(
+            session.s.turn_log[0].path_summary,
+            "Instant UI map (<15 ms)"
+        );
+
+        let cmd = session
+            .try_resolve_deictic_confirm("yeah click it")
+            .expect("affirmative followup must resolve to click");
+        assert!(matches!(
+            cmd,
+            ActionCommand::Click {
+                x: 590,
+                y: 65,
+                button: MouseButton::Left,
+                ..
+            }
+        ));
+
+        assert_eq!(
+            antigravity_fast_model_for_tier("gemini-helium-medium", TaskTier::FastUi),
+            "gemini-helium-low"
+        );
+        assert_eq!(
+            antigravity_fast_model_for_tier("gemini-helium-medium", TaskTier::DeepCreative),
+            "gemini-helium-medium"
+        );
+    }
+
+    #[test]
+    fn explicit_send_enter_and_compact_ui_prioritization_and_express_parallel_lane() {
+        let enter = ActionCommand::Press {
+            combo: "enter".into(),
+        };
+        assert!(is_explicit_user_send_enter(
+            "say hey and then send that",
+            "Possible submission or activation (enter) · Edit “Chat”",
+            &enter
+        ));
+        assert!(!is_explicit_user_send_enter(
+            "type hello in chat",
+            "Possible submission or activation (enter) · Edit “Chat”",
+            &enter
+        ));
+        assert!(!is_explicit_user_send_enter(
+            "send payment",
+            "Possible submission or activation (enter) · Button “Pay now”",
+            &enter
+        ));
+
+        // 110 passive Text rows before a visible Send button + Paint tool status group.
+        let mut els = Vec::new();
+        for i in 0..110 {
+            els.push(UiElement {
+                runtime_id: vec![1, i],
+                name: format!("Chat line {i}"),
+                control_type: "Text".into(),
+                bounds: [100, 100 + i, 500, 120 + i],
+                is_enabled: true,
+                is_password: false,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            });
+        }
+        els.push(UiElement {
+            runtime_id: vec![2, 1],
+            name: "Send".into(),
+            control_type: "Button".into(),
+            bounds: [1800, 970, 1830, 1000],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        });
+        els.push(UiElement {
+            runtime_id: vec![2, 2],
+            name: "Using Brush tool on Canvas".into(),
+            control_type: "Group".into(),
+            bounds: [300, 300, 1600, 900],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        });
+        let compact = format_compact_ui_controls(&els, Some([0, 0, 1920, 1080]));
+        assert!(compact.contains("111|Button|Send|"));
+        assert!(compact.contains("112|Group|Using Brush tool on Canvas|"));
+
+        // Express parallel bypass: volume/media executes immediately while busy without queuing;
+        // pointer/window commands still wait sequentially in task_queue.
+        let mut session = actor();
+        session.s.mode = AgentMode::Drive;
+        session.s.busy = true;
+        session.s.turn_log.push_front(SessionTurnRecord {
+            id: 1,
+            transcript: "draw a dog".into(),
+            action_summary: "Drawing".into(),
+            path_summary: "Antigravity".into(),
+            commands_executed: 0,
+            latency: TurnLatencyMetrics::default(),
+            spoken_reply: None,
+            speech: SpeechState::Muted,
+            served_model: None,
+            attribution_line: String::new(),
+        });
+        session.submit("set volume to 40", "Voice", 12.0);
+        assert!(session.task_queue.is_empty());
+        assert_eq!(session.s.turn_log[0].transcript, "draw a dog");
+        assert_eq!(
+            session.s.turn_log[1].path_summary,
+            "Express parallel (<1 ms)"
+        );
+
+        session.submit("open chrome", "Voice", 12.0);
+        assert_eq!(session.task_queue.len(), 1);
+        assert_eq!(session.task_queue[0].text, "open chrome");
+
+        // Global hardware volume/media keys never require a focused target window.
+        assert!(independent(&ActionCommand::Press {
+            combo: "volume_down".into()
+        }));
+        assert!(independent(&ActionCommand::Press {
+            combo: "volume_up".into()
+        }));
+        assert!(!independent(&ActionCommand::Press {
+            combo: "ctrl+c".into()
+        }));
     }
 }

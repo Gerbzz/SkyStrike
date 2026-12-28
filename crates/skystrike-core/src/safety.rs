@@ -376,7 +376,14 @@ impl SafetyGate {
             }
         }
 
-        if mode != AgentMode::DryRun && matches!(cmd, Action::Type { .. } | Action::Press { .. }) {
+        let global_os_press = matches!(
+            cmd,
+            Action::Press { combo } if crate::parser::is_global_os_press_combo(combo)
+        );
+        if mode != AgentMode::DryRun
+            && !global_os_press
+            && matches!(cmd, Action::Type { .. } | Action::Press { .. })
+        {
             let Some(focus) = focused_element.and_then(|el| verified_focus(el, elements)) else {
                 return SafetyDecision::Block {
                     reason: "Missing, unsafe or ambiguous keyboard focus".into(),
@@ -2045,6 +2052,91 @@ mod tests {
         assert!(matches!(
             gate.evaluate(AgentMode::Guide, &overlays[0]),
             SafetyDecision::Block { .. }
+        ));
+    }
+
+    #[test]
+    fn global_screenshot_shortcuts_and_blender_viewport_delete_work_without_false_blocks() {
+        let gate = SafetyGate::default();
+        // Global OS screenshot shortcuts work in Drive mode even when no third-party UIA focus exists.
+        for combo in [
+            "win+shift+s",
+            "printscreen",
+            "win+printscreen",
+            "alt+printscreen",
+        ] {
+            let cmd = ActionCommand::Press {
+                combo: combo.into(),
+            };
+            assert_eq!(
+                gate.evaluate_in_app(
+                    AgentMode::Drive,
+                    PermissionMode::Auto,
+                    &cmd,
+                    &[],
+                    None,
+                    None
+                ),
+                SafetyDecision::Allow,
+                "{combo} must be allowed globally without third-party UIA focus"
+            );
+        }
+
+        // Blender 3D viewport modeling hotkeys (x, enter, shift+a, tab, ctrl+r, f3, numpad1)
+        // are allowed cleanly on Window/Pane focus, while Delete / Shift+Del / Alt+F4 stay F8-gated.
+        let blender_win = UiElement {
+            runtime_id: vec![42, 1],
+            name: "Blender".into(),
+            control_type: "Window".into(),
+            bounds: [0, 0, 1920, 1080],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        let els = vec![blender_win.clone()];
+        for combo in ["x", "enter", "shift+a", "tab", "ctrl+r", "f3", "numpad1"] {
+            assert_eq!(
+                gate.evaluate_in_app(
+                    AgentMode::Drive,
+                    PermissionMode::Auto,
+                    &ActionCommand::Press {
+                        combo: combo.into()
+                    },
+                    &els,
+                    Some(&blender_win),
+                    Some("blender.exe"),
+                ),
+                SafetyDecision::Allow,
+                "Blender modeling key {combo} must be allowed"
+            );
+        }
+        assert!(matches!(
+            gate.evaluate_in_app(
+                AgentMode::Drive,
+                PermissionMode::Auto,
+                &ActionCommand::Press {
+                    combo: "shift+delete".into()
+                },
+                &els,
+                Some(&blender_win),
+                Some("blender.exe"),
+            ),
+            SafetyDecision::RequireConfirm { .. }
+        ));
+        assert!(matches!(
+            gate.evaluate_in_app(
+                AgentMode::Drive,
+                PermissionMode::Auto,
+                &ActionCommand::Press {
+                    combo: "alt+f4".into()
+                },
+                &els,
+                Some(&blender_win),
+                Some("blender.exe"),
+            ),
+            SafetyDecision::RequireConfirm { .. }
         ));
     }
 }

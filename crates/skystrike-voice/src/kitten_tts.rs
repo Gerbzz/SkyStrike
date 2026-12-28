@@ -627,20 +627,153 @@ fn postprocess_chunk(raw: &[f32], durations: &[i64], keep_start: bool) -> Vec<f3
     out
 }
 
+/// Core instant-response phrases pre-synthesized into the `0 ms` RAM PCM clip bank.
+pub const COMMON_KITTEN_CLIPS: &[&str] = &[
+    "This one?",
+    "On it.",
+    "Done.",
+    "Stopped.",
+    "Paused.",
+    "Listening.",
+    "Got it.",
+    "Scrolled.",
+];
+
+type StaticClipBank = HashMap<(String, String), (Vec<i16>, u32)>;
+
+fn static_clip_bank() -> &'static Mutex<StaticClipBank> {
+    static BANK: OnceLock<Mutex<StaticClipBank>> = OnceLock::new();
+    BANK.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_clip_voice_key(voice_id: &str) -> Option<&'static str> {
+    let trimmed = voice_id.trim();
+    parse_kitten_voice_key(trimmed).or_else(|| {
+        KITTEN_EN_VOICES
+            .iter()
+            .find(|v| v.key.eq_ignore_ascii_case(trimmed))
+            .map(|v| v.key)
+    })
+}
+
+fn normalize_clip_phrase(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    let mut prev_space = false;
+    for ch in trimmed.chars() {
+        if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            for lc in ch.to_lowercase() {
+                out.push(lc);
+            }
+            prev_space = false;
+        }
+    }
+    out.trim_end_matches(|c: char| c.is_whitespace() || c == '.')
+        .to_owned()
+}
+
+/// Looks up a pre-synthesized PCM16 clip (`(pcm16, sample_rate_hz)`) in the `0 ms` RAM
+/// static clip bank for a KittenTTS voice and normalized phrase.
+pub fn lookup_cached_tts_clip(voice_id: &str, text: &str) -> Option<(Vec<i16>, u32)> {
+    let voice_key = canonical_clip_voice_key(voice_id)?;
+    let normalized = normalize_clip_phrase(text);
+    if normalized.is_empty() {
+        return None;
+    }
+    let bank = static_clip_bank().lock().ok()?;
+    bank.get(&(voice_key.to_owned(), normalized)).cloned()
+}
+
+fn store_cached_tts_clip(voice_key: &str, text: &str, pcm: Vec<i16>, sample_rate_hz: u32) {
+    if pcm.is_empty() || sample_rate_hz == 0 {
+        return;
+    }
+    let normalized = normalize_clip_phrase(text);
+    if normalized.is_empty() {
+        return;
+    }
+    if let Ok(mut bank) = static_clip_bank().lock() {
+        bank.insert((voice_key.to_owned(), normalized), (pcm, sample_rate_hz));
+    }
+}
+
+fn populate_common_clips_best_effort(models_root: &Path, voice_key: &str) {
+    if !is_ready_in(models_root) {
+        return;
+    }
+    let expected_dir = kitten_model_dir(models_root);
+    for &phrase in COMMON_KITTEN_CLIPS {
+        if lookup_cached_tts_clip(voice_key, phrase).is_some() {
+            continue;
+        }
+        // Acquire and release the engine lock per phrase so live user replies are never starved.
+        let synth = {
+            let Ok(mut guard) = global_engine_slot().lock() else {
+                return;
+            };
+            let need_reload = guard
+                .as_ref()
+                .is_none_or(|engine| engine.model_dir != expected_dir);
+            if need_reload {
+                let Ok(loaded) = KittenTtsEngine::load_from_root(models_root) else {
+                    return;
+                };
+                *guard = Some(loaded);
+            }
+            let Some(engine) = guard.as_mut() else {
+                return;
+            };
+            engine.synthesize_pcm16(phrase, voice_key, 1.0)
+        };
+        if let Ok((pcm, _metrics)) = synth {
+            store_cached_tts_clip(voice_key, phrase, pcm, KITTEN_SAMPLE_RATE_HZ);
+        }
+    }
+}
+
+/// Synthesizes and caches [`COMMON_KITTEN_CLIPS`] for `voice_id` on a background thread
+/// (non-blocking, best-effort) so frequent confirmations play with `0 ms` ONNX latency.
+pub fn prewarm_common_kitten_clips(voice_id: &str) {
+    let Some(voice_key) = canonical_clip_voice_key(voice_id) else {
+        return;
+    };
+    let root = default_models_root();
+    if !is_ready_in(&root) {
+        return;
+    }
+    let _ = std::thread::Builder::new()
+        .name("skystrike-kitten-clip-bank".into())
+        .spawn(move || {
+            populate_common_clips_best_effort(&root, voice_key);
+        });
+}
+
 fn global_engine_slot() -> &'static Mutex<Option<KittenTtsEngine>> {
     static ENGINE: OnceLock<Mutex<Option<KittenTtsEngine>>> = OnceLock::new();
     ENGINE.get_or_init(|| Mutex::new(None))
 }
 
-/// Drops the cached ONNX session (e.g. after model reinstall or removal).
+/// Drops the cached ONNX session and clears the RAM clip bank (e.g. after model reinstall or removal).
 pub fn reset_cached_engine() {
     if let Ok(mut guard) = global_engine_slot().lock() {
         *guard = None;
     }
+    if let Ok(mut bank) = static_clip_bank().lock() {
+        bank.clear();
+    }
 }
 
 /// Pre-loads the KittenTTS-2 Nano ONNX session and voice pack on a low-priority background
-/// thread at app startup so the very first spoken reply or voice preview has zero load wait.
+/// thread at app startup so the very first spoken reply or voice preview has zero load wait,
+/// then populates the `0 ms` RAM static clip bank in the background (best-effort).
 pub fn prewarm_background(models_root: PathBuf) {
     if !is_ready_in(&models_root) {
         return;
@@ -649,41 +782,54 @@ pub fn prewarm_background(models_root: PathBuf) {
         .name("skystrike-kitten-prewarm".into())
         .spawn(move || {
             let expected_dir = kitten_model_dir(&models_root);
-            let Ok(mut guard) = global_engine_slot().lock() else {
-                return;
-            };
-            if guard
-                .as_ref()
-                .is_some_and(|engine| engine.model_dir == expected_dir)
-            {
-                return;
-            }
-            if let Ok(mut engine) = KittenTtsEngine::load_from_root(&models_root) {
-                // Run a tiny 1-token warmup inference so the very first spoken reply
-                // avoids a cold ORT JIT / arena allocation stall.
-                let voice_key = if engine.voices.contains_key("danny") {
-                    Some("danny".to_owned())
-                } else {
-                    engine.voices.keys().next().cloned()
+            let warmup_voice = {
+                let Ok(mut guard) = global_engine_slot().lock() else {
+                    return;
                 };
-                if let Some(voice_key) = voice_key {
-                    let warmup_token = engine
-                        .vocab
-                        .get(&'.')
-                        .or_else(|| engine.vocab.get(&'a'))
-                        .or_else(|| engine.vocab.get(&' '))
-                        .copied()
-                        .unwrap_or(16);
-                    let mut scratch = Vec::new();
-                    let _ = engine.run_chunk_into_pcm16(
-                        &voice_key,
-                        &[warmup_token],
-                        1.0,
-                        true,
-                        &mut scratch,
-                    );
+                if guard
+                    .as_ref()
+                    .is_some_and(|engine| engine.model_dir == expected_dir)
+                {
+                    guard.as_ref().and_then(|engine| {
+                        if engine.voices.contains_key("danny") {
+                            Some("danny".to_owned())
+                        } else {
+                            engine.voices.keys().next().cloned()
+                        }
+                    })
+                } else if let Ok(mut engine) = KittenTtsEngine::load_from_root(&models_root) {
+                    // Run a tiny 1-token warmup inference so the very first spoken reply
+                    // avoids a cold ORT JIT / arena allocation stall.
+                    let voice_key = if engine.voices.contains_key("danny") {
+                        Some("danny".to_owned())
+                    } else {
+                        engine.voices.keys().next().cloned()
+                    };
+                    if let Some(ref vk) = voice_key {
+                        let warmup_token = engine
+                            .vocab
+                            .get(&'.')
+                            .or_else(|| engine.vocab.get(&'a'))
+                            .or_else(|| engine.vocab.get(&' '))
+                            .copied()
+                            .unwrap_or(16);
+                        let mut scratch = Vec::new();
+                        let _ = engine.run_chunk_into_pcm16(
+                            vk,
+                            &[warmup_token],
+                            1.0,
+                            true,
+                            &mut scratch,
+                        );
+                    }
+                    *guard = Some(engine);
+                    voice_key
+                } else {
+                    None
                 }
-                *guard = Some(engine);
+            };
+            if let Some(voice_key) = warmup_voice {
+                populate_common_clips_best_effort(&models_root, &voice_key);
             }
         });
 }
@@ -1655,6 +1801,49 @@ mod tests {
     fn recommended_threads_clamps_within_low_latency_bounds() {
         let threads = recommended_intra_threads();
         assert!((4..=8).contains(&threads));
+    }
+
+    #[test]
+    fn static_clip_bank_normalizes_phrases_and_isolates_voices() {
+        assert_eq!(COMMON_KITTEN_CLIPS.len(), 8);
+        assert_eq!(normalize_clip_phrase("  On   it.  "), "on it");
+        assert_eq!(normalize_clip_phrase("This one?"), "this one?");
+        assert_eq!(normalize_clip_phrase("   "), "");
+
+        // Unknown / non-Kitten voice IDs must never collide with a Kitten voice pack.
+        assert_eq!(canonical_clip_voice_key("HKEY_LOCAL_MACHINE\\David"), None);
+        assert_eq!(canonical_clip_voice_key("kitten:SERENA"), Some("serena"));
+        assert_eq!(canonical_clip_voice_key("otis"), Some("otis"));
+
+        let probe_phrase = "Unit test clip bank probe.";
+        let sample_pcm = vec![123i16, -456, 789];
+        store_cached_tts_clip(
+            "edith",
+            probe_phrase,
+            sample_pcm.clone(),
+            KITTEN_SAMPLE_RATE_HZ,
+        );
+
+        // Equivalent voice prefix / casing / whitespace / trailing period all hit in RAM.
+        assert_eq!(
+            lookup_cached_tts_clip("kitten:EDITH", "  unit  test clip bank probe  "),
+            Some((sample_pcm.clone(), KITTEN_SAMPLE_RATE_HZ))
+        );
+        // Different voice misses cleanly.
+        assert_eq!(lookup_cached_tts_clip("kitten:danny", probe_phrase), None);
+        // Non-Kitten voice misses cleanly.
+        assert_eq!(lookup_cached_tts_clip("windows:edith", probe_phrase), None);
+        // Question mark stays distinct from statement form.
+        assert_eq!(
+            lookup_cached_tts_clip("kitten:edith", "Unit test clip bank probe?"),
+            None
+        );
+
+        // Clean up test entry without clearing unrelated entries.
+        if let Ok(mut bank) = static_clip_bank().lock() {
+            bank.remove(&("edith".to_owned(), normalize_clip_phrase(probe_phrase)));
+        }
+        assert_eq!(lookup_cached_tts_clip("kitten:edith", probe_phrase), None);
     }
 
     #[test]

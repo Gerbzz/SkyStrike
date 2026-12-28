@@ -1376,6 +1376,14 @@ impl eframe::App for SkyStrikeApp {
                 self.overlay.set_caption_banner(caption_banner.clone());
                 self.last_caption_banner_sync = caption_banner;
             }
+            let top_bar_active = snap.busy || snap.speaking || self.overlay_visible;
+            self.overlay
+                .set_top_bar_controls(true, snap.listening, top_bar_active);
+            {
+                let wake_ctx = ctx.clone();
+                self.overlay
+                    .set_action_waker_if_unset(move || wake_ctx.request_repaint());
+            }
             let confirmation_context = overlay_confirmation_context(&snap);
             let visible_annotations = visible_overlay_annotations(&snap);
             let visible_badges = visible_overlay_badges(&snap);
@@ -1498,9 +1506,22 @@ impl eframe::App for SkyStrikeApp {
         for action in self.overlay.drain_actions() {
             use crate::overlay::OverlayAction::*;
             match action {
+                ToggleTalkClicked => {
+                    if snap.voice_setup.is_ready() {
+                        self.toggle_listening(snap.listening);
+                    } else {
+                        self.toggle_switcher(Switcher::Listening);
+                    }
+                }
                 StopClicked => self.session.send(LiveSessionCommand::StopAll),
+                TopBarMoved(x, y) => self
+                    .session
+                    .send(LiveSessionCommand::SetTopBarPos(Some([x, y]))),
+                TopBarReset => self
+                    .session
+                    .send(LiveSessionCommand::SetTopBarPos(Option::None)),
                 // Physical F8 keyboard edge is required for confirmation; clicks never approve.
-                ConfirmClicked | None | BadgeHit(_) => {}
+                ConfirmClicked | None | BadgeHit(_) | DragBar | DialogueNextPage => {}
                 BadgeClicked(target) => self.session.send(LiveSessionCommand::ClickBadge(target)),
             }
         }

@@ -1,30 +1,91 @@
-# SkyStrike
+<p align="center">
+  <img src="docs/assets/skystrike-hero-banner.png" alt="SkyStrike — Native Rust Voice &amp; Vision Companion for Windows" width="100%" />
+</p>
 
-SkyStrike is a native Windows voice companion for operating desktop apps by speech or text. Start in Dry-Run, preview a command, and switch to Drive when you want SkyStrike to act.
+<p align="center">
+  <img src="assets/branding/SkyStrike.png" alt="SkyStrike Orbital Badge Logo" width="84" />
+</p>
 
-## Get started
+<h1 align="center">SkyStrike</h1>
 
-Type “Scroll down” in the composer and press **Run**. To speak, select **Enable local voice** for an approved background download (about 493 MB for a fresh Parakeet V3 installation). Click the orb or hold Right Ctrl to talk. The microphone and speaker controls change the input device, speech engine, Windows voice and mute state.
+<p align="center">
+  <strong>Native pure-Rust Windows voice &amp; vision companion for operating any desktop app by speech or text.</strong><br/>
+  Always-on-top draggable HUD bar · Pokémon-style paged dialogue · Sub-100ms local fast path · Independent visual critic
+</p>
 
-Open the model control below the input to search, star a favorite or enter an exact model ID. **Instant only** runs local commands without a model. Use **Add provider** for subscription sign-in, API keys or a loopback server URL. **Refresh** rereads local CLI catalogs and queries available servers. The picker includes suggested models alongside discovered IDs. Account access is checked separately.
+<p align="center">
+  <a href="https://github.com/Gerbzz/SkyStrike/releases"><img src="https://img.shields.io/badge/Windows%2011-x64%20Native%20Rust-F97316?style=for-the-badge&logo=rust&logoColor=white" alt="Windows 11 Native Rust"/></a>
+  <a href="https://github.com/Gerbzz/SkyStrike/actions"><img src="https://img.shields.io/badge/CI-Windows%20Verified-10B981?style=for-the-badge&logo=githubactions&logoColor=white" alt="CI Verified"/></a>
+  <a href="CODE_SIGNING_POLICY.md"><img src="https://img.shields.io/badge/Code%20Signing-SignPath%20Foundation-1E293B?style=for-the-badge" alt="SignPath Code Signing"/></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=for-the-badge" alt="MIT License"/></a>
+</p>
 
-On first launch, SkyStrike looks for a local model (Ollama, LM Studio or vLLM), signed-in ChatGPT Codex, signed-in Claude Code, a configured API provider and finally Gemini CLI for chat and previews. If none is available, it starts with **Instant only**. Your saved selection takes precedence on later launches.
+---
 
-Codex models come from `%USERPROFILE%\.codex\models_cache.json`. Review utilities appear only in search. Claude Code reads `%USERPROFILE%\.claude\cache\model-catalog`. Gemini CLI combines its installed bundle with suggestions including Neon, Carbon, Hydrogen and Helium. You can enter a custom ID before an updated catalog reaches your PC.
+## Performance & Architecture
 
-Selecting a model makes it active immediately. **Test** checks inference without desktop context. **Verified** appears only after a successful response. If a request fails, use **Switch back**.
+<p align="center">
+  <img src="docs/assets/skystrike-speed-blobs.svg" alt="SkyStrike Verified Hardware Speed Benchmarks" width="100%" />
+</p>
 
-**Cloud models receive your prompt and visible window context.** Selecting a Cloud model approves sharing only when the picker shows the full destination. If the URL doesn’t fit, close the picker, review the full address in the wrapped prompt and select **Allow** to share. Automatic selection and unknown locations also require separate approval. Revoke sharing in **Settings → AI & Providers**. Dry-Run previews desktop actions while still allowing approved model requests. Only complete `<actions>…</actions>` plans can request model-driven input. Press physical F8 to approve a pending action, Escape to cancel or Escape twice to stop.
+- **Draggable Always-On-Top Floating Bar & Pokémon-Style Dialogue**: Grab the left 6-dot grip handle (`⋮⋮`) to dock the bar anywhere across any monitor (top, bottom, left, or right; double-click the grip to reset). Replies wrap cleanly into multi-page Pokémon-style dialogue with a bouncing Strike Orange `▼` prompt—zero `...` truncation, auto-advancing across pages, and auto-flipping above the bar when docked near the bottom edge.
+- **Orbital Badge Companion Cursor**: Six selectable 60 FPS liquid-glass companion silhouettes (**Orbital Badge** default, OG Drop, Badge Pin, Shield Crest, Aero Gem, Comet Core) with embedded state icons, click shockwaves, and `HTTRANSPARENT` click-through hit testing.
+- **Instant Local Execution & Express Parallel Lane**: Routine commands (`scroll down`, smooth 30 FPS `scroll down slowly` until `"stop"`, `open Chrome`, tabs, hot UIA `"do you see that search bar?"` highlights) fire in microseconds to milliseconds without waiting on a cloud model—and zero-conflict hardware commands (`volume up/down/set %`, `mute`, `play/pause`, `next/prev`) bypass the queue immediately even while a long creative task is running.
+- **Deep Verified Multi-Step Automation**: Complex creative tasks (drawing in Paint, modeling in Blender, multi-step UI workflows) automatically engage full 48-round observe-act-settle iteration with live checklist tracking, 1:1 region zoom, pixel-diff stall detection, multi-monitor awareness, and an independent visual quality critic.
+- **Hardwired Safety**: Start in **Guide** or **Dry-Run**, preview any action, and switch to **Drive** when ready. Physical `Esc×2` (`<= 600 ms`) or touching your physical mouse/keyboard immediately halts input; sensitive controls require a physical `F8` hardware key edge; password managers and password fields are masked `#000000` before JPEG encoding.
+
+---
+
+## Interface Showcase
+
+<table>
+  <tr>
+    <td width="50%">
+      <img src="docs/assets/skystrike-hud-dark.png" alt="SkyStrike Dark Studio Workspace" width="100%" />
+      <p align="center"><strong>Dark Studio Workspace</strong> — Voice orb, live transcript, Drive mode &amp; turn history</p>
+    </td>
+    <td width="50%">
+      <img src="docs/assets/skystrike-hud-settings.png" alt="SkyStrike Settings &amp; Orbital Badge Appearance" width="100%" />
+      <p align="center"><strong>Settings &amp; Appearance</strong> — Parakeet V3 / Moonshine STT, KittenTTS voices &amp; 6 cursor styles</p>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <img src="docs/assets/skystrike-hud-switcher.png" alt="SkyStrike Model &amp; Provider Switcher" width="100%" />
+      <p align="center"><strong>Model &amp; Provider Switcher</strong> — Local Ollama/LM Studio/vLLM, Antigravity, Codex, Claude &amp; APIs</p>
+    </td>
+    <td width="50%">
+      <img src="docs/assets/skystrike-hud-light.png" alt="SkyStrike Light Studio Workspace" width="100%" />
+      <p align="center"><strong>Light Studio Theme</strong> — Clean high-contrast desktop companion workspace</p>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Get Started
+
+Type `"Scroll down"` in the composer and press **Run**. To speak, select **Enable local voice** for an approved SHA-256 verified background download (~493 MB for Parakeet V3 INT8 + Silero VAD v4 + ONNX Runtime). Click **TALK** on the floating bar, click the orb, or hold **Right Ctrl** to talk.
+
+Open the model selector to search, star a favorite, or enter an exact model ID. **Instant only** runs local commands completely offline. Use **Add provider** for subscription sign-in (Antigravity CLI, ChatGPT Codex, Claude Code, Gemini CLI), API keys (stored in Windows Credential Manager), or a local loopback server (`Ollama`, `LM Studio`, `vLLM`).
+
+> **Privacy & Cloud Disclosure:** Cloud models receive your prompt and visible window context only after explicit destination approval. Manage or revoke sharing anytime in **Settings → AI & Providers**. Press physical **F8** to confirm sensitive actions, **Escape** to cancel, or **Escape twice** to stop immediately.
+
+---
 
 ## Architecture Crates
 
-- **`crates/skyproto`**: Fixed 24-byte `#[repr(C, packed)]` `SkyProtoFrameHeader` framing, 4-lane multiplexed `quinn` QUIC TLS 1.3 + `rustls/ring` engine, native Rust WebRTC (`str0m` Sans-IO with `48 kHz` Opus + `90 kHz` H.264 + `dcid=0` SCTP DataChannel), binary WebSocket adapter (`tokio-tungstenite`), 120 s HTTP keep-alive pool with `finish_later()`, zero-copy Windows Shared-Memory SPSC ring buffer & double-buffered UIA arena, `OVERLAPPED` Named Pipe (`\\.\pipe\skystrike-ctrl-<pid>`), 64×64 dirty-tile packetizer, and Postcard UIA delta codec.
-- **`crates/skystrike-core`**: Streaming 1-command/line DSL `LineParser` (`pixels` & `norm1000`, `<think>` & fence skipping), `<10 µs` precompiled `regex-automata` `instant.match` fast path, `SafetyGate` + concurrent speculative `prefetch_risk` state machine, `patchMatches` 240×108 drift guard (`<= 0.3%`), `+`/`~`/`-` UIA delta diffing, `{{field}}` parameterized workflows, and `show numbers` badge indexer.
-- **`crates/skystrike-win`**: DXGI Desktop Duplication pre-copy `GetFrameDirtyRects` 0-ms idle skip, persistent staging texture, scRGB FP16 HDR→SDR LUT, pre-JPEG `#000000` password-manager & `IsPassword + 4px` redaction, verified `WDA_EXCLUDEFROMCAPTURE` readback, WGC `--private APP` capture, Job-Object `--uia-worker` (`1,100 ms` watchdog) + `SetWinEventHook` speculative UIA prefetch, adaptive 32-UTF16 `SendInput` (`15 ms/char` `RichEditD2DPT` fallback) + `ClipCursor` 1×1 borrow + UIPI `TokenIntegrityLevel` + `--private APP` Background UIA/`PostMessageW` delivery, and `THREAD_PRIORITY_HIGHEST` LL hooks (`<= 600 ms` `Esc×2`, `let_go_records`, physical `F8`).
-- **`crates/skystrike-voice`**: Handy-powered multi-engine local STT via `transcribe-rs` / ONNX Runtime `load-dynamic` (`Parakeet V3 INT8` default ~20× RT with DirectML GPU / CPU fallback, `Moonshine Base` edge fallback, `Whisper` 100+ language fallback), hybrid `earshot` + Silero v4 neural VAD (`120 ms` early-STT, `260 ms` shortcut pause, `1.0 s` partial intent), verified `%LOCALAPPDATA%\PWDS\SkyStrike\models\` downloader (SHA-256 verified ONNX Runtime, Silero VAD v4, Parakeet V3 INT8, and Moonshine Base; Kokoro ONNX TTS is deferred/unwired), live WASAPI capture/render streams, native Windows two-way spoken TTS voice-back, and `PlaybackMatch` + `TranscriptEcho` barge-in suppression.
-- **`crates/skystrike-providers`** handles API keys, Windows Credential Manager, model discovery, streaming requests and guarded MCP connections. ChatGPT Codex, Claude Code and Gemini CLI run text-only turns with prompts on standard input.
-- **`crates/skystrike-ui`** provides a native `eframe`/`egui` workspace with a voice orb, conversation feed, unified composer, Settings, a command palette (F1 or Ctrl+Shift+P) and a Win32 click-through overlay. The physical F8 indicator is informational.
-- **`apps/skystrike` & `apps/skystrike-cli`**: Windows GUI desktop host (`skystrike.exe`, `--uia-worker`, `--private`, `--capture`, `--theme`, `--view`, `--width`, `--height`, `--mode`, `--overlay`) and console diagnostics CLI (`skystrike-cli.exe` `inspect`, `bench-ipc`, `dry-run`, `verify-uipi`, `proto-selftest`, `e2e-verify --approve-downloads`).
+| Crate / App | Responsibility |
+| --- | --- |
+| **`crates/skyproto`** | Fixed 24-byte `#[repr(C, packed)]` framing, 4-lane QUIC TLS 1.3 (`quinn`), native Rust WebRTC (`str0m`), WebSocket adapter, zero-copy Windows Shared-Memory SPSC ring buffer & double-buffered UIA arena, `OVERLAPPED` Named Pipe, 64×64 dirty-tile packetizer, and Postcard UIA delta codec. |
+| **`crates/skystrike-core`** | Streaming 1-command/line `<actions>` DSL parser (`pixels` & `norm1000`), `<10 µs` precompiled `regex-automata` instant grammar + smooth auto-scroll + hot UIA semantic matcher, `TaskTier` fast/deep router, `SafetyGate` + `patchMatches` drift guard, and `show numbers` badge indexer. |
+| **`crates/skystrike-win`** | Per-Monitor DPI v2 aware DXGI Desktop Duplication with speculative speech-start capture & pixel-diff sensor, `#000000` password redaction, WGC `--private APP` capture, Job-Object `--uia-worker` with visible-window clipping & `SetWinEventHook` hot prefetch, frame-safe `SendInput` strokes/clicks with click-through overlay pass-through, and `THREAD_PRIORITY_HIGHEST` LL safety hooks. |
+| **`crates/skystrike-voice`** | Offline multi-engine STT (`Parakeet V3 INT8` default, `Moonshine Base`, `Whisper`), hybrid `earshot` + Silero v4 neural VAD (`120 ms` early-STT, `260 ms` act-while-talking pause, `600 ms` smart endpointing), local `KittenTTS-2 Nano` with RAM `StaticClipBank` (`4.5 µs`), WASAPI streams, and `TranscriptEcho` barge-in suppression. |
+| **`crates/skystrike-providers`** | Windows Credential Manager key storage, live model discovery, streaming SSE / ACP / CLI adapters (Antigravity CLI, Codex, Claude Code, Gemini CLI, OpenAI, Anthropic, Gemini, Ollama, LM Studio, vLLM, Azure), and guarded MCP connections. |
+| **`crates/skystrike-ui`** | Native `eframe`/`egui` workspace, draggable always-on-top layered Win32 overlay (`tiny-skia` + `UpdateLayeredWindowIndirect`), Pokémon-style paged dialogue drawer, 6 liquid-glass companion cursors, and live task queue HUD. |
+| **`apps/skystrike` & `apps/skystrike-cli`** | Windows GUI host (`skystrike.exe`) and diagnostics/benchmark CLI (`skystrike-cli.exe` `inspect`, `bench-ipc`, `bench-shootout`, `dry-run`, `verify-uipi`, `proto-selftest`, `e2e-verify`). |
+
+---
 
 ## CLI Quick Start
 
@@ -32,13 +93,12 @@ Selecting a model makes it active immediately. **Test** checks inference without
 skystrike-cli.exe inspect
 skystrike-cli.exe proto-selftest
 skystrike-cli.exe bench-ipc --iterations 20000
+skystrike-cli.exe bench-shootout
 skystrike-cli.exe dry-run --line "scroll 0 -360"
 skystrike-cli.exe dry-run --natural "scroll down"
 skystrike-cli.exe verify-uipi
 skystrike-cli.exe e2e-verify --approve-downloads
 ```
-
-`e2e-verify` synthesizes speech and checks transcription, command matching and reply synthesis. A successful `synthesized_ok` result leaves `live_verified` false. Physical microphone input, control of Notepad and audible playback require the separate operator tests.
 
 ## Build & Verification (Windows)
 

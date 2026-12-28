@@ -267,7 +267,7 @@ impl TranscriptEcho {
             let lcs = lcs_len(&heard_stems, reply_stems);
             let min_needed = reply_stems.len().clamp(4, 6);
             let cover = (lcs as f64) / (heard_stems.len() as f64);
-            if heard_stems.len() >= min_needed && cover >= 0.80 {
+            if heard_stems.len() >= min_needed && lcs >= 4 && cover >= 0.62 {
                 return true;
             }
         }

@@ -1,100 +1,60 @@
 {
   "app": "SkyStrike",
   "asset": "assets/branding/SkyStrike.png",
-  "method": "Approved v2 Nano Banana 512x512 RGBA tile handoff from brand-logos-v2 with matching 7-size ICO (16, 24, 32, 48, 64, 128, 256) and 128x128 raw RGBA derivative.",
-  "dimensions": [
-    512,
-    512
-  ],
+  "method": "Exact supersampled liquid-glass Orbital Badge cursor (matching crates/skystrike-ui/src/buddy.rs build_orbital_badge_path + cached_orbital_arc_path + Strike bolt) with Gaussian optical bloom inside a dark obsidian squircle tile [16, 16, 496, 496], with matching 7-size ICO (16, 24, 32, 48, 64, 128, 256) and 128x128 raw RGBA derivative.",
+  "dimensions": [512, 512],
   "mode": "RGBA",
-  "sha256": "99a861fd43b93641ba6f7a60cff1fbf89026232fc9d5572d6d392676058255e6",
-  "decoded_rgba_sha256": "e019c0b12c011d2ff0a9d11a30abbf45553366bc8bc34154b815d19d287df7ce",
-  "alpha_bbox": [
-    16,
-    16,
-    496,
-    496
-  ],
+  "sha256": "5646b890adbc92c1008e1cd46ba33cdbee93d35341ec2c1752a49222d343f8e9",
+  "decoded_rgba_sha256": "f00c1ab2e8d321b26c66622c29ede8c38904884f1e509aee70144008d23c7ee6",
+  "alpha_bbox": [16, 16, 496, 496],
   "transparent_corners": true,
   "ico": {
     "asset": "assets/branding/SkyStrike.ico",
-    "sha256": "883310844c941bee57fa8c83fb5cb0f469b1131170796139114825da48297352",
-    "sizes": [
-      16,
-      24,
-      32,
-      48,
-      64,
-      128,
-      256
-    ],
+    "sha256": "5ee0fb658a95ea33deac1c17b2d3fd8f6a14ba51623c5c8775ee69cd34154856",
+    "sizes": [16, 24, 32, 48, 64, 128, 256],
     "frames": {
       "16": {
-        "size": [
-          16,
-          16
-        ],
-        "png_sha256": "a178ae6725618bc7cc46b82fd110898d2286e0b314e484832e1068bff5f19f02",
-        "rgba_sha256": "15e055ba6040c77a85650893b272e350a217f69b9799bd297f45ef40a0e6d5c2"
+        "size": [16, 16],
+        "png_sha256": "8a989bea5f785e635701fd8a4b28bce55b5b22ef005047eef0e0dfd3721fe71d",
+        "rgba_sha256": "4c389cebc13a49efa2a11887bbb5282f75b0313812971e209d3c0a8d8ce21164"
       },
       "24": {
-        "size": [
-          24,
-          24
-        ],
-        "png_sha256": "3c7c130401b51ac883f414d2b4235bc9c0d896fb18c704e3d38a6465932be43d",
-        "rgba_sha256": "7435a990083ace34d3a17761b2932296d2b0ece8ab6ffb7e1ff4a15b70c5a220"
+        "size": [24, 24],
+        "png_sha256": "094e4373e8049bd110aba04bc9f4c88513964fb91b1fc99f7078a748ea5f737f",
+        "rgba_sha256": "eb06bd8b0dc34f742d4982d0b54905c24c9d9a88a8f7fd8675f0678a051832e4"
       },
       "32": {
-        "size": [
-          32,
-          32
-        ],
-        "png_sha256": "9704ba2a8b221e30471a5d11b42201d89556493e24aab641aa3a0e8187e8f4ea",
-        "rgba_sha256": "3deec1c02158aeecc82c2fd141bc2cb2103d870e032b90fb060c78cfd1bf599d"
+        "size": [32, 32],
+        "png_sha256": "e425e6eceb69f207b4461641b6cfbd789a0c1dea5850d872ce5a8ea7e296e63f",
+        "rgba_sha256": "b64afb765d3a1bd8dd3492d3abc95d79e8c44d97f711c4a492540acb998ff2db"
       },
       "48": {
-        "size": [
-          48,
-          48
-        ],
-        "png_sha256": "a85d3cb5cf1a02ea62964ffa0aaf647b39f54b4357016967a3d6585943559e26",
-        "rgba_sha256": "23a6c27a572a4da8ababe8c6589e39842a70c9c9404516a2c0ac947c16757164"
+        "size": [48, 48],
+        "png_sha256": "7b97ec8581b4282efc9b78f1e519dadbcf6d913fed7a299dc62fa3d32fdee619",
+        "rgba_sha256": "9a53b57aedbf72ec9142f46cf9747fd2cd3fd42d1256ac3058842375cb8fc5f3"
       },
       "64": {
-        "size": [
-          64,
-          64
-        ],
-        "png_sha256": "b98e2ceeda217603042c132e06673225b847335a41445f0a55e44c228dd69ad0",
-        "rgba_sha256": "a7a85eb0399e7f895621120d557e25622b569b916e9b79b1223daa1ac723ea75"
+        "size": [64, 64],
+        "png_sha256": "99d82e2bbf0411eace93512be410e5ea31ec0538418ae61999b52ec419f72bed",
+        "rgba_sha256": "8361620eadbc6e211a6e58fcc77576a41b16591f6c67b1f28bf47e16e7b97238"
       },
       "128": {
-        "size": [
-          128,
-          128
-        ],
-        "png_sha256": "48c65c187d59f148b1e90bd10cd94e0aa2a2178b3037ec32e1b8528bf6c052fb",
-        "rgba_sha256": "a5c1b33aceb5a2dbc2add4ac69fbf20c38cc3a03b6085d36dce02848caf1be8b"
+        "size": [128, 128],
+        "png_sha256": "84756d65faf74f9d0772170896eea3fbca335ab3af73c418f7215a7abf58370c",
+        "rgba_sha256": "88f99268966209c119b7004e4a56d78c74e89b9dcd96cf0dbad7107c7f9c3e6f"
       },
       "256": {
-        "size": [
-          256,
-          256
-        ],
-        "png_sha256": "cbe9b0f6335767f3fe3eb32ce54b7090aab58b6cc1ee68c8cffc0827ed28ad9e",
-        "rgba_sha256": "df8bb9e31adc34cedc36cc9fd717c0947447cbcacce22327b7dd58c897fe2dbe"
+        "size": [256, 256],
+        "png_sha256": "b21df4a34c8a0dcc0f8f83a910b62cd2a61c75f1285342c571259f78a9973104",
+        "rgba_sha256": "481337e0b5fcca0aee0ab711061dd2fd6988ee91dd042822f9ab95181111e0ca"
       }
     }
   },
   "rgba_128": {
     "asset": "assets/branding/SkyStrike-128.rgba",
-    "dimensions": [
-      128,
-      128
-    ],
+    "dimensions": [128, 128],
     "bytes": 65536,
-    "sha256": "a5c1b33aceb5a2dbc2add4ac69fbf20c38cc3a03b6085d36dce02848caf1be8b"
+    "sha256": "88f99268966209c119b7004e4a56d78c74e89b9dcd96cf0dbad7107c7f9c3e6f"
   },
   "pwds_logo_sha256": "b4c19554261c06efca0ee81879bc9cccafbef7fde84e92328354324e39670c18",
   "pwds_logo_orange_svg_sha256": "7f7558be300ef8b39929b0de7a9f06e324b1ec542703af8115ffbb5acdc6bbae"

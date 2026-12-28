@@ -152,10 +152,29 @@ const CANVAS_TYPE_BATCH_DELAY_MS: u64 = 4;
 const LIVELY_SURFACE_PROBE_MS: u64 = 12;
 /// Number of interpolated pointer steps for a smooth freehand canvas/viewport drag stroke.
 #[cfg(any(windows, test))]
-const FREEHAND_DRAG_STEPS: usize = 10;
-/// Per-step interval (ms) for a smooth freehand canvas drag (`10 × 4 ms = 40 ms` per stroke).
+const FREEHAND_DRAG_STEPS: usize = 12;
+/// Per-step interval (ms) for a smooth freehand canvas drag so WinUI 3 / DirectInk canvases
+/// (like Windows 11 Paint) sample every point across distinct 60 Hz frames without coalescing.
 #[cfg(any(windows, test))]
-const FREEHAND_DRAG_STEP_MS: u64 = 4;
+const FREEHAND_DRAG_STEP_MS: u64 = 6;
+/// Per-step interval (ms) for continuous multi-point freehand `stroke` curves.
+#[cfg(any(windows, test))]
+const FREEHAND_STROKE_STEP_MS: u64 = 6;
+/// Pre-press hover settle (ms) before `LEFTDOWN` on a freehand canvas.
+#[cfg(windows)]
+const FREEHAND_HOVER_SETTLE_MS: u64 = 8;
+/// Hold settle (ms) after `LEFTDOWN` before first drag step so canvas apps register pen-down.
+#[cfg(windows)]
+const FREEHAND_PRESS_HOLD_MS: u64 = 16;
+/// Final-point settle (ms) before `LEFTUP` so canvas apps capture the closing coordinate.
+#[cfg(windows)]
+const FREEHAND_RELEASE_SETTLE_MS: u64 = 16;
+/// Post-`LEFTUP` commit settle (ms) so consecutive Paint/canvas strokes never collide in one frame.
+#[cfg(windows)]
+const FREEHAND_COMMIT_SETTLE_MS: u64 = 28;
+/// Settle duration (ms) after activating an unfocused target window before clicking a button.
+#[cfg(windows)]
+const CLICK_ACTIVATE_SETTLE_MS: u64 = 35;
 
 /// Returns `true` when a Win32 control class (`RichEditD2DPT`, `RichEdit*`, legacy `Edit`)
 /// requires single-codepoint `15 ms/char` `VK_PACKET` pacing instead of 32-unit bursts.
@@ -208,6 +227,26 @@ pub fn parse_key_combo(combo: &str) -> Result<Vec<u16>, String> {
             "equal" | "equals" | "=" | "plus" => 0xBB,
             "minus" | "hyphen" | "-" => 0xBD,
             "period" | "dot" | "." => 0xBE,
+            "slash" | "/" => 0xBF,
+            "comma" | "," => 0xBC,
+            "semicolon" | ";" => 0xBA,
+            "bracketleft" | "[" => 0xDB,
+            "bracketright" | "]" => 0xDD,
+            "grave" | "backtick" | "~" | "`" => 0xC0,
+            "backslash" | "\\" => 0xDC,
+            "quote" | "'" => 0xDE,
+            "printscreen" | "print_screen" | "prtsc" | "prtscr" | "snapshot" => 0x2C,
+            "numpad0" => 0x60,
+            "numpad1" => 0x61,
+            "numpad2" => 0x62,
+            "numpad3" => 0x63,
+            "numpad4" => 0x64,
+            "numpad5" => 0x65,
+            "numpad6" => 0x66,
+            "numpad7" => 0x67,
+            "numpad8" => 0x68,
+            "numpad9" => 0x69,
+            "numpad_decimal" => 0x6E,
             "volume_up" => 0xAF,
             "volume_down" => 0xAE,
             "volume_mute" | "mute" => 0xAD,
@@ -535,9 +574,7 @@ impl WinInputInjector {
 
     #[cfg(windows)]
     fn check_point(&self, hwnd: isize, x: i32, y: i32) -> Result<(), String> {
-        use windows::Win32::Foundation::POINT;
-        use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
-        let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+        let root = root_window_at_point(x, y);
         if root.is_invalid() || root.0 as isize != hwnd {
             return Err("Pointer destination is outside the target or occluded".into());
         }
@@ -646,6 +683,12 @@ impl WinInputInjector {
                 }
                 ActionCommand::ToggleMute => {
                     return self.send_vk_combo(&[0xAD], None).map_err(WinError::Os);
+                }
+                ActionCommand::Press { combo }
+                    if skystrike_core::parser::is_global_os_press_combo(combo) =>
+                {
+                    let keys = parse_key_combo(combo).map_err(WinError::Os)?;
+                    return self.send_vk_combo(&keys, None).map_err(WinError::Os);
                 }
                 ActionCommand::Move { x, y } if self.interactive_canvas_input => {
                     return self.move_pointer_desktop(*x, *y, ui_elements);
@@ -1112,6 +1155,18 @@ impl WinInputInjector {
         {
             self.check_point(hwnd, x, y)?;
             send_exact(&[absolute_move(x, y)])?;
+            // Wait up to 6 ms for the Windows Raw Input Thread to apply `SendInput`
+            // before failing with a false cursor-drift error during rapid canvas strokes.
+            for attempt in 0..=6 {
+                match self.check_cursor(hwnd, Some((x, y))) {
+                    Ok(()) => return Ok(()),
+                    Err(e) if attempt < 6 && e == "Cursor moved off the requested point" => {
+                        self.ensure_safe()?;
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
             self.check_cursor(hwnd, Some((x, y)))
         }
         #[cfg(not(windows))]
@@ -1391,31 +1446,48 @@ impl WinInputInjector {
 
                     let mut guard = PointerGuard::save(self)?;
                     self.move_pointer(hwnd, x1, y1)?;
+                    tokio::time::sleep(Duration::from_millis(FREEHAND_HOVER_SETTLE_MS)).await;
                     check_freehand_point(x1, y1)?;
                     check_freehand_point(x2, y2)?;
                     self.check_cursor(hwnd, Some((x1, y1)))?;
                     send_exact(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])?;
-                    guard.begin_drag(self.generation, x1, y1);
-                    guard
+                    guard.begin_freehand_drag(self.generation, x1, y1);
+                    let res = guard
                         .finish_drag(
-                            async { check_freehand_point(x1, y1) },
-                            run_freehand_drag_steps_with(
-                                x1,
-                                y1,
-                                x2,
-                                y2,
-                                FREEHAND_DRAG_STEPS,
-                                FREEHAND_DRAG_STEP_MS,
-                                check_freehand_point,
-                                |ix, iy| self.move_pointer(hwnd, ix, iy),
-                                |ms| tokio::time::sleep(Duration::from_millis(ms)),
-                            ),
+                            async {
+                                tokio::time::sleep(Duration::from_millis(FREEHAND_PRESS_HOLD_MS))
+                                    .await;
+                                check_freehand_point(x1, y1)
+                            },
+                            async {
+                                run_freehand_drag_steps_with(
+                                    x1,
+                                    y1,
+                                    x2,
+                                    y2,
+                                    FREEHAND_DRAG_STEPS,
+                                    FREEHAND_DRAG_STEP_MS,
+                                    check_freehand_point,
+                                    |ix, iy| self.move_pointer(hwnd, ix, iy),
+                                    |ms| tokio::time::sleep(Duration::from_millis(ms)),
+                                )
+                                .await?;
+                                tokio::time::sleep(Duration::from_millis(
+                                    FREEHAND_RELEASE_SETTLE_MS,
+                                ))
+                                .await;
+                                check_freehand_point(x2, y2)
+                            },
                             async { Err("No cursor rollback on freehand canvas drag".into()) },
                             || Ok(()),
                             crate::hooks::send_inputs,
                             crate::hooks::release_cursor,
                         )
-                        .await
+                        .await;
+                    if res.is_ok() {
+                        tokio::time::sleep(Duration::from_millis(FREEHAND_COMMIT_SETTLE_MS)).await;
+                    }
+                    res
                 }
                 _ => Err("Cannot drag without two verified controls".into()),
             }
@@ -1460,28 +1532,42 @@ impl WinInputInjector {
                 check_freehand_point(px, py)?;
             }
             let (x0, y0) = points[0];
+            let (x_end, y_end) = *points.last().expect("points.len() >= 2");
             let mut guard = PointerGuard::save(self)?;
             self.move_pointer(hwnd, x0, y0)?;
+            tokio::time::sleep(Duration::from_millis(FREEHAND_HOVER_SETTLE_MS)).await;
             check_freehand_point(x0, y0)?;
             self.check_cursor(hwnd, Some((x0, y0)))?;
             send_exact(&[mouse_event(MOUSEEVENTF_LEFTDOWN, 0)])?;
-            guard.begin_drag(self.generation, x0, y0);
-            guard
+            guard.begin_freehand_drag(self.generation, x0, y0);
+            let res = guard
                 .finish_drag(
-                    async { check_freehand_point(x0, y0) },
-                    run_freehand_stroke_points_with(
-                        points,
-                        2,
-                        check_freehand_point,
-                        |ix, iy| self.move_pointer(hwnd, ix, iy),
-                        |ms| tokio::time::sleep(Duration::from_millis(ms)),
-                    ),
+                    async {
+                        tokio::time::sleep(Duration::from_millis(FREEHAND_PRESS_HOLD_MS)).await;
+                        check_freehand_point(x0, y0)
+                    },
+                    async {
+                        run_freehand_stroke_points_with(
+                            points,
+                            FREEHAND_STROKE_STEP_MS,
+                            check_freehand_point,
+                            |ix, iy| self.move_pointer(hwnd, ix, iy),
+                            |ms| tokio::time::sleep(Duration::from_millis(ms)),
+                        )
+                        .await?;
+                        tokio::time::sleep(Duration::from_millis(FREEHAND_RELEASE_SETTLE_MS)).await;
+                        check_freehand_point(x_end, y_end)
+                    },
                     async { Err("No cursor rollback on freehand canvas stroke".into()) },
                     || Ok(()),
                     crate::hooks::send_inputs,
                     crate::hooks::release_cursor,
                 )
-                .await
+                .await;
+            if res.is_ok() {
+                tokio::time::sleep(Duration::from_millis(FREEHAND_COMMIT_SETTLE_MS)).await;
+            }
+            res
         }
         #[cfg(not(windows))]
         {
@@ -1535,9 +1621,10 @@ impl WinInputInjector {
                 .bind_before_move(hwnd, x, y, approved, self.baselines[0].as_deref())
                 .await
                 .map_err(WinError::Os)?;
+            let surface_policy = target.surface_policy;
             let mut guard = PointerGuard::save(self).map_err(WinError::Os)?;
             self.move_pointer(hwnd, x, y).map_err(WinError::Os)?;
-            self.sleep_hover_settle(hwnd, x, y, CLICK_HOVER_SETTLE_MS)
+            self.sleep_hover_settle(hwnd, x, y, surface_policy.hover_settle_ms())
                 .await
                 .map_err(WinError::Os)?;
             verified_presses(
@@ -1548,9 +1635,13 @@ impl WinInputInjector {
                     // Never confine the user's pointer while waiting on a provider.
                     guard.clip(x, y)?;
                     self.check_cursor(hwnd, Some((x, y)))?;
-                    send_held_click_with(button, receipt, crate::hooks::send_inputs, || {
-                        self.sleep_hold_sync(CLICK_HOLD_MS)
-                    })?;
+                    dispatch_click_for_policy_with(
+                        surface_policy,
+                        button,
+                        receipt,
+                        crate::hooks::send_inputs,
+                        |ms| self.sleep_hold_sync(ms),
+                    )?;
                     guard.unclip()
                 },
             )
@@ -1700,7 +1791,20 @@ impl WinInputInjector {
             if x.is_some() != y.is_some() {
                 return Err("Incomplete scroll point".into());
             }
-            let destination = x.zip(y);
+            let mut destination = x.zip(y);
+            // If no explicit coordinates were given and the cursor is currently over SkyStrike
+            // or another monitor instead of `hwnd`, automatically borrow the cursor to the center
+            // of `hwnd` so "scroll down" always scrolls the active target app cleanly!
+            if destination.is_none() {
+                let cursor_in_target = crate::hooks::current_cursor_pos()
+                    .is_some_and(|(cx, cy)| self.check_point(hwnd, cx, cy).is_ok());
+                if !cursor_in_target
+                    && let Some((cx, cy)) = window_center_point(hwnd)
+                    && self.check_point(hwnd, cx, cy).is_ok()
+                {
+                    destination = Some((cx, cy));
+                }
+            }
             let _guard = if let Some((x, y)) = destination {
                 let guard = PointerGuard::save(self)?;
                 self.move_pointer(hwnd, x, y)?;
@@ -1724,6 +1828,7 @@ impl WinInputInjector {
             Err("Input requires Windows".into())
         }
     }
+
     async fn dispatch_uia(
         &self,
         hwnd: isize,
@@ -1881,6 +1986,19 @@ fn select_press_dispatch<'a>(
         return Err("Typing requires an enabled, non-password text control".into());
     }
     match focused_element.and_then(|el| safety::verified_focus(el, ui_elements)) {
+        Some(el)
+            if allow_canvas_input
+                && matches!(
+                    el.control_type.as_str(),
+                    "Window" | "Pane" | "Custom" | "Group"
+                ) =>
+        {
+            // OpenGL/Vulkan/DirectX/canvas apps (Blender, Paint, games, browser viewports)
+            // focus the top-level Window/Pane container whose title may update dynamically
+            // (e.g. "Blender" -> "Blender*" after the first edit). Route to ForegroundCanvas
+            // while still verifying foreground HWND ownership and password/privacy guards.
+            Ok(PressDispatch::ForegroundCanvas)
+        }
         Some(el) => Ok(PressDispatch::VerifiedUia(el)),
         None if !allow_canvas_input => Err("A uniquely verified keyboard focus is required".into()),
         None => Ok(PressDispatch::ForegroundCanvas),
@@ -1993,34 +2111,152 @@ fn point_in_padded_rects(x: i32, y: i32, rects: &[[i32; 4]], pad: i64) -> bool {
     })
 }
 
-/// Returns `true` when `(x, y)` hits any window belonging to the current SkyStrike process.
+/// Returns the root top-level window handle directly beneath `(x, y)`, transparently passing
+/// through click-through (`WM_NCHITTEST == HTTRANSPARENT`) pixels of SkyStrike's own layered
+/// overlay (`SkyStrikeInkOverlayClass`: companion buddy cursor, stroke arrows, reply drawer).
+/// Clickable overlay buttons (`HTCLIENT`: TALK/PAUSE, STOP, number badges) and SkyStrike's own
+/// main application window ALWAYS return SkyStrike's own HWND so input never hits SkyStrike UI.
 #[cfg(windows)]
-fn point_hits_own_process(x: i32, y: i32) -> bool {
-    use windows::Win32::Foundation::POINT;
+fn root_window_at_point(x: i32, y: i32) -> windows::Win32::Foundation::HWND {
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, WPARAM};
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
     use windows::Win32::UI::WindowsAndMessaging::{
-        GA_ROOT, GetAncestor, GetWindowThreadProcessId, WindowFromPoint,
+        GA_ROOT, GW_HWNDNEXT, GWL_EXSTYLE, GetAncestor, GetClassNameW, GetWindow, GetWindowLongW,
+        GetWindowRect, GetWindowThreadProcessId, HTTRANSPARENT, IsIconic, IsWindowVisible,
+        SMTO_ABORTIFHUNG, SendMessageTimeoutW, WM_NCHITTEST, WS_EX_TRANSPARENT, WindowFromPoint,
     };
-    let self_pid = std::process::id();
-    unsafe {
-        let hit = WindowFromPoint(POINT { x, y });
-        if hit.is_invalid() {
+
+    let own_pid = std::process::id();
+    let is_clickthrough_own_overlay = |h: HWND| -> bool {
+        if h.is_invalid() {
             return false;
         }
         let mut pid = 0u32;
-        GetWindowThreadProcessId(hit, Some(&mut pid));
-        if pid == self_pid {
-            return true;
+        unsafe {
+            GetWindowThreadProcessId(h, Some(&mut pid));
         }
-        let root = GetAncestor(hit, GA_ROOT);
-        if !root.is_invalid() {
-            let mut root_pid = 0u32;
-            GetWindowThreadProcessId(root, Some(&mut root_pid));
-            if root_pid == self_pid {
-                return true;
-            }
+        if pid != own_pid {
+            return false;
         }
+        let mut cls = [0u16; 64];
+        let n = unsafe { GetClassNameW(h, &mut cls) };
+        if n <= 0 || String::from_utf16_lossy(&cls[..n as usize]) != "SkyStrikeInkOverlayClass" {
+            return false;
+        }
+        let packed = (((y as i16 as u16) as u32) << 16) | ((x as i16 as u16) as u32);
+        let lparam = LPARAM(packed as isize);
+        let mut hit_res: usize = 0;
+        let ok = unsafe {
+            SendMessageTimeoutW(
+                h,
+                WM_NCHITTEST,
+                WPARAM(0),
+                lparam,
+                SMTO_ABORTIFHUNG,
+                30,
+                Some(&mut hit_res),
+            )
+        };
+        ok.0 != 0 && (hit_res as isize) == (HTTRANSPARENT as isize)
+    };
+
+    let hit = unsafe { WindowFromPoint(POINT { x, y }) };
+    if hit.is_invalid() {
+        return HWND::default();
     }
-    false
+    let root = unsafe {
+        let r = GetAncestor(hit, GA_ROOT);
+        if r.is_invalid() { hit } else { r }
+    };
+    if !is_clickthrough_own_overlay(root) {
+        return root;
+    }
+
+    let mut cur = root;
+    for _ in 0..256 {
+        let Ok(next) = (unsafe { GetWindow(cur, GW_HWNDNEXT) }) else {
+            break;
+        };
+        if next.is_invalid() {
+            break;
+        }
+        cur = next;
+        if !unsafe { IsWindowVisible(cur) }.as_bool() || unsafe { IsIconic(cur) }.as_bool() {
+            continue;
+        }
+        let ex = unsafe { GetWindowLongW(cur, GWL_EXSTYLE) } as u32;
+        if (ex & WS_EX_TRANSPARENT.0) != 0 {
+            continue;
+        }
+        let mut rect = RECT::default();
+        if unsafe { GetWindowRect(cur, &mut rect) }.is_err() {
+            continue;
+        }
+        if x < rect.left || x >= rect.right || y < rect.top || y >= rect.bottom {
+            continue;
+        }
+        let mut cloaked: u32 = 0;
+        let cloak_ok = unsafe {
+            DwmGetWindowAttribute(
+                cur,
+                DWMWA_CLOAKED,
+                std::ptr::from_mut(&mut cloaked).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+        };
+        if cloak_ok.is_ok() && cloaked != 0 {
+            continue;
+        }
+        if is_clickthrough_own_overlay(cur) {
+            continue;
+        }
+        return cur;
+    }
+    HWND::default()
+}
+
+/// Returns the root top-level HWND at `(x, y)` ignoring SkyStrike's own `HTTRANSPARENT`
+/// click-through overlay pixels while still catching clickable overlay buttons and main windows.
+pub fn root_window_at_point_raw(x: i32, y: i32) -> Option<isize> {
+    #[cfg(windows)]
+    {
+        let h = root_window_at_point(x, y);
+        (!h.is_invalid()).then_some(h.0 as isize)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y);
+        None
+    }
+}
+
+/// Returns `true` when `(x, y)` hits SkyStrike's own interactive window or clickable overlay
+/// button (`HTCLIENT`), ignoring non-interactive click-through overlay visuals (`HTTRANSPARENT`).
+pub fn point_hits_own_window(x: i32, y: i32) -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+        let root = root_window_at_point(x, y);
+        if root.is_invalid() {
+            return false;
+        }
+        let mut pid = 0u32;
+        unsafe {
+            GetWindowThreadProcessId(root, Some(&mut pid));
+        }
+        pid == std::process::id()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y);
+        false
+    }
+}
+
+/// Returns `true` when `(x, y)` hits any non-click-through window belonging to SkyStrike.
+#[cfg(windows)]
+fn point_hits_own_process(x: i32, y: i32) -> bool {
+    point_hits_own_window(x, y)
 }
 
 /// Returns `true` when `(x, y)` lies on any connected monitor in the virtual desktop.
@@ -2072,7 +2308,7 @@ async fn run_freehand_stroke_points_with<F: std::future::Future<Output = ()>>(
         let (x2, y2) = segment[1];
         let dist =
             ((i64::from(x2) - i64::from(x1)) as f64).hypot((i64::from(y2) - i64::from(y1)) as f64);
-        let steps = ((dist / 16.0).ceil() as usize).clamp(3, 12);
+        let steps = ((dist / 8.0).ceil() as usize).clamp(4, 24);
         for step in 1..=steps {
             let (ix, iy) = interpolate_drag_point(x1, y1, x2, y2, step, steps);
             check_step(ix, iy)?;
@@ -2132,6 +2368,29 @@ enum SurfacePixelPolicy {
     /// controls): still enforces unoccluded HWND, unchanged UIA hit, and non-redacted live capture,
     /// while tolerating 3D animation and hover-glow/tooltip pixel deltas.
     LivelyGameCanvas,
+}
+
+#[cfg(windows)]
+impl SurfacePixelPolicy {
+    /// Hover settle delay (ms) after pointer movement before clicking.
+    /// Strictly gated to `LivelyGameCanvas` (DirectX/Vulkan games like Path of Exile 2) so
+    /// standard desktop/Chrome/Electron/Win32 UIA clicks execute with 0 ms hover settle.
+    const fn hover_settle_ms(self) -> u64 {
+        match self {
+            Self::LivelyGameCanvas => CLICK_HOVER_SETTLE_MS,
+            Self::StrictExact => 0,
+        }
+    }
+
+    /// Synthetic button hold delay (ms) between mouse-down and mouse-up.
+    /// Strictly gated to `LivelyGameCanvas` (DirectX/Vulkan games) so standard desktop/UIA
+    /// clicks dispatch an atomic down+up pair with 0 ms synthetic hold.
+    const fn hold_ms(self) -> u64 {
+        match self {
+            Self::LivelyGameCanvas => CLICK_HOLD_MS,
+            Self::StrictExact => 0,
+        }
+    }
 }
 
 #[cfg(windows)]
@@ -2575,7 +2834,7 @@ fn dispatch_exact_control(
 ) -> Result<(), String> {
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
-        IUIAutomationInvokePattern, IUIAutomationValuePattern, TreeScope_Descendants,
+        IUIAutomationInvokePattern, IUIAutomationValuePattern, TreeScope_Subtree,
         UIA_InvokePatternId, UIA_NamePropertyId, UIA_ValuePatternId,
     };
     use windows::core::BSTR;
@@ -2588,9 +2847,7 @@ fn dispatch_exact_control(
                 &VARIANT::from(BSTR::from(&approved.name)),
             )
             .map_err(error)?;
-        let matches = root
-            .FindAll(TreeScope_Descendants, &condition)
-            .map_err(error)?;
+        let matches = root.FindAll(TreeScope_Subtree, &condition).map_err(error)?;
         let verify = |el: &IUIAutomationElement| -> Result<bool, String> {
             let name = el.CurrentName().map_err(error)?.to_string();
             let role =
@@ -2828,6 +3085,26 @@ pub fn send_held_click_with(
     }
 }
 
+/// Dispatches a click using the timing policy required by `policy`:
+/// - `LivelyGameCanvas`: separate down/up edges held for `CLICK_HOLD_MS` (20 ms) so frame-polled
+///   DirectX/Vulkan games reliably observe the pressed state.
+/// - `StrictExact`: immediate atomic down+up click with 0 ms synthetic hold for desktop/UIA targets.
+#[cfg(windows)]
+fn dispatch_click_for_policy_with(
+    policy: SurfacePixelPolicy,
+    button: MouseButton,
+    receipt: &AtomicU8,
+    send: impl FnMut(&[INPUT]) -> usize,
+    sleep_hold: impl FnOnce(u64) -> Result<(), String>,
+) -> Result<(), String> {
+    let hold_ms = policy.hold_ms();
+    if hold_ms > 0 {
+        send_held_click_with(button, receipt, send, || sleep_hold(hold_ms))
+    } else {
+        send_click_with(button, receipt, send)
+    }
+}
+
 /// All synchronous sequences here are paired in stack order (chords, Unicode
 /// packets and clicks). Derive releases from the accepted prefix only. A held
 /// drag spanning multiple calls has its own drop guard.
@@ -2928,6 +3205,14 @@ impl<'a> PointerGuard<'a> {
         // An ordinary drag never clips, so it must leave ClipCursor alone.
         let clipped = self.clip.take().is_some();
         self.safety.record_drag_origin(1, x, y, turn, clipped);
+    }
+
+    fn begin_freehand_drag(&mut self, turn: u64, x: i32, y: i32) {
+        self.restore = false;
+        self.drag_turn = Some(turn);
+        let clipped = self.clip.take().is_some();
+        self.safety
+            .record_freehand_drag_origin(1, x, y, turn, clipped);
     }
 
     async fn finish_drag(
@@ -4119,10 +4404,58 @@ fn click_with_mouse_borrow_with(
     action_res
 }
 
+/// Activates an unfocused application window at `(x, y)` before clicking so Electron, Chromium,
+/// VS Code, Antigravity, and WinUI 3 buttons fire `onClick` on the first click instead of only
+/// activating the window. Skips SkyStrike's own windows and desktop/taskbar shell chrome.
+#[cfg(windows)]
+fn activate_unfocused_window_at_point(x: i32, y: i32, abort: &AtomicBool) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId,
+    };
+    if abort.load(Ordering::Acquire) {
+        return;
+    }
+    let root = root_window_at_point(x, y);
+    if root.is_invalid() {
+        return;
+    }
+    if root == unsafe { GetForegroundWindow() } {
+        return;
+    }
+    let mut pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(root, Some(&mut pid));
+    }
+    if pid == 0 || pid == std::process::id() {
+        return;
+    }
+    let mut class_buf = [0u16; 96];
+    let n = unsafe { GetClassNameW(root, &mut class_buf) };
+    if n > 0 {
+        let cls = String::from_utf16_lossy(&class_buf[..n as usize]).to_ascii_lowercase();
+        if matches!(
+            cls.as_str(),
+            "shell_traywnd"
+                | "shell_secondarytraywnd"
+                | "progman"
+                | "workerw"
+                | "notifyiconoverflowwindow"
+        ) {
+            return;
+        }
+    }
+    if crate::uia_worker::refocus_target_window(root.0 as isize).is_ok() {
+        let _ = sleep_abortable_with(CLICK_ACTIVATE_SETTLE_MS, abort, |ms| {
+            std::thread::sleep(Duration::from_millis(ms))
+        });
+    }
+}
+
 /// OpenSky-style non-fighting mouse borrow-and-return click:
 /// 1. Waits up to 400 ms if the user is holding a mouse button, yielding cleanly if still dragging.
-/// 2. Records the user's cursor `(home_x, home_y)`.
-/// 3. Moves to `(x, y)`, pauses 15 ms for hover hit-testing, checks `abort`, dispatches `clicks`
+/// 2. Activates the target app window if unfocused so Electron/Chromium/WinUI buttons click on the first hit.
+/// 3. Records the user's cursor `(home_x, home_y)`.
+/// 4. Moves to `(x, y)`, pauses 15 ms for hover hit-testing, checks `abort`, dispatches `clicks`
 ///    click(s) of `button`, pauses 25 ms, and returns the cursor to `(home_x + hand_dx, home_y + hand_dy)`.
 pub fn click_with_mouse_borrow(
     x: i32,
@@ -4134,6 +4467,7 @@ pub fn click_with_mouse_borrow(
     #[cfg(windows)]
     {
         use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+        activate_unfocused_window_at_point(x, y, abort);
         let receipt = AtomicU8::new(0);
         click_with_mouse_borrow_with(
             x,
@@ -4186,6 +4520,65 @@ fn current_foreground_hwnd() -> Option<isize> {
     #[cfg(not(windows))]
     {
         None
+    }
+}
+
+#[cfg(windows)]
+fn window_center_point(hwnd: isize) -> Option<(i32, i32)> {
+    use windows::Win32::Foundation::{HWND, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+    let mut rect = RECT::default();
+    if unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut rect) }.is_err() {
+        return None;
+    }
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w < 16 || h < 16 {
+        return None;
+    }
+    Some((rect.left + w / 2, rect.top + h / 2))
+}
+
+/// Dispatches a single smooth micro-wheel tick (`MOUSEEVENTF_WHEEL`) to foreground window `hwnd`.
+/// On the first tick (`move_cursor_if_outside == true`), if the cursor is outside `hwnd` or over
+/// SkyStrike's own window, moves the cursor once onto `hwnd`'s center so wheel events land cleanly.
+pub fn send_smooth_scroll_tick(
+    hwnd: isize,
+    dy: i32,
+    move_cursor_if_outside: bool,
+) -> Result<(), String> {
+    if dy == 0 {
+        return Ok(());
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{HWND, RECT};
+        use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_WHEEL;
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
+        if unsafe { GetForegroundWindow() } != HWND(hwnd as *mut _) {
+            return Err("Foreground window changed".into());
+        }
+        if move_cursor_if_outside {
+            let mut rect = RECT::default();
+            if unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut rect) }.is_ok() {
+                let inside = crate::hooks::current_cursor_pos().is_some_and(|(cx, cy)| {
+                    cx >= rect.left
+                        && cx < rect.right
+                        && cy >= rect.top
+                        && cy < rect.bottom
+                        && !point_hits_own_process(cx, cy)
+                });
+                if !inside && let Some((cx, cy)) = window_center_point(hwnd) {
+                    send_exact(&[absolute_move(cx, cy)])?;
+                }
+            }
+        }
+        send_exact(&[mouse_event(MOUSEEVENTF_WHEEL, dy as u32)])
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (hwnd, dy, move_cursor_if_outside);
+        Err("Input requires Windows".into())
     }
 }
 
@@ -6511,6 +6904,66 @@ mod tests {
         assert_eq!(LIVELY_SURFACE_PROBE_MS, 12);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn click_hover_settle_and_hold_are_gated_strictly_to_lively_game_canvas() {
+        assert_eq!(SurfacePixelPolicy::StrictExact.hover_settle_ms(), 0);
+        assert_eq!(SurfacePixelPolicy::StrictExact.hold_ms(), 0);
+        assert_eq!(
+            SurfacePixelPolicy::LivelyGameCanvas.hover_settle_ms(),
+            CLICK_HOVER_SETTLE_MS
+        );
+        assert_eq!(
+            SurfacePixelPolicy::LivelyGameCanvas.hold_ms(),
+            CLICK_HOLD_MS
+        );
+
+        // Standard desktop/Chrome/Electron/Win32 UIA (`StrictExact`): 0 ms synthetic hold,
+        // single atomic [down, up] SendInput call, sleep_hold never invoked.
+        let desktop_receipt = AtomicU8::new(0);
+        let mut desktop_batches = Vec::new();
+        let mut desktop_hold_called = false;
+        dispatch_click_for_policy_with(
+            SurfacePixelPolicy::StrictExact,
+            MouseButton::Left,
+            &desktop_receipt,
+            |events| {
+                desktop_batches.push(events.len());
+                events.len()
+            },
+            |_| {
+                desktop_hold_called = true;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(desktop_receipt.load(Ordering::Acquire), 1);
+        assert_eq!(desktop_batches, vec![2]);
+        assert!(!desktop_hold_called);
+
+        // DirectX/Vulkan game (`LivelyGameCanvas`): separate down + 20 ms hold + up.
+        let game_receipt = AtomicU8::new(0);
+        let mut game_batches = Vec::new();
+        let mut game_hold_ms = None;
+        dispatch_click_for_policy_with(
+            SurfacePixelPolicy::LivelyGameCanvas,
+            MouseButton::Left,
+            &game_receipt,
+            |events| {
+                game_batches.push(events.len());
+                events.len()
+            },
+            |ms| {
+                game_hold_ms = Some(ms);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(game_receipt.load(Ordering::Acquire), 1);
+        assert_eq!(game_batches, vec![1, 1]);
+        assert_eq!(game_hold_ms, Some(CLICK_HOLD_MS));
+    }
+
     #[tokio::test]
     async fn freehand_canvas_drag_interpolates_10_smooth_steps_and_aborts_immediately() {
         use std::cell::RefCell;
@@ -6542,12 +6995,20 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(moves.borrow().len(), 10);
-        assert_eq!(moves.borrow().first().copied(), Some((120, 220)));
+        assert_eq!(moves.borrow().len(), FREEHAND_DRAG_STEPS);
+        assert_eq!(moves.borrow().first().copied(), Some((116, 216)));
         assert_eq!(moves.borrow().last().copied(), Some((300, 400)));
-        assert_eq!(checks.borrow().len(), 11); // 10 step checks + final endpoint check
-        assert_eq!(sleeps.borrow().iter().sum::<u64>(), 40);
-        assert!(sleeps.borrow().iter().all(|&ms| ms == 4));
+        assert_eq!(checks.borrow().len(), FREEHAND_DRAG_STEPS + 1); // step checks + final endpoint check
+        assert_eq!(
+            sleeps.borrow().iter().sum::<u64>(),
+            FREEHAND_DRAG_STEPS as u64 * FREEHAND_DRAG_STEP_MS
+        );
+        assert!(
+            sleeps
+                .borrow()
+                .iter()
+                .all(|&ms| ms == FREEHAND_DRAG_STEP_MS)
+        );
 
         // 2. Mid-stroke physical takeover / Esc×2 aborts immediately before completing the stroke.
         let safety = SafetyHookState::new();
@@ -6751,5 +7212,51 @@ mod tests {
         // A discrete web/Electron button inside a Document surface is already verified by
         // its stable `runtime_id` and must not fail clicks when CSS `:hover` brightens pixels.
         assert!(!needs_patch(&hit, None).unwrap());
+    }
+
+    #[test]
+    fn blender_root_window_press_routes_to_foreground_canvas_and_screenshot_keys_parse() {
+        let blender_root = UiElement {
+            runtime_id: vec![42, 777],
+            name: "Blender".into(),
+            control_type: "Window".into(),
+            bounds: [0, 0, 2560, 1440],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        // With interactive_canvas_input enabled (live Drive mode), pressing hotkeys on a root
+        // Window/Pane container (Blender OpenGL/Vulkan viewport) routes to ForegroundCanvas so
+        // dynamic title updates ("Blender" -> "Blender*") never fail with stale-control errors.
+        assert_eq!(
+            select_press_dispatch(
+                Some(&blender_root),
+                std::slice::from_ref(&blender_root),
+                true,
+            )
+            .unwrap(),
+            PressDispatch::ForegroundCanvas
+        );
+        // With interactive_canvas_input disabled (strict default), it keeps VerifiedUia.
+        assert_eq!(
+            select_press_dispatch(
+                Some(&blender_root),
+                std::slice::from_ref(&blender_root),
+                false,
+            )
+            .unwrap(),
+            PressDispatch::VerifiedUia(&blender_root)
+        );
+        // Screenshot & Blender viewport keys parse to exact Win32 VK codes.
+        assert_eq!(parse_key_combo("printscreen").unwrap(), vec![0x2C]);
+        assert_eq!(
+            parse_key_combo("win+shift+s").unwrap(),
+            vec![0x5B, 0x10, b'S' as u16]
+        );
+        assert_eq!(parse_key_combo("numpad1").unwrap(), vec![0x61]);
+        assert_eq!(parse_key_combo("numpad7").unwrap(), vec![0x67]);
+        assert_eq!(parse_key_combo("/").unwrap(), vec![0xBF]);
     }
 }

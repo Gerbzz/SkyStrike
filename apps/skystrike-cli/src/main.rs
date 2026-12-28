@@ -14,10 +14,12 @@ use skyproto::{
     webrtc::run_webrtc_loopback_selftest,
 };
 use skystrike_core::{
-    AgentMode, CoordinateSpace,
-    instant::{InstantContext, match_instant},
+    AgentMode, CoordinateSpace, UiElement,
+    instant::{
+        InstantContext, match_instant, parse_ui_target_query, resolve_ui_target_from_elements,
+    },
     numbers::{BADGE_HELP, NumberCommand, parse_number_command},
-    parser::LineParser,
+    parser::{LineParser, TaskTier, classify_task_tier, system_prompt_for_tier},
     safety::{PermissionMode, SafetyDecision, SafetyGate},
 };
 use skystrike_providers::{
@@ -156,6 +158,8 @@ enum Command {
         )]
         phrase: String,
     },
+    /// Run head-to-head real-hardware millisecond shootout across SkyStrike's optimization paths.
+    BenchShootout,
 }
 
 fn run_bench_ipc(iterations: usize) -> serde_json::Value {
@@ -841,6 +845,176 @@ fn main() {
                 "rtf": (rtf * 1000.0).round() / 1000.0,
                 "samples": last_pcm.len(),
                 "rms": (rms * 10000.0).round() / 10000.0,
+            });
+            println!("{}", serde_json::to_string_pretty(&report).unwrap());
+        }
+        Command::BenchShootout => {
+            let root = default_models_root();
+            let ctx = InstantContext::default();
+
+            // 1. Instant <10 us grammar match ("scroll down slowly")
+            let iters = 5_000usize;
+            let t0 = Instant::now();
+            for _ in 0..iters {
+                let _ = match_instant("scroll down slowly", &ctx);
+            }
+            let instant_scroll_us = (t0.elapsed().as_secs_f64() * 1_000_000.0) / iters as f64;
+
+            // 2. Zero-LLM deictic semantic target resolution over 300 realistic UIA elements
+            let mut elements = Vec::with_capacity(300);
+            elements.push(UiElement {
+                runtime_id: vec![1, 1],
+                name: "Address and search bar".into(),
+                control_type: "Edit".into(),
+                bounds: [260, 48, 1020, 84],
+                is_enabled: true,
+                is_password: false,
+                is_selected: None,
+                is_checked: None,
+                is_expanded: None,
+            });
+            for i in 1..300_i32 {
+                elements.push(UiElement {
+                    runtime_id: vec![1, i + 10],
+                    name: format!("Toolbar Action {i}"),
+                    control_type: if i % 4 == 0 {
+                        "TabItem".into()
+                    } else {
+                        "Button".into()
+                    },
+                    bounds: [
+                        (i % 16) * 110,
+                        100 + (i / 16) * 42,
+                        (i % 16) * 110 + 96,
+                        136 + (i / 16) * 42,
+                    ],
+                    is_enabled: true,
+                    is_password: false,
+                    is_selected: None,
+                    is_checked: None,
+                    is_expanded: None,
+                });
+            }
+            let t1 = Instant::now();
+            let mut deictic_hits = 0usize;
+            for _ in 0..500 {
+                if let Some(q) = parse_ui_target_query("hey you see that search bar?")
+                    && resolve_ui_target_from_elements(&q, &elements).is_some()
+                {
+                    deictic_hits += 1;
+                }
+            }
+            let deictic_uia_us = (t1.elapsed().as_secs_f64() * 1_000_000.0) / 500.0;
+
+            // 3. Prompt compactness: FastUi vs DeepCreative
+            let fast_prompt_bytes = system_prompt_for_tier(TaskTier::FastUi).len();
+            let deep_prompt_bytes = system_prompt_for_tier(TaskTier::DeepCreative).len();
+            let fast_tier_check = classify_task_tier("click settings", Some("chrome.exe"));
+            let deep_tier_check =
+                classify_task_tier("make a baseball bat in 3d", Some("blender.exe"));
+
+            // 4. Live DXGI capture + 64x36 VisionFingerprint warm timing
+            let mon_rect = skystrike_win::input::primary_or_cursor_monitor_rect();
+            let _ =
+                skystrike_win::capture::capture_desktop_vision_with_fingerprint(mon_rect, 1280, 76);
+            let mut dxgi_ms = Vec::new();
+            for _ in 0..3 {
+                let td = Instant::now();
+                if skystrike_win::capture::capture_desktop_vision_with_fingerprint(
+                    mon_rect, 1280, 76,
+                )
+                .is_ok()
+                {
+                    dxgi_ms.push((td.elapsed().as_secs_f64() * 1000.0 * 10.0).round() / 10.0);
+                }
+            }
+
+            // 5. KittenTTS warm ONNX vs 0 ms Static RAM PCM Clip Bank
+            let _ = ensure_ort_initialized(&root, AcceleratorMode::CpuOnly);
+            let kitten_warm_ms =
+                skystrike_voice::kitten_tts::KittenTtsEngine::load_from_root(&root)
+                    .ok()
+                    .and_then(|mut eng| {
+                        let _ = eng.synthesize_pcm16("This one?", "danny", 1.0);
+                        eng.synthesize_pcm16("This one?", "danny", 1.0)
+                            .ok()
+                            .map(|(_, m)| (m.synth_ms * 10.0).round() / 10.0)
+                    });
+            skystrike_voice::kitten_tts::prewarm_background(root.clone());
+            skystrike_voice::kitten_tts::prewarm_common_kitten_clips("kitten:danny");
+            let mut clip_hit = false;
+            for _ in 0..80 {
+                if skystrike_voice::kitten_tts::lookup_cached_tts_clip("kitten:danny", "This one?")
+                    .is_some()
+                {
+                    clip_hit = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            let t_clip = Instant::now();
+            let clip_hit = clip_hit
+                && skystrike_voice::kitten_tts::lookup_cached_tts_clip("kitten:danny", "This one?")
+                    .is_some();
+            let clip_bank_us =
+                (t_clip.elapsed().as_secs_f64() * 1_000_000.0 * 100.0).round() / 100.0;
+
+            // 6. STT Head-to-Head: Parakeet V3 (64 ms pad, decoder_intra=1) vs Moonshine Base
+            let sample_pcm = synthesize_text_to_pcm16("Scroll down slowly.", None)
+                .ok()
+                .map(|(hz, pcm)| {
+                    let mut out = vec![0i16; 3200];
+                    out.extend(resample_mono_i16(&pcm, hz, 16_000));
+                    out.extend(std::iter::repeat_n(0i16, 4800));
+                    out
+                });
+            let mut stt_parakeet_ms = None;
+            let mut stt_parakeet_text = String::new();
+            let mut stt_moonshine_ms = None;
+            let mut stt_moonshine_text = String::new();
+            if let Some(ref pcm16k) = sample_pcm {
+                let mut rec_p = LocalMultiEngineRecognizer::new(SpeechEngineConfig {
+                    engine: SpeechEngineKind::ParakeetV3,
+                    accelerator: AcceleratorMode::CpuOnly,
+                    models_root: root.clone(),
+                    ..Default::default()
+                });
+                let _ = rec_p.transcribe_16k_pcm16(pcm16k); // warmup
+                if let Ok(out) = rec_p.transcribe_16k_pcm16(pcm16k) {
+                    stt_parakeet_ms = Some((out.stt_ms * 10.0).round() / 10.0);
+                    stt_parakeet_text = out.text;
+                }
+
+                let mut rec_m = LocalMultiEngineRecognizer::new(SpeechEngineConfig {
+                    engine: SpeechEngineKind::Moonshine,
+                    accelerator: AcceleratorMode::CpuOnly,
+                    models_root: root.clone(),
+                    ..Default::default()
+                });
+                let _ = rec_m.transcribe_16k_pcm16(pcm16k); // warmup
+                if let Ok(out) = rec_m.transcribe_16k_pcm16(pcm16k) {
+                    stt_moonshine_ms = Some((out.stt_ms * 10.0).round() / 10.0);
+                    stt_moonshine_text = out.text;
+                }
+            }
+
+            let report = json!({
+                "instant_scroll_us": (instant_scroll_us * 100.0).round() / 100.0,
+                "deictic_300_nodes_us": (deictic_uia_us * 100.0).round() / 100.0,
+                "deictic_hits": deictic_hits,
+                "prompt_fast_bytes": fast_prompt_bytes,
+                "prompt_deep_bytes": deep_prompt_bytes,
+                "prompt_compression_x": ((deep_prompt_bytes as f64 / fast_prompt_bytes as f64) * 100.0).round() / 100.0,
+                "tier_click_settings": format!("{fast_tier_check:?}"),
+                "tier_blender_bat": format!("{deep_tier_check:?}"),
+                "dxgi_1280_with_fingerprint_ms": dxgi_ms,
+                "kitten_warm_onnx_ms": kitten_warm_ms,
+                "kitten_ram_clip_bank_hit": clip_hit,
+                "kitten_ram_clip_bank_us": clip_bank_us,
+                "stt_parakeet_v3_warm_ms": stt_parakeet_ms,
+                "stt_parakeet_v3_text": stt_parakeet_text,
+                "stt_moonshine_base_warm_ms": stt_moonshine_ms,
+                "stt_moonshine_base_text": stt_moonshine_text,
             });
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
         }
