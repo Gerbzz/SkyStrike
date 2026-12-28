@@ -2,7 +2,7 @@ use std::sync::OnceLock;
 
 use regex_automata::meta::Regex;
 
-use crate::types::{ActionCommand, MouseButton};
+use crate::types::{ActionCommand, MediaAction, MouseButton, SnapDirection};
 
 /// Repeat window (`15.0 s`) matching `freefall/instant.py` for `"again"` / `"a little more"`.
 pub const REPEAT_WINDOW_SECS: f64 = 15.0;
@@ -31,6 +31,7 @@ struct InstantPatterns {
     again: Regex,
     tab_nav: Regex,
     tab_num: Regex,
+    window_cmd: Regex,
     zoom: Regex,
     click: Regex,
     press_chord: Regex,
@@ -63,21 +64,26 @@ fn patterns() -> &'static InstantPatterns {
                 r"(?i)^(?:(again|once\s+more|one\s+more\s+time|keep\s+going|keep\s+scrolling|scroll\s+more|otra\s+vez|encore)|((?:a\s+)?(?:little|tiny|bit)(?:\s+bit)?\s+more|un\s+poco\s+m[aá]s))$",
             ),
             tab_nav: rx(
-                r"(?i)^(?:(?:open(?:\s+up)?|go\s+to|switch\s+to)\s+)?(?:a\s+|the\s+)?(next|previous|prev|new|close|reopen)\s+(?:browser\s+)?tab$|^nueva\s+pesta[nñ]a$|^n[aä]chster\s+tab$|^nouvel\s+onglet$",
+                r"(?i)^(?:(?:open(?:\s+up)?|go\s+to|switch\s+to)\s+)?(?:a\s+|the\s+)?(?:(reopen)(?:\s+(?:the\s+|my\s+)?(?:last\s+)?closed)?|(next|previous|prev|new|close))\s+(?:browser\s+)?tab$|^nueva\s+pesta[nñ]a$|^n[aä]chster\s+tab$|^nouvel\s+onglet$",
             ),
             tab_num: rx(r"(?i)^(?:(?:go|switch)\s+to\s+)?tab\s+([1-9])$"),
+            window_cmd: rx(
+                r"(?i)^(?:(minimize|maximize)(?:\s+(?:the|this|active|current))?\s+window|(switch)\s+windows?|snap(?:\s+(?:the|this))?\s+window\s+(left|right))$",
+            ),
             zoom: rx(r"(?i)^zoom\s+(in|out|reset)$|^acercar$|^alejar$|^heranzoomen$|^herauszoomen$"),
             click: rx(r"(?i)^(?:(double|right)[\s-]+)?click(?:\s+(?:here|there|it|that))?$"),
             press_chord: rx(r"(?i)^(?:press|hit|hotkey)\s+([a-z0-9_+ -]{1,40})$"),
             type_cmd: rx(r#"(?i)^type\s+"?(.+?)"?$"#),
-            open_cmd: rx(r"(?i)^(?:open|launch|switch\s+to|abrir|ouvrir|[oö]ffnen)\s+(?:the\s+|my\s+)?([a-z0-9 ._'&/-]{1,60})$"),
+            open_cmd: rx(
+                r"(?i)^(?:open(?:\s+up)?|launch|switch\s+to|abrir|ouvrir|[oö]ffnen)\s+(?:the\s+|my\s+)?([a-z0-9 ._'&/-]{1,60})$",
+            ),
             stop: rx(
                 r"(?i)^(?:stop|cancel|abort|never\s*mind|halt|wait|freeze|shut\s+up|quiet|parar|detener|arr[eê]ter|stopp|停止|やめて)$",
             ),
             undo: rx(r"(?i)^(?:undo(?:\s+(?:that|it|this))?|deshac(?:er|e)|annuler|r[uü]ckg[aä]ngig|元に戻す)$"),
             redo: rx(r"(?i)^(?:redo(?:\s+(?:that|it|this))?|rehacer|r[eé]tablir|wiederherstellen)$"),
             shortcut: rx(
-                r"(?i)^(?P<kind>find|find\s+text|search|find\s+(?:on|in)\s+(?:this\s+|the\s+)?page|go\s+back|back|go\s+forward|reload|refresh(?:\s+page)?|copy(?:\s+that)?|paste(?:\s+it)?|cut(?:\s+that)?|select\s+all|save(?:\s+file)?|mute|unmute)$",
+                r"(?i)^(?P<kind>find|find\s+text|search|find\s+(?:on|in)\s+(?:this\s+|the\s+)?page|go\s+back|back|go\s+forward|hard\s+(?:reload|refresh)(?:\s+(?:the\s+)?page)?|reload|refresh(?:\s+page)?|(?:(?:focus|select)\s+)?(?:the\s+)?address\s+bar|copy(?:\s+that)?|paste(?:\s+it)?|cut(?:\s+that)?|select\s+all|save(?:\s+file)?|(?:mute|unmute)(?:\s+(?:the\s+)?(?:volume|audio|sound))?|volume\s+(?:up|down)|(?:turn|bump)\s+(?:(?:the\s+)?volume\s+(?:up|down)|(?:up|down)\s+(?:the\s+)?volume)|(?:increase|raise|decrease|lower)\s+(?:the\s+)?volume)$",
             ),
         }
     })
@@ -92,15 +98,52 @@ fn is_browser(app: Option<&str>) -> bool {
     let Some(name) = app else {
         return false;
     };
-    let stem = name
-        .trim()
-        .to_ascii_lowercase()
-        .trim_end_matches(".exe")
-        .to_string();
+    let lower = name.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
     matches!(
-        stem.as_str(),
+        stem,
         "chrome" | "msedge" | "edge" | "firefox" | "brave" | "arc" | "vivaldi" | "opera" | "zen"
     )
+}
+
+fn is_explorer(app: Option<&str>) -> bool {
+    let Some(name) = app else {
+        return false;
+    };
+    let lower = name.trim().to_ascii_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    stem == "explorer"
+}
+
+fn strip_suffix_ascii_ci<'a>(s: &'a str, suffix: &str) -> &'a str {
+    let Some(split) = s.len().checked_sub(suffix.len()) else {
+        return s;
+    };
+    if s.is_char_boundary(split) && s[split..].eq_ignore_ascii_case(suffix) {
+        &s[..split]
+    } else {
+        s
+    }
+}
+
+/// Maps common spoken Windows application names to direct `ShellExecuteExW` targets
+/// (App Paths executables, System32 executables, or registered URI protocols).
+fn canonical_launch_target(lower: &str) -> Option<&'static str> {
+    match lower {
+        "google chrome" | "chrome" | "chrome browser" => Some("chrome"),
+        "microsoft edge" | "ms edge" | "msedge" | "edge" => Some("msedge"),
+        "mozilla firefox" | "firefox" => Some("firefox"),
+        "discord" => Some("discord:"),
+        "windows notepad" => Some("notepad"),
+        "spotify" => Some("spotify:"),
+        "file explorer" | "windows explorer" | "explorer" => Some("explorer"),
+        "terminal" | "windows terminal" | "wt" => Some("wt"),
+        "calculator" | "calc" => Some("calc"),
+        "settings" | "windows settings" | "system settings" => Some("ms-settings:"),
+        "steam" => Some("steam:"),
+        "vscode" | "vs code" | "visual studio code" | "code" => Some("code"),
+        _ => None,
+    }
 }
 
 pub(crate) fn trim_command(input: &str) -> &str {
@@ -314,13 +357,14 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
     let mut caps = pats.tab_nav.create_captures();
     pats.tab_nav.captures(&clean, &mut caps);
     if caps.is_match() {
-        let combo = if let Some(sp) = caps.get_group(1) {
+        let combo = if caps.get_group(1).is_some() {
+            "ctrl+shift+t"
+        } else if let Some(sp) = caps.get_group(2) {
             match clean[sp.range()].to_ascii_lowercase().as_str() {
                 "next" => "ctrl+tab",
                 "previous" | "prev" => "ctrl+shift+tab",
                 "new" => "ctrl+t",
                 "close" => "ctrl+w",
-                "reopen" => "ctrl+shift+t",
                 _ => "ctrl+tab",
             }
         } else if clean.to_ascii_lowercase().contains("pesta")
@@ -342,6 +386,32 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         return Some(ActionCommand::Press {
             combo: format!("ctrl+{n}"),
         });
+    }
+
+    let mut caps = pats.window_cmd.create_captures();
+    pats.window_cmd.captures(&clean, &mut caps);
+    if caps.is_match() {
+        if let Some(sp) = caps.get_group(1) {
+            let direction = if clean[sp.range()].eq_ignore_ascii_case("minimize") {
+                SnapDirection::Minimize
+            } else {
+                SnapDirection::Maximize
+            };
+            return Some(ActionCommand::WindowSnap { direction });
+        }
+        if caps.get_group(2).is_some() {
+            return Some(ActionCommand::Press {
+                combo: "alt+tab".into(),
+            });
+        }
+        if let Some(sp) = caps.get_group(3) {
+            let direction = if clean[sp.range()].eq_ignore_ascii_case("left") {
+                SnapDirection::Left
+            } else {
+                SnapDirection::Right
+            };
+            return Some(ActionCommand::WindowSnap { direction });
+        }
     }
 
     let mut caps = pats.zoom.create_captures();
@@ -426,66 +496,90 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
     pats.shortcut.captures(&clean, &mut caps);
     if caps.is_match() {
         let lower = clean.to_ascii_lowercase();
-        if matches!(
-            lower.split_whitespace().collect::<Vec<_>>().as_slice(),
-            ["find"] | ["find", "text"] | ["search"]
-        ) {
+        let words: Vec<&str> = lower.split_whitespace().collect();
+        if matches!(words.as_slice(), ["find"] | ["find", "text"] | ["search"]) {
             return Some(ActionCommand::Press {
                 combo: "Ctrl+F".into(),
             });
         }
-        if lower.starts_with("find") {
+        if words.first() == Some(&"find") {
             return is_browser(ctx.active_app.as_deref()).then(|| ActionCommand::Press {
                 combo: "ctrl+f".into(),
             });
         }
-        if lower.contains("back") {
+        if words.contains(&"back") {
             return is_browser(ctx.active_app.as_deref()).then(|| ActionCommand::Press {
                 combo: "alt+left".into(),
             });
         }
-        if lower.contains("forward") {
+        if words.contains(&"forward") {
             return is_browser(ctx.active_app.as_deref()).then(|| ActionCommand::Press {
                 combo: "alt+right".into(),
             });
         }
-        if lower.starts_with("reload") || lower.starts_with("refresh") {
+        if words.first() == Some(&"hard") {
+            return is_browser(ctx.active_app.as_deref()).then(|| ActionCommand::Press {
+                combo: "ctrl+shift+r".into(),
+            });
+        }
+        if matches!(words.first(), Some(&"reload" | &"refresh")) {
             return is_browser(ctx.active_app.as_deref()).then(|| ActionCommand::Press {
                 combo: "ctrl+r".into(),
             });
         }
-        if lower.starts_with("copy") {
+        if words.contains(&"address") {
+            return (is_browser(ctx.active_app.as_deref())
+                || is_explorer(ctx.active_app.as_deref()))
+            .then(|| ActionCommand::Press {
+                combo: "ctrl+l".into(),
+            });
+        }
+        if words.first() == Some(&"copy") {
             return Some(ActionCommand::Press {
                 combo: "ctrl+c".into(),
             });
         }
-        if lower.starts_with("paste") {
+        if words.first() == Some(&"paste") {
             return Some(ActionCommand::Press {
                 combo: "ctrl+v".into(),
             });
         }
-        if lower.starts_with("cut") {
+        if words.first() == Some(&"cut") {
             return Some(ActionCommand::Press {
                 combo: "ctrl+x".into(),
             });
         }
-        if lower == "select all" {
+        if matches!(words.as_slice(), ["select", "all"]) {
             return Some(ActionCommand::Press {
                 combo: "ctrl+a".into(),
             });
         }
-        if lower.starts_with("save") {
+        if words.first() == Some(&"save") {
             return Some(ActionCommand::Press {
                 combo: "ctrl+s".into(),
             });
         }
-        if lower == "mute" || lower == "unmute" {
+        if words.first() == Some(&"mute") {
             return Some(ActionCommand::MediaKey {
-                action: if lower == "mute" {
-                    crate::MediaAction::Mute
-                } else {
-                    crate::MediaAction::Unmute
-                },
+                action: MediaAction::Mute,
+            });
+        }
+        if words.first() == Some(&"unmute") {
+            return Some(ActionCommand::MediaKey {
+                action: MediaAction::Unmute,
+            });
+        }
+        if words.contains(&"volume") {
+            let combo = if words
+                .iter()
+                .any(|w| matches!(*w, "up" | "increase" | "raise"))
+            {
+                "volume_up"
+            } else {
+                "volume_down"
+            };
+            return Some(ActionCommand::Press {
+                combo: combo.into(),
             });
         }
     }
@@ -493,12 +587,14 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
     let mut caps = pats.open_cmd.create_captures();
     pats.open_cmd.captures(&clean, &mut caps);
     if caps.is_match() {
-        let target = clean[caps.get_group(1)?.range()]
-            .trim()
-            .trim_end_matches(" app")
-            .trim_end_matches(" folder")
-            .trim();
-        let lower = target.to_ascii_lowercase();
+        let raw_target = clean[caps.get_group(1)?.range()].trim();
+        let target =
+            strip_suffix_ascii_ci(strip_suffix_ascii_ci(raw_target, " app"), " folder").trim();
+        let lower = target
+            .split_whitespace()
+            .map(str::to_ascii_lowercase)
+            .collect::<Vec<_>>()
+            .join(" ");
         let disallowed = ["tab", "window", "it", "this", "that"];
         if crate::parser::single_launch_target(target)
             && !target
@@ -524,9 +620,14 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
                 "github" => Some(ActionCommand::OpenUrl {
                     url: "https://github.com".into(),
                 }),
-                _ => Some(ActionCommand::LaunchApp {
-                    target: target.to_string(),
-                }),
+                _ => {
+                    let launch_target = canonical_launch_target(&lower)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| target.to_string());
+                    Some(ActionCommand::LaunchApp {
+                        target: launch_target,
+                    })
+                }
             };
         }
     }
@@ -750,6 +851,264 @@ mod tests {
                     Some(ActionCommand::MediaKey { action })
                 );
             }
+        }
+    }
+
+    #[test]
+    fn matches_direct_app_launch_fast_paths_cleanly() {
+        let ctx = InstantContext::default();
+        for (phrase, expected_target) in [
+            ("open google chrome", "chrome"),
+            ("Please open Google Chrome.", "chrome"),
+            ("open chrome", "chrome"),
+            ("launch chrome", "chrome"),
+            ("open up chrome", "chrome"),
+            ("open discord", "discord:"),
+            ("open Discord App", "discord:"),
+            ("open notepad", "notepad"),
+            ("open Notepad", "Notepad"),
+            ("open spotify", "spotify:"),
+            ("open file explorer", "explorer"),
+            ("open explorer", "explorer"),
+            ("open terminal", "wt"),
+            ("open windows terminal", "wt"),
+            ("open calculator", "calc"),
+            ("open settings", "ms-settings:"),
+            ("open edge", "msedge"),
+            ("open microsoft edge", "msedge"),
+            ("open firefox", "firefox"),
+            ("open steam", "steam:"),
+            ("open vscode", "code"),
+            ("open vs code", "code"),
+            ("open visual studio code", "code"),
+        ] {
+            assert_eq!(
+                match_instant(phrase, &ctx),
+                Some(ActionCommand::LaunchApp {
+                    target: expected_target.into()
+                }),
+                "{phrase}"
+            );
+        }
+        // Window focus preserves spoken title rather than rewriting to URI schemes.
+        assert_eq!(
+            match_instant("switch to Discord", &ctx),
+            Some(ActionCommand::FocusWindow {
+                title: "Discord".into()
+            })
+        );
+    }
+
+    #[test]
+    fn matches_browser_window_and_media_shortcuts() {
+        let chrome_ctx = InstantContext {
+            active_app: Some("chrome.exe".into()),
+            ..Default::default()
+        };
+        let explorer_ctx = InstantContext {
+            active_app: Some("explorer.exe".into()),
+            ..Default::default()
+        };
+        let notepad_ctx = InstantContext {
+            active_app: Some("notepad.exe".into()),
+            ..Default::default()
+        };
+        let default_ctx = InstantContext::default();
+
+        for phrase in [
+            "reopen closed tab",
+            "reopen the closed tab",
+            "reopen last closed tab",
+            "reopen tab",
+        ] {
+            assert_eq!(
+                match_instant(phrase, &default_ctx),
+                Some(ActionCommand::Press {
+                    combo: "ctrl+shift+t".into()
+                }),
+                "{phrase}"
+            );
+        }
+
+        for phrase in ["hard refresh", "hard refresh page", "hard reload"] {
+            assert_eq!(
+                match_instant(phrase, &chrome_ctx),
+                Some(ActionCommand::Press {
+                    combo: "ctrl+shift+r".into()
+                }),
+                "{phrase}"
+            );
+            assert_eq!(match_instant(phrase, &notepad_ctx), None, "{phrase}");
+            assert_eq!(match_instant(phrase, &default_ctx), None, "{phrase}");
+        }
+
+        for phrase in ["focus address bar", "focus the address bar", "address bar"] {
+            assert_eq!(
+                match_instant(phrase, &chrome_ctx),
+                Some(ActionCommand::Press {
+                    combo: "ctrl+l".into()
+                }),
+                "{phrase}"
+            );
+            assert_eq!(
+                match_instant(phrase, &explorer_ctx),
+                Some(ActionCommand::Press {
+                    combo: "ctrl+l".into()
+                }),
+                "{phrase}"
+            );
+            assert_eq!(match_instant(phrase, &notepad_ctx), None, "{phrase}");
+            assert_eq!(match_instant(phrase, &default_ctx), None, "{phrase}");
+        }
+
+        for (phrase, expected) in [
+            (
+                "minimize window",
+                ActionCommand::WindowSnap {
+                    direction: SnapDirection::Minimize,
+                },
+            ),
+            (
+                "minimize the window",
+                ActionCommand::WindowSnap {
+                    direction: SnapDirection::Minimize,
+                },
+            ),
+            (
+                "maximize window",
+                ActionCommand::WindowSnap {
+                    direction: SnapDirection::Maximize,
+                },
+            ),
+            (
+                "maximize this window",
+                ActionCommand::WindowSnap {
+                    direction: SnapDirection::Maximize,
+                },
+            ),
+            (
+                "snap window left",
+                ActionCommand::WindowSnap {
+                    direction: SnapDirection::Left,
+                },
+            ),
+            (
+                "snap window right",
+                ActionCommand::WindowSnap {
+                    direction: SnapDirection::Right,
+                },
+            ),
+            (
+                "switch window",
+                ActionCommand::Press {
+                    combo: "alt+tab".into(),
+                },
+            ),
+            (
+                "switch windows",
+                ActionCommand::Press {
+                    combo: "alt+tab".into(),
+                },
+            ),
+            (
+                "mute volume",
+                ActionCommand::MediaKey {
+                    action: MediaAction::Mute,
+                },
+            ),
+            (
+                "mute",
+                ActionCommand::MediaKey {
+                    action: MediaAction::Mute,
+                },
+            ),
+            (
+                "unmute",
+                ActionCommand::MediaKey {
+                    action: MediaAction::Unmute,
+                },
+            ),
+            (
+                "unmute volume",
+                ActionCommand::MediaKey {
+                    action: MediaAction::Unmute,
+                },
+            ),
+            (
+                "volume up",
+                ActionCommand::Press {
+                    combo: "volume_up".into(),
+                },
+            ),
+            (
+                "turn up the volume",
+                ActionCommand::Press {
+                    combo: "volume_up".into(),
+                },
+            ),
+            (
+                "raise volume",
+                ActionCommand::Press {
+                    combo: "volume_up".into(),
+                },
+            ),
+            (
+                "volume down",
+                ActionCommand::Press {
+                    combo: "volume_down".into(),
+                },
+            ),
+            (
+                "turn volume down",
+                ActionCommand::Press {
+                    combo: "volume_down".into(),
+                },
+            ),
+            (
+                "lower the volume",
+                ActionCommand::Press {
+                    combo: "volume_down".into(),
+                },
+            ),
+        ] {
+            assert_eq!(
+                match_instant(phrase, &default_ctx),
+                Some(expected),
+                "{phrase}"
+            );
+        }
+    }
+
+    #[test]
+    fn never_hijacks_compound_or_multi_step_commands() {
+        let chrome_ctx = InstantContext {
+            active_app: Some("chrome.exe".into()),
+            ..Default::default()
+        };
+        for phrase in [
+            "open chrome and search for path of exile builds",
+            "open google chrome and go to youtube",
+            "open discord then message blue",
+            "open notepad to write a note",
+            "open spotify for focus music",
+            "open discord on second monitor",
+            "open chrome search rust docs",
+            "open discord message blue",
+            "message blue on discord",
+            "search for path of exile builds",
+            "can you start the SkyStrike app?",
+            "reopen closed tab and scroll down",
+            "hard refresh then click login",
+            "focus address bar and type github",
+            "minimize window and open spotify",
+            "maximize window on monitor two",
+            "switch window to discord",
+            "mute volume and pause spotify",
+            "volume up for spotify",
+            "volume down on discord",
+            "launch chrome and open settings",
+        ] {
+            assert_eq!(match_instant(phrase, &chrome_ctx), None, "{phrase}");
         }
     }
 }

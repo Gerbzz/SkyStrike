@@ -45,6 +45,7 @@ impl EarshotNeuralVad {
 /// ONNX Silero VAD v4 wrapper (`30 ms` / `480` samples @ `16 kHz`).
 pub struct SileroNeuralVad {
     inner: SileroVad,
+    f32_scratch: Vec<f32>,
 }
 
 impl SileroNeuralVad {
@@ -62,7 +63,8 @@ impl SileroNeuralVad {
         }
         let inner = SileroVad::new(model_path, threshold.clamp(0.0, 1.0))
             .map_err(|e| VoiceError::Bridge(format!("Silero VAD load failed: {e}")))?;
-        Ok(Self { inner })
+        let f32_scratch = Vec::with_capacity(inner.frame_size());
+        Ok(Self { inner, f32_scratch })
     }
 
     pub fn frame_samples(&self) -> usize {
@@ -70,12 +72,11 @@ impl SileroNeuralVad {
     }
 
     pub fn speech_probability(&mut self, frame_480_i16: &[i16]) -> Result<f32, VoiceError> {
-        let mut f32_buf = Vec::with_capacity(frame_480_i16.len());
-        for &s in frame_480_i16 {
-            f32_buf.push(f32::from(s) / 32768.0);
-        }
+        self.f32_scratch.clear();
+        self.f32_scratch
+            .extend(frame_480_i16.iter().map(|&s| f32::from(s) / 32768.0));
         self.inner
-            .speech_probability(&f32_buf)
+            .speech_probability(&self.f32_scratch)
             .map_err(|e| VoiceError::Bridge(format!("Silero VAD inference failed: {e}")))
     }
 
@@ -83,6 +84,9 @@ impl SileroNeuralVad {
         self.inner.reset();
     }
 }
+
+const PENDING_COMPACT_THRESHOLD: usize = 1_280;
+const PENDING_INITIAL_CAPACITY: usize = 2_048;
 
 /// Hybrid VAD engine coupling neural speech probability (`SileroVad` when installed, else
 /// built-in pure-Rust `earshot`) with `AdaptiveEnergyVad`'s `120 ms` early-STT, `260 ms`
@@ -94,7 +98,9 @@ pub struct HybridVoiceDetector {
     speech_threshold: f32,
     silence_threshold: f32,
     earshot_pending: Vec<i16>,
+    earshot_pending_pos: usize,
     silero_pending: Vec<i16>,
+    silero_pending_pos: usize,
     last_neural_prob: f32,
     inference_failed: bool,
     last_vu_level: f32,
@@ -109,8 +115,10 @@ impl HybridVoiceDetector {
             silero: None,
             speech_threshold: 0.45,
             silence_threshold: 0.3,
-            earshot_pending: Vec::with_capacity(EARSHOT_FRAME_SAMPLES * 2),
-            silero_pending: Vec::with_capacity(960),
+            earshot_pending: Vec::with_capacity(PENDING_INITIAL_CAPACITY),
+            earshot_pending_pos: 0,
+            silero_pending: Vec::with_capacity(PENDING_INITIAL_CAPACITY),
+            silero_pending_pos: 0,
             last_neural_prob: 0.0,
             inference_failed: false,
             last_vu_level: 0.0,
@@ -126,6 +134,12 @@ impl HybridVoiceDetector {
         self.energy.noise_escape_ms = noise_escape_ms.max(hangover_ms);
     }
 
+    /// Configures how many milliseconds of audio after the last voiced frame to keep when
+    /// `SpeechEnd` fires due to silence hangover (`None` preserves the full hangover audio).
+    pub fn set_trailing_pad_ms(&mut self, pad_ms: Option<u32>) {
+        self.energy.trailing_pad_ms = pad_ms;
+    }
+
     /// Attaches an initialized ONNX `SileroNeuralVad` instance when available.
     pub fn attach_silero(&mut self, silero: SileroNeuralVad) {
         self.reset();
@@ -134,7 +148,19 @@ impl HybridVoiceDetector {
         self.silero = Some(silero);
     }
 
+    #[cfg(test)]
     fn feed_neural_frame(&mut self, frame: &[i16], probability: f32) -> Vec<VadSignal> {
+        let mut out = Vec::new();
+        self.feed_neural_frame_into(frame, probability, &mut out);
+        out
+    }
+
+    fn feed_neural_frame_into(
+        &mut self,
+        frame: &[i16],
+        probability: f32,
+        out: &mut Vec<VadSignal>,
+    ) {
         // A broken inference must not turn a partial utterance into a
         // completed command by fabricating 500 ms of silence.
         if !probability.is_finite() {
@@ -147,7 +173,7 @@ impl HybridVoiceDetector {
             if let Some(silero) = &mut self.silero {
                 silero.reset();
             }
-            return Vec::new();
+            return;
         }
         self.inference_failed = false;
         self.last_neural_prob = probability.clamp(0., 1.);
@@ -158,7 +184,7 @@ impl HybridVoiceDetector {
         };
         // The shared 90 ms onset and 500 ms hangover count only complete
         // neural frames. Short microphone chunks cannot reuse stale scores.
-        self.energy.feed_classified(frame, Some(voiced))
+        self.energy.feed_classified_into(frame, Some(voiced), out);
     }
 
     pub fn neural_backend_name(&self) -> &'static str {
@@ -205,32 +231,54 @@ impl HybridVoiceDetector {
             self.silero_pending.extend_from_slice(samples_16k);
             let mut signals = Vec::new();
             let mut pending = std::mem::take(&mut self.silero_pending);
-            let mut consumed = 0;
+            let mut pos = self.silero_pending_pos;
             while let Some(silero) = self.silero.as_mut() {
-                let end = consumed + silero.frame_samples();
-                let Some(frame) = pending.get(consumed..end) else {
+                let frame_len = silero.frame_samples();
+                if frame_len == 0 {
+                    break;
+                }
+                let Some(end) = pos.checked_add(frame_len) else {
+                    break;
+                };
+                let Some(frame) = pending.get(pos..end) else {
                     break;
                 };
                 let score = silero.speech_probability(frame);
                 // A failed inference is not evidence of speech. In particular,
                 // a loud transient must not override a silent neural result.
-                signals.extend(self.feed_neural_frame(frame, score.unwrap_or(f32::NAN)));
-                consumed = end;
+                self.feed_neural_frame_into(frame, score.unwrap_or(f32::NAN), &mut signals);
+                pos = end;
             }
-            pending.drain(..consumed);
+            if pos >= pending.len() {
+                pending.clear();
+                pos = 0;
+            } else if pos >= PENDING_COMPACT_THRESHOLD {
+                pending.drain(..pos);
+                pos = 0;
+            }
             self.silero_pending = pending;
+            self.silero_pending_pos = pos;
             return signals;
         }
 
         self.earshot_pending.extend_from_slice(samples_16k);
-        while self.earshot_pending.len() >= EARSHOT_FRAME_SAMPLES {
-            let frame: Vec<i16> = self
-                .earshot_pending
-                .drain(..EARSHOT_FRAME_SAMPLES)
-                .collect();
-            let (_voice, prob) = self.earshot.predict_frame(&frame);
+        let mut pos = self.earshot_pending_pos;
+        while let Some(end) = pos.checked_add(EARSHOT_FRAME_SAMPLES) {
+            let Some(frame) = self.earshot_pending.get(pos..end) else {
+                break;
+            };
+            let (_voice, prob) = self.earshot.predict_frame(frame);
             self.last_neural_prob = prob;
+            pos = end;
         }
+        if pos >= self.earshot_pending.len() {
+            self.earshot_pending.clear();
+            pos = 0;
+        } else if pos >= PENDING_COMPACT_THRESHOLD {
+            self.earshot_pending.drain(..pos);
+            pos = 0;
+        }
+        self.earshot_pending_pos = pos;
 
         self.energy.feed(samples_16k)
     }
@@ -242,7 +290,9 @@ impl HybridVoiceDetector {
             s.reset();
         }
         self.earshot_pending.clear();
+        self.earshot_pending_pos = 0;
         self.silero_pending.clear();
+        self.silero_pending_pos = 0;
         self.inference_failed = false;
         self.last_neural_prob = 0.0;
         self.last_vu_level = 0.0;
@@ -388,5 +438,151 @@ mod tests {
                 .any(|s| matches!(s, VadSignal::SpeechEnd { .. }))
         );
         assert!(!detector.is_active());
+    }
+
+    #[test]
+    fn set_trailing_pad_ms_trims_hangover_silence_and_preserves_tail_and_default_none() {
+        // (a) Hybrid feed path with hangover_ms = 1,450 and trailing_pad_ms = Some(350).
+        let mut trimmed = HybridVoiceDetector::new(16_000);
+        trimmed.set_hangover_ms(1_450, 2_000);
+        trimmed.set_trailing_pad_ms(Some(350));
+
+        let speech = vec![7_500i16; 320]; // 20 ms speech
+        let final_speech = vec![9_500i16; 320]; // 20 ms marked word end
+        let quiet_tail = vec![42i16; 320]; // ~-58 dBFS quiet consonant tail
+        let silence = vec![0i16; 320]; // 20 ms dead silence
+
+        for _ in 0..10 {
+            assert!(trimmed.feed(&silence).is_empty());
+        }
+        for _ in 0..49 {
+            let _ = trimmed.feed(&speech);
+        }
+        let _ = trimmed.feed(&final_speech);
+        assert!(trimmed.is_active());
+
+        let mut trimmed_pcm = None;
+        for i in 0..75 {
+            let chunk = if i < 15 { &quiet_tail } else { &silence };
+            for sig in trimmed.feed(chunk) {
+                if let VadSignal::SpeechEnd { pcm } = sig {
+                    trimmed_pcm = Some(pcm);
+                }
+            }
+        }
+        let trimmed_pcm = trimmed_pcm.expect("SpeechEnd should fire after 1,450 ms hangover");
+        let preroll_samples = 5 * 320; // 100 ms pre-speech preroll
+        let speech_samples = 50 * 320; // 1,000 ms speech
+        let pad_samples = 350 * 16; // 350 ms trailing pad (5,600 samples)
+        assert_eq!(
+            trimmed_pcm.len(),
+            preroll_samples + speech_samples + pad_samples
+        );
+        let last_voiced_end = preroll_samples + speech_samples;
+        assert_eq!(
+            &trimmed_pcm[last_voiced_end - 320..last_voiced_end],
+            final_speech.as_slice()
+        );
+        assert!(
+            trimmed_pcm[last_voiced_end..last_voiced_end + 15 * 320]
+                .iter()
+                .all(|&s| s == 42)
+        );
+
+        // (a2) Neural 30 ms frame path (Silero timing) with hangover_ms = 1,450 and trailing_pad_ms = Some(350).
+        let mut neural = HybridVoiceDetector::new(16_000);
+        neural.set_hangover_ms(1_450, 2_000);
+        neural.set_trailing_pad_ms(Some(350));
+
+        let n_speech = [7_500i16; 480];
+        let n_final = [9_500i16; 480];
+        let n_tail = [42i16; 480];
+        let n_silence = [0i16; 480];
+
+        for _ in 0..10 {
+            assert!(neural.feed_neural_frame(&n_silence, 0.05).is_empty());
+        }
+        for _ in 0..33 {
+            let _ = neural.feed_neural_frame(&n_speech, 0.9);
+        }
+        let _ = neural.feed_neural_frame(&n_final, 0.9);
+        assert!(neural.is_active());
+
+        let mut neural_pcm = None;
+        for i in 0..50 {
+            let frame = if i < 10 { &n_tail } else { &n_silence };
+            for sig in neural.feed_neural_frame(frame, 0.05) {
+                if let VadSignal::SpeechEnd { pcm } = sig {
+                    neural_pcm = Some(pcm);
+                }
+            }
+        }
+        let neural_pcm = neural_pcm.expect("neural SpeechEnd should fire at 1,470 ms silence");
+        let n_preroll = 7 * 480; // 210 ms pre-speech preroll before 3 * 30 ms onset
+        let n_speech_samples = 34 * 480; // 1,020 ms voiced speech
+        let n_untrimmed = n_preroll + n_speech_samples + 49 * 480;
+        assert_eq!(neural_pcm.len(), n_preroll + n_speech_samples + pad_samples);
+        assert!(n_untrimmed - neural_pcm.len() > 16_000);
+        let n_last_voiced = n_preroll + n_speech_samples;
+        assert_eq!(
+            &neural_pcm[n_last_voiced - 480..n_last_voiced],
+            n_final.as_slice()
+        );
+        assert!(
+            neural_pcm[n_last_voiced..n_last_voiced + 10 * 480]
+                .iter()
+                .all(|&s| s == 42)
+        );
+
+        // (b) Default trailing_pad_ms = None preserves full untrimmed hangover audio.
+        let mut untrimmed = HybridVoiceDetector::new(16_000);
+        untrimmed.set_hangover_ms(1_450, 2_000);
+        let end_marker = vec![7i16; 320];
+
+        for _ in 0..10 {
+            assert!(untrimmed.feed(&silence).is_empty());
+        }
+        for _ in 0..50 {
+            let _ = untrimmed.feed(&speech);
+        }
+        let mut full_pcm = None;
+        for i in 0..75 {
+            let chunk = if i == 72 { &end_marker } else { &silence };
+            for sig in untrimmed.feed(chunk) {
+                if let VadSignal::SpeechEnd { pcm } = sig {
+                    full_pcm = Some(pcm);
+                }
+            }
+        }
+        let full_pcm = full_pcm.expect("default SpeechEnd should fire at 1,460 ms silence");
+        assert_eq!(full_pcm.len(), preroll_samples + speech_samples + 73 * 320);
+        assert!(full_pcm.ends_with(&end_marker));
+        assert!(full_pcm.len() - trimmed_pcm.len() > 16_000);
+    }
+
+    #[test]
+    fn feed_reuses_pending_buffer_without_reallocating() {
+        let mut detector = HybridVoiceDetector::new(16_000);
+        let initial_cap = detector.earshot_pending.capacity();
+        let initial_ptr = detector.earshot_pending.as_ptr();
+
+        // Standard 20 ms (320-sample) chunks.
+        let chunk_320 = vec![0i16; 320];
+        for _ in 0..200 {
+            let _ = detector.feed(&chunk_320);
+        }
+        assert_eq!(detector.earshot_pending.capacity(), initial_cap);
+        assert_eq!(detector.earshot_pending.as_ptr(), initial_ptr);
+        assert!(detector.earshot_pending.is_empty());
+        assert_eq!(detector.earshot_pending_pos, 0);
+
+        // Non-dividing 300-sample chunks exercise read-cursor compaction without reallocating.
+        let chunk_300 = vec![0i16; 300];
+        for _ in 0..200 {
+            let _ = detector.feed(&chunk_300);
+        }
+        assert_eq!(detector.earshot_pending.capacity(), initial_cap);
+        assert_eq!(detector.earshot_pending.as_ptr(), initial_ptr);
+        assert!(detector.earshot_pending.len() < EARSHOT_FRAME_SAMPLES + PENDING_COMPACT_THRESHOLD);
     }
 }

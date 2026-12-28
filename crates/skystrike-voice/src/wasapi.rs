@@ -204,6 +204,157 @@ pub struct AudioEndpointInfo {
     pub is_default: bool,
 }
 
+/// Maximum half-length of the anti-aliasing Hamming-windowed sinc FIR kernel (`2 * 24 + 1 = 49` taps).
+const MAX_FIR_HALF_TAPS: usize = 24;
+
+/// Number of quantized fractional phase intervals in the polyphase FIR LUT for non-integer
+/// downsampling ratios (e.g. `44.1 kHz -> 16 kHz`). Storing `POLYPHASE_PHASES + 1` rows lets
+/// `StreamingResampler::push` linearly interpolate between adjacent phases with sub-LSB accuracy
+/// and zero `sin`/`cos` calls on the audio thread.
+const POLYPHASE_PHASES: usize = 64;
+
+/// Number of consumed prefix samples allowed to accumulate before compacting the resampler buffer.
+const RESAMPLER_COMPACT_THRESHOLD: usize = 2048;
+
+/// Computes normalized symmetric Hamming-windowed sinc FIR weights for an integer downsample ratio.
+///
+/// Returns `(center_weight, tail_weights)` where `tail_weights[k]` (`0 <= k < half_taps`) is the
+/// normalized weight at sample distance `k + 1` on both sides of the center tap (`w[-d] == w[+d]`).
+fn build_symmetric_fir_weights(ratio: f64, half_taps: usize) -> (f64, [f64; MAX_FIR_HALF_TAPS]) {
+    let cutoff = 0.45 / ratio;
+    let pi = std::f64::consts::PI;
+    let ht_f = half_taps as f64;
+    let mut tail = [0.0_f64; MAX_FIR_HALF_TAPS];
+    // At dist = 0, sinc(0) = 1.0 and Hamming(0) = 0.54 + 0.46 * cos(0) = 1.0.
+    let w0 = 1.0_f64;
+    let mut w_sum = w0;
+    for (idx, slot) in tail.iter_mut().take(half_taps).enumerate() {
+        let dist = (idx + 1) as f64;
+        let x = dist * 2.0 * cutoff;
+        let sinc = if x.abs() < 1e-9 {
+            1.0
+        } else {
+            (pi * x).sin() / (pi * x)
+        };
+        let u = (dist / ht_f).clamp(-1.0, 1.0);
+        let win = 0.54 + 0.46 * (pi * u).cos();
+        let w = sinc * win;
+        *slot = w;
+        w_sum += 2.0 * w;
+    }
+    if w_sum.abs() > 1e-9 {
+        let inv_sum = 1.0 / w_sum;
+        for slot in tail.iter_mut().take(half_taps) {
+            *slot *= inv_sum;
+        }
+        (w0 * inv_sum, tail)
+    } else {
+        (1.0, [0.0; MAX_FIR_HALF_TAPS])
+    }
+}
+
+/// Precomputes a flat `(POLYPHASE_PHASES + 1) x (2 * half_taps + 1)` normalized polyphase FIR LUT
+/// for non-integer downsampling ratios (`frac = phase / POLYPHASE_PHASES`, `phase in 0..=64`).
+fn build_polyphase_fir_lut(ratio: f64, half_taps: usize) -> Vec<f64> {
+    let taps = 2 * half_taps + 1;
+    let cutoff = 0.45 / ratio;
+    let pi = std::f64::consts::PI;
+    let ht_i = half_taps as isize;
+    let ht_f = half_taps as f64;
+    let mut lut = vec![0.0_f64; (POLYPHASE_PHASES + 1) * taps];
+
+    for phase in 0..=POLYPHASE_PHASES {
+        let frac = (phase as f64) / (POLYPHASE_PHASES as f64);
+        let row = &mut lut[phase * taps..(phase + 1) * taps];
+        let mut w_sum = 0.0_f64;
+        for (slot, k) in row.iter_mut().zip(-ht_i..=ht_i) {
+            let dist = (k as f64) - frac;
+            let x = dist * 2.0 * cutoff;
+            let sinc = if x.abs() < 1e-9 {
+                1.0
+            } else {
+                (pi * x).sin() / (pi * x)
+            };
+            let u = (dist / ht_f).clamp(-1.0, 1.0);
+            let win = 0.54 + 0.46 * (pi * u).cos();
+            let w = sinc * win;
+            *slot = w;
+            w_sum += w;
+        }
+        if w_sum.abs() > 1e-9 {
+            let inv_sum = 1.0 / w_sum;
+            for slot in row.iter_mut() {
+                *slot *= inv_sum;
+            }
+        } else {
+            row.fill(0.0);
+            row[half_taps] = 1.0;
+        }
+    }
+    lut
+}
+
+#[inline(always)]
+fn convolve_symmetric_const<const HALF_TAPS: usize>(
+    buf: &[i16],
+    center: usize,
+    w0: f64,
+    tail: &[f64; MAX_FIR_HALF_TAPS],
+) -> i16 {
+    let win = &buf[center - HALF_TAPS..=center + HALF_TAPS];
+    let mut acc = f64::from(win[HALF_TAPS]) * w0;
+    let mut k = 0;
+    while k < HALF_TAPS {
+        let d = k + 1;
+        let pair = i32::from(win[HALF_TAPS - d]) + i32::from(win[HALF_TAPS + d]);
+        acc += f64::from(pair) * tail[k];
+        k += 1;
+    }
+    acc.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+}
+
+#[inline(always)]
+fn convolve_symmetric_interior(
+    buf: &[i16],
+    center: usize,
+    half_taps: usize,
+    w0: f64,
+    tail: &[f64; MAX_FIR_HALF_TAPS],
+) -> i16 {
+    let win = &buf[center - half_taps..=center + half_taps];
+    let mut acc = f64::from(win[half_taps]) * w0;
+    let mut k = 0;
+    while k < half_taps {
+        let d = k + 1;
+        let pair = i32::from(win[half_taps - d]) + i32::from(win[half_taps + d]);
+        acc += f64::from(pair) * tail[k];
+        k += 1;
+    }
+    acc.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+}
+
+#[inline(always)]
+fn convolve_symmetric_clamped(
+    samples: &[i16],
+    center: usize,
+    half_taps: usize,
+    w0: f64,
+    tail: &[f64; MAX_FIR_HALF_TAPS],
+) -> i16 {
+    let last = (samples.len() - 1) as isize;
+    let c_idx = center as isize;
+    let mut acc = f64::from(samples[center]) * w0;
+    let mut k = 0;
+    while k < half_taps {
+        let d = (k + 1) as isize;
+        let left = samples[(c_idx - d).clamp(0, last) as usize];
+        let right = samples[(c_idx + d).clamp(0, last) as usize];
+        acc += f64::from(i32::from(left) + i32::from(right)) * tail[k];
+        k += 1;
+    }
+    acc.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+}
+
 /// Resamples mono PCM16 audio from `src_rate` to `dst_rate` (`16_000` / `24_000` / `48_000`).
 ///
 /// Uses a Hamming-windowed sinc anti-aliasing FIR low-pass filter when downsampling
@@ -222,9 +373,35 @@ pub fn resample_mono_i16(samples: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i
     let ratio = (src_rate as f64) / (dst_rate as f64);
 
     if src_rate > dst_rate {
+        let half_taps = ((ratio * 4.0).ceil() as usize).clamp(8, MAX_FIR_HALF_TAPS);
+
+        // Fast path for exact integer downsample ratios (e.g. 48 kHz -> 16 kHz, 32 kHz -> 16 kHz,
+        // 96 kHz -> 16 kHz): precompute the symmetric normalized FIR weights ONCE per call.
+        if src_rate.is_multiple_of(dst_rate) {
+            let step = (src_rate / dst_rate) as usize;
+            let (w0, tail) = build_symmetric_fir_weights(ratio, half_taps);
+            let len = samples.len();
+            let mut center = 0usize;
+            for _ in 0..out_len {
+                let val = if center >= half_taps && center + half_taps < len {
+                    match half_taps {
+                        8 => convolve_symmetric_const::<8>(samples, center, w0, &tail),
+                        12 => convolve_symmetric_const::<12>(samples, center, w0, &tail),
+                        24 => convolve_symmetric_const::<24>(samples, center, w0, &tail),
+                        _ => convolve_symmetric_interior(samples, center, half_taps, w0, &tail),
+                    }
+                } else {
+                    convolve_symmetric_clamped(samples, center, half_taps, w0, &tail)
+                };
+                out.push(val);
+                center += step;
+            }
+            return out;
+        }
+
         // Anti-aliasing low-pass cutoff at 0.45 * dst_rate in source-sample units.
         let cutoff = 0.45 / ratio;
-        let half_taps = ((ratio * 4.0).ceil() as isize).clamp(8, 24);
+        let half_taps_i = half_taps as isize;
         let len_i = samples.len() as isize;
         let pi = std::f64::consts::PI;
 
@@ -233,7 +410,7 @@ pub fn resample_mono_i16(samples: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i
             let c_idx = center.floor() as isize;
             let mut acc = 0.0_f64;
             let mut w_sum = 0.0_f64;
-            for k in -half_taps..=half_taps {
+            for k in -half_taps_i..=half_taps_i {
                 let s_idx = (c_idx + k).clamp(0, len_i - 1) as usize;
                 let dist = (c_idx + k) as f64 - center;
                 let x = dist * 2.0 * cutoff;
@@ -246,15 +423,15 @@ pub fn resample_mono_i16(samples: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i
                 let u = (dist / (half_taps as f64)).clamp(-1.0, 1.0);
                 let win = 0.54 + 0.46 * (pi * u).cos();
                 let w = sinc * win;
-                acc += (samples[s_idx] as f64) * w;
+                acc += f64::from(samples[s_idx]) * w;
                 w_sum += w;
             }
             let val = if w_sum.abs() > 1e-9 {
                 acc / w_sum
             } else {
-                samples[(c_idx.clamp(0, len_i - 1)) as usize] as f64
+                f64::from(samples[(c_idx.clamp(0, len_i - 1)) as usize])
             };
-            out.push(val.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
+            out.push(val.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16);
         }
         return out;
     }
@@ -264,121 +441,324 @@ pub fn resample_mono_i16(samples: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i
         let idx = (src_pos.floor() as usize).min(samples.len() - 1);
         let next = (idx + 1).min(samples.len() - 1);
         let frac = src_pos - (idx as f64);
-        let val = (samples[idx] as f64) * (1.0 - frac) + (samples[next] as f64) * frac;
-        out.push(val.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
+        let val = f64::from(samples[idx]) * (1.0 - frac) + f64::from(samples[next]) * frac;
+        out.push(val.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16);
     }
     out
 }
 
-/// Phase-continuous anti-aliased streaming resampler for live WASAPI capture packets.
-///
-/// Preserves fractional sample position and FIR filter history across packet boundaries so
-/// `48 kHz -> 16 kHz` (or `44.1 kHz -> 16 kHz`) microphone capture has zero clicks or aliasing.
-#[cfg(any(windows, test))]
-pub(crate) struct StreamingResampler {
-    src_rate: u32,
-    dst_rate: u32,
-    half_taps: usize,
-    buf: Vec<i16>,
-    pos: f64,
+const fn gcd_u32(mut a: u32, mut b: u32) -> u32 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
 }
 
-#[cfg(any(windows, test))]
+enum ResamplerKernel {
+    Identity,
+    IntegerDownsample {
+        step: usize,
+        w0: f64,
+        tail: [f64; MAX_FIR_HALF_TAPS],
+        center: usize,
+    },
+    PolyphaseDownsample {
+        step_int: usize,
+        step_rem: u64,
+        den: u64,
+        inv_den: f64,
+        lut: Vec<f64>,
+        center: usize,
+        rem: u64,
+    },
+    LinearUpsample {
+        step_int: usize,
+        step_rem: u64,
+        den: u64,
+        inv_den: f64,
+        center: usize,
+        rem: u64,
+    },
+}
+
+/// Phase-continuous anti-aliased streaming resampler for live WASAPI capture packets.
+///
+/// Preserves exact rational sample position and FIR filter history across packet boundaries so
+/// `48 kHz -> 16 kHz` (or `44.1 kHz -> 16 kHz`) microphone capture has zero clicks, zero drift,
+/// and zero `sin`/`cos` calls on the live audio thread.
+pub struct StreamingResampler {
+    half_taps: usize,
+    buf: Vec<i16>,
+    head: usize,
+    kernel: ResamplerKernel,
+}
+
 impl StreamingResampler {
-    pub(crate) fn new(src_rate: u32, dst_rate: u32) -> Self {
-        let ratio = (src_rate.max(1) as f64) / (dst_rate.max(1) as f64);
-        let half_taps = if src_rate > dst_rate {
-            ((ratio * 4.0).ceil() as usize).clamp(8, 24)
+    pub fn new(src_rate: u32, dst_rate: u32) -> Self {
+        let src = src_rate.max(1);
+        let dst = dst_rate.max(1);
+        if src == dst {
+            return Self {
+                half_taps: 0,
+                buf: Vec::new(),
+                head: 0,
+                kernel: ResamplerKernel::Identity,
+            };
+        }
+        let ratio = (src as f64) / (dst as f64);
+        let (half_taps, kernel) = if src > dst {
+            let half_taps = ((ratio * 4.0).ceil() as usize).clamp(8, MAX_FIR_HALF_TAPS);
+            if src.is_multiple_of(dst) {
+                let step = (src / dst) as usize;
+                let (w0, tail) = build_symmetric_fir_weights(ratio, half_taps);
+                (
+                    half_taps,
+                    ResamplerKernel::IntegerDownsample {
+                        step,
+                        w0,
+                        tail,
+                        center: half_taps,
+                    },
+                )
+            } else {
+                let g = gcd_u32(src, dst);
+                let num = u64::from(src / g);
+                let den = u64::from(dst / g);
+                let lut = build_polyphase_fir_lut(ratio, half_taps);
+                (
+                    half_taps,
+                    ResamplerKernel::PolyphaseDownsample {
+                        step_int: (num / den) as usize,
+                        step_rem: num % den,
+                        den,
+                        inv_den: 1.0 / (den as f64),
+                        lut,
+                        center: half_taps,
+                        rem: 0,
+                    },
+                )
+            }
         } else {
-            1
+            let g = gcd_u32(src, dst);
+            let num = u64::from(src / g);
+            let den = u64::from(dst / g);
+            (
+                1,
+                ResamplerKernel::LinearUpsample {
+                    step_int: (num / den) as usize,
+                    step_rem: num % den,
+                    den,
+                    inv_den: 1.0 / (den as f64),
+                    center: 1,
+                    rem: 0,
+                },
+            )
         };
+        let mut buf = Vec::with_capacity(RESAMPLER_COMPACT_THRESHOLD * 2);
+        buf.resize(half_taps, 0);
         Self {
-            src_rate: src_rate.max(1),
-            dst_rate: dst_rate.max(1),
             half_taps,
-            buf: vec![0i16; half_taps],
-            pos: half_taps as f64,
+            buf,
+            head: 0,
+            kernel,
         }
     }
 
-    pub(crate) fn push(&mut self, samples: &[i16]) -> Vec<i16> {
+    pub fn push(&mut self, samples: &[i16]) -> Vec<i16> {
         if samples.is_empty() {
             return Vec::new();
         }
-        if self.src_rate == self.dst_rate {
+        if matches!(self.kernel, ResamplerKernel::Identity) {
             return samples.to_vec();
         }
         self.buf.extend_from_slice(samples);
-        let ratio = (self.src_rate as f64) / (self.dst_rate as f64);
-        let limit = (self.buf.len().saturating_sub(self.half_taps + 1)) as f64;
-        if self.pos >= limit {
-            return Vec::new();
-        }
-        let est = (((limit - self.pos) / ratio).ceil() as usize).saturating_add(2);
-        let mut out = Vec::with_capacity(est);
-        let pi = std::f64::consts::PI;
+        let limit_usize = self.buf.len().saturating_sub(self.half_taps + 1);
 
-        if self.src_rate > self.dst_rate {
-            let cutoff = 0.45 / ratio;
-            let ht = self.half_taps as isize;
-            while self.pos < limit {
-                let c_idx = self.pos.floor() as isize;
-                let mut acc = 0.0_f64;
-                let mut w_sum = 0.0_f64;
-                for k in -ht..=ht {
-                    let s_idx = (c_idx + k) as usize;
-                    let dist = (c_idx + k) as f64 - self.pos;
-                    let x = dist * 2.0 * cutoff;
-                    let sinc = if x.abs() < 1e-9 {
-                        1.0
-                    } else {
-                        (pi * x).sin() / (pi * x)
-                    };
-                    let u = (dist / (self.half_taps as f64)).clamp(-1.0, 1.0);
-                    let win = 0.54 + 0.46 * (pi * u).cos();
-                    let w = sinc * win;
-                    acc += (self.buf[s_idx] as f64) * w;
-                    w_sum += w;
+        match &mut self.kernel {
+            ResamplerKernel::Identity => unreachable!(),
+            ResamplerKernel::IntegerDownsample {
+                step,
+                w0,
+                tail,
+                center,
+            } => {
+                if *center >= limit_usize {
+                    return Vec::new();
                 }
-                let val = if w_sum.abs() > 1e-9 {
-                    acc / w_sum
-                } else {
-                    self.buf[c_idx as usize] as f64
-                };
-                out.push(val.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
-                self.pos += ratio;
+                let step_val = *step;
+                let w0_val = *w0;
+                let out_len = (limit_usize - *center).div_ceil(step_val);
+                let mut out = Vec::with_capacity(out_len);
+                let mut c = *center;
+                match self.half_taps {
+                    8 => {
+                        while c < limit_usize {
+                            out.push(convolve_symmetric_const::<8>(&self.buf, c, w0_val, tail));
+                            c += step_val;
+                        }
+                    }
+                    12 => {
+                        while c < limit_usize {
+                            out.push(convolve_symmetric_const::<12>(&self.buf, c, w0_val, tail));
+                            c += step_val;
+                        }
+                    }
+                    24 => {
+                        while c < limit_usize {
+                            out.push(convolve_symmetric_const::<24>(&self.buf, c, w0_val, tail));
+                            c += step_val;
+                        }
+                    }
+                    ht => {
+                        while c < limit_usize {
+                            out.push(convolve_symmetric_interior(&self.buf, c, ht, w0_val, tail));
+                            c += step_val;
+                        }
+                    }
+                }
+                *center = c;
+                self.head = c.saturating_sub(self.half_taps).min(self.buf.len());
+                if self.head >= RESAMPLER_COMPACT_THRESHOLD {
+                    let drop_count = self.head;
+                    self.buf.drain(..drop_count);
+                    *center -= drop_count;
+                    self.head = 0;
+                }
+                out
             }
-        } else {
-            while self.pos < limit {
-                let idx = self.pos.floor() as usize;
-                let frac = self.pos - (idx as f64);
-                let val = (self.buf[idx] as f64) * (1.0 - frac) + (self.buf[idx + 1] as f64) * frac;
-                out.push(val.round().clamp(i16::MIN as f64, i16::MAX as f64) as i16);
-                self.pos += ratio;
-            }
-        }
+            ResamplerKernel::PolyphaseDownsample {
+                step_int,
+                step_rem,
+                den,
+                inv_den,
+                lut,
+                center,
+                rem,
+            } => {
+                if *center >= limit_usize {
+                    return Vec::new();
+                }
+                let s_int = *step_int;
+                let s_rem = *step_rem;
+                let den_val = *den;
+                let inv_den_val = *inv_den;
+                let num_step = (s_int as u64) * den_val + s_rem;
+                let remaining_num = ((limit_usize - *center) as u64) * den_val - *rem;
+                let out_len = remaining_num.div_ceil(num_step) as usize;
+                let mut out = Vec::with_capacity(out_len);
+                let half_taps = self.half_taps;
+                let taps = 2 * half_taps + 1;
+                let phases_f = POLYPHASE_PHASES as f64;
+                let mut c = *center;
+                let mut r = *rem;
 
-        let drop_count = (self.pos.floor() as usize).saturating_sub(self.half_taps);
-        if drop_count > 0 && drop_count < self.buf.len() {
-            self.buf.drain(..drop_count);
-            self.pos -= drop_count as f64;
+                while c < limit_usize {
+                    let frac = (r as f64) * inv_den_val;
+                    let scaled = frac * phases_f;
+                    let phase = (scaled.floor() as usize).min(POLYPHASE_PHASES - 1);
+                    let alpha = scaled - (phase as f64);
+                    let base = phase * taps;
+                    let w0 = &lut[base..base + taps];
+                    let w1 = &lut[base + taps..base + 2 * taps];
+                    let win = &self.buf[c - half_taps..c - half_taps + taps];
+                    let mut acc0 = 0.0_f64;
+                    let mut acc1 = 0.0_f64;
+                    let mut i = 0;
+                    while i < taps {
+                        let s = f64::from(win[i]);
+                        acc0 += s * w0[i];
+                        acc1 += s * w1[i];
+                        i += 1;
+                    }
+                    let val = acc0 + alpha * (acc1 - acc0);
+                    out.push(val.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16);
+                    let next_r = r + s_rem;
+                    if next_r >= den_val {
+                        c += s_int + 1;
+                        r = next_r - den_val;
+                    } else {
+                        c += s_int;
+                        r = next_r;
+                    }
+                }
+                *center = c;
+                *rem = r;
+                self.head = c.saturating_sub(self.half_taps).min(self.buf.len());
+                if self.head >= RESAMPLER_COMPACT_THRESHOLD {
+                    let drop_count = self.head;
+                    self.buf.drain(..drop_count);
+                    *center -= drop_count;
+                    self.head = 0;
+                }
+                out
+            }
+            ResamplerKernel::LinearUpsample {
+                step_int,
+                step_rem,
+                den,
+                inv_den,
+                center,
+                rem,
+            } => {
+                if *center >= limit_usize {
+                    return Vec::new();
+                }
+                let s_int = *step_int;
+                let s_rem = *step_rem;
+                let den_val = *den;
+                let inv_den_val = *inv_den;
+                let num_step = (s_int as u64) * den_val + s_rem;
+                let remaining_num = ((limit_usize - *center) as u64) * den_val - *rem;
+                let out_len = remaining_num.div_ceil(num_step) as usize;
+                let mut out = Vec::with_capacity(out_len);
+                let mut c = *center;
+                let mut r = *rem;
+
+                while c < limit_usize {
+                    let frac = (r as f64) * inv_den_val;
+                    let val =
+                        f64::from(self.buf[c]) * (1.0 - frac) + f64::from(self.buf[c + 1]) * frac;
+                    out.push(val.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16);
+                    let next_r = r + s_rem;
+                    if next_r >= den_val {
+                        c += s_int + 1;
+                        r = next_r - den_val;
+                    } else {
+                        c += s_int;
+                        r = next_r;
+                    }
+                }
+                *center = c;
+                *rem = r;
+                self.head = c.saturating_sub(self.half_taps).min(self.buf.len());
+                if self.head >= RESAMPLER_COMPACT_THRESHOLD {
+                    let drop_count = self.head;
+                    self.buf.drain(..drop_count);
+                    *center -= drop_count;
+                    self.head = 0;
+                }
+                out
+            }
         }
-        out
     }
 }
 
-/// Converts interleaved multi-channel IEEE-float32 samples down to mono PCM16.
-///
-/// For 2-channel headset/USB microphones where only one channel carries speech and the other
-/// is silent (`< 1%` energy), preserves the active channel at full gain instead of attenuating
-/// by `-6 dB`.
-pub fn downmix_f32_to_mono_i16(interleaved: &[f32], channels: u16) -> Vec<i16> {
+fn downmix_f32_to_mono_i16_into(interleaved: &[f32], channels: u16, out: &mut Vec<i16>) {
+    out.clear();
     let ch = (channels as usize).max(1);
     if interleaved.is_empty() {
-        return Vec::new();
+        return;
     }
     let frames = interleaved.len() / ch;
-    let mut out = Vec::with_capacity(frames);
+    out.reserve(frames);
+    if ch == 1 {
+        for &sample in interleaved {
+            out.push((sample.clamp(-1.0, 1.0) * 32767.0).round() as i16);
+        }
+        return;
+    }
     if ch == 2 {
         let mut e0 = 0.0_f64;
         let mut e1 = 0.0_f64;
@@ -390,13 +770,13 @@ pub fn downmix_f32_to_mono_i16(interleaved: &[f32], channels: u16) -> Vec<i16> {
             for frame in interleaved.as_chunks::<2>().0 {
                 out.push((frame[0].clamp(-1.0, 1.0) * 32767.0).round() as i16);
             }
-            return out;
+            return;
         }
         if e1 > 1e-10 && e0 < e1 * 0.01 {
             for frame in interleaved.as_chunks::<2>().0 {
                 out.push((frame[1].clamp(-1.0, 1.0) * 32767.0).round() as i16);
             }
-            return out;
+            return;
         }
     }
     let inv = 1.0 / (ch as f32);
@@ -405,20 +785,31 @@ pub fn downmix_f32_to_mono_i16(interleaved: &[f32], channels: u16) -> Vec<i16> {
         let mono = (sum * inv).clamp(-1.0, 1.0);
         out.push((mono * 32767.0).round() as i16);
     }
+}
+
+/// Converts interleaved multi-channel IEEE-float32 samples down to mono PCM16.
+///
+/// For 2-channel headset/USB microphones where only one channel carries speech and the other
+/// is silent (`< 1%` energy), preserves the active channel at full gain instead of attenuating
+/// by `-6 dB`.
+pub fn downmix_f32_to_mono_i16(interleaved: &[f32], channels: u16) -> Vec<i16> {
+    let mut out = Vec::new();
+    downmix_f32_to_mono_i16_into(interleaved, channels, &mut out);
     out
 }
 
-/// Converts interleaved multi-channel PCM16 samples down to mono PCM16.
-pub fn downmix_i16_to_mono_i16(interleaved: &[i16], channels: u16) -> Vec<i16> {
+fn downmix_i16_to_mono_i16_into(interleaved: &[i16], channels: u16, out: &mut Vec<i16>) {
+    out.clear();
     let ch = (channels as usize).max(1);
     if interleaved.is_empty() {
-        return Vec::new();
+        return;
     }
     if ch == 1 {
-        return interleaved.to_vec();
+        out.extend_from_slice(interleaved);
+        return;
     }
     let frames = interleaved.len() / ch;
-    let mut out = Vec::with_capacity(frames);
+    out.reserve(frames);
     if ch == 2 {
         let mut e0 = 0_u128;
         let mut e1 = 0_u128;
@@ -430,49 +821,56 @@ pub fn downmix_i16_to_mono_i16(interleaved: &[i16], channels: u16) -> Vec<i16> {
             for frame in interleaved.as_chunks::<2>().0 {
                 out.push(frame[0]);
             }
-            return out;
+            return;
         }
         if e1 > 0 && e0 * 100 < e1 {
             for frame in interleaved.as_chunks::<2>().0 {
                 out.push(frame[1]);
             }
-            return out;
+            return;
         }
     }
     for frame in interleaved.chunks_exact(ch) {
         let sum: i32 = frame.iter().map(|&s| i32::from(s)).sum();
         out.push((sum / (ch as i32)).clamp(i16::MIN as i32, i16::MAX as i32) as i16);
     }
+}
+
+/// Converts interleaved multi-channel PCM16 samples down to mono PCM16.
+pub fn downmix_i16_to_mono_i16(interleaved: &[i16], channels: u16) -> Vec<i16> {
+    let mut out = Vec::new();
+    downmix_i16_to_mono_i16_into(interleaved, channels, &mut out);
     out
 }
 
-/// Converts interleaved multi-channel signed 32-bit integer PCM samples down to mono PCM16.
-#[cfg(windows)]
-fn downmix_i32_to_mono_i16(interleaved: &[i32], channels: u16) -> Vec<i16> {
+/// Converts interleaved multi-channel signed 32-bit integer PCM samples down to mono PCM16 into `out`.
+#[cfg(any(windows, test))]
+fn downmix_i32_to_mono_i16_into(interleaved: &[i32], channels: u16, out: &mut Vec<i16>) {
+    out.clear();
     let ch = (channels as usize).max(1);
     if interleaved.is_empty() {
-        return Vec::new();
+        return;
     }
     let frames = interleaved.len() / ch;
-    let mut out = Vec::with_capacity(frames);
+    out.reserve(frames);
     for frame in interleaved.chunks_exact(ch) {
         let sum: i64 = frame.iter().map(|&s| i64::from(s)).sum();
         let avg = sum / (ch as i64);
         out.push((avg >> 16).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16);
     }
-    out
 }
 
-/// Converts interleaved multi-channel packed 24-bit signed little-endian PCM bytes to mono PCM16.
-#[cfg(windows)]
-fn downmix_i24_to_mono_i16(bytes: &[u8], channels: u16) -> Vec<i16> {
+/// Converts interleaved multi-channel packed 24-bit signed little-endian PCM bytes to mono PCM16 into `out`.
+#[cfg(any(windows, test))]
+fn downmix_i24_to_mono_i16_into(bytes: &[u8], channels: u16, out: &mut Vec<i16>) {
+    out.clear();
     let ch = (channels as usize).max(1);
     let stride = ch * 3;
     if bytes.len() < stride {
-        return Vec::new();
+        return;
     }
     let frames = bytes.len() / stride;
-    let mut out = Vec::with_capacity(frames);
+    out.reserve(frames);
     for frame in bytes.chunks_exact(stride) {
         let mut sum: i64 = 0;
         for sample in frame.as_chunks::<3>().0 {
@@ -482,7 +880,6 @@ fn downmix_i24_to_mono_i16(bytes: &[u8], channels: u16) -> Vec<i16> {
         let avg = sum / (ch as i64);
         out.push((avg >> 8).clamp(i64::from(i16::MIN), i64::from(i16::MAX)) as i16);
     }
-    out
 }
 
 /// Read PKEY_Device_FriendlyName from IMMDevice::OpenPropertyStore(STGM_READ).
@@ -869,6 +1266,8 @@ impl WasapiCaptureStream {
                         };
 
                         let mut resampler = StreamingResampler::new(mix_rate, 16_000);
+                        // Pre-allocate ~50 ms of mono scratch space to avoid per-packet heap churn.
+                        let mut mono_mix = Vec::with_capacity((mix_rate as usize / 20).max(512));
 
                         'capture: while !stop_worker.is_stopped() {
                             let mut processed_any = false;
@@ -899,8 +1298,10 @@ impl WasapiCaptureStream {
                                     let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32))
                                         != 0
                                         || data_ptr.is_null();
-                                    let mono_mix = if is_silent {
-                                        vec![0i16; num_frames as usize]
+                                    let mono_slice: &[i16] = if is_silent {
+                                        mono_mix.clear();
+                                        mono_mix.resize(num_frames as usize, 0);
+                                        &mono_mix
                                     } else {
                                         let total_samples =
                                             (num_frames as usize) * (mix_ch as usize);
@@ -910,32 +1311,58 @@ impl WasapiCaptureStream {
                                                     data_ptr as *const f32,
                                                     total_samples,
                                                 );
-                                                downmix_f32_to_mono_i16(floats, mix_ch)
+                                                downmix_f32_to_mono_i16_into(
+                                                    floats,
+                                                    mix_ch,
+                                                    &mut mono_mix,
+                                                );
+                                                &mono_mix
+                                            }
+                                            WasapiSampleFormat::Pcm16 if mix_ch == 1 => {
+                                                std::slice::from_raw_parts(
+                                                    data_ptr as *const i16,
+                                                    total_samples,
+                                                )
                                             }
                                             WasapiSampleFormat::Pcm16 => {
                                                 let pcm = std::slice::from_raw_parts(
                                                     data_ptr as *const i16,
                                                     total_samples,
                                                 );
-                                                downmix_i16_to_mono_i16(pcm, mix_ch)
+                                                downmix_i16_to_mono_i16_into(
+                                                    pcm,
+                                                    mix_ch,
+                                                    &mut mono_mix,
+                                                );
+                                                &mono_mix
                                             }
                                             WasapiSampleFormat::Pcm24 => {
                                                 let bytes = std::slice::from_raw_parts(
                                                     data_ptr as *const u8,
                                                     total_samples * 3,
                                                 );
-                                                downmix_i24_to_mono_i16(bytes, mix_ch)
+                                                downmix_i24_to_mono_i16_into(
+                                                    bytes,
+                                                    mix_ch,
+                                                    &mut mono_mix,
+                                                );
+                                                &mono_mix
                                             }
                                             WasapiSampleFormat::Pcm32 => {
                                                 let pcm = std::slice::from_raw_parts(
                                                     data_ptr as *const i32,
                                                     total_samples,
                                                 );
-                                                downmix_i32_to_mono_i16(pcm, mix_ch)
+                                                downmix_i32_to_mono_i16_into(
+                                                    pcm,
+                                                    mix_ch,
+                                                    &mut mono_mix,
+                                                );
+                                                &mono_mix
                                             }
                                         }
                                     };
-                                    let mono_16k = resampler.push(&mono_mix);
+                                    let mono_16k = resampler.push(mono_slice);
                                     if !mono_16k.is_empty() && tx.send(mono_16k).is_err() {
                                         let _ = capture.ReleaseBuffer(num_frames);
                                         let _ = client.Stop();
@@ -1549,6 +1976,300 @@ mod tests {
             peak_after < 1_500,
             "expected strong anti-aliasing attenuation, got peak={peak_after}"
         );
+    }
+
+    /// Reference direct per-sample Hamming-windowed sinc streaming resampler evaluated at the
+    /// exact rational sample position `n * src_rate / dst_rate` (direct `sin`/`cos` per tap).
+    fn reference_streaming_resample(
+        samples: &[i16],
+        src_rate: u32,
+        dst_rate: u32,
+        chunk_size: usize,
+    ) -> Vec<i16> {
+        let ratio = (src_rate as f64) / (dst_rate as f64);
+        let half_taps = if src_rate > dst_rate {
+            ((ratio * 4.0).ceil() as usize).clamp(8, 24)
+        } else {
+            1
+        };
+        let g = gcd_u32(src_rate, dst_rate);
+        let num = u64::from(src_rate / g);
+        let den = u64::from(dst_rate / g);
+        let mut buf = vec![0i16; half_taps];
+        let mut center = half_taps;
+        let mut rem = 0_u64;
+        let mut out = Vec::new();
+        let pi = std::f64::consts::PI;
+
+        for chunk in samples.chunks(chunk_size.max(1)) {
+            if src_rate == dst_rate {
+                out.extend_from_slice(chunk);
+                continue;
+            }
+            buf.extend_from_slice(chunk);
+            let limit = buf.len().saturating_sub(half_taps + 1);
+            if center >= limit {
+                continue;
+            }
+            if src_rate > dst_rate {
+                let cutoff = 0.45 / ratio;
+                let ht = half_taps as isize;
+                while center < limit {
+                    let c_idx = center as isize;
+                    let frac = (rem as f64) / (den as f64);
+                    let mut acc = 0.0_f64;
+                    let mut w_sum = 0.0_f64;
+                    for k in -ht..=ht {
+                        let s_idx = (c_idx + k) as usize;
+                        let dist = (k as f64) - frac;
+                        let x = dist * 2.0 * cutoff;
+                        let sinc = if x.abs() < 1e-9 {
+                            1.0
+                        } else {
+                            (pi * x).sin() / (pi * x)
+                        };
+                        let u = (dist / (half_taps as f64)).clamp(-1.0, 1.0);
+                        let win = 0.54 + 0.46 * (pi * u).cos();
+                        let w = sinc * win;
+                        acc += f64::from(buf[s_idx]) * w;
+                        w_sum += w;
+                    }
+                    let val = if w_sum.abs() > 1e-9 {
+                        acc / w_sum
+                    } else {
+                        f64::from(buf[center])
+                    };
+                    out.push(val.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16);
+                    let total = rem + num;
+                    center += (total / den) as usize;
+                    rem = total % den;
+                }
+            } else {
+                while center < limit {
+                    let frac = (rem as f64) / (den as f64);
+                    let val =
+                        f64::from(buf[center]) * (1.0 - frac) + f64::from(buf[center + 1]) * frac;
+                    out.push(val.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16);
+                    let total = rem + num;
+                    center += (total / den) as usize;
+                    rem = total % den;
+                }
+            }
+            let drop_count = center.saturating_sub(half_taps);
+            if drop_count > 0 && drop_count < buf.len() {
+                buf.drain(..drop_count);
+                center -= drop_count;
+            }
+        }
+        out
+    }
+
+    fn reference_resample_mono_i16(samples: &[i16], src_rate: u32, dst_rate: u32) -> Vec<i16> {
+        let out_len =
+            (((samples.len() as u64) * (dst_rate as u64)) / (src_rate as u64)).max(1) as usize;
+        let ratio = (src_rate as f64) / (dst_rate as f64);
+        let cutoff = 0.45 / ratio;
+        let half_taps = ((ratio * 4.0).ceil() as isize).clamp(8, 24);
+        let len_i = samples.len() as isize;
+        let pi = std::f64::consts::PI;
+        let mut out = Vec::with_capacity(out_len);
+
+        for i in 0..out_len {
+            let center = (i as f64) * ratio;
+            let c_idx = center.floor() as isize;
+            let mut acc = 0.0_f64;
+            let mut w_sum = 0.0_f64;
+            for k in -half_taps..=half_taps {
+                let s_idx = (c_idx + k).clamp(0, len_i - 1) as usize;
+                let dist = (c_idx + k) as f64 - center;
+                let x = dist * 2.0 * cutoff;
+                let sinc = if x.abs() < 1e-9 {
+                    1.0
+                } else {
+                    (pi * x).sin() / (pi * x)
+                };
+                let u = (dist / (half_taps as f64)).clamp(-1.0, 1.0);
+                let win = 0.54 + 0.46 * (pi * u).cos();
+                let w = sinc * win;
+                acc += f64::from(samples[s_idx]) * w;
+                w_sum += w;
+            }
+            let val = if w_sum.abs() > 1e-9 {
+                acc / w_sum
+            } else {
+                f64::from(samples[(c_idx.clamp(0, len_i - 1)) as usize])
+            };
+            out.push(val.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16);
+        }
+        out
+    }
+
+    fn synth_multitone(sample_rate: u32, len: usize) -> Vec<i16> {
+        let sr = sample_rate as f64;
+        let tau = std::f64::consts::TAU;
+        (0..len)
+            .map(|n| {
+                let t = (n as f64) / sr;
+                let v = 9_000.0 * (tau * 310.0 * t).sin()
+                    + 7_000.0 * (tau * 1_250.0 * t).sin()
+                    + 5_000.0 * (tau * 3_400.0 * t).sin()
+                    + 4_000.0 * (tau * 6_200.0 * t).sin()
+                    + 4_000.0 * (tau * 11_500.0 * t).sin();
+                v.round().clamp(f64::from(i16::MIN), f64::from(i16::MAX)) as i16
+            })
+            .collect()
+    }
+
+    #[test]
+    fn streaming_resampler_matches_reference_within_1_lsb_and_attenuates_aliasing() {
+        // Test exact integer ratios (48k, 32k, 96k -> 16k), non-integer 64-phase polyphase LUT
+        // (44.1k -> 16k, 24k -> 16k), identity (16k -> 16k), and upsampling (16k -> 48k) across
+        // multiple RESAMPLER_COMPACT_THRESHOLD compaction cycles.
+        let cases: &[(u32, u32, usize, usize, i32)] = &[
+            (48_000, 16_000, 9_600, 480, 0),
+            (32_000, 16_000, 6_400, 320, 0),
+            (96_000, 16_000, 19_200, 960, 0),
+            (44_100, 16_000, 8_820, 441, 1),
+            (24_000, 16_000, 4_800, 240, 0),
+            (16_000, 16_000, 3_200, 160, 0),
+            (16_000, 48_000, 4_800, 160, 0),
+        ];
+
+        for &(src_rate, dst_rate, len, chunk_size, max_allowed_lsb) in cases {
+            let input = synth_multitone(src_rate, len);
+            let expected = reference_streaming_resample(&input, src_rate, dst_rate, chunk_size);
+            let mut sr = StreamingResampler::new(src_rate, dst_rate);
+            let mut actual = Vec::with_capacity(expected.len());
+            for chunk in input.chunks(chunk_size) {
+                actual.extend(sr.push(chunk));
+            }
+            assert_eq!(
+                actual.len(),
+                expected.len(),
+                "length mismatch for {src_rate} -> {dst_rate}"
+            );
+            let max_diff = actual
+                .iter()
+                .zip(expected.iter())
+                .map(|(&a, &b)| (i32::from(a) - i32::from(b)).abs())
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= max_allowed_lsb,
+                "{src_rate} -> {dst_rate}: max_diff={max_diff} exceeds allowed {max_allowed_lsb} LSB"
+            );
+        }
+
+        // Verify strong anti-aliasing attenuation of >8 kHz tones AND unity speech-band passband
+        // at BOTH 48 kHz -> 16 kHz and 44.1 kHz -> 16 kHz.
+        let alias_cases: &[(u32, usize, &[f64])] = &[
+            (48_000, 480, &[10_000.0, 16_000.0]),
+            (44_100, 441, &[10_000.0, 14_000.0]),
+        ];
+        let tau = std::f64::consts::TAU;
+
+        for &(src_rate, chunk_size, stopband_freqs) in alias_cases {
+            // Passband check: 1 kHz tone should survive at near unity gain.
+            let pass_in: Vec<i16> = (0..(src_rate as usize / 4))
+                .map(|n| ((tau * 1_000.0 * (n as f64) / (src_rate as f64)).sin() * 20_000.0) as i16)
+                .collect();
+            let mut sr_pass = StreamingResampler::new(src_rate, 16_000);
+            let mut pass_out = Vec::new();
+            for chunk in pass_in.chunks(chunk_size) {
+                pass_out.extend(sr_pass.push(chunk));
+            }
+            let pass_peak = pass_out[32..]
+                .iter()
+                .map(|s| s.unsigned_abs())
+                .max()
+                .unwrap_or(0);
+            assert!(
+                (19_000..=20_500).contains(&pass_peak),
+                "{src_rate} -> 16000 passband 1 kHz peak={pass_peak} out of range"
+            );
+
+            // Stopband check: >8 kHz tones must be strongly attenuated (>32 dB).
+            for &freq in stopband_freqs {
+                let stop_in: Vec<i16> = (0..(src_rate as usize / 4))
+                    .map(|n| {
+                        ((tau * freq * (n as f64) / (src_rate as f64)).sin() * 20_000.0) as i16
+                    })
+                    .collect();
+                let mut sr_stop = StreamingResampler::new(src_rate, 16_000);
+                let mut stop_out = Vec::new();
+                for chunk in stop_in.chunks(chunk_size) {
+                    stop_out.extend(sr_stop.push(chunk));
+                }
+                let stop_peak = stop_out[32..]
+                    .iter()
+                    .map(|s| s.unsigned_abs())
+                    .max()
+                    .unwrap_or(0);
+                assert!(
+                    stop_peak < 500,
+                    "{src_rate} -> 16000 stopband {freq} Hz peak={stop_peak} (expected < 500)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resample_mono_i16_integer_fast_path_matches_reference() {
+        for &(src_rate, dst_rate) in &[(48_000, 16_000), (32_000, 16_000), (96_000, 16_000)] {
+            for &len in &[1usize, 5, 25, 960, 4_800] {
+                let src = synth_multitone(src_rate, len);
+                let expected = reference_resample_mono_i16(&src, src_rate, dst_rate);
+                let actual = resample_mono_i16(&src, src_rate, dst_rate);
+                assert_eq!(actual.len(), expected.len());
+                let max_diff = actual
+                    .iter()
+                    .zip(expected.iter())
+                    .map(|(&a, &b)| (i32::from(a) - i32::from(b)).abs())
+                    .max()
+                    .unwrap_or(0);
+                assert_eq!(
+                    max_diff, 0,
+                    "resample_mono_i16 {src_rate} -> {dst_rate} (len={len}) differed by {max_diff} LSB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn downmix_into_reuses_scratch_buffer_across_sample_formats() {
+        let mut scratch = Vec::with_capacity(64);
+        let initial_ptr = scratch.as_ptr();
+        let initial_cap = scratch.capacity();
+
+        // Float32 single-active stereo channel preserves full gain.
+        let one_side_f32 = [0.5_f32, 0.0, -0.5, 0.0, 0.25, 0.0];
+        downmix_f32_to_mono_i16_into(&one_side_f32, 2, &mut scratch);
+        assert_eq!(scratch.len(), 3);
+        assert!(scratch[0] > 16_000 && scratch[1] < -16_000);
+        assert_eq!(scratch.as_ptr(), initial_ptr);
+        assert_eq!(scratch.capacity(), initial_cap);
+
+        // PCM16 single-active stereo channel preserves full gain.
+        let one_side_i16 = [0_i16, 12_000, 0, -12_000];
+        downmix_i16_to_mono_i16_into(&one_side_i16, 2, &mut scratch);
+        assert_eq!(scratch, [12_000, -12_000]);
+        assert_eq!(scratch.as_ptr(), initial_ptr);
+
+        // PCM24 packed little-endian stereo average.
+        let p24_pos = (16_000_i32 << 8).to_le_bytes();
+        let p24_neg = (-8_000_i32 << 8).to_le_bytes();
+        let bytes = [
+            p24_pos[0], p24_pos[1], p24_pos[2], p24_neg[0], p24_neg[1], p24_neg[2],
+        ];
+        downmix_i24_to_mono_i16_into(&bytes, 2, &mut scratch);
+        assert_eq!(scratch, [4_000]);
+        assert_eq!(scratch.as_ptr(), initial_ptr);
+
+        // PCM32 stereo average.
+        let pcm32 = [16_000_i32 << 16, -8_000_i32 << 16];
+        downmix_i32_to_mono_i16_into(&pcm32, 2, &mut scratch);
+        assert_eq!(scratch, [4_000]);
+        assert_eq!(scratch.as_ptr(), initial_ptr);
     }
 
     #[test]

@@ -1627,6 +1627,7 @@ impl Audio {
         )));
         let mut vad = HybridVoiceDetector::new(16000);
         vad.set_hangover_ms(1_450, 2_000);
+        vad.set_trailing_pad_ms(Some(350));
         Self {
             speaker,
             render,
@@ -1948,9 +1949,22 @@ impl Desktop {
     }
 }
 
+struct WarmAntigravityGuard(bool);
+
+impl Drop for WarmAntigravityGuard {
+    fn drop(&mut self) {
+        if self.0
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            handle.spawn(skystrike_providers::antigravity::shutdown_warm_antigravity_pool());
+        }
+    }
+}
+
 struct Session {
     s: LiveSessionSnapshot,
     live: bool,
+    _antigravity_guard: WarmAntigravityGuard,
     settings_path: Option<PathBuf>,
     hooks: Arc<SafetyHookState>,
     overlay: SharedOverlay,
@@ -2007,6 +2021,7 @@ impl Session {
             audio: Audio::new(&s, render_stop),
             desktop,
             live,
+            _antigravity_guard: WarmAntigravityGuard(live),
             settings_path: live.then(default_settings_path),
             s,
             hooks,
@@ -2045,6 +2060,30 @@ impl Session {
             spoken_reply_override: None,
             history: VecDeque::new(),
             instant: InstantContext::default(),
+        }
+    }
+
+    fn maybe_prewarm_antigravity(&self) {
+        if self.live
+            && self.s.active_model.route == Some(ProviderRoute::AntigravityCli)
+            && let Some(bin) = find_antigravity_binary()
+        {
+            skystrike_providers::antigravity::prewarm_antigravity_acp_background(bin);
+        }
+    }
+
+    fn rebind_drive_origin_from_target(&mut self, clear_original_elements_on_change: bool) {
+        if !self.live || self.s.mode != AgentMode::Drive {
+            return;
+        }
+        let current = self.desktop.target.as_ref().map(target_id);
+        if current != self.origin {
+            self.origin = current;
+            if clear_original_elements_on_change {
+                self.original_elements.clear();
+            } else {
+                self.original_elements = self.s.latest_ui_elements.clone();
+            }
         }
     }
 
@@ -2160,6 +2199,7 @@ impl Session {
         self.set_buddy_mode(BuddyMode::Idle, None);
         let auto = auto && std::env::var_os("SKYSTRIKE_NO_AUTO_SETUP").is_none();
         self.refresh_catalog(auto);
+        self.maybe_prewarm_antigravity();
         if auto {
             self.discover(false);
             if self.s.active_model.route.is_some() {
@@ -2231,6 +2271,18 @@ impl Session {
         self.audio.abort_setup();
         self.invalidate_probe();
         self.cancel_discovery();
+        if self.live {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let budget = remaining
+                .max(Duration::from_millis(50))
+                .min(Duration::from_millis(250));
+            let _ = tokio::time::timeout(
+                budget,
+                skystrike_providers::antigravity::shutdown_warm_antigravity_pool(),
+            )
+            .await;
+            self._antigravity_guard.0 = false;
+        }
     }
 
     fn refresh_catalog(&mut self, auto: bool) {
@@ -2381,6 +2433,7 @@ impl Session {
         }
         self.s.settings.active_model = model;
         self.s.settings.brain_chosen = true;
+        self.maybe_prewarm_antigravity();
         self.test_model();
     }
 
@@ -3154,6 +3207,7 @@ impl Session {
                     }
                     self.s.settings.active_model = model;
                     self.s.settings.brain_chosen = true;
+                    self.maybe_prewarm_antigravity();
                     self.test_model();
                 }
             }
@@ -3189,6 +3243,10 @@ impl Session {
             }
             Event::VisionCaptured(id, geom) if id == self.turn => {
                 self.last_vision = Some(geom);
+                if self.round > 1 && self.live && self.s.mode == AgentMode::Drive {
+                    self.desktop.poll(&mut self.s);
+                    self.rebind_drive_origin_from_target(true);
+                }
             }
             Event::Delta(id, delta) if id == self.turn && self.s.thinking_summary.is_some() => {
                 if self.s.stream_preview.len() < 8192 {
@@ -3367,11 +3425,8 @@ impl Session {
                             )
                         {
                             self.desktop.poll(&mut self.s);
-                            if let Some(new_origin) = self.desktop.target.as_ref().map(target_id)
-                                && Some(new_origin) != self.origin
-                            {
-                                self.origin = Some(new_origin);
-                                self.original_elements = self.s.latest_ui_elements.clone();
+                            if self.desktop.target.is_some() {
+                                self.rebind_drive_origin_from_target(false);
                             }
                         }
                         let app = self
@@ -3404,7 +3459,9 @@ impl Session {
                         };
                         self.append(message);
                         if self.plan.front().is_some_and(|next| {
-                            !independent(next) && extract_spoken_reply(next).is_none()
+                            !independent(next)
+                                && extract_spoken_reply(next).is_none()
+                                && !allows_desktop_click(self.live, self.s.mode, next, false)
                         }) && !independent(&cmd)
                             && let Some(WindowIdentity { hwnd, .. }) = self.origin
                         {
@@ -4988,9 +5045,7 @@ impl Session {
                 self.finish(safety::BACKGROUND_POINTER_HELP.into(), false);
                 return;
             }
-            let allow_desktop_click = self.live
-                && !private
-                && matches!(cmd, Click { .. } | DoubleClick { .. } | RightClick { .. });
+            let allow_desktop_click = allows_desktop_click(self.live, self.s.mode, &cmd, false);
             let needs_target = private || !independent(&cmd);
             if fresh.is_none()
                 && self.s.mode == AgentMode::Drive
@@ -5097,11 +5152,11 @@ impl Session {
             if !private {
                 for (slot, position) in baselines.iter_mut().zip([point, drop_point(&cmd)]) {
                     let Some((x, y)) = position else { continue };
-                    let point_ok = if allow_desktop_click {
-                        !point_on_own_process(x, y)
-                    } else {
-                        point_on_target(x, y, self.origin)
-                    };
+                    let point_ok = check_click_point(
+                        allow_desktop_click,
+                        || point_on_own_process(x, y),
+                        || point_on_target(x, y, self.origin),
+                    );
                     if !point_ok {
                         self.finish(DRIFT.into(), false);
                         return;
@@ -5176,6 +5231,7 @@ impl Session {
             self.round += 1;
             self.round_mutated = false;
             self.desktop.poll(&mut self.s);
+            self.rebind_drive_origin_from_target(false);
             self.original_elements = self.s.latest_ui_elements.clone();
             let request = self.turn_request.clone();
             self.plan_with_model(&request);
@@ -5407,7 +5463,8 @@ impl Session {
         if !self.check_binding() {
             return;
         }
-        let private = self.s.mode == AgentMode::Background;
+        let mode = self.s.mode;
+        let private = mode == AgentMode::Background;
         let target = if independent(&cmd) && !private {
             None
         } else {
@@ -5462,26 +5519,19 @@ impl Session {
                         click_point(&cmd, target_element(&cmd, &elements)),
                         drop_point(&cmd),
                     ];
-                    let allow_desktop_click = live
-                        && !private
-                        && approved.is_none()
-                        && matches!(
-                            cmd,
-                            ActionCommand::Click { .. }
-                                | ActionCommand::DoubleClick { .. }
-                                | ActionCommand::RightClick { .. }
-                        );
+                    let allow_desktop_click =
+                        allows_desktop_click(live, mode, &cmd, approved.is_some());
                     let strict_pixel_drift = approved.is_some() || click_borrow_target.is_none();
                     for (base, point) in baselines.iter().zip(points) {
                         let Some(base) = base else { continue };
                         let patch = capture_target_patch(base.rect)
                             .map_err(|_| WinError::Aborted(DRIFT.into()))?;
                         let point_ok = point.is_some_and(|(x, y)| {
-                            if allow_desktop_click {
-                                !point_on_own_process(x, y)
-                            } else {
-                                point_on_target(x, y, target)
-                            }
+                            check_click_point(
+                                allow_desktop_click,
+                                || point_on_own_process(x, y),
+                                || point_on_target(x, y, target),
+                            )
                         });
                         if patch.redacted
                             || (strict_pixel_drift && !base.matches_patch(&patch))
@@ -5760,6 +5810,29 @@ fn target_element<'a>(cmd: &ActionCommand, elements: &'a [UiElement]) -> Option<
         _ => None,
     }
 }
+fn allows_desktop_click(live: bool, mode: AgentMode, cmd: &ActionCommand, approved: bool) -> bool {
+    live && !approved
+        && mode != AgentMode::Background
+        && matches!(
+            cmd,
+            ActionCommand::Click { .. }
+                | ActionCommand::DoubleClick { .. }
+                | ActionCommand::RightClick { .. }
+        )
+}
+
+fn check_click_point(
+    allow_desktop_click: bool,
+    on_own_process: impl FnOnce() -> bool,
+    on_target: impl FnOnce() -> bool,
+) -> bool {
+    if allow_desktop_click {
+        !on_own_process()
+    } else {
+        on_target()
+    }
+}
+
 fn point_on_own_process(x: i32, y: i32) -> bool {
     #[cfg(windows)]
     {
@@ -5769,15 +5842,27 @@ fn point_on_own_process(x: i32, y: i32) -> bool {
                 GA_ROOT, GetAncestor, GetWindowThreadProcessId, WindowFromPoint,
             },
         };
-        let root = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
-        if root.is_invalid() {
+        let hwnd = unsafe { WindowFromPoint(POINT { x, y }) };
+        if hwnd.is_invalid() {
             return false;
         }
+        let own_pid = std::process::id();
         let mut pid = 0u32;
         unsafe {
-            let _ = GetWindowThreadProcessId(root, Some(&mut pid));
+            let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
         }
-        pid == std::process::id()
+        if pid == own_pid {
+            return true;
+        }
+        let root = unsafe { GetAncestor(hwnd, GA_ROOT) };
+        if root.is_invalid() || root == hwnd {
+            return false;
+        }
+        let mut root_pid = 0u32;
+        unsafe {
+            let _ = GetWindowThreadProcessId(root, Some(&mut root_pid));
+        }
+        root_pid == own_pid
     }
     #[cfg(not(windows))]
     {
@@ -9588,5 +9673,157 @@ mod tests {
             }),
             SafetyDecision::Block { .. }
         ));
+    }
+
+    #[test]
+    fn load_user_settings_from_strips_utf8_bom_and_preserves_voice_mode_and_engine() {
+        let path = std::env::temp_dir().join(format!(
+            "skystrike-bom-settings-{}-{}.json",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let raw_bom = "\u{feff}{\n  \"mode\": \"drive\",\n  \"permission\": \"auto\",\n  \"selected_tts_voice\": \"kitten:expr-voice-2-m\",\n  \"speech_engine\": \"parakeet_v3\"\n}\n";
+        std::fs::write(&path, raw_bom).unwrap();
+
+        let loaded = load_user_settings_from(&path);
+        assert_eq!(loaded.mode, AgentMode::Drive);
+        assert_eq!(loaded.permission, PermissionMode::Auto);
+        assert_eq!(
+            loaded.selected_tts_voice.as_deref(),
+            Some("kitten:expr-voice-2-m")
+        );
+        assert_eq!(loaded.speech_engine, Some(SpeechEngineKind::ParakeetV3));
+
+        // Ensure BOM-prefixed malformed JSON still fails closed to DryRun/Auto.
+        std::fs::write(&path, "\u{feff}{not valid json").unwrap();
+        let failed_closed = load_user_settings_from(&path);
+        assert_eq!(failed_closed.mode, AgentMode::DryRun);
+        assert_eq!(failed_closed.permission, PermissionMode::Auto);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn point_on_own_process_and_desktop_click_guard_handle_cross_window_clicks_safely() {
+        // Off-screen coordinates cannot belong to SkyStrike's own process window.
+        assert!(!point_on_own_process(-999_999, -999_999));
+
+        let click = ActionCommand::Click {
+            x: 640,
+            y: 1050,
+            button: MouseButton::Left,
+            count: 1,
+        };
+        let double_click = ActionCommand::DoubleClick { x: 640, y: 500 };
+        let right_click = ActionCommand::RightClick { x: 640, y: 500 };
+        let drag = ActionCommand::Drag {
+            x1: 10,
+            y1: 10,
+            x2: 80,
+            y2: 80,
+        };
+        let click_el = ActionCommand::ClickElement { id: 1 };
+        let typing = ActionCommand::Type {
+            text: "hello".into(),
+        };
+
+        // Live Drive unapproved coordinate clicks may target other desktop windows / taskbar.
+        for cmd in [&click, &double_click, &right_click] {
+            assert!(allows_desktop_click(true, AgentMode::Drive, cmd, false));
+            assert!(!allows_desktop_click(false, AgentMode::Drive, cmd, false));
+            assert!(!allows_desktop_click(
+                true,
+                AgentMode::Background,
+                cmd,
+                false
+            ));
+            assert!(!allows_desktop_click(true, AgentMode::Drive, cmd, true));
+        }
+        for cmd in [&drag, &click_el, &typing] {
+            assert!(!allows_desktop_click(true, AgentMode::Drive, cmd, false));
+        }
+
+        // Cross-window click guard: permits other desktop windows, blocks own HUD, and keeps
+        // non-desktop/F8-approved clicks strictly pinned to `origin`.
+        assert!(check_click_point(true, || false, || false));
+        assert!(!check_click_point(true, || true, || true));
+        assert!(!check_click_point(false, || false, || false));
+        assert!(check_click_point(false, || false, || true));
+    }
+
+    #[test]
+    fn drive_post_click_and_follow_up_round_rebind_origin_safely() {
+        let mut session = actor();
+        session.live = true;
+        session.s.mode = AgentMode::Drive;
+
+        let window_a = WindowIdentity {
+            hwnd: 1001,
+            pid: 40,
+            creation_time_100ns: 1,
+        };
+        let window_b = ForegroundTarget {
+            hwnd: 2002,
+            pid: 55,
+            creation_time_100ns: 2,
+            title: "Discord".into(),
+            process_name: "Discord.exe".into(),
+        };
+        let old_el = UiElement {
+            runtime_id: vec![1, 1],
+            name: "Old Control".into(),
+            control_type: "Button".into(),
+            bounds: [0, 0, 50, 20],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        let new_el = UiElement {
+            runtime_id: vec![2, 1],
+            name: "Message #blue".into(),
+            control_type: "Edit".into(),
+            bounds: [100, 900, 700, 940],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+
+        // Clicking a taskbar icon or target window transitions `desktop.target` from A -> B.
+        session.origin = Some(window_a);
+        session.original_elements = vec![old_el.clone()];
+        session.desktop.target = Some(window_b.clone());
+        session.s.latest_ui_elements = vec![new_el.clone()];
+
+        session.rebind_drive_origin_from_target(false);
+        assert_eq!(session.origin, Some(target_id(&window_b)));
+        assert_eq!(session.original_elements, vec![new_el.clone()]);
+
+        // Follow-up vision capture rebind clears stale `original_elements` when focus changed.
+        let window_c = ForegroundTarget {
+            hwnd: 3003,
+            pid: 66,
+            creation_time_100ns: 3,
+            title: "Chrome".into(),
+            process_name: "chrome.exe".into(),
+        };
+        session.desktop.target = Some(window_c.clone());
+        session.rebind_drive_origin_from_target(true);
+        assert_eq!(session.origin, Some(target_id(&window_c)));
+        assert!(session.original_elements.is_empty());
+
+        // Background mode and headless mode MUST NOT rebind `origin`.
+        session.s.mode = AgentMode::Background;
+        session.desktop.target = Some(window_b.clone());
+        session.rebind_drive_origin_from_target(false);
+        assert_eq!(session.origin, Some(target_id(&window_c)));
+
+        session.s.mode = AgentMode::Drive;
+        session.live = false;
+        session.rebind_drive_origin_from_target(false);
+        assert_eq!(session.origin, Some(target_id(&window_c)));
     }
 }
