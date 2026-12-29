@@ -356,40 +356,6 @@ fn mode_plain_description(mode: AgentMode) -> &'static str {
     }
 }
 
-#[cfg(test)]
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
-enum BrainTab {
-    Favorites,
-    #[allow(dead_code)]
-    Add,
-    Instant,
-    Provider(ProviderRoute),
-}
-
-#[cfg(test)]
-impl BrainTab {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Favorites => "Favorites",
-            Self::Instant => "Instant only",
-            Self::Add => "Add provider",
-            Self::Provider(r) => provider_name(r),
-        }
-    }
-}
-
-#[cfg(test)]
-fn rail_items(s: &LiveSessionSnapshot) -> Vec<BrainTab> {
-    let mut tabs = vec![BrainTab::Favorites];
-    for &route in PROVIDER_ORDER {
-        if s.configured_routes.contains(&route) {
-            tabs.push(BrainTab::Provider(route));
-        }
-    }
-    tabs.push(BrainTab::Instant);
-    tabs
-}
-
 fn friendly_name(id: &str) -> String {
     let name = id.rsplit('/').next().unwrap_or(id);
     if let Some(base) = name.strip_suffix("-medium")
@@ -554,13 +520,15 @@ fn picker_groups(
             });
         }
 
-        for pin in s
-            .custom_models
-            .iter()
-            .chain(&s.pinned_models)
-            .filter(|p| p.route == route)
-        {
-            push_pin(pin.clone());
+        if signed_in {
+            for pin in s
+                .custom_models
+                .iter()
+                .chain(&s.pinned_models)
+                .filter(|p| p.route == route)
+            {
+                push_pin(pin.clone());
+            }
         }
 
         if !pins.is_empty() {
@@ -570,76 +538,17 @@ fn picker_groups(
     groups
 }
 
-#[cfg(test)]
-fn model_rows(s: &LiveSessionSnapshot, tab: BrainTab, query: &str) -> Vec<PinnedModel> {
+fn picker_favorites(s: &LiveSessionSnapshot, query: &str) -> Vec<PinnedModel> {
     let query = normalized_search(query);
-    let visible = |p: &PinnedModel| {
-        s.configured_routes.contains(&p.route)
-            && s.in_catalog(p)
-            && (!query.is_empty()
-                || p.route != ProviderRoute::ChatGptCodex
-                || !skystrike_providers::cli_agents::codex_utility(&p.model_id))
-    };
-    if query.is_empty() && tab == BrainTab::Favorites {
-        return s
-            .pinned_models
-            .iter()
-            .filter(|p| visible(p))
-            .cloned()
-            .collect();
-    }
-    let mut rows = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for route in rail_items(s) {
-        let BrainTab::Provider(r) = route else {
-            continue;
-        };
-        if query.is_empty() && tab != route {
-            continue;
-        }
-        let mut add = |pin: PinnedModel| {
-            if !visible(&pin) || !seen.insert((pin.route, pin.model_id.clone())) {
-                return;
-            }
-            if !pin_matches_query(&pin, &query) {
-                return;
-            }
-            rows.push(pin);
-        };
-        if r.env_var_name().is_some() && !r.requires_custom_base_url() {
-            for id in r.curated_models() {
-                add(model_pin(r, id, s));
-            }
-        }
-        let mut found = false;
-        for m in s.discovered_models.iter().filter(|m| m.route == r) {
-            found = true;
-            add(model_pin(r, &m.model_id, s));
-        }
-        if (!found && r.is_subscription()) || r == ProviderRoute::GeminiCli {
-            for id in r.curated_models() {
-                add(model_pin(r, id, s));
-            }
-        }
-        if s.active_model.route == Some(r)
-            && let Some(id) = &s.active_model.model_id
-        {
-            add(PinnedModel {
-                route: r,
-                model_id: id.clone(),
-                base_url: s.active_model.base_url.clone(),
-            });
-        }
-        for pin in s
-            .custom_models
-            .iter()
-            .chain(&s.pinned_models)
-            .filter(|p| p.route == r)
-        {
-            add(pin.clone());
-        }
-    }
-    rows
+    s.pinned_models
+        .iter()
+        .filter(|pin| {
+            s.configured_routes.contains(&pin.route)
+                && s.in_catalog(pin)
+                && pin_matches_query(pin, &query)
+        })
+        .cloned()
+        .collect()
 }
 
 const DISCLOSURE: &str = "Cloud models receive your prompt and visible window context.";
@@ -1134,9 +1043,7 @@ impl SkyStrikeApp {
                             .enumerate()
                             .map(|(i, s)| {
                                 let label = match s {
-                                    BoundWorkflowStep::Action(cmd) => {
-                                        crate::session::humanize_command(cmd)
-                                    }
+                                    BoundWorkflowStep::Action(cmd) => preview_workflow_command(cmd),
                                     BoundWorkflowStep::WaitFor { target, .. } => {
                                         format!("Wait for \"{target}\"")
                                     }
@@ -1604,6 +1511,8 @@ impl eframe::App for SkyStrikeApp {
                 self.composer_input.clear();
             } else if self.history_open {
                 self.history_open = false;
+            } else if self.view.is_settings() {
+                self.view = StudioView::Workspace;
             }
         }
         if prompt_id.is_some() {
@@ -1760,7 +1669,7 @@ impl SkyStrikeApp {
                     )
                     .on_hover_text(&s.status_message);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 12.;
+                        ui.spacing_mut().item_spacing.x = 0.0;
                         let settings = self.view.is_settings();
                         if ui
                             .add_enabled(
@@ -1783,36 +1692,83 @@ impl SkyStrikeApp {
                                 StudioView::ModelsSpeech
                             };
                         }
-                        // Stable, non-shapeshifting mode selector: every valid mode keeps its
+                        // Explicit 12px gap + 1px vertical hairline separating Back from the mode segmented track.
+                        ui.add_space(12.0);
+                        let (div_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(1.0, 18.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [div_rect.center_top(), div_rect.center_bottom()],
+                            Stroke::new(1.0, p.border_strong),
+                        );
+                        ui.add_space(12.0);
+                        // Stable, non-shapeshifting segmented track: every valid mode keeps its
                         // fixed position and label so clicking Dry-Run never mutates Guide into Drive.
-                        ui.spacing_mut().item_spacing.x = 4.;
-                        let modes: [(AgentMode, &str); 3] = if self.private_target.is_some() {
-                            [
-                                (AgentMode::Background, "Background"),
-                                (AgentMode::Guide, "Guide"),
-                                (AgentMode::DryRun, "Dry-Run"),
-                            ]
-                        } else {
-                            [
-                                (AgentMode::Drive, "Drive"),
-                                (AgentMode::Guide, "Guide"),
-                                (AgentMode::DryRun, "Dry-Run"),
-                            ]
-                        };
-                        for (mode, label) in modes {
-                            let active = self.mode == mode;
-                            let hint = mode_plain_description(mode);
-                            if quiet_pill_button(ui, p, label, active)
-                                .on_hover_text(hint)
-                                .clicked()
-                                && !active
-                            {
-                                self.mode = mode;
-                                self.evaluate_dsl();
-                                self.push_policy_to_session();
-                            }
-                        }
+                        egui::Frame::new()
+                            .fill(p.panel)
+                            .stroke(Stroke::new(1.0, p.border))
+                            .corner_radius(CornerRadius::same(16))
+                            .inner_margin(Margin::same(2))
+                            .show(ui, |ui| {
+                                // Inherits right-to-left shrink-wrap from header so the track fits
+                                // tightly; adding Drive/Background -> Guide -> Dry-Run displays
+                                // left-to-right as: Dry-Run | Guide | Drive (or Background).
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                    let modes: [(AgentMode, &str); 3] =
+                                        if self.private_target.is_some() {
+                                            [
+                                                (AgentMode::Background, "Background"),
+                                                (AgentMode::Guide, "Guide"),
+                                                (AgentMode::DryRun, "Dry-Run"),
+                                            ]
+                                        } else {
+                                            [
+                                                (AgentMode::Drive, "Drive"),
+                                                (AgentMode::Guide, "Guide"),
+                                                (AgentMode::DryRun, "Dry-Run"),
+                                            ]
+                                        };
+                                    for (mode, label) in modes {
+                                        let active = self.mode == mode;
+                                        let fill = if active {
+                                            p.accent_soft
+                                        } else {
+                                            Color32::TRANSPARENT
+                                        };
+                                        let stroke = if active {
+                                            Stroke::new(1.0, p.accent)
+                                        } else {
+                                            Stroke::NONE
+                                        };
+                                        let fg = if active {
+                                            p.accent_text
+                                        } else {
+                                            p.text_secondary
+                                        };
+                                        let btn = egui::Button::new(
+                                            RichText::new(label)
+                                                .font(font_semibold(12.5))
+                                                .color(fg),
+                                        )
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(CornerRadius::same(14))
+                                        .min_size(Vec2::new(0.0, 26.0));
+                                        if ui
+                                            .add(btn)
+                                            .on_hover_text(mode_plain_description(mode))
+                                            .clicked()
+                                            && !active
+                                        {
+                                            self.mode = mode;
+                                            self.evaluate_dsl();
+                                            self.push_policy_to_session();
+                                        }
+                                    }
+                                });
+                            });
                         if let Some(target) = &self.private_target {
+                            ui.add_space(12.0);
                             ui.add(
                                 egui::Label::new(
                                     RichText::new(format!("Private: {target}"))
@@ -2167,6 +2123,7 @@ impl SkyStrikeApp {
         let total_w = ui.available_width();
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            ui.spacing_mut().interact_size.y = 28.0;
 
             // Always-reachable Voice & Audio popover button (works even when voice is ready).
             let voice_label = if s.voice_setup.is_ready() {
@@ -2517,7 +2474,13 @@ impl SkyStrikeApp {
                     };
 
                     if s.listening {
-                        paint_mini_mic_waveform(ui, p, s.vu_level_rms, now);
+                        paint_mini_mic_waveform(
+                            ui,
+                            p,
+                            s.vu_level_rms,
+                            now,
+                            self.is_reduced_motion(),
+                        );
                     } else {
                         let (dot_rect, _) =
                             ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
@@ -2586,10 +2549,13 @@ impl SkyStrikeApp {
                 .inner_margin(Margin::symmetric(12, 6))
                 .show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("Speak hands-free with on-device voice")
-                                .font(font_body(12.5))
-                                .color(p.text_secondary),
+                        ui.spacing_mut().interact_size.y = 30.0;
+                        centered_label_h(
+                            ui,
+                            30.0,
+                            "Speak hands-free with on-device voice",
+                            font_body(12.5),
+                            p.text_secondary,
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
@@ -2599,7 +2565,8 @@ impl SkyStrikeApp {
                                             .font(font_body(12.0))
                                             .color(p.weak_text),
                                     )
-                                    .frame(false),
+                                    .frame(false)
+                                    .min_size(Vec2::new(44.0, 28.0)),
                                 )
                                 .clicked()
                             {
@@ -2629,10 +2596,16 @@ impl SkyStrikeApp {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
-            ui.label(
-                RichText::new("Try")
-                    .font(font_body(12.0))
-                    .color(p.weak_text),
+            ui.allocate_ui_with_layout(
+                Vec2::new(24.0, 28.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(
+                        RichText::new("Try")
+                            .font(font_body(12.0))
+                            .color(p.weak_text),
+                    );
+                },
             );
             for &(prompt, tip) in FIRST_TRY_CHIPS {
                 let chip = egui::Button::new(
@@ -2844,9 +2817,9 @@ impl SkyStrikeApp {
                     let row_w = ui.available_width();
                     let spacing = ui.spacing().item_spacing.x;
                     let run_again_w = RUN_AGAIN_W
-                        .max(measure_text_width(ui, "Run again", font_body(11.5)).ceil() + 12.0);
+                        .max(measure_text_width(ui, "Run again", font_body(12.0)).ceil() + 12.0);
                     let badge_w = speed_badge.as_ref().map_or(0.0, |badge| {
-                        measure_text_width(ui, &badge.label, font_semibold(11.0)).ceil() + 20.0
+                        measure_text_width(ui, &badge.label, font_semibold(12.0)).ceil() + 20.0
                     });
                     let show_inline_badge = speed_badge.is_some()
                         && row_w - run_again_w - badge_w - spacing * 2.0 >= 140.0;
@@ -2890,7 +2863,7 @@ impl SkyStrikeApp {
                                 .add(
                                     egui::Button::new(
                                         RichText::new("Run again")
-                                            .font(font_body(11.5))
+                                            .font(font_body(12.0))
                                             .color(p.accent_text),
                                     )
                                     .frame(false),
@@ -2929,15 +2902,14 @@ impl SkyStrikeApp {
                 ui.set_width(ui.available_width());
                 ui.spacing_mut().item_spacing.y = 5.0;
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("History")
-                            .font(font_semibold(14.0))
-                            .color(p.text),
-                    );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.history_query)
-                            .hint_text("Filter recent turns...")
-                            .desired_width((ui.available_width() - 74.0).max(120.0)),
+                    ui.spacing_mut().interact_size.y = 30.0;
+                    centered_label_h(ui, 30.0, "History", font_semibold(14.0), p.text);
+                    let filter_w = (ui.available_width() - 42.0).max(120.0);
+                    singleline_input_30(
+                        ui,
+                        &mut self.history_query,
+                        "Filter recent turns...",
+                        filter_w,
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if icon_square_button(ui, p, glass, Icon::Close, false, "Close history")
@@ -2958,12 +2930,23 @@ impl SkyStrikeApp {
                     {
                         continue;
                     }
+                    if shown > 0 {
+                        let sep_w = ui.available_width();
+                        let (sep_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(sep_w, 1.0), Sense::hover());
+                        ui.painter().hline(
+                            sep_rect.x_range(),
+                            sep_rect.center().y,
+                            Stroke::new(1.0, glass.border),
+                        );
+                    }
                     shown += 1;
+                    // Flat borderless tonal row (no nested bordered card inside History drawer).
                     egui::Frame::new()
-                        .fill(glass.pill_bg)
-                        .stroke(Stroke::new(1.0, glass.border))
-                        .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(10, 6))
+                        .fill(Color32::TRANSPARENT)
+                        .stroke(Stroke::NONE)
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::symmetric(4, 5))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             ui.spacing_mut().item_spacing.y = 3.0;
@@ -3812,12 +3795,7 @@ impl SkyStrikeApp {
         }
 
         let q = normalized_search(&self.search);
-        let favorites: Vec<PinnedModel> = s
-            .pinned_models
-            .iter()
-            .filter(|pin| s.in_catalog(pin) && pin_matches_query(pin, &q))
-            .cloned()
-            .collect();
+        let favorites = picker_favorites(s, &self.search);
         let groups = picker_groups(s, &self.search);
         let show_instant = !self.picker_favorites_only
             && (q.is_empty() || "instant commands only local".contains(q.as_str()));
@@ -3913,6 +3891,7 @@ impl SkyStrikeApp {
                                 [search_w, 30.0],
                                 egui::TextEdit::singleline(&mut self.search)
                                     .hint_text("Search models… (↑↓ Enter)")
+                                    .vertical_align(Align::Center)
                                     .margin(Margin::symmetric(10, 5)),
                             );
                             if std::mem::take(&mut self.focus_search) {
@@ -3966,30 +3945,18 @@ impl SkyStrikeApp {
                                     ReasoningEffort::Low,
                                 ] {
                                     let active = s.reasoning_effort == effort;
-                                    let btn = egui::Button::new(
-                                        RichText::new(effort_label(effort))
-                                            .font(font_semibold(12.0))
-                                            .color(if active {
-                                                p.accent_ink
-                                            } else {
-                                                p.text_secondary
-                                            }),
-                                    )
-                                    .fill(if active { p.accent } else { glass.card_bg })
-                                    .stroke(Stroke::new(
-                                        1.0,
-                                        if active { p.accent } else { glass.border },
-                                    ))
-                                    .corner_radius(CornerRadius::same(12))
-                                    .min_size(Vec2::new(0.0, 28.0));
-                                    if ui.add(btn).clicked() {
+                                    if compact_pill_button(ui, p, effort_label(effort), active)
+                                        .clicked()
+                                    {
                                         self.session.send(LiveSessionCommand::SetEffort(effort));
                                     }
                                 }
-                                ui.label(
-                                    RichText::new("Reasoning effort")
-                                        .font(font_body(12.0))
-                                        .color(p.text_secondary),
+                                centered_label_h(
+                                    ui,
+                                    28.0,
+                                    "Reasoning effort",
+                                    font_body(12.0),
+                                    p.text_secondary,
                                 );
                             });
                         });
@@ -4526,27 +4493,27 @@ impl SkyStrikeApp {
                     });
                     // Quick Spoken Replies & Trigger Mode toggles right above the scroll area.
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("Spoken replies")
-                                .font(font_semibold(12.0))
-                                .color(p.text_secondary),
+                        centered_label_h(
+                            ui,
+                            28.0,
+                            "Spoken replies",
+                            font_semibold(12.0),
+                            p.text_secondary,
                         );
                         let mute_label = if s.tts_muted { "Muted" } else { "On" };
                         if compact_pill_button(ui, p, mute_label, !s.tts_muted).clicked() {
                             self.session
                                 .send(LiveSessionCommand::SetTtsMuted(!s.tts_muted));
                         }
-                        ui.label(
-                            RichText::new(s.voice_label())
-                                .font(font_body(12.0))
-                                .color(p.weak_text),
-                        );
+                        centered_label_h(ui, 28.0, s.voice_label(), font_body(12.0), p.weak_text);
                     });
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("Trigger")
-                                .font(font_semibold(12.0))
-                                .color(p.text_secondary),
+                        centered_label_h(
+                            ui,
+                            28.0,
+                            "Trigger",
+                            font_semibold(12.0),
+                            p.text_secondary,
                         );
                         if compact_pill_button(ui, p, "Continuous", !s.ptt_mode).clicked()
                             && s.ptt_mode
@@ -4616,27 +4583,49 @@ impl SkyStrikeApp {
         if r.is_subscription() {
             let connected = s.configured_routes.contains(&r);
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                ui.painter().circle_filled(
-                    dot_rect.center(),
-                    3.5,
-                    if connected { p.ok_dot } else { p.weak_text },
+                ui.spacing_mut().item_spacing.x = 8.0;
+                ui.allocate_ui_with_layout(
+                    Vec2::new(136.0, 30.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_size(Vec2::new(136.0, 30.0));
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        ui.painter().circle_filled(
+                            dot_rect.center(),
+                            3.5,
+                            if connected { p.ok_dot } else { p.weak_text },
+                        );
+                        ui.label(
+                            RichText::new(provider_name(r))
+                                .font(font_semibold(13.0))
+                                .color(p.text),
+                        );
+                    },
                 );
-                ui.label(
-                    RichText::new(provider_name(r))
-                        .font(font_semibold(13.0))
-                        .color(p.text),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(88.0, 30.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_size(Vec2::new(88.0, 30.0));
+                        if connected {
+                            inline_tag_pill(
+                                ui,
+                                "Connected",
+                                live_ok_pill_bg(p, ui.visuals().dark_mode),
+                                p.ok_dot,
+                                p.ok_dot,
+                            );
+                        } else {
+                            ui.label(
+                                RichText::new("Not signed in")
+                                    .font(font_body(12.0))
+                                    .color(p.weak_text),
+                            );
+                        }
+                    },
                 );
-                if connected {
-                    inline_tag_pill(
-                        ui,
-                        "Connected",
-                        live_ok_pill_bg(p, ui.visuals().dark_mode),
-                        p.ok_dot,
-                        p.ok_dot,
-                    );
-                }
                 let btn_label = if connected {
                     "Re-authenticate"
                 } else {
@@ -4659,20 +4648,17 @@ impl SkyStrikeApp {
             });
         } else if r.env_var_name().is_some() {
             if r == ProviderRoute::AzureOpenAi {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.custom_id)
-                        .hint_text("Azure deployment ID"),
-                );
+                singleline_input_30(ui, &mut self.custom_id, "Azure deployment ID", 248.0);
                 self.azure_key_notice(ui, s);
             }
             ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.provider_key_input)
-                        .password(true)
-                        .hint_text(format!("Paste {} API key", provider_name(r)))
-                        .desired_width(248.),
+                password_input_30(
+                    ui,
+                    &mut self.provider_key_input,
+                    &format!("Paste {} API key", provider_name(r)),
+                    248.0,
                 );
-                if ui.button("Use key").clicked() {
+                if quiet_pill_button(ui, p, "Use key", false).clicked() {
                     self.session.send(LiveSessionCommand::SaveProviderKey {
                         preferred_route: Some(r),
                         azure_target: self.azure_target(s),
@@ -4695,6 +4681,7 @@ impl SkyStrikeApp {
             self.azure_key_notice(ui, s);
         }
         ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().interact_size.y = 30.0;
             let old_route = self.key_route;
             egui::ComboBox::from_id_salt("key-provider")
                 .selected_text(self.key_route.map_or("Detect provider", provider_name))
@@ -4712,13 +4699,8 @@ impl SkyStrikeApp {
             if old_route != self.key_route {
                 self.provider_key_input.clear();
             }
-            ui.add(
-                egui::TextEdit::singleline(&mut self.provider_key_input)
-                    .password(true)
-                    .hint_text("Paste API key")
-                    .desired_width(190.),
-            );
-            if ui.button("Use key").clicked() {
+            password_input_30(ui, &mut self.provider_key_input, "Paste API key", 210.0);
+            if quiet_pill_button(ui, p, "Use key", false).clicked() {
                 self.session.send(LiveSessionCommand::SaveProviderKey {
                     key: std::mem::take(&mut self.provider_key_input),
                     preferred_route: self.key_route,
@@ -4735,18 +4717,22 @@ impl SkyStrikeApp {
         );
         if let Some(route) = self.key_route {
             ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.custom_id)
-                        .hint_text("Exact model or deployment ID"),
+                singleline_input_30(
+                    ui,
+                    &mut self.custom_id,
+                    "Exact model or deployment ID",
+                    240.0,
                 );
-                if ui.button("Use model").clicked() && !self.custom_id.trim().is_empty() {
+                if quiet_pill_button(ui, p, "Use model", false).clicked()
+                    && !self.custom_id.trim().is_empty()
+                {
                     let pin = model_pin(route, self.custom_id.trim(), s);
                     self.session
                         .send(LiveSessionCommand::AddCustomModel(pin.clone()));
                     self.custom_id.clear();
                     self.pick(pin, None);
                 }
-                if ui.button("Remove saved key").clicked() {
+                if quiet_pill_button(ui, p, "Remove saved key", false).clicked() {
                     self.session.send(LiveSessionCommand::ClearProviderKey {
                         route,
                         azure_target: self.azure_target(s),
@@ -4756,10 +4742,8 @@ impl SkyStrikeApp {
         }
         ui.collapsing("Custom deployment endpoint (Azure HTTPS)", |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.azure_input).hint_text("HTTPS base URL"),
-                );
-                if ui.button("Use endpoint").clicked() {
+                singleline_input_30(ui, &mut self.azure_input, "HTTPS base URL", 260.0);
+                if quiet_pill_button(ui, p, "Use endpoint", false).clicked() {
                     self.provider_key_input.clear();
                     self.session.send(LiveSessionCommand::SetAzureEndpoint(
                         self.azure_input.clone(),
@@ -4770,6 +4754,12 @@ impl SkyStrikeApp {
     }
 
     fn listening_menu(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
+        if let Some(e) = &s.download_error {
+            ui.add(
+                egui::Label::new(RichText::new(e).font(font_body(12.0)).color(p.warn_text)).wrap(),
+            );
+            ui.add_space(4.0);
+        }
         self.render_mic_engine_status_strip(ui, p, s);
         ui.add_space(4.0);
         self.render_live_websocket_row(ui, p, s);
@@ -4777,12 +4767,10 @@ impl SkyStrikeApp {
         self.render_speech_engine_cards(ui, p, s);
         ui.add_space(5.0);
         // Trigger mode (Continuous vs Push-to-Talk only) wired to LiveSessionCommand::SetPttMode.
+        let avail_w = ui.available_width().max(180.0);
+        let label_col = if avail_w >= 540.0 { 92.0 } else { 84.0 };
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("Trigger mode")
-                    .font(font_semibold(12.5))
-                    .color(p.text_secondary),
-            );
+            form_label(ui, "Trigger mode", label_col, p.text_secondary);
             if quiet_pill_button(ui, p, "Continuous + Right Ctrl", !s.ptt_mode)
                 .on_hover_text("Click the mic button to stay open, or hold Right Ctrl anytime")
                 .clicked()
@@ -4800,8 +4788,8 @@ impl SkyStrikeApp {
         });
         ui.add_space(3.0);
         // Local Whisper server configuration + Text only toggle on a unified responsive row.
-        let avail_w = ui.available_width().max(180.0);
         ui.horizontal_wrapped(|ui| {
+            form_label(ui, "Fallback", label_col, p.text_secondary);
             if quiet_pill_button(ui, p, "Text only", s.text_only).clicked() {
                 self.session.send(LiveSessionCommand::TextOnly);
                 self.close_switcher();
@@ -4818,11 +4806,12 @@ impl SkyStrikeApp {
                 ));
                 self.close_switcher();
             }
-            let url_w = (avail_w - 430.0).clamp(160.0, 290.0);
-            ui.add(
-                egui::TextEdit::singleline(&mut self.whisper_url_input)
-                    .hint_text("Local Whisper URL (http://127.0.0.1:8788/...)")
-                    .desired_width(url_w),
+            let url_w = (avail_w - 520.0).clamp(160.0, 280.0);
+            singleline_input_30(
+                ui,
+                &mut self.whisper_url_input,
+                "Local Whisper URL (http://127.0.0.1:8788/...)",
+                url_w,
             );
             if quiet_pill_button(ui, p, "Save URL", false)
                 .on_hover_text("Save a local loopback Whisper endpoint")
@@ -4850,11 +4839,8 @@ impl SkyStrikeApp {
         });
         ui.add_space(3.0);
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new("Microphone")
-                    .font(font_semibold(12.5))
-                    .color(p.text_secondary),
-            );
+            ui.spacing_mut().interact_size.y = 30.0;
+            form_label(ui, "Microphone", label_col, p.text_secondary);
             let selected = s.microphone.as_ref().map_or("System default", |id| {
                 self.audio_endpoints
                     .iter()
@@ -4862,7 +4848,7 @@ impl SkyStrikeApp {
                     .map_or("Device unavailable", |ep| ep.name.as_str())
             });
             egui::ComboBox::from_id_salt("microphone")
-                .width((avail_w * 0.28).clamp(150.0, 220.0))
+                .width((avail_w * 0.25).clamp(150.0, 210.0))
                 .selected_text(selected)
                 .show_ui(ui, |ui| {
                     if ui
@@ -4900,10 +4886,12 @@ impl SkyStrikeApp {
                 self.view = StudioView::Workspace;
             }
             ui.add_space(6.0);
-            ui.label(
-                RichText::new("Acceleration")
-                    .font(font_semibold(12.5))
-                    .color(p.text_secondary),
+            centered_label_h(
+                ui,
+                30.0,
+                "Acceleration",
+                font_semibold(12.5),
+                p.text_secondary,
             );
             for (a, label, tip) in [
                 (
@@ -4974,7 +4962,7 @@ impl SkyStrikeApp {
         if let Some(status) = &s.kitten_tts_status {
             ui.label(
                 RichText::new(status)
-                    .font(font_body(11.5))
+                    .font(font_body(12.0))
                     .color(p.text_secondary),
             );
         }
@@ -5078,9 +5066,6 @@ impl SkyStrikeApp {
                     self.view = StudioView::Workspace;
                 }
             }
-            if let Some(e) = &s.download_error {
-                ui.colored_label(p.warn_text, e);
-            }
             if !s.catalog.is_empty() {
                 ui.collapsing("Cached voice files", |ui| {
                     if ui.button("Refresh").clicked() {
@@ -5129,11 +5114,7 @@ impl SkyStrikeApp {
         ui.add_space(10.0);
         studio_card(ui, p, "Appearance", |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Theme")
-                        .font(font_semibold(12.5))
-                        .color(p.text_secondary),
-                );
+                form_label(ui, "Theme", 64.0, p.text_secondary);
                 for (theme, text) in [
                     (ThemeChoice::Dark, "Dark"),
                     (ThemeChoice::Light, "Light"),
@@ -5170,7 +5151,7 @@ impl SkyStrikeApp {
             self.speaking_menu(ui, p, s);
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.text_edit_singleline(&mut self.live_tts_phrase);
+                singleline_input_30(ui, &mut self.live_tts_phrase, "Sample spoken phrase", 280.0);
                 if quiet_pill_button_enabled(ui, p, "Play sample", false, !s.tts_muted).clicked() {
                     self.session
                         .send(LiveSessionCommand::SpeakTest(self.live_tts_phrase.clone()));
@@ -5187,19 +5168,21 @@ impl SkyStrikeApp {
             .font(font_body(13.0))
             .color(p.text_secondary),
         );
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
         studio_card(ui, p, "Active model & connection", |ui| {
             let (verify_text, verify_col) = verification_label(s, p);
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new(s.active_model.display_summary())
-                        .font(font_semibold(14.0))
-                        .color(p.text),
+                centered_label_h(
+                    ui,
+                    24.0,
+                    &s.active_model.display_summary(),
+                    font_semibold(14.0),
+                    p.text,
                 );
                 inline_tag_pill(ui, &verify_text, p.surface, verify_col, verify_col);
             });
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             let can_test = s.active_model.route.is_some()
                 && !matches!(s.selection().verification, Verification::Testing);
             ui.horizontal_wrapped(|ui| {
@@ -5225,12 +5208,12 @@ impl SkyStrikeApp {
             self.connection_notice(ui, p, s);
         });
 
-        ui.add_space(12.0);
+        ui.add_space(8.0);
         studio_card(ui, p, "API keys & custom model ID", |ui| {
             self.key_form(ui, p, s);
         });
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         studio_card(ui, p, "Connected accounts", |ui| {
             let routes = [
                 ProviderRoute::AntigravityCli,
@@ -5258,7 +5241,7 @@ impl SkyStrikeApp {
             }
         });
 
-        ui.add_space(10.0);
+        ui.add_space(8.0);
         studio_card(ui, p, "Local model servers", |ui| {
             ui.label(
                 RichText::new(
@@ -5267,29 +5250,34 @@ impl SkyStrikeApp {
                 .font(font_body(12.0))
                 .color(p.text_secondary),
             );
-            ui.add_space(6.0);
+            ui.add_space(4.0);
             let mut save_endpoint: Option<(ProviderRoute, String)> = None;
             let avail_w = ui.available_width();
             for (route, input) in &mut self.local_endpoint_inputs {
                 let running = s.configured_routes.contains(route);
                 ui.horizontal_wrapped(|ui| {
-                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                    ui.painter().circle_filled(
-                        dot_rect.center(),
-                        3.5,
-                        if running { p.ok_dot } else { p.weak_text },
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(104.0, 30.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            ui.set_min_size(Vec2::new(104.0, 30.0));
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (dot_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                            ui.painter().circle_filled(
+                                dot_rect.center(),
+                                3.5,
+                                if running { p.ok_dot } else { p.weak_text },
+                            );
+                            ui.label(
+                                RichText::new(provider_pill_name(*route))
+                                    .font(font_semibold(13.0))
+                                    .color(p.text),
+                            );
+                        },
                     );
-                    ui.label(
-                        RichText::new(provider_pill_name(*route))
-                            .font(font_semibold(13.0))
-                            .color(p.text),
-                    );
-                    let url_w = (avail_w - 220.0).clamp(160.0, 320.0);
-                    ui.add(
-                        egui::TextEdit::singleline(input)
-                            .hint_text(route.default_base_url())
-                            .desired_width(url_w),
-                    );
+                    let url_w = (avail_w - 280.0).clamp(180.0, 320.0);
+                    singleline_input_30(ui, input, route.default_base_url(), url_w);
                     if quiet_pill_button(ui, p, "Save", false)
                         .on_hover_text(format!(
                             "Save local {} server URL and refresh models",
@@ -5299,10 +5287,12 @@ impl SkyStrikeApp {
                     {
                         save_endpoint = Some((*route, input.clone()));
                     }
-                    ui.label(
-                        RichText::new(if running { "Running" } else { "Not detected" })
-                            .font(font_body(12.0))
-                            .color(if running { p.ok_dot } else { p.weak_text }),
+                    centered_label_h(
+                        ui,
+                        30.0,
+                        if running { "Running" } else { "Not detected" },
+                        font_body(12.0),
+                        if running { p.ok_dot } else { p.weak_text },
                     );
                 });
             }
@@ -5473,7 +5463,7 @@ impl SkyStrikeApp {
                     self.audio_endpoints.len(),
                     self.gpu_adapters.len()
                 ))
-                .font(font_mono(11.5))
+                .font(font_mono(12.0))
                 .color(p.weak_text),
             );
             for gpu in &self.gpu_adapters {
@@ -5505,12 +5495,9 @@ impl SkyStrikeApp {
             .is_some_and(|t| !t.trim().is_empty());
 
         studio_card(ui, p, "Execution mode and safety", |ui| {
+            let safety_label_w = 142.0;
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Mode")
-                        .font(font_semibold(13.0))
-                        .color(p.text),
-                );
+                form_label(ui, "Mode", safety_label_w, p.text);
                 for (mode, label) in [
                     (AgentMode::DryRun, "Dry-Run (preview)"),
                     (AgentMode::Guide, "Guide (point & explain)"),
@@ -5532,13 +5519,9 @@ impl SkyStrikeApp {
                     }
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Confirmation")
-                        .font(font_semibold(13.0))
-                        .color(p.text),
-                );
+                form_label(ui, "Confirmation", safety_label_w, p.text);
                 for (perm, label) in [
                     (PermissionMode::RequestReview, "Ask before sensitive"),
                     (PermissionMode::Auto, "Auto (ask for critical actions)"),
@@ -5551,17 +5534,14 @@ impl SkyStrikeApp {
                     }
                 }
             });
-            ui.add_space(8.0);
+            ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Private target app")
-                        .font(font_semibold(13.0))
-                        .color(p.text),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.private_app_input)
-                        .desired_width(190.0)
-                        .hint_text("notepad.exe, code.exe..."),
+                form_label(ui, "Private target app", safety_label_w, p.text);
+                singleline_input_30(
+                    ui,
+                    &mut self.private_app_input,
+                    "notepad.exe, code.exe...",
+                    200.0,
                 );
                 let can_bind = !self.private_app_input.trim().is_empty();
                 if primary_button_enabled(ui, p, "Bind app", can_bind)
@@ -5587,23 +5567,22 @@ impl SkyStrikeApp {
             });
             if !has_private_target {
                 ui.add_space(2.0);
-                ui.label(
-                    RichText::new(
-                        "Bind a specific app to restrict all actions to that window in Background mode.",
-                    )
-                    .font(font_body(12.0))
-                    .color(p.weak_text),
-                );
+                ui.horizontal(|ui| {
+                    ui.add_space(safety_label_w + 8.0);
+                    ui.label(
+                        RichText::new(
+                            "Bind a specific app to restrict all actions to that window in Background mode.",
+                        )
+                        .font(font_body(12.0))
+                        .color(p.weak_text),
+                    );
+                });
             }
             ui.add_space(8.0);
             ui.separator();
             ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Screen target badges")
-                        .font(font_semibold(13.0))
-                        .color(p.text),
-                );
+                form_label(ui, "Screen target badges", safety_label_w, p.text);
                 if quiet_pill_button(
                     ui,
                     p,
@@ -5618,12 +5597,12 @@ impl SkyStrikeApp {
                 {
                     self.toggle_overlay();
                 }
-                ui.label(
-                    RichText::new(
-                        "Label interactive buttons on the tracked window for spoken selection.",
-                    )
-                    .font(font_body(12.0))
-                    .color(p.weak_text),
+                centered_label_h(
+                    ui,
+                    30.0,
+                    "Label interactive buttons on the tracked window for spoken selection.",
+                    font_body(12.0),
+                    p.weak_text,
                 );
             });
         });
@@ -5717,16 +5696,8 @@ impl SkyStrikeApp {
 
         studio_card(ui, p, "Reusable workflow", |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Name")
-                        .font(font_semibold(12.5))
-                        .color(p.text_secondary),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.workflow_name)
-                        .desired_width(190.0)
-                        .hint_text("find-and-jump"),
-                );
+                centered_label_h(ui, 30.0, "Name", font_semibold(12.5), p.text_secondary);
+                singleline_input_30(ui, &mut self.workflow_name, "find-and-jump", 190.0);
                 if quiet_pill_button(ui, p, "Compile & preview", false).clicked() {
                     self.evaluate_workflow();
                 }
@@ -5791,7 +5762,9 @@ impl SkyStrikeApp {
             );
             let fields_changed = ui
                 .add(
-                    egui::TextEdit::singleline(&mut self.workflow_fields)
+                    egui::TextEdit::multiline(&mut self.workflow_fields)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_rows(2)
                         .desired_width(f32::INFINITY),
                 )
                 .changed();
@@ -5831,11 +5804,7 @@ impl SkyStrikeApp {
                 let mut delete_name: Option<String> = None;
                 for wf in &s.saved_workflows {
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(&wf.name)
-                                .font(font_semibold(12.5))
-                                .color(p.text),
-                        );
+                        centered_label_h(ui, 30.0, &wf.name, font_semibold(12.5), p.text);
                         if quiet_pill_button(ui, p, "Load", false).clicked() {
                             load_wf = Some(wf.clone());
                         }
@@ -5861,10 +5830,12 @@ impl SkyStrikeApp {
         let policy = McpApprovalPolicy::from_permission(self.permission);
         studio_card(ui, p, "MCP tool servers", |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Active approval policy:")
-                        .font(font_semibold(12.5))
-                        .color(p.text_secondary),
+                centered_label_h(
+                    ui,
+                    24.0,
+                    "Active approval policy:",
+                    font_semibold(12.5),
+                    p.text_secondary,
                 );
                 inline_tag_pill(
                     ui,
@@ -5881,21 +5852,14 @@ impl SkyStrikeApp {
             );
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.mcp_name_input)
-                        .hint_text("Server name")
-                        .desired_width(130.0),
+                singleline_input_30(ui, &mut self.mcp_name_input, "Server name", 136.0);
+                singleline_input_30(
+                    ui,
+                    &mut self.mcp_cmd_input,
+                    "Command (npx, uvx, node)",
+                    196.0,
                 );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.mcp_cmd_input)
-                        .hint_text("Command (npx, uvx, node)")
-                        .desired_width(190.0),
-                );
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.mcp_args_input)
-                        .hint_text("Arguments (optional)")
-                        .desired_width(190.0),
-                );
+                singleline_input_30(ui, &mut self.mcp_args_input, "Arguments (optional)", 196.0);
                 let can_add =
                     !self.mcp_name_input.trim().is_empty() && !self.mcp_cmd_input.trim().is_empty();
                 if primary_button_enabled(ui, p, "Add server", can_add)
@@ -5935,20 +5899,13 @@ impl SkyStrikeApp {
                         .unwrap_or("Not connected yet");
                     ui.separator();
                     ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new(&server.name)
-                                .font(font_semibold(13.0))
-                                .color(p.text),
-                        );
-                        ui.label(
-                            RichText::new(if server.args.is_empty() {
-                                server.command.clone()
-                            } else {
-                                format!("{} {}", server.command, server.args.join(" "))
-                            })
-                            .font(font_mono(12.0))
-                            .color(p.weak_text),
-                        );
+                        centered_label_h(ui, 30.0, &server.name, font_semibold(13.0), p.text);
+                        let cmd_text = if server.args.is_empty() {
+                            server.command.clone()
+                        } else {
+                            format!("{} {}", server.command, server.args.join(" "))
+                        };
+                        centered_label_h(ui, 30.0, &cmd_text, font_mono(12.0), p.weak_text);
                         if quiet_pill_button_enabled(
                             ui,
                             p,
@@ -6015,84 +5972,103 @@ impl SkyStrikeApp {
         ui.add_space(10.0);
 
         studio_card(ui, p, "Live session health", |ui| {
+            let diag_label_w = 100.0;
             let (verify_text, verify_col) = verification_label(snap, p);
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Active model")
-                        .font(font_body(12.0))
-                        .color(p.weak_text),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(diag_label_w, 24.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_size(Vec2::new(diag_label_w, 24.0));
+                        ui.label(
+                            RichText::new("Active model")
+                                .font(font_body(12.0))
+                                .color(p.weak_text),
+                        );
+                    },
                 );
-                ui.label(
-                    RichText::new(snap.active_model.display_summary())
-                        .font(font_semibold(12.5))
-                        .color(p.text),
+                centered_label_h(
+                    ui,
+                    24.0,
+                    &snap.active_model.display_summary(),
+                    font_semibold(12.5),
+                    p.text,
                 );
                 inline_tag_pill(ui, &verify_text, p.surface, verify_col, verify_col);
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Speech")
-                        .font(font_body(12.0))
-                        .color(p.weak_text),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(diag_label_w, 24.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_size(Vec2::new(diag_label_w, 24.0));
+                        ui.label(
+                            RichText::new("Speech")
+                                .font(font_body(12.0))
+                                .color(p.weak_text),
+                        );
+                    },
                 );
-                ui.label(
-                    RichText::new(format!(
-                        "{} · {}",
-                        snap.actual_engine_label,
-                        if snap.actual_accelerator_label.is_empty() {
-                            "Idle"
-                        } else {
-                            snap.actual_accelerator_label.as_str()
-                        }
-                    ))
-                    .font(font_semibold(12.5))
-                    .color(p.text),
+                let speech_summary = format!(
+                    "{} · {}",
+                    snap.actual_engine_label,
+                    if snap.actual_accelerator_label.is_empty() {
+                        "Idle"
+                    } else {
+                        snap.actual_accelerator_label.as_str()
+                    }
                 );
+                centered_label_h(ui, 24.0, &speech_summary, font_semibold(12.5), p.text);
                 if let Some(ms) = snap.last_transcribe_ms {
-                    ui.label(
-                        RichText::new(format!("({ms} ms last transcription)"))
-                            .font(font_mono(12.0))
-                            .color(p.ok_dot),
+                    centered_label_h(
+                        ui,
+                        24.0,
+                        &format!("({ms} ms last transcription)"),
+                        font_mono(12.0),
+                        p.ok_dot,
                     );
                 }
             });
             ui.horizontal_wrapped(|ui| {
-                ui.label(
-                    RichText::new("Safety mode")
-                        .font(font_body(12.0))
-                        .color(p.weak_text),
+                ui.allocate_ui_with_layout(
+                    Vec2::new(diag_label_w, 24.0),
+                    Layout::left_to_right(Align::Center),
+                    |ui| {
+                        ui.set_min_size(Vec2::new(diag_label_w, 24.0));
+                        ui.label(
+                            RichText::new("Safety mode")
+                                .font(font_body(12.0))
+                                .color(p.weak_text),
+                        );
+                    },
                 );
-                ui.label(
-                    RichText::new(mode_short_label(self.mode))
-                        .font(font_semibold(12.5))
-                        .color(p.text),
+                centered_label_h(
+                    ui,
+                    24.0,
+                    mode_short_label(self.mode),
+                    font_semibold(12.5),
+                    p.text,
                 );
-                ui.label(RichText::new("·").color(p.weak_text));
-                ui.label(
-                    RichText::new("Target window")
-                        .font(font_body(12.0))
-                        .color(p.weak_text),
+                centered_label_h(ui, 24.0, "·", font_body(12.0), p.weak_text);
+                centered_label_h(ui, 24.0, "Target window", font_body(12.0), p.weak_text);
+                centered_label_h(
+                    ui,
+                    24.0,
+                    snap.target_window_summary
+                        .as_deref()
+                        .unwrap_or("None detected"),
+                    font_body(12.5),
+                    p.text_secondary,
                 );
-                ui.label(
-                    RichText::new(
-                        snap.target_window_summary
-                            .as_deref()
-                            .unwrap_or("None detected"),
-                    )
-                    .font(font_body(12.5))
-                    .color(p.text_secondary),
-                );
-                ui.label(RichText::new("·").color(p.weak_text));
-                ui.label(
-                    RichText::new(format!(
-                        "Turns {} · Audio devices {} · GPUs {}",
-                        snap.turn_log.len(),
-                        self.audio_endpoints.len(),
-                        self.gpu_adapters.len()
-                    ))
-                    .font(font_body(12.0))
-                    .color(p.weak_text),
-                );
+                let mut meta = vec![format!("Turns {}", snap.turn_log.len())];
+                if !self.audio_endpoints.is_empty() {
+                    meta.push(format!("Audio devices {}", self.audio_endpoints.len()));
+                }
+                if !self.gpu_adapters.is_empty() {
+                    meta.push(format!("GPUs {}", self.gpu_adapters.len()));
+                }
+                centered_label_h(ui, 24.0, "·", font_body(12.0), p.weak_text);
+                centered_label_h(ui, 24.0, &meta.join(" · "), font_body(12.0), p.weak_text);
             });
         });
 
@@ -6103,14 +6079,14 @@ impl SkyStrikeApp {
                     self.session.send(LiveSessionCommand::RunWebRtcSelfTest);
                 }
                 if let Some(summary) = &snap.webrtc_selftest_summary {
-                    ui.label(RichText::new(summary).font(font_mono(12.0)).color(p.ok_dot));
+                    centered_label_h(ui, 30.0, summary, font_mono(12.0), p.ok_dot);
                 } else {
-                    ui.label(
-                        RichText::new(
-                            "Run a local audio/video loopback check to verify the media pipeline.",
-                        )
-                        .font(font_body(12.5))
-                        .color(p.text_secondary),
+                    centered_label_h(
+                        ui,
+                        30.0,
+                        "Run a local audio/video loopback check to verify the media pipeline.",
+                        font_body(12.5),
+                        p.text_secondary,
                     );
                 }
             });
@@ -6252,15 +6228,18 @@ impl SkyStrikeApp {
         }
 
         let mut picked: Option<PaletteAction> = None;
+        let mut kb_moved = false;
         ctx.input_mut(|i| {
             if !filtered.is_empty() {
                 if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
                     self.palette_highlight = (self.palette_highlight + 1) % filtered.len();
+                    kb_moved = true;
                 } else if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
                     self.palette_highlight = self
                         .palette_highlight
                         .checked_sub(1)
                         .unwrap_or(filtered.len() - 1);
+                    kb_moved = true;
                 } else if i.consume_key(Modifiers::NONE, Key::Enter) {
                     picked = Some(filtered[self.palette_highlight].action);
                 }
@@ -6275,10 +6254,12 @@ impl SkyStrikeApp {
                     .color(p.text),
             );
             ui.add_space(6.0);
-            let search_edit = ui.add(
+            let search_edit = ui.add_sized(
+                [ui.available_width(), 30.0],
                 egui::TextEdit::singleline(&mut self.palette_query)
                     .hint_text("Search views, voice controls, or theme… (↑↓ Enter)")
-                    .desired_width(f32::INFINITY),
+                    .vertical_align(Align::Center)
+                    .margin(Margin::symmetric(8, 5)),
             );
             if std::mem::take(&mut self.focus_palette) {
                 search_edit.request_focus();
@@ -6310,7 +6291,11 @@ impl SkyStrikeApp {
                         .stroke(Stroke::new(1.0, if focused { p.accent } else { p.border }))
                         .corner_radius(CornerRadius::same(8))
                         .min_size(Vec2::new(420.0, 34.0));
-                        if ui.add(row).clicked() {
+                        let resp = ui.add(row);
+                        if kb_moved && focused {
+                            resp.scroll_to_me(Some(Align::Center));
+                        }
+                        if resp.clicked() {
                             picked = Some(entry.action);
                         }
                     }
@@ -7011,7 +6996,103 @@ fn paint_thinking_shimmer_bar(
     clipped.add(mesh);
 }
 
-fn paint_mini_mic_waveform(ui: &mut egui::Ui, p: &Palette, vu_rms: f32, time_sec: f64) {
+/// Formats a compiled workflow action in imperative/future tense for pre-run previews
+/// so compiled steps never read as already executed.
+fn preview_workflow_command(cmd: &skystrike_core::ActionCommand) -> String {
+    use skystrike_core::ActionCommand;
+    match cmd {
+        ActionCommand::Scroll { dy, .. } if *dy < 0 => "Scroll down".into(),
+        ActionCommand::Scroll { dy, .. } if *dy > 0 => "Scroll up".into(),
+        ActionCommand::Scroll { .. } => "Scroll".into(),
+        ActionCommand::Click { x, y, .. } => format!("Click ({x}, {y})"),
+        ActionCommand::DoubleClick { x, y } => format!("Double-click ({x}, {y})"),
+        ActionCommand::RightClick { x, y } => format!("Right-click ({x}, {y})"),
+        ActionCommand::Drag { x1, y1, x2, y2 } => format!("Drag ({x1}, {y1}) -> ({x2}, {y2})"),
+        ActionCommand::ClickElement { id } => format!("Click item #{id}"),
+        ActionCommand::TypeElement { id, text } => format!("Type \"{text}\" into #{id}"),
+        ActionCommand::Move { x, y } => format!("Move cursor to ({x}, {y})"),
+        ActionCommand::Type { text } => format!("Type \"{text}\""),
+        ActionCommand::Press { combo } => format!("Press {combo}"),
+        ActionCommand::InvokeElement { name } => format!("Click \"{name}\""),
+        ActionCommand::FocusWindow { title } => format!("Focus \"{title}\""),
+        ActionCommand::CloseWindow { title } => format!("Close \"{title}\""),
+        ActionCommand::OpenUrl { url } => format!("Open {url}"),
+        ActionCommand::LaunchApp { target } => format!("Open {target}"),
+        ActionCommand::Wait { ms } => format!("Wait {ms} ms"),
+        other => crate::session::humanize_command(other),
+    }
+}
+
+/// Renders a fixed-width form label vertically centered to a 30px control row.
+fn form_label(ui: &mut egui::Ui, text: &str, width: f32, color: Color32) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(width, 30.0),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.set_min_size(Vec2::new(width, 30.0));
+            ui.label(RichText::new(text).font(font_semibold(12.5)).color(color));
+        },
+    );
+}
+
+/// Renders an inline text label vertically centered inside an explicit row height.
+fn centered_label_h(
+    ui: &mut egui::Ui,
+    height: f32,
+    text: &str,
+    font: egui::FontId,
+    color: Color32,
+) {
+    let w = measure_text_width(ui, text, font.clone()).ceil() + 2.0;
+    ui.allocate_ui_with_layout(
+        Vec2::new(w, height),
+        Layout::left_to_right(Align::Center),
+        |ui| {
+            ui.label(RichText::new(text).font(font).color(color));
+        },
+    );
+}
+
+/// Single-line input styled at exact 30px height with vertically centered text to match buttons.
+fn singleline_input_30(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+) -> egui::Response {
+    ui.add_sized(
+        [width, 30.0],
+        egui::TextEdit::singleline(text)
+            .hint_text(hint)
+            .vertical_align(Align::Center)
+            .margin(Margin::symmetric(8, 5)),
+    )
+}
+
+/// Password single-line input styled at exact 30px height with vertically centered text.
+fn password_input_30(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    hint: &str,
+    width: f32,
+) -> egui::Response {
+    ui.add_sized(
+        [width, 30.0],
+        egui::TextEdit::singleline(text)
+            .password(true)
+            .hint_text(hint)
+            .vertical_align(Align::Center)
+            .margin(Margin::symmetric(8, 5)),
+    )
+}
+
+fn paint_mini_mic_waveform(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    vu_rms: f32,
+    time_sec: f64,
+    reduced_motion: bool,
+) {
     let bars = 7usize;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(30.0, 14.0), Sense::hover());
     let level = vu_rms.clamp(0.0, 1.0);
@@ -7019,7 +7100,11 @@ fn paint_mini_mic_waveform(ui: &mut egui::Ui, p: &Palette, vu_rms: f32, time_sec
     for i in 0..bars {
         let dist = ((i as f32) - 3.0).abs() / 3.0;
         let env = 0.4 + 0.6 * (1.0 - dist * dist);
-        let wave = (0.5 + 0.5 * (time_sec * 8.0 + i as f64 * 0.9).sin()) as f32;
+        let wave = if reduced_motion {
+            0.0
+        } else {
+            (0.5 + 0.5 * (time_sec * 8.0 + i as f64 * 0.9).sin()) as f32
+        };
         let h = (3.0 + (rect.height() - 3.0) * env * (level * 0.85 + 0.15 * wave))
             .clamp(3.0, rect.height());
         let cx = rect.left() + step * (i as f32 + 0.5);
@@ -8568,41 +8653,45 @@ mod tests {
         capture_state(&mut s, DemoState::Switcher);
         let custom = model_pin(ProviderRoute::GeminiCli, "gemini-4-custom", &s);
         s.settings.custom_models.push(custom.clone());
-        let favorites = model_rows(&s, BrainTab::Favorites, "");
+        let favorites = picker_favorites(&s, "");
         assert_eq!(favorites, s.pinned_models);
         let orphan = model_pin(ProviderRoute::GeminiCli, "retired-snapshot", &s);
         s.settings.pinned_models.push(orphan.clone());
-        assert_eq!(
-            model_rows(&s, BrainTab::Instant, "snapshot gemini"),
-            [orphan]
-        );
-        assert_eq!(
-            model_rows(&s, BrainTab::Favorites, "gemini-4-custom"),
-            [custom]
-        );
-        let claude = model_rows(&s, BrainTab::Provider(ProviderRoute::ClaudeCode), "");
-        assert_eq!(
-            claude.len(),
-            ProviderRoute::ClaudeCode.curated_models().len()
-        );
+        let flat_groups = |snap: &LiveSessionSnapshot, q: &str| -> Vec<PinnedModel> {
+            picker_groups(snap, q)
+                .into_iter()
+                .flat_map(|(_, _, pins)| pins)
+                .collect()
+        };
+        assert_eq!(flat_groups(&s, "snapshot gemini"), [orphan]);
+        assert_eq!(flat_groups(&s, "gemini-4-custom"), [custom]);
+        let claude = picker_groups(&s, "")
+            .into_iter()
+            .find(|(r, _, _)| *r == ProviderRoute::ClaudeCode)
+            .map(|(_, _, pins)| pins)
+            .unwrap();
+        assert!(!claude.is_empty());
         assert_eq!(claude[0].model_id, "claude-opus-5-6");
-        let all = model_rows(&s, BrainTab::Instant, "gemini");
-        assert!(all.iter().all(|p| matches!(
-            p.route,
-            ProviderRoute::AntigravityCli | ProviderRoute::GeminiCli
-        )));
-        assert!(all.iter().any(|p| p.model_id == "gemini-4-neon-medium"));
-        assert!(all.iter().any(|p| p.model_id == "gemini-4-neon"));
-        assert!(all.iter().any(|p| p.model_id == "gemini-helium"));
+        let all_gemini = flat_groups(&s, "gemini");
+        assert!(
+            all_gemini
+                .iter()
+                .any(|p| p.model_id == "gemini-4-neon-medium")
+        );
+        assert!(all_gemini.iter().any(|p| p.model_id == "gemini-4-neon"));
+        assert!(all_gemini.iter().any(|p| p.model_id == "gemini-helium"));
+        let signed_in_routes: Vec<ProviderRoute> = picker_groups(&s, "")
+            .into_iter()
+            .filter(|(_, signed_in, _)| *signed_in)
+            .map(|(r, _, _)| r)
+            .collect();
         assert_eq!(
-            rail_items(&s).iter().map(|t| t.name()).collect::<Vec<_>>(),
+            signed_in_routes,
             [
-                "Favorites",
-                "Antigravity",
-                "ChatGPT Codex",
-                "Claude Code",
-                "Gemini CLI",
-                "Instant only"
+                ProviderRoute::AntigravityCli,
+                ProviderRoute::ChatGptCodex,
+                ProviderRoute::ClaudeCode,
+                ProviderRoute::GeminiCli,
             ]
         );
         for id in ["codex-auto-review", "gpt-reserve"] {
@@ -8613,12 +8702,13 @@ mod tests {
                 owned_by: None,
                 remote_origin: None,
             });
-            assert!(
-                !model_rows(&s, BrainTab::Provider(ProviderRoute::ChatGptCodex), "")
-                    .iter()
-                    .any(|p| p.model_id == id)
-            );
-            assert_eq!(model_rows(&s, BrainTab::Favorites, id)[0].model_id, id);
+            let codex_default = picker_groups(&s, "")
+                .into_iter()
+                .find(|(r, _, _)| *r == ProviderRoute::ChatGptCodex)
+                .map(|(_, _, pins)| pins)
+                .unwrap();
+            assert!(!codex_default.iter().any(|p| p.model_id == id));
+            assert_eq!(flat_groups(&s, id)[0].model_id, id);
         }
         assert_eq!(
             s.model_config(&claude[0]).effective_locality(),
@@ -8630,20 +8720,26 @@ mod tests {
     fn a_saved_pin_cannot_expose_an_unconfigured_provider_or_an_old_server() {
         let mut s = LiveSessionSnapshot::new(default_models_root(), None, None, false);
         let route = ProviderRoute::Ollama;
-        let tab = BrainTab::Provider(route);
         let pin = model_pin(route, "my-model", &s);
         s.settings.pinned_models.push(pin.clone());
         s.settings.custom_models.push(pin.clone());
-        assert!(!rail_items(&s).contains(&tab));
-        assert!(model_rows(&s, BrainTab::Favorites, "").is_empty());
-        assert!(model_rows(&s, tab, "my-model").is_empty());
+        let ollama_pins = |snap: &LiveSessionSnapshot, q: &str| -> Vec<PinnedModel> {
+            picker_groups(snap, q)
+                .into_iter()
+                .find(|(r, _, _)| *r == route)
+                .map(|(_, _, pins)| pins)
+                .unwrap_or_default()
+        };
+        assert!(picker_favorites(&s, "").is_empty());
+        assert!(ollama_pins(&s, "my-model").is_empty());
         s.configured_routes.push(route);
-        assert_eq!(model_rows(&s, tab, ""), [pin]);
+        assert_eq!(picker_favorites(&s, ""), std::slice::from_ref(&pin));
+        assert_eq!(ollama_pins(&s, "my-model"), [pin]);
         s.settings
             .local_endpoints
             .insert(route, "http://localhost:9876/v1".into());
-        assert!(model_rows(&s, BrainTab::Favorites, "").is_empty());
-        assert!(model_rows(&s, tab, "my-model").is_empty());
+        assert!(picker_favorites(&s, "").is_empty());
+        assert!(ollama_pins(&s, "my-model").is_empty());
     }
 
     #[test]
@@ -8918,11 +9014,17 @@ mod tests {
         capture_state(&mut s, DemoState::Switcher);
         for q in ["fable 5.2", "fable-5.2", "claude-fable-5-2"] {
             assert!(
-                model_rows(&s, BrainTab::Favorites, q)
-                    .iter()
+                picker_groups(&s, q)
+                    .into_iter()
+                    .flat_map(|(_, _, pins)| pins)
                     .any(|p| p.model_id == "claude-fable-5-2")
             );
         }
+        let gemini_pins = picker_groups(&s, "")
+            .into_iter()
+            .find(|(r, _, _)| *r == ProviderRoute::GeminiCli)
+            .map(|(_, _, pins)| pins)
+            .unwrap();
         for id in [
             "gemini-4-neon",
             "gemini-4-carbon",
@@ -8930,7 +9032,7 @@ mod tests {
             "gemini-helium",
         ] {
             let pin = model_pin(ProviderRoute::GeminiCli, id, &s);
-            assert!(model_rows(&s, BrainTab::Provider(pin.route), "").contains(&pin));
+            assert!(gemini_pins.contains(&pin));
             assert!(suggested(&s, &pin));
         }
         assert!(!suggested(

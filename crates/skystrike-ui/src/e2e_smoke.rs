@@ -372,6 +372,28 @@ fn e2e_voice_popover_reachable_when_ready_and_ptt_mute_and_whisper_url_work() {
     let _ = h.click_text("On");
     h.wait_until(1500, |s| s.tts_muted);
 
+    // Invalid non-loopback Whisper URL surfaces error feedback directly inside the Voice popover!
+    h.app.session.send(LiveSessionCommand::SetWhisperEndpoint(
+        "https://remote.example.com/v1/audio".into(),
+    ));
+    h.wait_until(1500, |s| s.download_error.is_some());
+    let out_err = h.step(vec![]);
+    let err_msg = h
+        .app
+        .session
+        .snapshot()
+        .download_error
+        .clone()
+        .unwrap_or_default();
+    assert!(
+        Harness::all_texts(&out_err)
+            .iter()
+            .any(|t| t.contains(err_msg.trim())
+                || t.to_ascii_lowercase().contains("loopback")
+                || t.to_ascii_lowercase().contains("local")),
+        "invalid Whisper URL error must appear immediately inside Workspace Voice popover; err={err_msg:?}"
+    );
+
     // Dismiss popover via Escape.
     let _ = h.press_key(Key::Escape, Modifiers::NONE);
     assert_eq!(h.app.switcher, None);
@@ -388,6 +410,10 @@ fn e2e_voice_popover_reachable_when_ready_and_ptt_mute_and_whisper_url_work() {
             && s.settings.whisper_endpoint.as_deref()
                 == Some("http://127.0.0.1:8788/v1/audio/transcriptions")
     });
+
+    // Escape exits Settings cleanly back to Workspace.
+    let _ = h.press_key(Key::Escape, Modifiers::NONE);
+    assert_eq!(h.app.view, StudioView::Workspace);
 
     // Verify settings persisted cleanly to disk!
     h.wait_until(1500, |_| settings_path.is_file());
@@ -479,7 +505,8 @@ fn e2e_workflows_mcp_providers_diagnostics_palette_and_zero_dead_ui_sweep() {
         Some(settings_path.clone()),
     );
 
-    // 1. Workflows: default workflow MUST compile cleanly on launch (ZERO syntax error, ZERO v0.3.1).
+    // 1. Workflows: default workflow MUST compile cleanly on launch in imperative/future tense
+    //    (ZERO syntax error, ZERO v0.3.1, ZERO past-tense "Pressed"/"Typed"/"Waited").
     let out_wf = h.step(vec![]);
     let wf_texts = Harness::all_texts(&out_wf);
     assert!(
@@ -487,6 +514,23 @@ fn e2e_workflows_mcp_providers_diagnostics_palette_and_zero_dead_ui_sweep() {
         "default workflow must compile cleanly, got: {}",
         h.app.workflow_output
     );
+    assert!(
+        h.app.workflow_output.contains("1. Press ctrl+f")
+            && h.app.workflow_output.contains("2. Wait 400 ms")
+            && h.app
+                .workflow_output
+                .contains("3. Type \"Release checklist\"")
+            && h.app.workflow_output.contains("4. Press enter"),
+        "workflow pre-run preview must use imperative/future tense, got: {}",
+        h.app.workflow_output
+    );
+    for past in ["Pressed", "Waited", "Typed"] {
+        assert!(
+            !h.app.workflow_output.contains(past),
+            "workflow pre-run preview must not use past tense {past:?}: {}",
+            h.app.workflow_output
+        );
+    }
     for forbidden in [
         "Workflow syntax issue",
         "v0.3.1",
@@ -501,10 +545,29 @@ fn e2e_workflows_mcp_providers_diagnostics_palette_and_zero_dead_ui_sweep() {
         );
     }
 
+    // Multi-line 2-field workflow binding across 2 lines (proves multiline fields input works end-to-end).
+    h.app.workflow_name = "two-field-fill".into();
+    h.app.workflow_source = "type {{first}}\npress Tab\ntype {{second}}".into();
+    h.app.workflow_fields = "first=Alpha\nsecond=Beta".into();
+    let _ = h.click_text("Compile & preview");
+    assert!(
+        h.app.workflow_error.is_none(),
+        "2-line fields must bind cleanly, got: {}",
+        h.app.workflow_output
+    );
+    assert_eq!(h.app.workflow_bound_steps.len(), 3);
+    assert!(
+        h.app.workflow_output.contains("1. Type \"Alpha\"")
+            && h.app.workflow_output.contains("2. Press tab")
+            && h.app.workflow_output.contains("3. Type \"Beta\""),
+        "expected bound 2-line imperative preview, got: {}",
+        h.app.workflow_output
+    );
+
     // Save workflow -> appears in Saved workflows & persists.
     let _ = h.click_text("Save workflow");
     h.wait_until(1500, |s| {
-        s.saved_workflows.iter().any(|w| w.name == "find-and-jump")
+        s.saved_workflows.iter().any(|w| w.name == "two-field-fill")
     });
 
     // Preview run workflow -> executes real Dry-Run/Guide workflow turn!
@@ -572,9 +635,14 @@ fn e2e_workflows_mcp_providers_diagnostics_palette_and_zero_dead_ui_sweep() {
             .is_some_and(|m| m.contains("Loopback passed"))
     });
 
-    // 5. Command Palette: F1 opens & auto-focuses, search "system theme", Enter switches to System theme!
+    // 5. Command Palette: F1 opens & auto-focuses, ArrowDown scrolls into items 9-13,
+    //    search "system theme", Enter switches to System theme!
     let _ = h.press_key(Key::F1, Modifiers::NONE);
     assert!(h.app.palette_open);
+    for _ in 0..10 {
+        let _ = h.press_key(Key::ArrowDown, Modifiers::NONE);
+    }
+    assert_eq!(h.app.palette_highlight, 10);
     let _ = h.step(vec![egui::Event::Text("system theme".into())]);
     assert_eq!(h.app.palette_query, "system theme");
     let _ = h.press_key(Key::Enter, Modifiers::NONE);
