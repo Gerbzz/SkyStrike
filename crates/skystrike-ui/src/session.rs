@@ -31,6 +31,7 @@ use skystrike_core::{
         system_prompt_for_tier,
     },
     safety::{self, ActionTargets, PermissionMode, SafetyDecision, SafetyGate},
+    workflows::BoundWorkflowStep,
 };
 use skystrike_providers::{
     VisionAttachment,
@@ -49,6 +50,7 @@ use skystrike_providers::{
         LiveBridgeConfig, LiveBridgeEvent, LiveTransportKind, LiveVoiceVisionBridge,
         MIN_VIDEO_FRAME_INTERVAL, detect_live_transport, resolve_live_model, start_live_bridge,
     },
+    mcp::{GuardedMcpClient, McpApprovalPolicy, McpToolInfo},
     router::{
         ModelVerificationState as Verification, PinnedModel, ProviderRoute,
         identified::{
@@ -111,6 +113,23 @@ const TYPING_REVIEW_ERROR: &str =
     "Text too long or contains undisplayable characters for safe F8 review";
 const MAX_TYPING_REVIEW_CHARS: usize = 512;
 
+/// Persisted reusable macro workflow stored in `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SavedWorkflow {
+    pub name: String,
+    pub source: String,
+    pub fields: String,
+}
+
+/// Persisted local stdio MCP tool server stored in `settings.json`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct McpServerConfig {
+    pub name: String,
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct UserSettings {
@@ -120,6 +139,8 @@ pub struct UserSettings {
     pub speech_engine: Option<SpeechEngineKind>,
     pub accelerator: Option<AcceleratorMode>,
     pub microphone: Option<String>,
+    pub ptt_mode: bool,
+    pub whisper_endpoint: Option<String>,
     pub text_only: bool,
     pub active_model: ActiveModelConfig,
     pub mode: AgentMode,
@@ -141,6 +162,8 @@ pub struct UserSettings {
     pub live_stream_enabled: bool,
     pub azure_base_url: Option<String>,
     pub local_endpoints: HashMap<ProviderRoute, String>,
+    pub saved_workflows: Vec<SavedWorkflow>,
+    pub mcp_servers: Vec<McpServerConfig>,
 }
 
 impl Default for UserSettings {
@@ -152,6 +175,8 @@ impl Default for UserSettings {
             speech_engine: None,
             accelerator: None,
             microphone: None,
+            ptt_mode: false,
+            whisper_endpoint: None,
             text_only: false,
             active_model: ActiveModelConfig::default(),
             mode: AgentMode::Guide,
@@ -173,6 +198,8 @@ impl Default for UserSettings {
             live_stream_enabled: false,
             azure_base_url: None,
             local_endpoints: HashMap::new(),
+            saved_workflows: Vec::new(),
+            mcp_servers: Vec::new(),
         }
     }
 }
@@ -289,6 +316,10 @@ pub fn load_user_settings_from(path: &Path) -> UserSettings {
     settings
         .local_endpoints
         .retain(|route, url| route.is_local() && valid_server(url));
+    settings.whisper_endpoint = settings
+        .whisper_endpoint
+        .map(|url| url.trim().to_string())
+        .filter(|url| !url.is_empty() && valid_server(url));
     settings.active_model.reset_verification();
     if settings.active_model.route.is_some()
         && (settings
@@ -547,6 +578,7 @@ pub enum LiveSessionCommand {
     AddCustomModel(CustomModelEntry),
     LaunchSubscriptionSignIn(ProviderRoute),
     SetSpeechEngine(SpeechEngineKind),
+    SetWhisperEndpoint(String),
     SetAccelerator(AcceleratorMode),
     SelectMicrophone(Option<String>),
     TextOnly,
@@ -606,6 +638,15 @@ pub enum LiveSessionCommand {
         show_numbers: bool,
     },
     RunWebRtcSelfTest,
+    SaveWorkflow(SavedWorkflow),
+    DeleteWorkflow(String),
+    RunWorkflow {
+        name: String,
+        steps: Vec<BoundWorkflowStep>,
+    },
+    AddMcpServer(McpServerConfig),
+    RemoveMcpServer(String),
+    InspectMcpServer(String),
     SetTopBarPos(Option<[i32; 2]>),
     Shutdown,
 }
@@ -788,6 +829,10 @@ pub struct LiveSessionSnapshot {
     pub check_result: Option<String>,
     pub sample_played: bool,
     pub webrtc_selftest_summary: Option<String>,
+    pub last_workflow_status: Option<String>,
+    pub mcp_discovered_tools: HashMap<String, Vec<McpToolInfo>>,
+    pub mcp_server_status: HashMap<String, String>,
+    pub mcp_inspecting: Option<String>,
     pub status_message: String,
 }
 
@@ -877,7 +922,7 @@ impl LiveSessionSnapshot {
             live_stream_available: false,
             live_stream_connected: false,
             live_stream_transport_label: String::new(),
-            ptt_mode: false,
+            ptt_mode: settings.ptt_mode,
             ptt_pressed: false,
             vad_speech_active: false,
             vu_level_rms: 0.,
@@ -903,7 +948,11 @@ impl LiveSessionSnapshot {
             remaining_bytes: [SpeechEngineKind::ParakeetV3, SpeechEngineKind::Moonshine]
                 .map(|kind| setup_download_bytes(kind, false, |_| false)),
             download_error: None,
-            whisper_configured: live && whisper_endpoint().is_some(),
+            whisper_configured: settings
+                .whisper_endpoint
+                .as_deref()
+                .is_some_and(valid_server)
+                || (live && whisper_endpoint().is_some()),
             voice_setup: if settings.text_only {
                 VoiceSetupState::TextOnly
             } else if live {
@@ -945,6 +994,10 @@ impl LiveSessionSnapshot {
             check_result: None,
             sample_played: false,
             webrtc_selftest_summary: None,
+            last_workflow_status: None,
+            mcp_discovered_tools: HashMap::new(),
+            mcp_server_status: HashMap::new(),
+            mcp_inspecting: None,
             status_message: "Ready".into(),
         }
     }
@@ -1269,6 +1322,58 @@ impl LiveSessionHandle {
     }
     pub fn snapshot(&self) -> LiveSessionSnapshot {
         self.snapshot.lock().clone()
+    }
+    #[cfg(test)]
+    pub(crate) fn start_isolated_actor(
+        safety_hooks: Arc<SafetyHookState>,
+        state: LiveSessionSnapshot,
+        settings_path: Option<PathBuf>,
+    ) -> Self {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let snapshot = Arc::new(parking_lot::Mutex::new(state.clone()));
+        let repaint = Repaint::default();
+        let overlay = SharedOverlay::default();
+        let overlay_effects = SharedOverlayEffects::default();
+        let shutdown = Arc::new(parking_lot::Mutex::new(Shutdown::default()));
+        let (out, ctx, hooks, ov, ov_fx, shared) = (
+            snapshot.clone(),
+            repaint.clone(),
+            safety_hooks.clone(),
+            overlay.clone(),
+            overlay_effects.clone(),
+            shutdown.clone(),
+        );
+        let worker = std::thread::Builder::new()
+            .name("skystrike-isolated-e2e-session".into())
+            .spawn(move || {
+                let rt = tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .expect("isolated e2e tokio runtime");
+                rt.block_on(async move {
+                    let mut actor = Session::new(state, hooks, None);
+                    actor.settings_path = settings_path;
+                    actor.overlay = ov;
+                    actor.overlay_effects = ov_fx;
+                    actor.repaint = ctx.clone();
+                    if shared.lock().deadline.is_none() {
+                        actor.run(rx, out, ctx, false, &shared).await;
+                    }
+                });
+                rt.shutdown_background();
+            })
+            .expect("spawn isolated e2e session");
+        Self {
+            tx,
+            snapshot,
+            shutdown,
+            repaint,
+            overlay,
+            overlay_effects,
+            safety_hooks,
+            worker: Some(worker),
+        }
     }
     #[cfg(test)]
     pub(crate) fn capture_headless_commands(
@@ -1650,6 +1755,7 @@ enum Event {
     Playback(u64, Option<u64>, bool, Result<(), String>),
     KittenTtsUpdated(bool, Result<String, String>),
     SelfTest(String),
+    McpInspected(String, Result<Vec<McpToolInfo>, String>),
     Login(ProviderRoute, Result<(), String>),
 }
 
@@ -3536,7 +3642,15 @@ impl Session {
                 self.audio.check_started = Some(Instant::now());
                 self.listen();
             }
-            SetPttMode(enabled) => self.s.ptt_mode = enabled,
+            SetPttMode(enabled) => {
+                self.s.ptt_mode = enabled;
+                self.s.settings.ptt_mode = enabled;
+                self.s.status_message = if enabled {
+                    "Push-to-Talk mode enabled (hold Right Ctrl)".into()
+                } else {
+                    "Continuous listening enabled".into()
+                };
+            }
             SetPttPressed(down) => self.hooks.record_ptt_key(down),
             FeedTestAudioChunk(samples) => self.audio_chunk(samples),
             SelectMicrophone(id) => {
@@ -3577,6 +3691,25 @@ impl Session {
                 self.s.download_error = None;
             }
             SetSpeechEngine(e) => self.setup(e, self.s.accelerator.unwrap_or_default(), false),
+            SetWhisperEndpoint(raw) => {
+                let url = raw.trim();
+                if url.is_empty() {
+                    self.s.settings.whisper_endpoint = None;
+                    self.s.whisper_configured = self.live && whisper_endpoint().is_some();
+                    self.s.download_error = None;
+                    self.s.status_message = "Local Whisper endpoint cleared".into();
+                } else if valid_server(url) {
+                    self.s.settings.whisper_endpoint = Some(url.to_string());
+                    self.s.whisper_configured = true;
+                    self.s.download_error = None;
+                    self.s.status_message = "Local Whisper server URL saved".into();
+                } else {
+                    self.s.download_error = Some(
+                        "Enter a local loopback Whisper URL (for example http://127.0.0.1:8788/v1/audio/transcriptions)."
+                            .into(),
+                    );
+                }
+            }
             SetAccelerator(a) => {
                 if self.s.text_only || self.s.actual_engine_label == "Text only" {
                     self.s.settings.accelerator = Some(a);
@@ -3706,6 +3839,112 @@ impl Session {
                         Err(e) => format!("Loopback failed: {e}"),
                     };
                     let _ = tx.send(Event::SelfTest(summary));
+                });
+            }
+            SaveWorkflow(mut workflow) => {
+                workflow.name = workflow.name.trim().to_string();
+                workflow.source = workflow.source.trim().to_string();
+                workflow.fields = workflow.fields.trim().to_string();
+                if workflow.name.is_empty() || workflow.source.is_empty() {
+                    self.s.last_workflow_status =
+                        Some("Enter a workflow name and at least one step.".into());
+                    return;
+                }
+                let saved_name = workflow.name.clone();
+                if let Some(existing) = self
+                    .s
+                    .settings
+                    .saved_workflows
+                    .iter_mut()
+                    .find(|w| w.name.eq_ignore_ascii_case(&saved_name))
+                {
+                    *existing = workflow;
+                } else {
+                    self.s.settings.saved_workflows.push(workflow);
+                }
+                self.s.last_workflow_status = Some(format!("Saved workflow \"{saved_name}\"."));
+            }
+            DeleteWorkflow(name) => {
+                let before = self.s.settings.saved_workflows.len();
+                self.s
+                    .settings
+                    .saved_workflows
+                    .retain(|w| !w.name.eq_ignore_ascii_case(name.trim()));
+                if self.s.settings.saved_workflows.len() < before {
+                    self.s.last_workflow_status = Some(format!("Deleted workflow \"{name}\"."));
+                }
+            }
+            RunWorkflow { name, steps } => self.run_workflow(&name, steps),
+            AddMcpServer(mut server) => {
+                server.name = server.name.trim().to_string();
+                server.command = server.command.trim().to_string();
+                server.args.retain(|a| !a.trim().is_empty());
+                if server.name.is_empty()
+                    || server.command.is_empty()
+                    || server.command.chars().any(char::is_control)
+                {
+                    self.s.status_message =
+                        "Enter a valid MCP server name and executable command.".into();
+                    return;
+                }
+                let name = server.name.clone();
+                if let Some(existing) = self
+                    .s
+                    .settings
+                    .mcp_servers
+                    .iter_mut()
+                    .find(|s| s.name.eq_ignore_ascii_case(&name))
+                {
+                    *existing = server;
+                } else {
+                    self.s.settings.mcp_servers.push(server);
+                }
+                self.s
+                    .mcp_server_status
+                    .insert(name, "Configured · Click Discover tools to inspect".into());
+            }
+            RemoveMcpServer(name) => {
+                self.s
+                    .settings
+                    .mcp_servers
+                    .retain(|s| !s.name.eq_ignore_ascii_case(name.trim()));
+                self.s.mcp_discovered_tools.remove(&name);
+                self.s.mcp_server_status.remove(&name);
+                if self.s.mcp_inspecting.as_deref() == Some(name.as_str()) {
+                    self.s.mcp_inspecting = None;
+                }
+            }
+            InspectMcpServer(name) => {
+                let Some(server) = self
+                    .s
+                    .settings
+                    .mcp_servers
+                    .iter()
+                    .find(|s| s.name.eq_ignore_ascii_case(name.trim()))
+                    .cloned()
+                else {
+                    return;
+                };
+                let policy = McpApprovalPolicy::from_permission(self.s.permission);
+                let tx = self.events.clone();
+                let server_name = server.name.clone();
+                self.s.mcp_inspecting = Some(server_name.clone());
+                self.s
+                    .mcp_server_status
+                    .insert(server_name.clone(), "Connecting…".into());
+                tokio::spawn(async move {
+                    let arg_refs: Vec<&str> = server.args.iter().map(String::as_str).collect();
+                    let res = match tokio::time::timeout(
+                        Duration::from_secs(5),
+                        GuardedMcpClient::connect_stdio(&server.command, &arg_refs, policy),
+                    )
+                    .await
+                    {
+                        Ok(Ok(client)) => Ok(client.tools().to_vec()),
+                        Ok(Err(e)) => Err(e.to_string()),
+                        Err(_) => Err("Timed out waiting for MCP server handshake (5 s)".into()),
+                    };
+                    let _ = tx.send(Event::McpInspected(server_name, res));
                 });
             }
         }
@@ -4573,6 +4812,30 @@ impl Session {
                 }
             }
             Event::SelfTest(report) => self.s.webrtc_selftest_summary = Some(report),
+            Event::McpInspected(name, result) => {
+                if self.s.mcp_inspecting.as_deref() == Some(name.as_str()) {
+                    self.s.mcp_inspecting = None;
+                }
+                match result {
+                    Ok(tools) => {
+                        let count = tools.len();
+                        self.s.mcp_discovered_tools.insert(name.clone(), tools);
+                        self.s.mcp_server_status.insert(
+                            name,
+                            format!(
+                                "Connected · {count} {} discovered",
+                                if count == 1 { "tool" } else { "tools" }
+                            ),
+                        );
+                    }
+                    Err(err) => {
+                        self.s.mcp_discovered_tools.remove(&name);
+                        self.s
+                            .mcp_server_status
+                            .insert(name, format!("Unavailable: {err}"));
+                    }
+                }
+            }
             _ => {} // Cancelled or superseded worker.
         }
     }
@@ -4607,13 +4870,28 @@ impl Session {
         self.s.voice_setup = VoiceSetupState::Checking;
         let tx = self.events.clone();
         let root = self.s.models_root.clone();
+        let whisper_url = self
+            .s
+            .settings
+            .whisper_endpoint
+            .clone()
+            .or_else(whisper_endpoint);
         self.audio.setup_generation += 1;
         let generation = self.audio.setup_generation;
         let consent = Arc::new(AtomicBool::new(approved && self.s.voice_downloads_approved));
         self.audio.download_consent = consent.clone();
         self.audio.setup_task = Some(
             tokio::spawn(async move {
-                let result = prepare_voice(&root, kind, acc, consent, generation, tx.clone()).await;
+                let result = prepare_voice(
+                    &root,
+                    kind,
+                    acc,
+                    whisper_url,
+                    consent,
+                    generation,
+                    tx.clone(),
+                )
+                .await;
                 let _ = tx.send(Event::Loaded(generation, result.map(Box::new)));
             })
             .abort_handle(),
@@ -5717,6 +5995,145 @@ impl Session {
             self.finish(message.clone(), false);
         }
         self.s.status_message = message;
+    }
+
+    fn run_workflow(&mut self, name: &str, steps: Vec<BoundWorkflowStep>) {
+        if steps.is_empty() {
+            self.s.last_workflow_status =
+                Some("Compile a workflow with at least one step before running.".into());
+            return;
+        }
+        if self.s.busy {
+            self.s.last_workflow_status =
+                Some("Wait for the current task to finish or press Esc twice to stop.".into());
+            return;
+        }
+        self.interrupt_speech();
+        self.s.speaking = false;
+        self.desktop.gate.clear_emergency_stop_for_next_turn();
+        if self.hooks.is_aborted() || self.hooks.emergency_stop_latched() {
+            self.hooks.clear_emergency_stop_latch();
+        }
+        self.hooks.take_physical_takeover();
+        self.desktop.driving = matches!(self.s.mode, AgentMode::Drive | AgentMode::Background);
+        self.turn_cancel_gen = if self.desktop.driving {
+            self.hooks.begin_input_turn(true)
+        } else {
+            self.hooks.turn_cancel_gen()
+        };
+        if !self.check_binding() {
+            self.hooks.set_driving(false);
+            self.desktop.driving = false;
+            self.s.last_workflow_status = Some(self.s.status_message.clone());
+            return;
+        }
+        let clean_name = if name.trim().is_empty() {
+            "workflow"
+        } else {
+            name.trim()
+        };
+        self.turn += 1;
+        self.model_turn = false;
+        self.turn_request = format!("Workflow: {clean_name}");
+        self.round = 0;
+        self.round_mutated = false;
+        self.round_had_canvas_mutation = false;
+        self.round_saw_done = false;
+        self.round_saw_ask_user = false;
+        self.turn_ever_mutated = false;
+        self.last_cmd_was_type = false;
+        self.stop_auto_scroll();
+        self.work_verified_ok = false;
+        self.verify_attempts = 0;
+        self.pending_done_summary = None;
+        self.last_verifier_feedback = None;
+        self.capture_monitor_override = None;
+        self.pending_zoom_crop = None;
+        self.turn_baseline_fp = None;
+        self.prev_round_fp = None;
+        self.no_change_streak = 0;
+        self.turn_max_diff_pct = 0.0;
+        self.s.active_plan_steps.clear();
+        self.s.verifying_summary = None;
+        self.round_steps.clear();
+        self.last_vision = None;
+        self.reset_stream_state();
+        self.replies.clear();
+        self.spoken_reply_override = None;
+        self.started = Instant::now();
+        self.s.busy = true;
+        self.clear_annotations();
+        self.desktop.poll(&mut self.s);
+        self.origin = self.desktop.target.as_ref().map(target_id);
+        self.original_elements = self.s.latest_ui_elements.clone();
+        self.s.last_transcript = format!("Workflow: {clean_name}");
+        self.sync_caption_banner();
+
+        let latency = TurnLatencyMetrics {
+            engine_used: "Workflow".into(),
+            fast_path: true,
+            uia_ms: self.started.elapsed().as_secs_f64() * 1000.0,
+            ..Default::default()
+        };
+        self.s.turn_log.push_front(SessionTurnRecord {
+            id: self.turn,
+            transcript: format!("Workflow: {clean_name}"),
+            action_summary: String::new(),
+            path_summary: format!("Workflow · {clean_name}"),
+            commands_executed: 0,
+            latency,
+            spoken_reply: None,
+            speech: SpeechState::Muted,
+            served_model: None,
+            attribution_line: String::new(),
+        });
+        self.s.turn_log.truncate(MAX_TURN_LOG);
+
+        let mut assertion_notes = Vec::new();
+        let mut action_count = 0usize;
+        for step in steps {
+            match step {
+                BoundWorkflowStep::Action(cmd) => {
+                    self.plan.push_back(cmd);
+                    action_count += 1;
+                }
+                BoundWorkflowStep::WaitFor { target, condition }
+                | BoundWorkflowStep::Expect { target, condition } => {
+                    let matched = self.s.latest_ui_elements.iter().any(|el| {
+                        el.name
+                            .to_ascii_lowercase()
+                            .contains(&target.to_ascii_lowercase())
+                            && condition.is_none_or(|c| c.satisfied_by(el))
+                    });
+                    if matched {
+                        assertion_notes.push(format!("Verified \"{target}\""));
+                    } else {
+                        assertion_notes
+                            .push(format!("Checked \"{target}\" (not currently visible)"));
+                    }
+                }
+            }
+        }
+        let mode_verb = if self.s.mode == AgentMode::DryRun || self.s.mode == AgentMode::Guide {
+            "Previewed"
+        } else {
+            "Started"
+        };
+        if action_count > 0 {
+            self.s.last_workflow_status = Some(format!(
+                "{mode_verb} \"{clean_name}\" ({action_count} action {}).",
+                if action_count == 1 { "step" } else { "steps" }
+            ));
+            self.advance();
+        } else {
+            let summary = if assertion_notes.is_empty() {
+                format!("{mode_verb} \"{clean_name}\"")
+            } else {
+                assertion_notes.join(" · ")
+            };
+            self.s.last_workflow_status = Some(summary.clone());
+            self.finish(summary, false);
+        }
     }
 
     fn submit(&mut self, text: &str, source: &str, stt_ms: f64) {
@@ -9022,6 +9439,7 @@ async fn prepare_voice(
     root: &Path,
     kind: SpeechEngineKind,
     acc: AcceleratorMode,
+    whisper_url: Option<String>,
     consent: Arc<AtomicBool>,
     generation: u64,
     tx: Events,
@@ -9092,7 +9510,7 @@ async fn prepare_voice(
         let mut r = LocalMultiEngineRecognizer::new(cfg.clone());
         cfg.engine = kind;
         cfg.accelerator = acc;
-        if let Some(url) = whisper_endpoint() {
+        if let Some(url) = whisper_url {
             cfg.whisper_endpoint = url;
         }
         r.try_set_config(cfg).map_err(|e| e.to_string())?;

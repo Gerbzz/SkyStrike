@@ -32,6 +32,26 @@ impl McpApprovalPolicy {
             PermissionMode::Turbo => Self::Never,
         }
     }
+
+    pub const fn plain_label(self) -> &'static str {
+        match self {
+            Self::All => "Ask before every tool",
+            Self::Matters => "Ask before write or shell tools",
+            Self::Never => "Allow automatically (Turbo)",
+        }
+    }
+
+    pub const fn plain_description(self) -> &'static str {
+        match self {
+            Self::All => "Every MCP tool call requires explicit confirmation before running.",
+            Self::Matters => {
+                "Read-only tools run automatically; mutating or shell tools require confirmation."
+            }
+            Self::Never => {
+                "All discovered MCP tools run without asking while Turbo mode is active."
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

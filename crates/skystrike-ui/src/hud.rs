@@ -15,7 +15,6 @@ use egui::{
     Mesh, Modifiers, Pos2, Rect, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, TextureHandle,
     TextureOptions, Vec2, ViewportCommand,
 };
-use skyproto::frame::{FrameFlags, Lane, SKYPROTO_HEADER_LEN, SkyProtoFrameHeader};
 use skystrike_core::{
     ActionCommand, AgentMode, CoordinateSpace,
     instant::{InstantContext, match_instant},
@@ -26,7 +25,7 @@ use skystrike_core::{
     workflows::{BoundWorkflowStep, bind_workflow, compile_workflow},
 };
 use skystrike_providers::{
-    mcp::{McpApprovalPolicy, McpToolInfo, check_mcp_tool_policy},
+    mcp::{McpApprovalPolicy, check_mcp_tool_policy},
     router::{
         ModelVerificationState as Verification, PinnedModel, ProviderRoute,
         identified::{DiscoveredModel, ModelLocality, ReasoningEffort},
@@ -52,9 +51,9 @@ use crate::{
     buddy::{BuddyMode, CursorStyle},
     overlay::{OverlayAnnotation, OverlayCaptionBanner, OverlaySession, OverlayShape},
     session::{
-        LiveSessionCommand, LiveSessionHandle, LiveSessionSnapshot, SessionTurnRecord,
-        TurnLatencyMetrics, VoiceSetupState, attribution, desired_caption_banner, engine_name,
-        provider_name,
+        LiveSessionCommand, LiveSessionHandle, LiveSessionSnapshot, McpServerConfig, SavedWorkflow,
+        SessionTurnRecord, TurnLatencyMetrics, VoiceSetupState, attribution,
+        desired_caption_banner, engine_name, provider_name,
     },
     theme::{
         Palette, ThemeChoice, apply_studio_visuals, font_body, font_display, font_mono,
@@ -69,9 +68,39 @@ const SHIMMER_PERIOD_SECS: f64 = 1.1;
 const SHIMMER_TILT_DEG: f32 = 25.0;
 const COMPACT_VIEWPORT_HEIGHT: f32 = 300.0;
 const PICKER_EXPANDED_HEIGHT: f32 = 488.0;
-const LISTENING_EXPANDED_HEIGHT: f32 = 400.0;
-const DRAWER_EXPANDED_HEIGHT: f32 = 560.0;
-const MIN_VIEWPORT_HEIGHT: f32 = 220.0;
+const LISTENING_EXPANDED_HEIGHT: f32 = 420.0;
+const DRAWER_EXPANDED_HEIGHT: f32 = 580.0;
+const MIN_VIEWPORT_HEIGHT: f32 = 268.0;
+
+/// Checks the Windows "Show animations in Windows" accessibility preference
+/// (`SPI_GETCLIENTAREAANIMATION`), returning `true` when reduced motion is preferred.
+fn prefers_reduced_motion() -> bool {
+    #[cfg(windows)]
+    {
+        use std::sync::OnceLock;
+        static REDUCED: OnceLock<bool> = OnceLock::new();
+        *REDUCED.get_or_init(|| {
+            use windows::Win32::UI::WindowsAndMessaging::{
+                SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+                SystemParametersInfoW,
+            };
+            let mut animations_enabled: i32 = 1;
+            let ok = unsafe {
+                SystemParametersInfoW(
+                    SPI_GETCLIENTAREAANIMATION,
+                    0,
+                    Some((&mut animations_enabled as *mut i32).cast()),
+                    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+                )
+            };
+            ok.is_ok() && animations_enabled == 0
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
 
 const FIRST_TRY_CHIPS: &[(&str, &str)] = &[
     (
@@ -87,7 +116,8 @@ const FIRST_TRY_CHIPS: &[(&str, &str)] = &[
 
 const LIVE_WEBSOCKET_UNAVAILABLE_CAPTION: &str = "120 ms early-STT + 260 ms instant fast-path active · Add a Google AI Studio or OpenAI key to unlock ~1 s Live WebSocket mode.";
 
-/// PWDS 2026 obsidian-glass tokens for the floating Command Pill, Answer Card, and popovers.
+/// Unified surface tokens derived directly from `theme::Palette` so Workspace and Settings
+/// share one consistent visual language in both Dark Studio and Light Studio.
 #[derive(Debug, Clone, Copy)]
 struct GlassTokens {
     canvas: Color32,
@@ -103,40 +133,21 @@ struct GlassTokens {
 
 impl GlassTokens {
     fn resolve(p: &Palette, dark: bool) -> Self {
-        if dark {
-            Self {
-                canvas: Color32::from_rgb(0x0D, 0x10, 0x17),
-                pill_bg: Color32::from_rgb(0x13, 0x17, 0x22),
-                card_bg: Color32::from_rgba_unmultiplied(0x13, 0x17, 0x22, 244),
-                popover_bg: Color32::from_rgba_unmultiplied(0x0D, 0x10, 0x17, 250),
-                row_hover: Color32::from_rgb(0x1B, 0x21, 0x30),
-                row_selected: Color32::from_rgba_unmultiplied(0xF9, 0x73, 0x16, 36),
-                border: Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 28),
-                border_strong: Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, 48),
-                shadow: Shadow {
-                    offset: [0, 8],
-                    blur: 22,
-                    spread: 0,
-                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 120),
-                },
-            }
-        } else {
-            Self {
-                canvas: p.canvas,
-                pill_bg: Color32::from_rgb(0xF8, 0xFA, 0xFC),
-                card_bg: Color32::from_rgb(0xF4, 0xF6, 0xFA),
-                popover_bg: Color32::WHITE,
-                row_hover: p.control,
-                row_selected: p.accent_soft,
-                border: p.border,
-                border_strong: Color32::from_rgb(0x9C, 0xA3, 0xAF),
-                shadow: Shadow {
-                    offset: [0, 6],
-                    blur: 18,
-                    spread: 0,
-                    color: Color32::from_rgba_unmultiplied(0x0F, 0x17, 0x2A, 42),
-                },
-            }
+        Self {
+            canvas: p.canvas,
+            pill_bg: p.surface,
+            card_bg: p.panel,
+            popover_bg: p.surface,
+            row_hover: p.control_hover,
+            row_selected: p.accent_soft,
+            border: p.border,
+            border_strong: p.border_strong,
+            shadow: Shadow {
+                offset: [0, if dark { 6 } else { 4 }],
+                blur: if dark { 18 } else { 14 },
+                spread: 0,
+                color: p.shadow_color,
+            },
         }
     }
 }
@@ -766,10 +777,17 @@ pub struct SkyStrikeApp {
     provider_key_input: String,
     switcher: Option<Switcher>,
     search: String,
+    picker_favorites_only: bool,
+    picker_highlight: usize,
+    picker_last_query: String,
     azure_input: String,
+    local_endpoint_inputs: [(ProviderRoute, String); 3],
+    whisper_url_input: String,
     custom_id: String,
     key_route: Option<ProviderRoute>,
     anchors: [Rect; 3],
+    voice_anchor: Rect,
+    queue_clear_rect: Rect,
     last_turn: u64,
     overlay_enabled: bool,
     composer_rect: Rect,
@@ -824,9 +842,13 @@ pub struct SkyStrikeApp {
     workflow_source: String,
     workflow_fields: String,
     workflow_output: String,
+    workflow_error: Option<String>,
+    workflow_bound_steps: Vec<BoundWorkflowStep>,
 
-    // MCP Tools
-    sample_mcp_tools: Vec<McpToolInfo>,
+    // Real MCP server configuration form
+    mcp_name_input: String,
+    mcp_cmd_input: String,
+    mcp_args_input: String,
 
     // Branding / Modals / Screenshot proof
     brand_tex: Option<TextureHandle>,
@@ -834,6 +856,10 @@ pub struct SkyStrikeApp {
     about_open: bool,
     palette_open: bool,
     palette_query: String,
+    palette_last_query: String,
+    palette_highlight: usize,
+    focus_palette: bool,
+    reduced_motion_override: Option<bool>,
     is_capture_session: bool,
     auto_resize: ViewportAutoResize,
     capture_out: Option<PathBuf>,
@@ -883,24 +909,20 @@ impl SkyStrikeApp {
             overlay.set_top_bar_pos(state.top_bar_pos.map(|[x, y]| (x, y)));
             overlay.set_buddy_mode(BuddyMode::Idle, Some("SkyStrike".into()));
         }
-        let sample_mcp_tools = vec![
-            McpToolInfo {
-                name: "filesystem.read_file".into(),
-                description: "Read workspace file contents".into(),
-                read_only_hint: true,
-            },
-            McpToolInfo {
-                name: "shell.run_powershell".into(),
-                description: "Execute privileged system shell command".into(),
-                read_only_hint: false,
-            },
-            McpToolInfo {
-                name: "web.fetch_url".into(),
-                description: "Fetch remote HTTPS documentation".into(),
-                read_only_hint: true,
-            },
-        ];
-
+        let local_endpoint_inputs = [
+            ProviderRoute::Ollama,
+            ProviderRoute::LmStudio,
+            ProviderRoute::Vllm,
+        ]
+        .map(|route| {
+            let url = state
+                .local_endpoints
+                .get(&route)
+                .cloned()
+                .unwrap_or_else(|| route.default_base_url().to_string());
+            (route, url)
+        });
+        let whisper_url_input = state.whisper_endpoint.clone().unwrap_or_default();
         let private_app_input = private_target.clone().unwrap_or_default();
 
         #[cfg(windows)]
@@ -924,10 +946,17 @@ impl SkyStrikeApp {
             provider_key_input: String::new(),
             switcher: (capture && demo == DemoState::Switcher).then_some(Switcher::Brain),
             search: String::new(),
+            picker_favorites_only: false,
+            picker_highlight: 0,
+            picker_last_query: String::new(),
             azure_input: String::new(),
+            local_endpoint_inputs,
+            whisper_url_input,
             custom_id: String::new(),
             key_route: None,
             anchors: [Rect::NOTHING; 3],
+            voice_anchor: Rect::NOTHING,
+            queue_clear_rect: Rect::NOTHING,
             composer_rect: Rect::NOTHING,
             switcher_rect: Rect::NOTHING,
             last_turn: 0,
@@ -969,16 +998,24 @@ impl SkyStrikeApp {
             echo_test_tts: "Click Submit to deploy release".into(),
             echo_test_heard: "click submit to deploy".into(),
             echo_suppressed_result: None,
-            workflow_name: "deploy-check".into(),
-            workflow_source: "[enabled] click 1\ntype {{summary}}\npress Ctrl+Enter".into(),
-            workflow_fields: "summary=Release v0.3.1 ready".into(),
+            workflow_name: "find-and-jump".into(),
+            workflow_source: "press Ctrl+F\nwait\ntype {{query}}\npress Enter".into(),
+            workflow_fields: "query=Release checklist".into(),
             workflow_output: String::new(),
-            sample_mcp_tools,
+            workflow_error: None,
+            workflow_bound_steps: Vec::new(),
+            mcp_name_input: String::new(),
+            mcp_cmd_input: String::new(),
+            mcp_args_input: String::new(),
             brand_tex: None,
             pwds_tex: None,
             about_open: false,
             palette_open: false,
             palette_query: String::new(),
+            palette_last_query: String::new(),
+            palette_highlight: 0,
+            focus_palette: false,
+            reduced_motion_override: None,
             is_capture_session: capture,
             auto_resize: ViewportAutoResize::default(),
             capture_out: config.capture_out,
@@ -1080,6 +1117,8 @@ impl SkyStrikeApp {
             .map(str::trim)
             .filter(|l| !l.is_empty())
             .collect();
+        self.workflow_bound_steps.clear();
+        self.workflow_error = None;
         match compile_workflow(&self.workflow_name, &lines) {
             Ok(tpl) => {
                 let mut inputs = std::collections::HashMap::new();
@@ -1109,16 +1148,26 @@ impl SkyStrikeApp {
                             })
                             .collect::<Vec<_>>()
                             .join("\n");
+                        self.workflow_bound_steps = bound;
                     }
                     Err(e) => {
-                        self.workflow_output = format!("Missing field: {e}");
+                        let msg = format!("Missing field: {e}");
+                        self.workflow_error = Some(msg.clone());
+                        self.workflow_output = msg;
                     }
                 }
             }
             Err(e) => {
-                self.workflow_output = format!("Workflow syntax issue: {e}");
+                let msg = format!("Workflow syntax issue: {e}");
+                self.workflow_error = Some(msg.clone());
+                self.workflow_output = msg;
             }
         }
+    }
+
+    fn is_reduced_motion(&self) -> bool {
+        self.reduced_motion_override
+            .unwrap_or_else(prefers_reduced_motion)
     }
 
     fn submit_prompt(&mut self, text: &str) {
@@ -1173,8 +1222,13 @@ impl SkyStrikeApp {
             ctx.input_mut(|i| i.consume_shortcut(&palette_chord) || i.consume_shortcut(&f1_chord));
         if pressed_palette {
             self.palette_open = !self.palette_open;
-            if !self.palette_open {
+            if self.palette_open {
+                self.palette_highlight = 0;
+                self.palette_last_query.clear();
+                self.focus_palette = true;
+            } else {
                 self.palette_query.clear();
+                self.focus_composer = true;
             }
         }
     }
@@ -1236,7 +1290,7 @@ impl SkyStrikeApp {
         let prev_h = self.auto_resize.animated_height.unwrap_or(current.y);
         let diff = target_h - prev_h;
         let dt = ctx.input(|i| i.unstable_dt).clamp(1.0 / 240.0, 0.05);
-        let next_h = if diff.abs() <= 1.5 {
+        let next_h = if self.is_reduced_motion() || diff.abs() <= 1.5 {
             target_h
         } else {
             let alpha = 1.0 - (-dt * 18.0).exp();
@@ -1706,13 +1760,20 @@ impl SkyStrikeApp {
                     )
                     .on_hover_text(&s.status_message);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 16.;
+                        ui.spacing_mut().item_spacing.x = 12.;
                         let settings = self.view.is_settings();
                         if ui
                             .add_enabled(
                                 s.pending_confirmation.is_none(),
-                                egui::Button::new(if settings { "Back" } else { "Settings" })
-                                    .frame(false),
+                                egui::Button::new(
+                                    RichText::new(if settings { "Back" } else { "Settings" })
+                                        .font(font_semibold(13.0))
+                                        .color(p.text),
+                                )
+                                .fill(p.control)
+                                .stroke(Stroke::new(1.0, p.border))
+                                .corner_radius(CornerRadius::same(8))
+                                .min_size(Vec2::new(62.0, 30.0)),
                             )
                             .clicked()
                         {
@@ -1722,26 +1783,25 @@ impl SkyStrikeApp {
                                 StudioView::ModelsSpeech
                             };
                         }
-                        // Drive is an explicit, named choice. Clicking the
-                        // selected preview mode never enables desktop input.
+                        // Stable, non-shapeshifting mode selector: every valid mode keeps its
+                        // fixed position and label so clicking Dry-Run never mutates Guide into Drive.
                         ui.spacing_mut().item_spacing.x = 4.;
-                        let mode = match self.mode {
-                            AgentMode::Background => (AgentMode::Background, "Background"),
-                            AgentMode::Guide => (AgentMode::Guide, "Guide"),
-                            _ if self.private_target.is_some() => {
-                                (AgentMode::Background, "Background")
-                            }
-                            _ => (AgentMode::Drive, "Drive"),
+                        let modes: [(AgentMode, &str); 3] = if self.private_target.is_some() {
+                            [
+                                (AgentMode::Background, "Background"),
+                                (AgentMode::Guide, "Guide"),
+                                (AgentMode::DryRun, "Dry-Run"),
+                            ]
+                        } else {
+                            [
+                                (AgentMode::Drive, "Drive"),
+                                (AgentMode::Guide, "Guide"),
+                                (AgentMode::DryRun, "Dry-Run"),
+                            ]
                         };
-                        for (mode, label) in [mode, (AgentMode::DryRun, "Dry-Run")] {
+                        for (mode, label) in modes {
                             let active = self.mode == mode;
-                            let hint = match mode {
-                                AgentMode::DryRun => {
-                                    "Preview actions without sending desktop input"
-                                }
-                                AgentMode::Drive => "Allow real desktop input",
-                                _ => "Change advanced modes in Safety",
-                            };
+                            let hint = mode_plain_description(mode);
                             if quiet_pill_button(ui, p, label, active)
                                 .on_hover_text(hint)
                                 .clicked()
@@ -1753,8 +1813,15 @@ impl SkyStrikeApp {
                             }
                         }
                         if let Some(target) = &self.private_target {
-                            ui.add(egui::Label::new(format!("Private: {target}")).truncate())
-                                .on_hover_text(target);
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(format!("Private: {target}"))
+                                        .font(font_body(12.5))
+                                        .color(p.text_secondary),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(target);
                         }
                     });
                 });
@@ -1781,9 +1848,20 @@ impl SkyStrikeApp {
             self.dismissed_answer_turn_id = None;
         }
 
+        let compact_height = available.height() < 252.0;
+        let spacious_height = available.height() >= 480.0
+            && !self.history_open
+            && s.pending_confirmation.is_none()
+            && self.switcher.is_none();
+
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             ui.set_width(rect.width());
-            ui.spacing_mut().item_spacing = Vec2::new(8., 8.);
+            ui.spacing_mut().item_spacing = Vec2::new(8., if compact_height { 5. } else { 8. });
+
+            if spacious_height {
+                let top_cushion = ((available.height() - 420.0) * 0.20).clamp(10.0, 72.0);
+                ui.add_space(top_cushion);
+            }
 
             if let Some(confirmation) = &s.pending_confirmation {
                 self.render_confirmation_banner(ui, p, &glass, s, confirmation);
@@ -1792,15 +1870,24 @@ impl SkyStrikeApp {
                 }
             }
 
-            self.render_command_pill(ui, p, &glass, s);
+            self.render_command_pill(ui, p, &glass, s, compact_height);
+
+            if !compact_height && !self.history_open && s.pending_confirmation.is_none() {
+                self.render_workspace_utility_strip(ui, p, &glass, s);
+            }
 
             if s.busy || s.listening || s.speaking {
                 self.render_live_feedback_strip(ui, p, &glass, s, dark);
             }
 
-            if !s.queued_tasks.is_empty() && render_task_queue_pill(ui, p, &glass, &s.queued_tasks)
-            {
-                self.session.send(LiveSessionCommand::StopAll);
+            if !s.queued_tasks.is_empty() {
+                let (cleared, clear_rect) = render_task_queue_pill(ui, p, &glass, &s.queued_tasks);
+                self.queue_clear_rect = clear_rect;
+                if cleared {
+                    self.session.send(LiveSessionCommand::StopAll);
+                }
+            } else {
+                self.queue_clear_rect = Rect::NOTHING;
             }
 
             let setup = s.setup_visible() || s.voice_setup.is_downloading();
@@ -1815,6 +1902,7 @@ impl SkyStrikeApp {
             egui::ScrollArea::vertical()
                 .id_salt("conversation")
                 .auto_shrink([false, false])
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     if changed {
@@ -1829,7 +1917,7 @@ impl SkyStrikeApp {
                     }
 
                     if has_answer_card && let Some(turn) = s.turn_log.front() {
-                        self.render_answer_card(ui, p, &glass, turn);
+                        self.render_answer_card(ui, p, &glass, turn, compact_height);
                     } else if !s.busy && !s.listening && s.pending_confirmation.is_none() {
                         self.render_first_try_chips(ui, p, &glass);
                     }
@@ -1837,6 +1925,14 @@ impl SkyStrikeApp {
                     let recent_start = usize::from(has_answer_card);
                     if s.turn_log.len() > recent_start {
                         self.render_recent_turns_list(ui, p, &glass, s, recent_start);
+                    } else if spacious_height && has_answer_card {
+                        ui.add_space(10.0);
+                        self.render_first_try_chips(ui, p, &glass);
+                    }
+
+                    if spacious_height && s.turn_log.len() <= 2 {
+                        ui.add_space(12.0);
+                        self.render_spacious_session_overview(ui, p, &glass, s);
                     }
                 });
         });
@@ -1904,49 +2000,67 @@ impl SkyStrikeApp {
         p: &Palette,
         glass: &GlassTokens,
         s: &LiveSessionSnapshot,
+        compact_height: bool,
     ) {
         let total_w = ui.available_width();
         let single_row = total_w >= 660.0;
+        let reduced_motion = self.is_reduced_motion();
         let pill_border = if s.listening || s.busy {
             p.accent
         } else {
             glass.border_strong
         };
+        let v_margin: i8 = if compact_height { 5 } else { 8 };
         let frame = egui::Frame::new()
             .fill(glass.pill_bg)
             .stroke(Stroke::new(1.0, pill_border))
-            .corner_radius(CornerRadius::same(if single_row { 27 } else { 18 }))
+            .corner_radius(CornerRadius::same(if single_row { 24 } else { 16 }))
             .shadow(glass.shadow)
-            .inner_margin(Margin::symmetric(10, 8));
+            .inner_margin(Margin::symmetric(10, v_margin));
 
         let resp = frame.show(ui, |ui| {
             ui.set_width((total_w - 22.0).max(200.0));
-            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, if compact_height { 4.0 } else { 6.0 });
 
             if single_row {
                 ui.horizontal(|ui| {
-                    let drop_resp = paint_drop_mic_button(ui, p, s, self.safety_hooks.is_aborted());
+                    let drop_resp = paint_drop_mic_button(
+                        ui,
+                        p,
+                        s,
+                        self.safety_hooks.is_aborted(),
+                        reduced_motion,
+                    );
                     self.anchors[2] = drop_resp.rect;
-                    if drop_resp.clicked() {
+                    if drop_resp.secondary_clicked() {
+                        self.voice_anchor = drop_resp.rect;
+                        self.toggle_switcher(Switcher::Listening);
+                    } else if drop_resp.clicked() {
                         if s.voice_setup.is_ready() {
                             self.toggle_listening(s.listening);
                         } else {
+                            self.voice_anchor = drop_resp.rect;
                             self.toggle_switcher(Switcher::Listening);
                         }
                     }
 
                     let model_label = composer_model(s);
-                    let model_max_w = (total_w * 0.32).clamp(176.0, 244.0);
+                    let model_max_w = (total_w * 0.35).clamp(180.0, 256.0);
                     let model_w = (measure_text_width(ui, &model_label, font_semibold(12.5))
-                        + 42.0)
+                        + 38.0)
                         .ceil()
                         .min(model_max_w);
                     let mode_label = mode_short_label(self.mode);
                     let mode_w = (measure_text_width(ui, mode_label, font_semibold(12.5)) + 30.0)
                         .ceil()
-                        .max(62.0);
-                    let right_cluster_w = model_w + mode_w + 28.0 + 28.0 + 28.0;
-                    let input_w = (ui.available_width() - right_cluster_w).max(120.0);
+                        .max(64.0);
+                    let ask_w = if s.busy || s.listening || s.speaking {
+                        62.0
+                    } else {
+                        52.0
+                    };
+                    let right_cluster_w = ask_w + model_w + mode_w + 32.0 + 32.0 + 30.0;
+                    let input_w = (ui.available_width() - right_cluster_w).max(116.0);
 
                     self.render_ask_input(ui, p, input_w);
 
@@ -1957,23 +2071,33 @@ impl SkyStrikeApp {
                 });
             } else {
                 ui.horizontal(|ui| {
-                    let drop_resp = paint_drop_mic_button(ui, p, s, self.safety_hooks.is_aborted());
+                    let drop_resp = paint_drop_mic_button(
+                        ui,
+                        p,
+                        s,
+                        self.safety_hooks.is_aborted(),
+                        reduced_motion,
+                    );
                     self.anchors[2] = drop_resp.rect;
-                    if drop_resp.clicked() {
+                    if drop_resp.secondary_clicked() {
+                        self.voice_anchor = drop_resp.rect;
+                        self.toggle_switcher(Switcher::Listening);
+                    } else if drop_resp.clicked() {
                         if s.voice_setup.is_ready() {
                             self.toggle_listening(s.listening);
                         } else {
+                            self.voice_anchor = drop_resp.rect;
                             self.toggle_switcher(Switcher::Listening);
                         }
                     }
-                    let input_w = (ui.available_width() - 68.0).max(120.0);
+                    let input_w = (ui.available_width() - 72.0).max(120.0);
                     self.render_ask_input(ui, p, input_w);
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if s.busy || s.listening || s.speaking {
                             if stop_pill_button(ui, p, "Stop").clicked() {
                                 self.session.send(LiveSessionCommand::StopAll);
                             }
-                        } else if primary_button(ui, p, "Ask").clicked() {
+                        } else if primary_button_compact(ui, p, "Ask").clicked() {
                             self.close_switcher();
                             self.submit_composer();
                             self.focus_composer = true;
@@ -1982,7 +2106,7 @@ impl SkyStrikeApp {
                 });
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
-                    let model_max_w = (ui.available_width() - 156.0).max(140.0);
+                    let model_max_w = (ui.available_width() - 164.0).max(140.0);
                     let model_resp = model_picker_pill(
                         ui,
                         p,
@@ -2031,6 +2155,234 @@ impl SkyStrikeApp {
             }
         });
         self.composer_rect = resp.response.rect;
+    }
+
+    fn render_workspace_utility_strip(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        glass: &GlassTokens,
+        s: &LiveSessionSnapshot,
+    ) {
+        let total_w = ui.available_width();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.0;
+
+            // Always-reachable Voice & Audio popover button (works even when voice is ready).
+            let voice_label = if s.voice_setup.is_ready() {
+                if s.tts_muted {
+                    "Voice · Muted".to_string()
+                } else if s.ptt_mode {
+                    "Voice · Push-to-Talk".to_string()
+                } else {
+                    format!("Voice · {}", s.actual_engine_label)
+                }
+            } else if s.text_only {
+                "Voice · Text only".to_string()
+            } else {
+                "Voice setup".to_string()
+            };
+            let voice_open = self.switcher == Some(Switcher::Listening);
+            let voice_btn = ui
+                .add(
+                    egui::Button::new(RichText::new(voice_label).font(font_body(12.0)).color(
+                        if voice_open {
+                            p.accent_text
+                        } else {
+                            p.text_secondary
+                        },
+                    ))
+                    .fill(if voice_open {
+                        glass.row_selected
+                    } else {
+                        glass.card_bg
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if voice_open { p.accent } else { glass.border },
+                    ))
+                    .corner_radius(CornerRadius::same(12))
+                    .min_size(Vec2::new(0.0, 28.0)),
+                )
+                .on_hover_text("Open microphone, trigger mode, and spoken reply controls");
+            self.voice_anchor = voice_btn.rect;
+            if voice_btn.clicked() {
+                self.toggle_switcher(Switcher::Listening);
+            }
+
+            // Quick Numbers overlay toggle directly on the workspace.
+            let numbers_label = if self.show_numbers {
+                "Numbers: On"
+            } else {
+                "Numbers"
+            };
+            if ui
+                .add(
+                    egui::Button::new(RichText::new(numbers_label).font(font_body(12.0)).color(
+                        if self.show_numbers {
+                            p.accent_text
+                        } else {
+                            p.text_secondary
+                        },
+                    ))
+                    .fill(if self.show_numbers {
+                        glass.row_selected
+                    } else {
+                        glass.card_bg
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if self.show_numbers {
+                            p.accent
+                        } else {
+                            glass.border
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(12))
+                    .min_size(Vec2::new(0.0, 28.0)),
+                )
+                .on_hover_text("Show or hide numbered target badges on the active window")
+                .clicked()
+            {
+                self.toggle_overlay();
+            }
+
+            if let Some(target) = &s.target_window_summary {
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(format!("Target: {target}"))
+                            .font(font_body(12.0))
+                            .color(p.text_secondary),
+                    )
+                    .truncate(),
+                )
+                .on_hover_text(format!("Tracked desktop window: {target}"));
+            }
+
+            if total_w >= 640.0 {
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("Right Ctrl talk · Esc×2 stop · F1 commands")
+                            .font(font_body(12.0))
+                            .color(p.weak_text),
+                    );
+                });
+            }
+        });
+    }
+
+    fn render_spacious_session_overview(
+        &mut self,
+        ui: &mut egui::Ui,
+        p: &Palette,
+        glass: &GlassTokens,
+        s: &LiveSessionSnapshot,
+    ) {
+        let (verify_label, verify_color) = verification_label(s, p);
+        let target_text = s
+            .target_window_summary
+            .as_deref()
+            .unwrap_or("Click any desktop window to target");
+        let voice_text = if s.voice_setup.is_ready() {
+            format!(
+                "{} · {}",
+                s.actual_engine_label,
+                if s.ptt_mode {
+                    "Push-to-Talk (Right Ctrl)"
+                } else {
+                    "Mic or Right Ctrl"
+                }
+            )
+        } else {
+            s.voice_setup.summary()
+        };
+
+        egui::Frame::new()
+            .fill(glass.card_bg)
+            .stroke(Stroke::new(1.0, glass.border))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::symmetric(14, 10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing = Vec2::new(12.0, 6.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Session readiness")
+                            .font(font_semibold(13.0))
+                            .color(p.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("Open Settings")
+                                        .font(font_semibold(12.0))
+                                        .color(p.accent_text),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            self.view = StudioView::ModelsSpeech;
+                        }
+                    });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Model")
+                            .font(font_body(12.0))
+                            .color(p.weak_text),
+                    );
+                    ui.label(
+                        RichText::new(composer_model(s))
+                            .font(font_semibold(12.5))
+                            .color(p.text),
+                    );
+                    ui.label(
+                        RichText::new(format!("({verify_label})"))
+                            .font(font_body(12.0))
+                            .color(verify_color),
+                    );
+                    ui.label(RichText::new("·").font(font_body(12.0)).color(p.weak_text));
+                    ui.label(
+                        RichText::new("Voice")
+                            .font(font_body(12.0))
+                            .color(p.weak_text),
+                    );
+                    ui.label(
+                        RichText::new(voice_text)
+                            .font(font_body(12.5))
+                            .color(p.text_secondary),
+                    );
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Target")
+                            .font(font_body(12.0))
+                            .color(p.weak_text),
+                    );
+                    ui.label(
+                        RichText::new(target_text)
+                            .font(font_body(12.5))
+                            .color(p.text_secondary),
+                    );
+                    ui.label(RichText::new("·").font(font_body(12.0)).color(p.weak_text));
+                    ui.label(
+                        RichText::new("Mode")
+                            .font(font_body(12.0))
+                            .color(p.weak_text),
+                    );
+                    ui.label(
+                        RichText::new(format!(
+                            "{} — {}",
+                            mode_short_label(self.mode),
+                            mode_plain_description(self.mode)
+                        ))
+                        .font(font_body(12.5))
+                        .color(p.text_secondary),
+                    );
+                });
+            });
     }
 
     fn render_ask_input(&mut self, ui: &mut egui::Ui, p: &Palette, desired_width: f32) {
@@ -2093,6 +2445,19 @@ impl SkyStrikeApp {
             self.switcher == Some(Switcher::Brain),
         );
         self.anchor(model_resp, Switcher::Brain, 0);
+
+        if s.busy || s.listening || s.speaking {
+            if stop_pill_button(ui, p, "Stop").clicked() {
+                self.session.send(LiveSessionCommand::StopAll);
+            }
+        } else if primary_button_compact(ui, p, "Ask")
+            .on_hover_text("Send request (Enter)")
+            .clicked()
+        {
+            self.close_switcher();
+            self.submit_composer();
+            self.focus_composer = true;
+        }
     }
 
     fn render_live_feedback_strip(
@@ -2116,9 +2481,12 @@ impl SkyStrikeApp {
                 ui.set_width(ui.available_width());
                 let bar_w = ui.available_width();
                 let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(bar_w, 5.0), Sense::hover());
-                paint_thinking_shimmer_bar(ui.painter(), bar_rect, now, p, dark);
-                ui.ctx()
-                    .request_repaint_after(std::time::Duration::from_millis(16));
+                let reduced = self.is_reduced_motion();
+                paint_thinking_shimmer_bar(ui.painter(), bar_rect, now, p, dark, reduced);
+                if !reduced {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(16));
+                }
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
@@ -2153,17 +2521,7 @@ impl SkyStrikeApp {
                     } else {
                         let (dot_rect, _) =
                             ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                        ui.painter().circle_filled(
-                            dot_rect.center(),
-                            4.5,
-                            Color32::from_rgba_unmultiplied(
-                                dot_col.r(),
-                                dot_col.g(),
-                                dot_col.b(),
-                                64,
-                            ),
-                        );
-                        ui.painter().circle_filled(dot_rect.center(), 3.0, dot_col);
+                        ui.painter().circle_filled(dot_rect.center(), 3.5, dot_col);
                     }
 
                     ui.add(
@@ -2300,18 +2658,21 @@ impl SkyStrikeApp {
         p: &Palette,
         glass: &GlassTokens,
         turn: &SessionTurnRecord,
+        compact_height: bool,
     ) {
         let now = ui.ctx().input(|i| i.time);
         let copied_active = self.copied_until.is_some_and(|until| now < until);
-        let card_resp = egui::Frame::new()
+        let v_pad: i8 = if compact_height { 7 } else { 11 };
+        egui::Frame::new()
             .fill(glass.card_bg)
             .stroke(Stroke::new(1.0, glass.border_strong))
             .corner_radius(CornerRadius::same(14))
             .shadow(glass.shadow)
-            .inner_margin(Margin::symmetric(14, 11))
+            .inner_margin(Margin::symmetric(14, v_pad))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                ui.spacing_mut().item_spacing =
+                    Vec2::new(8.0, if compact_height { 4.0 } else { 6.0 });
 
                 let display_summary = format_answer_display(&turn.action_summary);
                 let display_reply = turn
@@ -2322,7 +2683,7 @@ impl SkyStrikeApp {
 
                 let header_w = ui.available_width();
                 let header_spacing = ui.spacing().item_spacing.x;
-                const ANSWER_ACTIONS_W: f32 = 98.0;
+                const ANSWER_ACTIONS_W: f32 = 104.0;
                 let left_w = (header_w - ANSWER_ACTIONS_W - header_spacing)
                     .max(120.0)
                     .min((header_w - ANSWER_ACTIONS_W).max(0.0));
@@ -2337,7 +2698,7 @@ impl SkyStrikeApp {
                             ui.painter().circle_filled(dot_rect.center(), 3.5, p.accent);
                             ui.label(
                                 RichText::new("SkyStrike")
-                                    .font(font_semibold(12.5))
+                                    .font(font_semibold(13.0))
                                     .color(p.text),
                             );
                             if !turn.transcript.trim().is_empty() && ui.available_width() > 24.0 {
@@ -2362,7 +2723,7 @@ impl SkyStrikeApp {
                         }
                         let copy_label = if copied_active { "Copied" } else { "Copy" };
                         let copy_btn = egui::Button::new(
-                            RichText::new(copy_label).font(font_semibold(11.5)).color(
+                            RichText::new(copy_label).font(font_semibold(12.0)).color(
                                 if copied_active {
                                     p.ok_dot
                                 } else {
@@ -2371,7 +2732,7 @@ impl SkyStrikeApp {
                             ),
                         )
                         .fill(if copied_active {
-                            Color32::from_rgba_unmultiplied(0x22, 0xC5, 0x5E, 28)
+                            live_ok_pill_bg(p, ui.visuals().dark_mode)
                         } else {
                             glass.pill_bg
                         })
@@ -2384,7 +2745,7 @@ impl SkyStrikeApp {
                             },
                         ))
                         .corner_radius(CornerRadius::same(12))
-                        .min_size(Vec2::new(50.0, 24.0));
+                        .min_size(Vec2::new(56.0, 28.0));
                         if ui
                             .add(copy_btn)
                             .on_hover_text("Copy reply to clipboard")
@@ -2426,7 +2787,7 @@ impl SkyStrikeApp {
                         if !caption.is_empty() {
                             ui.label(
                                 RichText::new(caption)
-                                    .font(font_body(11.5))
+                                    .font(font_body(12.0))
                                     .color(p.weak_text),
                             )
                             .on_hover_text(&turn.attribution_line);
@@ -2434,17 +2795,6 @@ impl SkyStrikeApp {
                     });
                 }
             });
-
-        // Subtle Strike Orange top accent hairline on the Answer Card.
-        let r = card_resp.response.rect;
-        ui.painter().rect_filled(
-            Rect::from_min_max(
-                Pos2::new(r.left() + 16.0, r.top() + 0.5),
-                Pos2::new(r.right() - 16.0, r.top() + 2.0),
-            ),
-            CornerRadius::same(1),
-            Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 140),
-        );
     }
 
     fn render_recent_turns_list(
@@ -2459,7 +2809,7 @@ impl SkyStrikeApp {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new("Recent")
-                    .font(font_semibold(11.5))
+                    .font(font_semibold(12.0))
                     .color(p.weak_text),
             );
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2467,7 +2817,7 @@ impl SkyStrikeApp {
                     .add(
                         egui::Button::new(
                             RichText::new("View all")
-                                .font(font_body(11.5))
+                                .font(font_body(12.0))
                                 .color(p.text_secondary),
                         )
                         .frame(false),
@@ -2574,9 +2924,10 @@ impl SkyStrikeApp {
             .fill(glass.card_bg)
             .stroke(Stroke::new(1.0, glass.border_strong))
             .corner_radius(CornerRadius::same(14))
-            .inner_margin(Margin::same(12))
+            .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.spacing_mut().item_spacing.y = 5.0;
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("History")
@@ -2596,7 +2947,6 @@ impl SkyStrikeApp {
                         }
                     });
                 });
-                ui.add_space(6.0);
                 let needle = self.history_query.trim().to_ascii_lowercase();
                 let mut shown = 0usize;
                 for turn in &s.turn_log {
@@ -2613,22 +2963,23 @@ impl SkyStrikeApp {
                         .fill(glass.pill_bg)
                         .stroke(Stroke::new(1.0, glass.border))
                         .corner_radius(CornerRadius::same(10))
-                        .inner_margin(Margin::symmetric(10, 8))
+                        .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
+                            ui.spacing_mut().item_spacing.y = 3.0;
                             let row_w = ui.available_width();
                             let spacing = ui.spacing().item_spacing.x;
-                            const HISTORY_RUN_AGAIN_W: f32 = 92.0;
+                            const HISTORY_RUN_AGAIN_W: f32 = 88.0;
                             let right_w = HISTORY_RUN_AGAIN_W.max(
-                                measure_text_width(ui, "Run again", font_semibold(12.5)).ceil()
-                                    + 28.0,
+                                measure_text_width(ui, "Run again", font_semibold(12.0)).ceil()
+                                    + 26.0,
                             );
                             let left_w = (row_w - right_w - spacing)
                                 .max(120.0)
                                 .min((row_w - right_w).max(0.0));
                             ui.horizontal(|ui| {
                                 ui.allocate_ui_with_layout(
-                                    Vec2::new(left_w, 28.0),
+                                    Vec2::new(left_w, 26.0),
                                     Layout::left_to_right(Align::Center),
                                     |ui| {
                                         ui.set_max_width(left_w);
@@ -2643,7 +2994,7 @@ impl SkyStrikeApp {
                                     },
                                 );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if quiet_pill_button(ui, p, "Run again", false).clicked() {
+                                    if compact_pill_button(ui, p, "Run again", false).clicked() {
                                         replay_prompt = Some(turn.transcript.clone());
                                     }
                                 });
@@ -2671,7 +3022,7 @@ impl SkyStrikeApp {
                                     if !caption.is_empty() {
                                         ui.label(
                                             RichText::new(caption)
-                                                .font(font_body(11.0))
+                                                .font(font_body(12.0))
                                                 .color(p.weak_text),
                                         )
                                         .on_hover_text(&turn.attribution_line);
@@ -2779,6 +3130,8 @@ impl SkyStrikeApp {
         if !was_open {
             if switcher == Switcher::Brain {
                 self.search.clear();
+                self.picker_last_query.clear();
+                self.picker_highlight = 0;
                 self.focus_search = true;
             }
             self.switcher = Some(switcher);
@@ -2918,27 +3271,26 @@ impl SkyStrikeApp {
         } else {
             ("Mic standby", p.weak_text)
         };
-        let strip_border = if s.vad_speech_active {
-            p.ok_dot
-        } else if s.mic_error.is_some() {
-            p.error_text
+        let strip_bg = if s.vad_speech_active || s.mic_error.is_some() {
+            p.surface
         } else {
-            p.border
+            p.canvas
         };
 
+        // Flat inset telemetry strip (no nested bordered card inside Settings).
         egui::Frame::new()
-            .fill(p.surface)
-            .stroke(Stroke::new(1.0, strip_border))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(10, 7))
+            .fill(strip_bg)
+            .stroke(Stroke::NONE)
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 let inner_w = ui.available_width().max(160.0);
                 ui.set_width(inner_w);
-                ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 5.0);
 
                 // Row 1: Live Mic Signal, VU level bar, and dBFS readout.
                 let sig_font = font_semibold(12.0);
-                let dbfs_font = font_mono(11.5);
+                let dbfs_font = font_mono(12.0);
                 let dbfs_w = measure_text_width(ui, "-96.0 dBFS", dbfs_font.clone())
                     .max(measure_text_width(ui, &dbfs_text, dbfs_font.clone()))
                     .ceil()
@@ -2995,7 +3347,7 @@ impl SkyStrikeApp {
                                 .font(sig_font)
                                 .color(signal_color),
                         );
-                        ui.label(RichText::new("·").font(font_body(11.5)).color(p.weak_text));
+                        ui.label(RichText::new("·").font(font_body(12.0)).color(p.weak_text));
                         ui.label(RichText::new(&dbfs_text).font(dbfs_font).color(dbfs_color));
                     });
                     paint_vu_level_bar(
@@ -3014,7 +3366,7 @@ impl SkyStrikeApp {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                     ui.label(
                         RichText::new("Active mic")
-                            .font(font_body(11.5))
+                            .font(font_body(12.0))
                             .color(p.weak_text),
                     );
                     ui.add(
@@ -3079,7 +3431,7 @@ impl SkyStrikeApp {
                     ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
                     ui.label(
                         RichText::new("Engine")
-                            .font(font_body(11.5))
+                            .font(font_body(12.0))
                             .color(p.weak_text),
                     );
                     ui.label(
@@ -3087,10 +3439,10 @@ impl SkyStrikeApp {
                             .font(font_semibold(12.0))
                             .color(p.text),
                     );
-                    ui.label(RichText::new("·").font(font_body(11.5)).color(p.weak_text));
+                    ui.label(RichText::new("·").font(font_body(12.0)).color(p.weak_text));
                     ui.label(
                         RichText::new("Accelerator")
-                            .font(font_body(11.5))
+                            .font(font_body(12.0))
                             .color(p.weak_text),
                     );
                     ui.label(
@@ -3098,15 +3450,15 @@ impl SkyStrikeApp {
                             .font(font_semibold(12.0))
                             .color(accel_color),
                     );
-                    ui.label(RichText::new("·").font(font_body(11.5)).color(p.weak_text));
+                    ui.label(RichText::new("·").font(font_body(12.0)).color(p.weak_text));
                     ui.label(
                         RichText::new("Last transcription")
-                            .font(font_body(11.5))
+                            .font(font_body(12.0))
                             .color(p.weak_text),
                     );
                     ui.label(
                         RichText::new(speed_label)
-                            .font(font_mono(11.5))
+                            .font(font_mono(12.0))
                             .color(speed_color),
                     );
                 });
@@ -3120,95 +3472,86 @@ impl SkyStrikeApp {
         s: &LiveSessionSnapshot,
     ) {
         let dark = ui.visuals().dark_mode;
-        let border = if s.live_stream_connected {
-            p.ok_dot
-        } else if s.live_stream_available && s.live_stream_enabled {
-            p.sky_accent
-        } else {
-            p.border
-        };
+        let inner_w = ui.available_width().max(160.0);
+        let (top_sep, _) = ui.allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::empty());
+        ui.painter().rect_filled(top_sep, 0.0, p.border);
+        ui.scope(|ui| {
+            ui.set_width(inner_w);
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
 
-        egui::Frame::new()
-            .fill(p.surface)
-            .stroke(Stroke::new(1.0, border))
-            .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(10, 5))
-            .show(ui, |ui| {
-                let inner_w = ui.available_width().max(160.0);
-                ui.set_width(inner_w);
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 3.0);
+            if s.live_stream_available {
+                let transport = s.live_stream_transport_label.trim();
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Live Voice+Vision WebSocket (Skydive Speed)")
+                            .font(font_semibold(12.5))
+                            .color(p.text),
+                    );
 
-                if s.live_stream_available {
-                    let transport = s.live_stream_transport_label.trim();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(
-                            RichText::new("Live Voice+Vision WebSocket (Skydive Speed)")
-                                .font(font_semibold(12.0))
-                                .color(p.text),
-                        );
+                    let toggle_label = if s.live_stream_enabled {
+                        "Live WebSocket: On"
+                    } else {
+                        "Enable Live WebSocket"
+                    };
+                    if compact_pill_button(ui, p, toggle_label, s.live_stream_enabled)
+                        .on_hover_text(
+                            "Stream microphone audio and screen frames directly over WebSocket for ~1 s voice+vision turns",
+                        )
+                        .clicked()
+                    {
+                        self.session.send(LiveSessionCommand::SetLiveStreamEnabled(
+                            !s.live_stream_enabled,
+                        ));
+                    }
 
-                        let toggle_label = if s.live_stream_enabled {
-                            "Live WebSocket: On"
+                    if s.live_stream_connected {
+                        let pill_text = if transport.is_empty() {
+                            "Connected".to_string()
+                        } else if transport.starts_with("Connected") {
+                            transport.to_string()
                         } else {
-                            "Enable Live WebSocket"
+                            format!("Connected · {transport}")
                         };
-                        if compact_pill_button(ui, p, toggle_label, s.live_stream_enabled)
-                            .on_hover_text(
-                                "Stream microphone audio and screen frames directly over WebSocket for ~1 s voice+vision turns",
-                            )
-                            .clicked()
-                        {
-                            self.session.send(LiveSessionCommand::SetLiveStreamEnabled(
-                                !s.live_stream_enabled,
-                            ));
-                        }
-
-                        if s.live_stream_connected {
-                            let pill_text = if transport.is_empty() {
-                                "Connected".to_string()
-                            } else if transport.starts_with("Connected") {
-                                transport.to_string()
-                            } else {
-                                format!("Connected · {transport}")
-                            };
-                            let pill_bg = live_ok_pill_bg(p, dark);
-                            compact_dot_pill(ui, &pill_text, p.ok_dot, pill_bg, p.ok_dot, p.ok_dot);
-                        } else if s.live_stream_enabled {
-                            let status = if transport.is_empty() {
-                                "Armed · connects on listen".to_string()
-                            } else {
-                                format!("Armed · {transport}")
-                            };
-                            let pill_bg = if dark { p.sky_soft } else { p.surface };
-                            inline_tag_pill(ui, &status, pill_bg, p.sky_accent, p.sky_accent);
-                        } else if !transport.is_empty() {
-                            ui.label(
-                                RichText::new(format!("{transport} · ~1 s mode ready"))
-                                    .font(font_body(11.5))
-                                    .color(p.weak_text),
-                            );
-                        }
-                    });
-                } else {
-                    let mut job = egui::text::LayoutJob::default();
-                    job.append(
-                        "Live Voice+Vision WebSocket (Skydive Speed)",
-                        0.0,
-                        egui::TextFormat::simple(font_semibold(11.5), p.text),
-                    );
-                    job.append(
-                        " · ",
-                        0.0,
-                        egui::TextFormat::simple(font_body(11.5), p.weak_text),
-                    );
-                    job.append(
-                        LIVE_WEBSOCKET_UNAVAILABLE_CAPTION,
-                        0.0,
-                        egui::TextFormat::simple(font_body(11.5), p.text_secondary),
-                    );
-                    ui.add(egui::Label::new(job).wrap());
-                }
-            });
+                        let pill_bg = live_ok_pill_bg(p, dark);
+                        compact_dot_pill(ui, &pill_text, p.ok_dot, pill_bg, p.ok_dot, p.ok_dot);
+                    } else if s.live_stream_enabled {
+                        let status = if transport.is_empty() {
+                            "Armed · connects on listen".to_string()
+                        } else {
+                            format!("Armed · {transport}")
+                        };
+                        let pill_bg = if dark { p.sky_soft } else { p.surface };
+                        inline_tag_pill(ui, &status, pill_bg, p.sky_accent, p.sky_accent);
+                    } else if !transport.is_empty() {
+                        ui.label(
+                            RichText::new(format!("{transport} · ~1 s mode ready"))
+                                .font(font_body(12.0))
+                                .color(p.weak_text),
+                        );
+                    }
+                });
+            } else {
+                let mut job = egui::text::LayoutJob::default();
+                job.append(
+                    "Live Voice+Vision WebSocket (Skydive Speed)",
+                    0.0,
+                    egui::TextFormat::simple(font_semibold(12.0), p.text),
+                );
+                job.append(
+                    " · ",
+                    0.0,
+                    egui::TextFormat::simple(font_body(12.0), p.weak_text),
+                );
+                job.append(
+                    LIVE_WEBSOCKET_UNAVAILABLE_CAPTION,
+                    0.0,
+                    egui::TextFormat::simple(font_body(12.0), p.text_secondary),
+                );
+                ui.add(egui::Label::new(job).wrap());
+            }
+        });
+        let (bot_sep, _) = ui.allocate_exact_size(Vec2::new(inner_w, 1.0), Sense::empty());
+        ui.painter().rect_filled(bot_sep, 0.0, p.border);
     }
 
     fn render_speech_engine_cards(
@@ -3312,21 +3655,26 @@ impl SkyStrikeApp {
             ),
         };
 
-        let border = if active { p.sky_accent } else { p.border };
-        let stroke_w = if active { 1.5 } else { 1.0 };
+        let fill = if active { p.accent_soft } else { p.surface };
+        let border = if active {
+            p.accent
+        } else {
+            Color32::TRANSPARENT
+        };
+        let stroke_w = if active { 1.25 } else { 0.0 };
 
         egui::Frame::new()
-            .fill(p.surface)
+            .fill(fill)
             .stroke(Stroke::new(stroke_w, border))
             .corner_radius(CornerRadius::same(10))
-            .inner_margin(Margin::symmetric(10, 7))
+            .inner_margin(Margin::symmetric(12, 9))
             .show(ui, |ui| {
                 let inner_w = ui.available_width().max(140.0);
                 ui.set_width(inner_w);
                 if side_by_side {
-                    ui.set_min_height(88.0);
+                    ui.set_min_height(92.0);
                 }
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
@@ -3335,16 +3683,6 @@ impl SkyStrikeApp {
                             .color(p.text),
                     );
                     inline_tag_pill(ui, badge_text, badge_bg, badge_fg, badge_border);
-                    if active {
-                        let (dot_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                        ui.painter().circle_filled(dot_rect.center(), 3.5, p.ok_dot);
-                        ui.label(
-                            RichText::new("Active")
-                                .font(font_semibold(11.5))
-                                .color(p.ok_dot),
-                        );
-                    }
                 });
 
                 ui.add(
@@ -3357,40 +3695,54 @@ impl SkyStrikeApp {
                 );
 
                 ui.horizontal_wrapped(|ui| {
-                    let button_label = if active {
-                        "Selected".to_string()
-                    } else if remaining_bytes > 0 {
-                        format!("Download · {:.0} MB", remaining_bytes as f64 / 1e6)
+                    if active {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        ui.painter().circle_filled(dot_rect.center(), 3.5, p.ok_dot);
+                        ui.label(
+                            RichText::new("Active")
+                                .font(font_semibold(12.0))
+                                .color(p.ok_dot),
+                        );
+                        ui.label(
+                            RichText::new("· Installed locally")
+                                .font(font_body(12.0))
+                                .color(p.weak_text),
+                        );
                     } else {
-                        use_label.to_string()
-                    };
-                    if ui
-                        .add_enabled_ui(!s.voice_setup.is_downloading(), |ui| {
-                            quiet_pill_button(ui, p, &button_label, active)
-                        })
-                        .inner
-                        .on_hover_text(
-                            "Includes missing ONNX Runtime, Silero VAD and speech model files",
-                        )
-                        .clicked()
-                    {
-                        self.session.send(if remaining_bytes > 0 {
-                            LiveSessionCommand::ApproveAndStartVoiceSetup(kind)
+                        let button_label = if remaining_bytes > 0 {
+                            format!("Download · {:.0} MB", remaining_bytes as f64 / 1e6)
                         } else {
-                            LiveSessionCommand::SetSpeechEngine(kind)
-                        });
-                        self.close_switcher();
+                            use_label.to_string()
+                        };
+                        if ui
+                            .add_enabled_ui(!s.voice_setup.is_downloading(), |ui| {
+                                quiet_pill_button(ui, p, &button_label, false)
+                            })
+                            .inner
+                            .on_hover_text(
+                                "Includes missing ONNX Runtime, Silero VAD and speech model files",
+                            )
+                            .clicked()
+                        {
+                            self.session.send(if remaining_bytes > 0 {
+                                LiveSessionCommand::ApproveAndStartVoiceSetup(kind)
+                            } else {
+                                LiveSessionCommand::SetSpeechEngine(kind)
+                            });
+                            self.close_switcher();
+                        }
+                        let size_note = if remaining_bytes > 0 {
+                            "On-device install"
+                        } else {
+                            "Installed locally"
+                        };
+                        ui.label(
+                            RichText::new(size_note)
+                                .font(font_body(12.0))
+                                .color(p.weak_text),
+                        );
                     }
-                    let size_note = if remaining_bytes > 0 {
-                        "On-device install"
-                    } else {
-                        "Installed locally"
-                    };
-                    ui.label(
-                        RichText::new(size_note)
-                            .font(font_body(11.5))
-                            .color(p.weak_text),
-                    );
                 });
             });
     }
@@ -3417,6 +3769,7 @@ impl SkyStrikeApp {
                     && i.pointer.interact_pos().is_some_and(|pos| {
                         !popup_rect.contains(pos)
                             && !self.anchors.iter().any(|rect| rect.contains(pos))
+                            && !self.voice_anchor.contains(pos)
                     })
             })
         {
@@ -3437,12 +3790,12 @@ impl SkyStrikeApp {
         } else {
             self.composer_rect
         };
-        let width = 396.0f32.min((screen.width() - 4.0).max(260.0));
+        let width = 446.0f32.min((screen.width() - 4.0).max(268.0));
         let space_below = (screen.bottom() - anchor.bottom() - 8.0).max(0.0);
         let space_above = (anchor.top() - screen.top() - 8.0).max(0.0);
         let open_below = space_below >= 180.0 || space_below >= space_above;
         let avail_h = if open_below { space_below } else { space_above };
-        let max_height = avail_h.clamp(160.0, 430.0).min(screen.height());
+        let max_height = avail_h.clamp(170.0, 446.0).min(screen.height());
 
         let x = anchor
             .left()
@@ -3453,12 +3806,88 @@ impl SkyStrikeApp {
             (anchor.top() - 8.0 - max_height).max(screen.top())
         };
 
+        if self.search != self.picker_last_query {
+            self.picker_last_query = self.search.clone();
+            self.picker_highlight = 0;
+        }
+
+        let q = normalized_search(&self.search);
+        let favorites: Vec<PinnedModel> = s
+            .pinned_models
+            .iter()
+            .filter(|pin| s.in_catalog(pin) && pin_matches_query(pin, &q))
+            .cloned()
+            .collect();
+        let groups = picker_groups(s, &self.search);
+        let show_instant = !self.picker_favorites_only
+            && (q.is_empty() || "instant commands only local".contains(q.as_str()));
+
+        // Build flat keyboard-navigable index so ArrowUp/ArrowDown + Enter work smoothly.
+        #[derive(Clone)]
+        enum PickerNavItem {
+            Model(PinnedModel),
+            Instant,
+        }
+        let mut nav_items: Vec<PickerNavItem> = Vec::new();
+        if self.picker_favorites_only {
+            for pin in &favorites {
+                nav_items.push(PickerNavItem::Model(pin.clone()));
+            }
+        } else {
+            for (_, _, pins) in &groups {
+                for pin in pins {
+                    nav_items.push(PickerNavItem::Model(pin.clone()));
+                }
+            }
+            if show_instant {
+                nav_items.push(PickerNavItem::Instant);
+            }
+        }
+        if nav_items.is_empty() {
+            self.picker_highlight = 0;
+        } else {
+            self.picker_highlight = self.picker_highlight.min(nav_items.len() - 1);
+        }
+
+        let mut kb_moved = false;
+        let mut kb_confirm = false;
+        ctx.input_mut(|i| {
+            if !nav_items.is_empty() {
+                if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                    self.picker_highlight = (self.picker_highlight + 1) % nav_items.len();
+                    kb_moved = true;
+                } else if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                    self.picker_highlight = self
+                        .picker_highlight
+                        .checked_sub(1)
+                        .unwrap_or(nav_items.len() - 1);
+                    kb_moved = true;
+                } else if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    kb_confirm = true;
+                }
+            }
+        });
+
         let mut picked: Option<(PinnedModel, Option<String>)> = None;
         let mut pick_instant = false;
         let mut toggle_pin: Option<PinnedModel> = None;
         let mut sign_in_route: Option<ProviderRoute> = None;
         let mut open_settings = false;
         let mut close_now = false;
+        let mut test_model_now = false;
+
+        if kb_confirm && let Some(item) = nav_items.get(self.picker_highlight) {
+            match item {
+                PickerNavItem::Model(pin) => {
+                    let model = s.model_config(pin);
+                    let locality = model.effective_locality();
+                    let disclosed = (locality == ModelLocality::Cloud && !s.allows(&model))
+                        .then(|| crate::session::destination(&model));
+                    picked = Some((pin.clone(), disclosed));
+                }
+                PickerNavItem::Instant => pick_instant = true,
+            }
+        }
 
         let area = egui::Area::new(Id::new("freefall-model-picker-popover"))
             .fixed_pos(Pos2::new(x, y))
@@ -3475,16 +3904,16 @@ impl SkyStrikeApp {
                     .show(ui, |ui| {
                         ui.set_width((width - 22.0).max(220.0));
                         ui.set_max_height((max_height - 22.0).max(120.0));
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
 
                         // Top row: live search + Refresh + Close
                         ui.horizontal(|ui| {
-                            let search_w = (ui.available_width() - 68.0).max(120.0);
+                            let search_w = (ui.available_width() - 76.0).max(120.0);
                             let edit = ui.add_sized(
-                                [search_w, 28.0],
+                                [search_w, 30.0],
                                 egui::TextEdit::singleline(&mut self.search)
-                                    .hint_text("Search models...")
-                                    .margin(Margin::symmetric(10, 4)),
+                                    .hint_text("Search models… (↑↓ Enter)")
+                                    .margin(Margin::symmetric(10, 5)),
                             );
                             if std::mem::take(&mut self.focus_search) {
                                 edit.request_focus();
@@ -3510,13 +3939,25 @@ impl SkyStrikeApp {
                             }
                         });
 
-                        // Inline Reasoning Effort pills (Low / Medium / High)
+                        // Filter tabs (All | Favorites) + Inline Reasoning Effort pills
                         ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Reasoning effort")
-                                    .font(font_body(12.0))
-                                    .color(p.text_secondary),
-                            );
+                            let fav_label = if favorites.is_empty() {
+                                "Favorites".to_string()
+                            } else {
+                                format!("Favorites ({})", favorites.len())
+                            };
+                            if compact_pill_button(ui, p, "All", !self.picker_favorites_only)
+                                .clicked()
+                            {
+                                self.picker_favorites_only = false;
+                                self.picker_highlight = 0;
+                            }
+                            if compact_pill_button(ui, p, &fav_label, self.picker_favorites_only)
+                                .clicked()
+                            {
+                                self.picker_favorites_only = true;
+                                self.picker_highlight = 0;
+                            }
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                 ui.spacing_mut().item_spacing.x = 4.0;
                                 for effort in [
@@ -3527,177 +3968,245 @@ impl SkyStrikeApp {
                                     let active = s.reasoning_effort == effort;
                                     let btn = egui::Button::new(
                                         RichText::new(effort_label(effort))
-                                            .font(font_semibold(11.5))
+                                            .font(font_semibold(12.0))
                                             .color(if active {
                                                 p.accent_ink
                                             } else {
                                                 p.text_secondary
                                             }),
                                     )
-                                    .fill(if active { p.accent } else { glass.pill_bg })
+                                    .fill(if active { p.accent } else { glass.card_bg })
                                     .stroke(Stroke::new(
                                         1.0,
                                         if active { p.accent } else { glass.border },
                                     ))
-                                    .corner_radius(CornerRadius::same(11))
-                                    .min_size(Vec2::new(0.0, 22.0));
+                                    .corner_radius(CornerRadius::same(12))
+                                    .min_size(Vec2::new(0.0, 28.0));
                                     if ui.add(btn).clicked() {
                                         self.session.send(LiveSessionCommand::SetEffort(effort));
                                     }
                                 }
+                                ui.label(
+                                    RichText::new("Reasoning effort")
+                                        .font(font_body(12.0))
+                                        .color(p.text_secondary),
+                                );
                             });
                         });
 
                         ui.separator();
 
-                        // Grouped providers with glowing green signed-in dots
-                        let groups = picker_groups(s, &self.search);
-                        let chrome_h = if max_height > 260.0 { 132.0 } else { 110.0 };
-                        let list_h = (max_height - chrome_h).max(88.0);
-                        egui::ScrollArea::vertical()
-                            .id_salt(("t3-model-groups", &self.search))
+                        // Scrollable list with visible scroll indicator when overflowing.
+                        let compact_popover = max_height < 280.0;
+                        let chrome_h = if compact_popover { 126.0 } else { 164.0 };
+                        let list_h = (max_height - chrome_h).max(96.0);
+                        let scroll_out = egui::ScrollArea::vertical()
+                            .id_salt(("t3-model-groups", &self.search, self.picker_favorites_only))
                             .max_height(list_h)
                             .auto_shrink([false, false])
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                            )
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.spacing_mut().item_spacing.y = 2.0;
 
-                                if groups.is_empty() {
-                                    ui.label(
-                                        RichText::new("No matching models.")
-                                            .font(font_body(12.5))
-                                            .color(p.text_secondary),
-                                    );
-                                }
+                                let mut nav_idx = 0usize;
 
-                                for (route, signed_in, pins) in &groups {
-                                    // Group header
-                                    ui.add_space(2.0);
+                                // Quick Favorites chip bar in All mode when vertical height permits.
+                                if !self.picker_favorites_only
+                                    && !favorites.is_empty()
+                                    && list_h >= 210.0
+                                {
                                     ui.horizontal(|ui| {
-                                        let (dot_rect, _) = ui
-                                            .allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                                        if *signed_in {
-                                            ui.painter().circle_filled(
-                                                dot_rect.center(),
-                                                5.0,
-                                                Color32::from_rgba_unmultiplied(
-                                                    p.ok_dot.r(),
-                                                    p.ok_dot.g(),
-                                                    p.ok_dot.b(),
-                                                    68,
-                                                ),
-                                            );
-                                            ui.painter().circle_filled(
-                                                dot_rect.center(),
-                                                3.2,
-                                                p.ok_dot,
-                                            );
-                                        } else {
-                                            ui.painter().circle_filled(
-                                                dot_rect.center(),
-                                                3.0,
-                                                p.weak_text,
-                                            );
-                                        }
-
-                                        ui.label(
-                                            RichText::new(provider_group_title(*route))
-                                                .font(font_semibold(12.0))
-                                                .color(if *signed_in {
-                                                    p.text
-                                                } else {
-                                                    p.text_secondary
-                                                }),
+                                        let (star_rect, _) = ui
+                                            .allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                        icon(
+                                            ui.painter(),
+                                            Icon::Star(true),
+                                            star_rect.center(),
+                                            0.75,
+                                            p.accent_text,
                                         );
-
-                                        ui.with_layout(
-                                            Layout::right_to_left(Align::Center),
-                                            |ui| {
-                                                if *signed_in {
-                                                    let status = if route.is_local() {
-                                                        "Local ready"
-                                                    } else {
-                                                        "Signed in"
-                                                    };
-                                                    ui.label(
-                                                        RichText::new(status)
-                                                            .font(font_body(11.0))
-                                                            .color(p.ok_dot),
-                                                    );
-                                                } else if route.is_subscription() {
-                                                    if ui
-                                                        .add(
-                                                            egui::Button::new(
-                                                                RichText::new("Sign in")
-                                                                    .font(font_semibold(11.0))
-                                                                    .color(p.accent_text),
-                                                            )
-                                                            .frame(false),
-                                                        )
-                                                        .clicked()
-                                                    {
-                                                        sign_in_route = Some(*route);
-                                                    }
-                                                } else {
-                                                    ui.label(
-                                                        RichText::new(route_badge(*route))
-                                                            .font(font_body(11.0))
-                                                            .color(p.weak_text),
-                                                    );
-                                                }
-                                            },
+                                        ui.label(
+                                            RichText::new("Favorites")
+                                                .font(font_semibold(12.0))
+                                                .color(p.text),
                                         );
                                     });
-
-                                    for pin in pins {
-                                        let model = s.model_config(pin);
-                                        let locality = model.effective_locality();
-                                        let chosen = s.active_model.route == Some(pin.route)
-                                            && s.active_model.model_id.as_ref()
-                                                == Some(&pin.model_id)
-                                            && s.active_model.base_url == pin.base_url;
-                                        let pinned = s.pinned_models.contains(pin);
-                                        let row_w = ui.available_width();
-                                        let (row, _) = ui.allocate_exact_size(
-                                            Vec2::new(row_w, 30.0),
-                                            Sense::hover(),
-                                        );
-                                        if !ui.is_rect_visible(row) {
-                                            continue;
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                                        for pin in &favorites {
+                                            let chosen = s.active_model.route == Some(pin.route)
+                                                && s.active_model.model_id.as_ref()
+                                                    == Some(&pin.model_id)
+                                                && s.active_model.base_url == pin.base_url;
+                                            let chip_label = friendly_name(&pin.model_id);
+                                            if quiet_pill_button(ui, p, &chip_label, chosen)
+                                                .on_hover_text(format!(
+                                                    "{} · {}",
+                                                    provider_name(pin.route),
+                                                    pin.model_id
+                                                ))
+                                                .clicked()
+                                            {
+                                                let model = s.model_config(pin);
+                                                let locality = model.effective_locality();
+                                                let disclosed = (locality == ModelLocality::Cloud
+                                                    && !s.allows(&model))
+                                                .then(|| crate::session::destination(&model));
+                                                picked = Some((pin.clone(), disclosed));
+                                            }
                                         }
-                                        let id = ui.make_persistent_id((
-                                            "t3-model-row",
-                                            pin.route,
-                                            &pin.model_id,
-                                            &pin.base_url,
-                                        ));
-                                        let mut select = row;
-                                        select.max.x -= 30.0;
-                                        let name = friendly_name(&pin.model_id);
-                                        let item = ui
-                                            .interact(select, id, Sense::click())
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
-                                        let star = ui
-                                            .interact(
-                                                Rect::from_min_max(select.right_top(), row.max),
-                                                id.with("star"),
-                                                Sense::click(),
-                                            )
-                                            .on_hover_cursor(egui::CursorIcon::PointingHand);
+                                    });
+                                    ui.add_space(4.0);
+                                }
 
-                                        let painter = ui.painter();
-                                        if chosen || item.hovered() || item.has_focus() {
-                                            painter.rect(
-                                                row,
+                                if self.picker_favorites_only {
+                                    if favorites.is_empty() {
+                                        ui.label(
+                                            RichText::new(
+                                                "No starred favorites yet. Click the star next to any model to pin it here.",
+                                            )
+                                            .font(font_body(12.5))
+                                            .color(p.text_secondary),
+                                        );
+                                    } else {
+                                        for pin in &favorites {
+                                            let idx = nav_idx;
+                                            nav_idx += 1;
+                                            let kb_focused = self.picker_highlight == idx;
+                                            render_picker_model_row(
+                                                ui,
+                                                p,
+                                                glass,
+                                                s,
+                                                pin,
+                                                true,
+                                                kb_focused,
+                                                kb_moved && kb_focused,
+                                                &mut picked,
+                                                &mut toggle_pin,
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    if groups.is_empty() {
+                                        ui.label(
+                                            RichText::new("No matching models.")
+                                                .font(font_body(12.5))
+                                                .color(p.text_secondary),
+                                        );
+                                    }
+
+                                    for (route, signed_in, pins) in &groups {
+                                        ui.add_space(2.0);
+                                        ui.horizontal(|ui| {
+                                            let (dot_rect, _) = ui.allocate_exact_size(
+                                                Vec2::splat(10.0),
+                                                Sense::hover(),
+                                            );
+                                            ui.painter().circle_filled(
+                                                dot_rect.center(),
+                                                3.4,
+                                                if *signed_in { p.ok_dot } else { p.weak_text },
+                                            );
+
+                                            ui.label(
+                                                RichText::new(provider_group_title(*route))
+                                                    .font(font_semibold(12.0))
+                                                    .color(if *signed_in {
+                                                        p.text
+                                                    } else {
+                                                        p.text_secondary
+                                                    }),
+                                            );
+
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if *signed_in {
+                                                        let status = if route.is_local() {
+                                                            "Local ready"
+                                                        } else {
+                                                            "Signed in"
+                                                        };
+                                                        ui.label(
+                                                            RichText::new(status)
+                                                                .font(font_body(12.0))
+                                                                .color(p.ok_dot),
+                                                        );
+                                                    } else if route.is_subscription() {
+                                                        if ui
+                                                            .add(
+                                                                egui::Button::new(
+                                                                    RichText::new("Sign in")
+                                                                        .font(font_semibold(12.0))
+                                                                        .color(p.accent_text),
+                                                                )
+                                                                .frame(false),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            sign_in_route = Some(*route);
+                                                        }
+                                                    } else {
+                                                        ui.label(
+                                                            RichText::new(route_badge(*route))
+                                                                .font(font_body(12.0))
+                                                                .color(p.weak_text),
+                                                        );
+                                                    }
+                                                },
+                                            );
+                                        });
+
+                                        for pin in pins {
+                                            let idx = nav_idx;
+                                            nav_idx += 1;
+                                            let kb_focused = self.picker_highlight == idx;
+                                            render_picker_model_row(
+                                                ui,
+                                                p,
+                                                glass,
+                                                s,
+                                                pin,
+                                                false,
+                                                kb_focused,
+                                                kb_moved && kb_focused,
+                                                &mut picked,
+                                                &mut toggle_pin,
+                                            );
+                                        }
+                                    }
+
+                                    if show_instant {
+                                        let idx = nav_idx;
+                                        let kb_focused = self.picker_highlight == idx;
+                                        ui.add_space(6.0);
+                                        let active = s.active_model.route.is_none();
+                                        let row_w = ui.available_width();
+                                        let resp = click_area(
+                                            ui,
+                                            Vec2::new(row_w, 32.0),
+                                            "Instant Commands Only · On this PC",
+                                        );
+                                        if kb_moved && kb_focused {
+                                            resp.scroll_to_me(Some(Align::Center));
+                                        }
+                                        if active || kb_focused || resp.hovered() || resp.has_focus()
+                                        {
+                                            ui.painter().rect(
+                                                resp.rect,
                                                 CornerRadius::same(8),
-                                                if chosen {
+                                                if active {
                                                     glass.row_selected
                                                 } else {
                                                     glass.row_hover
                                                 },
                                                 Stroke::new(
                                                     1.0,
-                                                    if chosen || item.has_focus() {
+                                                    if active || kb_focused || resp.has_focus() {
                                                         p.accent
                                                     } else {
                                                         glass.border
@@ -3706,160 +4215,109 @@ impl SkyStrikeApp {
                                                 StrokeKind::Inside,
                                             );
                                         }
-                                        if chosen {
+                                        if active {
                                             icon(
-                                                painter,
+                                                ui.painter(),
                                                 Icon::Check,
-                                                row.left_center() + Vec2::new(14.0, 0.0),
+                                                resp.rect.left_center() + Vec2::new(14.0, 0.0),
                                                 0.95,
                                                 p.accent,
                                             );
                                         }
-                                        let loc_text = locality_label(locality);
-                                        let loc_w = 46.0;
-                                        let loc_rect = Rect::from_center_size(
-                                            select.right_center()
-                                                - Vec2::new(loc_w * 0.5 + 4.0, 0.0),
-                                            Vec2::new(loc_w, 20.0),
+                                        ui.painter().text(
+                                            resp.rect.left_center() + Vec2::new(28.0, 0.0),
+                                            Align2::LEFT_CENTER,
+                                            "Instant Commands Only · On this PC",
+                                            font_body(12.5),
+                                            p.text_secondary,
                                         );
-                                        painter.rect_filled(
-                                            loc_rect,
-                                            CornerRadius::same(10),
-                                            glass.pill_bg,
-                                        );
-                                        painter.text(
-                                            loc_rect.center(),
-                                            Align2::CENTER_CENTER,
-                                            loc_text,
-                                            font_body(10.5),
-                                            p.weak_text,
-                                        );
-                                        let name_x = row.left() + 28.0;
-                                        let name_w = (loc_rect.left() - name_x - 8.0).max(40.0);
-                                        fit_label(
-                                            ui,
-                                            Pos2::new(name_x, row.center().y),
-                                            name_w,
-                                            &name,
-                                            if chosen {
-                                                font_semibold(13.0)
-                                            } else {
-                                                font_body(13.0)
-                                            },
-                                            p.text,
-                                        );
-
-                                        icon(
-                                            painter,
-                                            Icon::Star(pinned),
-                                            star.rect.center(),
-                                            0.85,
-                                            if pinned { p.accent_text } else { p.weak_text },
-                                        );
-
-                                        let hover = format!(
-                                            "{}\n{}",
-                                            pin_chip_label(pin, locality),
-                                            crate::session::destination(&model)
-                                        );
-                                        if star
-                                            .on_hover_text(if pinned {
-                                                "Remove favorite"
-                                            } else {
-                                                "Pin as favorite"
-                                            })
-                                            .clicked()
-                                        {
-                                            toggle_pin = Some(pin.clone());
-                                        } else if item.on_hover_text(hover).clicked() {
-                                            let disclosed = (locality == ModelLocality::Cloud
-                                                && !s.allows(&model))
-                                            .then(|| crate::session::destination(&model));
-                                            picked = Some((pin.clone(), disclosed));
+                                        if resp.clicked() {
+                                            pick_instant = true;
                                         }
-                                    }
-                                }
-
-                                // Instant Commands Only option (always reachable in 1 click)
-                                let q = normalized_search(&self.search);
-                                if q.is_empty()
-                                    || "instant commands only local".contains(q.as_str())
-                                {
-                                    ui.add_space(6.0);
-                                    let active = s.active_model.route.is_none();
-                                    let row_w = ui.available_width();
-                                    let resp = click_area(
-                                        ui,
-                                        Vec2::new(row_w, 32.0),
-                                        "Instant Commands Only",
-                                    );
-                                    if active || resp.hovered() || resp.has_focus() {
-                                        ui.painter().rect(
-                                            resp.rect,
-                                            CornerRadius::same(8),
-                                            if active {
-                                                glass.row_selected
-                                            } else {
-                                                glass.row_hover
-                                            },
-                                            Stroke::new(
-                                                1.0,
-                                                if active { p.accent } else { glass.border },
-                                            ),
-                                            StrokeKind::Inside,
-                                        );
-                                    }
-                                    if active {
-                                        icon(
-                                            ui.painter(),
-                                            Icon::Check,
-                                            resp.rect.left_center() + Vec2::new(14.0, 0.0),
-                                            0.95,
-                                            p.accent,
-                                        );
-                                    }
-                                    ui.painter().text(
-                                        resp.rect.left_center() + Vec2::new(28.0, 0.0),
-                                        Align2::LEFT_CENTER,
-                                        "Instant Commands Only · On this PC",
-                                        font_body(12.5),
-                                        p.text_secondary,
-                                    );
-                                    if resp.clicked() {
-                                        pick_instant = true;
                                     }
                                 }
                             });
 
+                        let remaining_scroll = scroll_out.content_size.y
+                            - (scroll_out.state.offset.y + scroll_out.inner_rect.height());
+                        if remaining_scroll > 2.0 && scroll_out.inner_rect.height() > 24.0 {
+                            let fade_h = 18.0_f32.min(scroll_out.inner_rect.height() * 0.25);
+                            let fade_right = (scroll_out.inner_rect.right() - 10.0)
+                                .max(scroll_out.inner_rect.left());
+                            let fade_rect = Rect::from_min_max(
+                                Pos2::new(
+                                    scroll_out.inner_rect.left(),
+                                    scroll_out.inner_rect.bottom() - fade_h,
+                                ),
+                                Pos2::new(fade_right, scroll_out.inner_rect.bottom()),
+                            );
+                            let bg = glass.popover_bg;
+                            let top_col =
+                                Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 0);
+                            let bot_col =
+                                Color32::from_rgba_unmultiplied(bg.r(), bg.g(), bg.b(), 238);
+                            let mut mesh = egui::Mesh::default();
+                            mesh.colored_vertex(fade_rect.left_top(), top_col);
+                            mesh.colored_vertex(fade_rect.right_top(), top_col);
+                            mesh.colored_vertex(fade_rect.right_bottom(), bot_col);
+                            mesh.colored_vertex(fade_rect.left_bottom(), bot_col);
+                            mesh.add_triangle(0, 1, 2);
+                            mesh.add_triangle(0, 2, 3);
+                            ui.painter().add(Shape::mesh(mesh));
+                        }
+
                         ui.separator();
+                        let (verify_text, verify_col) = verification_label(s, p);
+                        let can_test = s.active_model.route.is_some()
+                            && !matches!(s.selection().verification, Verification::Testing);
                         ui.horizontal(|ui| {
                             ui.add(
                                 egui::Label::new(
-                                    RichText::new(DISCLOSURE)
-                                        .font(font_body(10.5))
-                                        .color(p.weak_text),
+                                    RichText::new(&verify_text)
+                                        .font(font_body(12.0))
+                                        .color(verify_col),
                                 )
                                 .truncate(),
                             );
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 8.0;
                                 if ui
                                     .add(
                                         egui::Button::new(
                                             RichText::new("Providers")
-                                                .font(font_semibold(11.0))
+                                                .font(font_semibold(12.0))
                                                 .color(p.accent_text),
                                         )
-                                        .frame(false),
+                                        .frame(false)
+                                        .min_size(Vec2::new(0.0, 28.0)),
                                     )
                                     .on_hover_text(
-                                        "Manage API keys and custom endpoints in Settings",
+                                        "Manage API keys, local servers, and accounts in Settings",
                                     )
                                     .clicked()
                                 {
                                     open_settings = true;
                                 }
+                                if compact_pill_button_enabled(ui, p, "Test", false, can_test)
+                                    .on_hover_text(
+                                        "Verify the selected model with a quick inference check",
+                                    )
+                                    .clicked()
+                                {
+                                    test_model_now = true;
+                                }
                             });
                         });
+                        if !compact_popover {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(DISCLOSURE)
+                                        .font(font_body(12.0))
+                                        .color(p.weak_text),
+                                )
+                                .wrap(),
+                            );
+                        }
                     });
             });
 
@@ -3869,6 +4327,9 @@ impl SkyStrikeApp {
             self.instant_only();
         } else if let Some(pin) = toggle_pin {
             self.session.send(LiveSessionCommand::TogglePinModel(pin));
+        } else if test_model_now {
+            self.session
+                .send(LiveSessionCommand::TestActiveModelConnection);
         } else if let Some(route) = sign_in_route {
             self.session.send(if route == ProviderRoute::ChatGptCodex {
                 LiveSessionCommand::LaunchCodexSignIn
@@ -3975,7 +4436,7 @@ impl SkyStrikeApp {
                                 Pos2::new(text_x, row.rect.top() + 29.0),
                                 Align2::LEFT_CENTER,
                                 mode_plain_description(mode),
-                                font_body(11.0),
+                                font_body(12.0),
                                 p.text_secondary,
                             );
                             if row.clicked() {
@@ -4002,18 +4463,21 @@ impl SkyStrikeApp {
         s: &LiveSessionSnapshot,
         screen: Rect,
     ) -> Rect {
-        let anchor = if self.anchors[2].is_positive() {
+        let anchor = if self.voice_anchor.is_positive() {
+            self.voice_anchor
+        } else if self.anchors[2].is_positive() {
             self.anchors[2]
         } else {
             self.composer_rect
         };
-        let width = 380.0f32.min((screen.width() - 4.0).max(240.0));
-        let max_height = 280.0f32.min((screen.height() - 24.0).max(140.0));
+        let width = 410.0f32.min((screen.width() - 4.0).max(240.0));
+        let max_height = 330.0f32.min((screen.height() - 24.0).max(150.0));
         let x = anchor
             .left()
             .clamp(screen.left(), (screen.right() - width).max(screen.left()));
         let y = (anchor.bottom() + 8.0).min((screen.bottom() - max_height).max(screen.top()));
 
+        let mut open_voice_settings = false;
         let area = egui::Area::new(Id::new((
             "freefall-voice-popover",
             Switcher::Listening as u8,
@@ -4035,7 +4499,7 @@ impl SkyStrikeApp {
                     ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new("Listening")
+                            RichText::new("Voice & Audio")
                                 .font(font_semibold(15.0))
                                 .color(p.text),
                         );
@@ -4045,14 +4509,71 @@ impl SkyStrikeApp {
                             {
                                 self.close_switcher();
                             }
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("All voice settings")
+                                            .font(font_semibold(12.0))
+                                            .color(p.accent_text),
+                                    )
+                                    .frame(false),
+                                )
+                                .clicked()
+                            {
+                                open_voice_settings = true;
+                            }
                         });
                     });
+                    // Quick Spoken Replies & Trigger Mode toggles right above the scroll area.
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Spoken replies")
+                                .font(font_semibold(12.0))
+                                .color(p.text_secondary),
+                        );
+                        let mute_label = if s.tts_muted { "Muted" } else { "On" };
+                        if compact_pill_button(ui, p, mute_label, !s.tts_muted).clicked() {
+                            self.session
+                                .send(LiveSessionCommand::SetTtsMuted(!s.tts_muted));
+                        }
+                        ui.label(
+                            RichText::new(s.voice_label())
+                                .font(font_body(12.0))
+                                .color(p.weak_text),
+                        );
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Trigger")
+                                .font(font_semibold(12.0))
+                                .color(p.text_secondary),
+                        );
+                        if compact_pill_button(ui, p, "Continuous", !s.ptt_mode).clicked()
+                            && s.ptt_mode
+                        {
+                            self.session.send(LiveSessionCommand::SetPttMode(false));
+                        }
+                        if compact_pill_button(ui, p, "Push-to-Talk (Right Ctrl)", s.ptt_mode)
+                            .clicked()
+                            && !s.ptt_mode
+                        {
+                            self.session.send(LiveSessionCommand::SetPttMode(true));
+                        }
+                    });
+                    ui.separator();
                     egui::ScrollArea::vertical()
-                        .max_height((max_height - 76.0).max(56.0))
+                        .max_height((max_height - 142.0).max(56.0))
                         .auto_shrink([false, false])
+                        .scroll_bar_visibility(
+                            egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded,
+                        )
                         .show(ui, |ui| self.listening_menu(ui, p, s));
                 });
         });
+        if open_voice_settings {
+            self.close_switcher();
+            self.view = StudioView::ModelsSpeech;
+        }
         area.response.rect
     }
 
@@ -4093,15 +4614,49 @@ impl SkyStrikeApp {
         s: &LiveSessionSnapshot,
     ) {
         if r.is_subscription() {
-            if quiet_pill_button(ui, p, &format!("Sign in to {}", provider_name(r)), false)
-                .clicked()
-            {
-                self.session.send(if r == ProviderRoute::ChatGptCodex {
-                    LiveSessionCommand::LaunchCodexSignIn
+            let connected = s.configured_routes.contains(&r);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                ui.painter().circle_filled(
+                    dot_rect.center(),
+                    3.5,
+                    if connected { p.ok_dot } else { p.weak_text },
+                );
+                ui.label(
+                    RichText::new(provider_name(r))
+                        .font(font_semibold(13.0))
+                        .color(p.text),
+                );
+                if connected {
+                    inline_tag_pill(
+                        ui,
+                        "Connected",
+                        live_ok_pill_bg(p, ui.visuals().dark_mode),
+                        p.ok_dot,
+                        p.ok_dot,
+                    );
+                }
+                let btn_label = if connected {
+                    "Re-authenticate"
                 } else {
-                    LiveSessionCommand::LaunchSubscriptionSignIn(r)
-                });
-            }
+                    "Sign in"
+                };
+                if quiet_pill_button(ui, p, btn_label, false)
+                    .on_hover_text(if connected {
+                        format!("Refresh or switch your {} account", provider_name(r))
+                    } else {
+                        format!("Sign in to {} in your browser or CLI", provider_name(r))
+                    })
+                    .clicked()
+                {
+                    self.session.send(if r == ProviderRoute::ChatGptCodex {
+                        LiveSessionCommand::LaunchCodexSignIn
+                    } else {
+                        LiveSessionCommand::LaunchSubscriptionSignIn(r)
+                    });
+                }
+            });
         } else if r.env_var_name().is_some() {
             if r == ProviderRoute::AzureOpenAi {
                 ui.add(
@@ -4171,7 +4726,13 @@ impl SkyStrikeApp {
                 });
             }
         });
-        ui.label(RichText::new("Choose DeepSeek explicitly for a shared sk- prefix. Keys use Windows Credential Manager.").font(font_body(12.)).color(p.weak_text));
+        ui.label(
+            RichText::new(
+                "Choose DeepSeek explicitly for a shared sk- prefix. Keys are stored in Windows Credential Manager.",
+            )
+            .font(font_body(12.))
+            .color(p.weak_text),
+        );
         if let Some(route) = self.key_route {
             ui.horizontal_wrapped(|ui| {
                 ui.add(
@@ -4193,17 +4754,7 @@ impl SkyStrikeApp {
                 }
             });
         }
-        ui.horizontal_wrapped(|ui| {
-            for route in [
-                ProviderRoute::AntigravityCli,
-                ProviderRoute::ChatGptCodex,
-                ProviderRoute::ClaudeCode,
-                ProviderRoute::GeminiCli,
-            ] {
-                self.inline_setup(ui, p, route, s);
-            }
-        });
-        ui.collapsing("Custom deployment endpoint", |ui| {
+        ui.collapsing("Custom deployment endpoint (Azure HTTPS)", |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.azure_input).hint_text("HTTPS base URL"),
@@ -4224,21 +4775,42 @@ impl SkyStrikeApp {
         self.render_live_websocket_row(ui, p, s);
         ui.add_space(4.0);
         self.render_speech_engine_cards(ui, p, s);
-        ui.add_space(6.0);
+        ui.add_space(5.0);
+        // Trigger mode (Continuous vs Push-to-Talk only) wired to LiveSessionCommand::SetPttMode.
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                RichText::new("Trigger mode")
+                    .font(font_semibold(12.5))
+                    .color(p.text_secondary),
+            );
+            if quiet_pill_button(ui, p, "Continuous + Right Ctrl", !s.ptt_mode)
+                .on_hover_text("Click the mic button to stay open, or hold Right Ctrl anytime")
+                .clicked()
+                && s.ptt_mode
+            {
+                self.session.send(LiveSessionCommand::SetPttMode(false));
+            }
+            if quiet_pill_button(ui, p, "Push-to-Talk (Right Ctrl)", s.ptt_mode)
+                .on_hover_text("Listen only while holding Right Ctrl")
+                .clicked()
+                && !s.ptt_mode
+            {
+                self.session.send(LiveSessionCommand::SetPttMode(true));
+            }
+        });
+        ui.add_space(3.0);
+        // Local Whisper server configuration + Text only toggle on a unified responsive row.
+        let avail_w = ui.available_width().max(180.0);
         ui.horizontal_wrapped(|ui| {
             if quiet_pill_button(ui, p, "Text only", s.text_only).clicked() {
                 self.session.send(LiveSessionCommand::TextOnly);
                 self.close_switcher();
             }
-            if ui
-                .add_enabled(
-                    s.whisper_configured,
-                    egui::Button::new(if s.whisper_configured {
-                        "Whisper"
-                    } else {
-                        "Whisper · Requires local Whisper server"
-                    }),
-                )
+            let whisper_active =
+                !s.text_only && s.actual_engine_label == engine_name(SpeechEngineKind::Whisper);
+            if quiet_pill_button_enabled(ui, p, "Use Whisper", whisper_active, s.whisper_configured)
+                .on_hover_text("Use your configured local Whisper server for speech recognition")
+                .on_disabled_hover_text("Save a local Whisper server URL to enable Whisper")
                 .clicked()
             {
                 self.session.send(LiveSessionCommand::SetSpeechEngine(
@@ -4246,20 +4818,37 @@ impl SkyStrikeApp {
                 ));
                 self.close_switcher();
             }
+            let url_w = (avail_w - 430.0).clamp(160.0, 290.0);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.whisper_url_input)
+                    .hint_text("Local Whisper URL (http://127.0.0.1:8788/...)")
+                    .desired_width(url_w),
+            );
+            if quiet_pill_button(ui, p, "Save URL", false)
+                .on_hover_text("Save a local loopback Whisper endpoint")
+                .clicked()
+            {
+                self.session.send(LiveSessionCommand::SetWhisperEndpoint(
+                    self.whisper_url_input.clone(),
+                ));
+            }
             if s.voice_downloads_approved
-                && ui
-                    .button(if s.voice_setup.is_downloading() {
+                && quiet_pill_button(
+                    ui,
+                    p,
+                    if s.voice_setup.is_downloading() {
                         "Cancel download"
                     } else {
-                        "Revoke voice download approval"
-                    })
-                    .clicked()
+                        "Revoke download approval"
+                    },
+                    false,
+                )
+                .clicked()
             {
                 self.session.send(LiveSessionCommand::RevokeVoiceDownloads);
             }
         });
-        ui.add_space(6.0);
-        let avail_w = ui.available_width().max(180.0);
+        ui.add_space(3.0);
         ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new("Microphone")
@@ -4273,7 +4862,7 @@ impl SkyStrikeApp {
                     .map_or("Device unavailable", |ep| ep.name.as_str())
             });
             egui::ComboBox::from_id_salt("microphone")
-                .width((avail_w - 24.0).clamp(150.0, 260.0))
+                .width((avail_w * 0.28).clamp(150.0, 220.0))
                 .selected_text(selected)
                 .show_ui(ui, |ui| {
                     if ui
@@ -4302,19 +4891,15 @@ impl SkyStrikeApp {
                         }
                     }
                 });
-            if ui
-                .add_enabled(
-                    s.voice_setup.is_ready(),
-                    egui::Button::new("Test microphone"),
-                )
+            if quiet_pill_button_enabled(ui, p, "Test microphone", false, s.voice_setup.is_ready())
+                .on_disabled_hover_text("Enable local voice first to run a microphone check")
                 .clicked()
             {
                 self.session.send(LiveSessionCommand::RunSafeVoiceCheck);
                 self.close_switcher();
                 self.view = StudioView::Workspace;
             }
-        });
-        ui.horizontal_wrapped(|ui| {
+            ui.add_space(6.0);
             ui.label(
                 RichText::new("Acceleration")
                     .font(font_semibold(12.5))
@@ -4323,7 +4908,7 @@ impl SkyStrikeApp {
             for (a, label, tip) in [
                 (
                     AcceleratorMode::Auto,
-                    "Auto (Recommended)",
+                    "Auto",
                     "Automatically uses the fastest stable local backend for the active engine.",
                 ),
                 (
@@ -4340,14 +4925,16 @@ impl SkyStrikeApp {
                 }
             }
         });
-        ui.add(
-            egui::Label::new(
-                RichText::new(s.voice_setup.summary())
-                    .font(font_body(12.0))
-                    .color(p.text_secondary),
-            )
-            .wrap(),
-        );
+        if !s.voice_setup.is_ready() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(s.voice_setup.summary())
+                        .font(font_body(12.0))
+                        .color(p.text_secondary),
+                )
+                .wrap(),
+            );
+        }
     }
 
     fn speaking_menu(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
@@ -4476,34 +5063,21 @@ impl SkyStrikeApp {
         p: &Palette,
         s: &LiveSessionSnapshot,
     ) {
-        ui.horizontal_wrapped(|ui| {
-            ui.label(RichText::new("Appearance").font(font_semibold(14.)));
-            let themes = [
-                (ThemeChoice::Dark, "Dark"),
-                (ThemeChoice::Light, "Light"),
-                (ThemeChoice::System, "System"),
-            ];
-            for (theme, text) in themes {
-                if quiet_pill_button(ui, p, text, self.theme == theme).clicked() {
-                    self.set_theme(theme);
-                }
-            }
+        studio_card(ui, p, "Listening", |ui| {
+            self.listening_menu(ui, p, s);
             let hidden = (s.text_only || s.onboarding_dismissed) && !s.voice_setup.is_ready();
-            if hidden
-                && quiet_pill_button(ui, p, "Show voice setup", false)
+            if hidden {
+                ui.add_space(4.0);
+                if quiet_pill_button(ui, p, "Show voice setup", false)
                     .on_hover_text(
                         "Show the voice offer and keep the model, voice and download permissions.",
                     )
                     .clicked()
-            {
-                self.session.send(LiveSessionCommand::RestartOnboarding);
-                self.view = StudioView::Workspace;
+                {
+                    self.session.send(LiveSessionCommand::RestartOnboarding);
+                    self.view = StudioView::Workspace;
+                }
             }
-        });
-        ui.add_space(4.);
-        studio_card(ui, p, "Listening", |ui| {
-            ui.set_width(ui.available_width());
-            self.listening_menu(ui, p, s);
             if let Some(e) = &s.download_error {
                 ui.colored_label(p.warn_text, e);
             }
@@ -4551,12 +5125,36 @@ impl SkyStrikeApp {
                 });
             }
         });
-        ui.add_space(12.);
-        studio_card(ui, p, "Appearance · Cursor Style", |ui| {
-            ui.set_width(ui.available_width());
+
+        ui.add_space(10.0);
+        studio_card(ui, p, "Appearance", |ui| {
             ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Theme")
+                        .font(font_semibold(12.5))
+                        .color(p.text_secondary),
+                );
+                for (theme, text) in [
+                    (ThemeChoice::Dark, "Dark"),
+                    (ThemeChoice::Light, "Light"),
+                    (ThemeChoice::System, "System"),
+                ] {
+                    if quiet_pill_button(ui, p, text, self.theme == theme).clicked() {
+                        self.set_theme(theme);
+                    }
+                }
+            });
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Companion cursor style")
+                    .font(font_semibold(12.5))
+                    .color(p.text_secondary),
+            );
+            ui.add_space(3.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(8.0, 8.0);
                 for style in CursorStyle::ALL {
-                    if quiet_pill_button(ui, p, style.label(), s.cursor_style == style).clicked() {
+                    if cursor_style_preview_chip(ui, p, style, s.cursor_style == style).clicked() {
                         self.session.send(LiveSessionCommand::SetCursorStyle(style));
                         if self.overlay_enabled {
                             self.overlay.set_cursor_style(style);
@@ -4566,16 +5164,14 @@ impl SkyStrikeApp {
                 }
             });
         });
-        ui.add_space(12.);
+
+        ui.add_space(12.0);
         studio_card(ui, p, "Speaking", |ui| {
-            ui.set_width(ui.available_width());
             self.speaking_menu(ui, p, s);
+            ui.add_space(4.0);
             ui.horizontal_wrapped(|ui| {
                 ui.text_edit_singleline(&mut self.live_tts_phrase);
-                if ui
-                    .add_enabled(!s.tts_muted, egui::Button::new("Play sample"))
-                    .clicked()
-                {
+                if quiet_pill_button_enabled(ui, p, "Play sample", false, !s.tts_muted).clicked() {
                     self.session
                         .send(LiveSessionCommand::SpeakTest(self.live_tts_phrase.clone()));
                 }
@@ -4584,36 +5180,159 @@ impl SkyStrikeApp {
     }
 
     fn render_providers_view(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
-        studio_card(ui, p, "AI & Providers", |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(format!(
-                "{} · {}",
-                s.active_model.display_summary(),
-                verification_label(s, p).0
-            ));
-            self.key_form(ui, p, s);
-            for dest in &s.cloud_consent_destinations {
-                ui.horizontal_wrapped(|ui| {
-                    ui.label(dest);
-                    if ui.button("Revoke cloud sharing").clicked() {
-                        self.session
-                            .send(LiveSessionCommand::RevokeCloudConsent(dest.clone()));
-                    }
-                });
-            }
-            if ui.button("Choose model").clicked() {
-                self.search.clear();
-                self.focus_search = true;
-                self.view = StudioView::Workspace;
-                self.switcher = Some(Switcher::Brain);
-            }
-            if ui.button("Refresh models").clicked() {
-                self.session
-                    .send(LiveSessionCommand::RefreshDiscoveredModels);
-            }
+        ui.label(
+            RichText::new(
+                "Connect signed-in accounts, local model servers, or API keys, and control cloud sharing.",
+            )
+            .font(font_body(13.0))
+            .color(p.text_secondary),
+        );
+        ui.add_space(10.0);
+
+        studio_card(ui, p, "Active model & connection", |ui| {
+            let (verify_text, verify_col) = verification_label(s, p);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new(s.active_model.display_summary())
+                        .font(font_semibold(14.0))
+                        .color(p.text),
+                );
+                inline_tag_pill(ui, &verify_text, p.surface, verify_col, verify_col);
+            });
+            ui.add_space(6.0);
+            let can_test = s.active_model.route.is_some()
+                && !matches!(s.selection().verification, Verification::Testing);
+            ui.horizontal_wrapped(|ui| {
+                if primary_button_enabled(ui, p, "Test connection", can_test)
+                    .on_hover_text("Send a quick verification check to the selected model")
+                    .on_disabled_hover_text("Select an AI model first to test its connection")
+                    .clicked()
+                {
+                    self.session
+                        .send(LiveSessionCommand::TestActiveModelConnection);
+                }
+                if quiet_pill_button(ui, p, "Choose model", false).clicked() {
+                    self.search.clear();
+                    self.focus_search = true;
+                    self.view = StudioView::Workspace;
+                    self.switcher = Some(Switcher::Brain);
+                }
+                if quiet_pill_button(ui, p, "Refresh models", false).clicked() {
+                    self.session
+                        .send(LiveSessionCommand::RefreshDiscoveredModels);
+                }
+            });
             self.connection_notice(ui, p, s);
         });
+
+        ui.add_space(12.0);
+        studio_card(ui, p, "API keys & custom model ID", |ui| {
+            self.key_form(ui, p, s);
+        });
+
+        ui.add_space(10.0);
+        studio_card(ui, p, "Connected accounts", |ui| {
+            let routes = [
+                ProviderRoute::AntigravityCli,
+                ProviderRoute::ChatGptCodex,
+                ProviderRoute::ClaudeCode,
+                ProviderRoute::GeminiCli,
+            ];
+            if ui.available_width() >= 680.0 {
+                egui::Grid::new("connected_accounts_grid")
+                    .num_columns(2)
+                    .spacing([20.0, 6.0])
+                    .show(ui, |ui| {
+                        for pair in routes.chunks(2) {
+                            for &route in pair {
+                                self.inline_setup(ui, p, route, s);
+                            }
+                            ui.end_row();
+                        }
+                    });
+            } else {
+                ui.spacing_mut().item_spacing.y = 6.0;
+                for route in routes {
+                    self.inline_setup(ui, p, route, s);
+                }
+            }
+        });
+
+        ui.add_space(10.0);
+        studio_card(ui, p, "Local model servers", |ui| {
+            ui.label(
+                RichText::new(
+                    "Connect a local OpenAI-compatible server on this PC (loopback URLs only).",
+                )
+                .font(font_body(12.0))
+                .color(p.text_secondary),
+            );
+            ui.add_space(6.0);
+            let mut save_endpoint: Option<(ProviderRoute, String)> = None;
+            let avail_w = ui.available_width();
+            for (route, input) in &mut self.local_endpoint_inputs {
+                let running = s.configured_routes.contains(route);
+                ui.horizontal_wrapped(|ui| {
+                    let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                    ui.painter().circle_filled(
+                        dot_rect.center(),
+                        3.5,
+                        if running { p.ok_dot } else { p.weak_text },
+                    );
+                    ui.label(
+                        RichText::new(provider_pill_name(*route))
+                            .font(font_semibold(13.0))
+                            .color(p.text),
+                    );
+                    let url_w = (avail_w - 220.0).clamp(160.0, 320.0);
+                    ui.add(
+                        egui::TextEdit::singleline(input)
+                            .hint_text(route.default_base_url())
+                            .desired_width(url_w),
+                    );
+                    if quiet_pill_button(ui, p, "Save", false)
+                        .on_hover_text(format!(
+                            "Save local {} server URL and refresh models",
+                            provider_pill_name(*route)
+                        ))
+                        .clicked()
+                    {
+                        save_endpoint = Some((*route, input.clone()));
+                    }
+                    ui.label(
+                        RichText::new(if running { "Running" } else { "Not detected" })
+                            .font(font_body(12.0))
+                            .color(if running { p.ok_dot } else { p.weak_text }),
+                    );
+                });
+            }
+            if let Some((route, url)) = save_endpoint {
+                self.session
+                    .send(LiveSessionCommand::SetLocalEndpoint(route, url));
+            }
+        });
+
+        if !s.cloud_consent_destinations.is_empty() {
+            ui.add_space(12.0);
+            studio_card(ui, p, "Approved cloud sharing", |ui| {
+                for dest in &s.cloud_consent_destinations {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(friendly_destination_label(dest))
+                                .font(font_body(13.0))
+                                .color(p.text),
+                        )
+                        .on_hover_text(dest);
+                        if quiet_pill_button(ui, p, "Revoke cloud sharing", false).clicked() {
+                            self.session
+                                .send(LiveSessionCommand::RevokeCloudConsent(dest.clone()));
+                        }
+                    });
+                }
+            });
+        }
     }
+
     fn render_settings_shell(
         &mut self,
         ui: &mut egui::Ui,
@@ -4623,6 +5342,7 @@ impl SkyStrikeApp {
         egui::ScrollArea::vertical()
             .id_salt("skystrike-settings-scroll")
             .auto_shrink([false, false])
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .show(ui, |ui| {
                 let avail_w = ui.available_width();
                 let content_w = avail_w.min(STAGE_MAX_WIDTH);
@@ -4637,18 +5357,21 @@ impl SkyStrikeApp {
                         ui.horizontal(|ui| {
                             ui.label(RichText::new("Settings").font(font_display(20.)));
                             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if ui.add(egui::Button::new("About").frame(false)).clicked() {
+                                ui.spacing_mut().item_spacing.x = 14.0;
+                                if quiet_pill_button(ui, p, "About", false).clicked() {
                                     self.about_open = true;
                                 }
-                                if ui
-                                    .add(egui::Button::new("Commands (F1)").frame(false))
-                                    .clicked()
-                                {
+                                if quiet_pill_button(ui, p, "Commands (F1)", false).clicked() {
                                     self.palette_open = true;
+                                    self.palette_highlight = 0;
+                                    self.palette_last_query.clear();
+                                    self.focus_palette = true;
                                 }
                             });
                         });
+                        ui.add_space(4.0);
                         ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                             for &(tab_view, tab_label) in StudioView::SETTINGS_TABS {
                                 let active = self.settings_group_for(self.view) == tab_view;
                                 if quiet_pill_button(ui, p, tab_label, active).clicked() {
@@ -4657,11 +5380,11 @@ impl SkyStrikeApp {
                             }
                         });
                         ui.separator();
-                        ui.add_space(4.0);
+                        ui.add_space(6.0);
                         match self.view {
                             StudioView::ModelsSpeech | StudioView::VoiceEcho => {
                                 self.render_models_speech_view(ui, p, snap);
-                                ui.add_space(14.0);
+                                ui.add_space(12.0);
                                 ui.collapsing("Audio diagnostics", |ui| {
                                     self.render_voice_diagnostics_section(ui, p, snap)
                                 });
@@ -4669,13 +5392,13 @@ impl SkyStrikeApp {
                             StudioView::Providers => self.render_providers_view(ui, p, snap),
                             StudioView::Safety => self.render_safety_view(ui, p, snap),
                             StudioView::Workflows | StudioView::McpTools => {
-                                self.render_workflows_view(ui, p);
-                                ui.add_space(14.0);
-                                self.render_mcp_view(ui, p);
+                                self.render_workflows_view(ui, p, snap);
+                                ui.add_space(12.0);
+                                self.render_mcp_view(ui, p, snap);
                             }
                             StudioView::SkyProto | StudioView::UiaPrefetch => {
                                 self.render_skyproto_view(ui, p, snap);
-                                ui.add_space(14.0);
+                                ui.add_space(12.0);
                                 self.render_uia_view(ui, p, snap);
                             }
                             StudioView::Workspace => {}
@@ -4768,18 +5491,13 @@ impl SkyStrikeApp {
 
     fn render_safety_view(&mut self, ui: &mut egui::Ui, p: &Palette, snap: &LiveSessionSnapshot) {
         ui.label(
-            RichText::new("Safety")
-                .font(font_display(20.0))
-                .color(p.text),
-        );
-        ui.label(
-            RichText::new(format!(
-                "Esc×2 hardware kill <= {DOUBLE_ESC_WINDOW_MS} ms  ·  Takeover grace {TAKEOVER_GRACE_MS} ms  ·  SendInput {TYPE_BATCH_UNITS}-UTF16 ({RICHEDIT_CHAR_DELAY_MS} ms RichEdit fallback)"
-            ))
+            RichText::new(
+                "Press Esc twice at any time to stop. Moving your mouse takes back control immediately.",
+            )
             .font(font_body(13.0))
             .color(p.text_secondary),
         );
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
         let has_private_target = self
             .private_target
@@ -4790,26 +5508,22 @@ impl SkyStrikeApp {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("Mode")
-                        .font(font_semibold(13.5))
+                        .font(font_semibold(13.0))
                         .color(p.text),
                 );
                 for (mode, label) in [
-                    (AgentMode::Drive, "Drive (active desktop)"),
-                    (AgentMode::Guide, "Guide (no desktop input)"),
-                    (AgentMode::Background, "Background (--private APP)"),
                     (AgentMode::DryRun, "Dry-Run (preview)"),
+                    (AgentMode::Guide, "Guide (point & explain)"),
+                    (AgentMode::Drive, "Drive (active desktop)"),
+                    (AgentMode::Background, "Background (bound app)"),
                 ] {
                     let enabled = (mode != AgentMode::Background || has_private_target)
                         && (mode != AgentMode::Drive || !has_private_target);
-                    let btn = ui
-                        .add_enabled_ui(enabled, |ui| {
-                            quiet_pill_button(ui, p, label, self.mode == mode)
-                        })
-                        .inner
+                    let btn = quiet_pill_button_enabled(ui, p, label, self.mode == mode, enabled)
                         .on_disabled_hover_text(if mode == AgentMode::Drive {
                             "Clear the private target before enabling Drive"
                         } else {
-                            "Enter a target app name (e.g. notepad.exe) to enable Background mode"
+                            "Bind a target app (e.g. notepad.exe) below to enable Background mode"
                         });
                     if enabled && btn.clicked() {
                         self.mode = mode;
@@ -4822,7 +5536,7 @@ impl SkyStrikeApp {
             ui.horizontal_wrapped(|ui| {
                 ui.label(
                     RichText::new("Confirmation")
-                        .font(font_semibold(13.5))
+                        .font(font_semibold(13.0))
                         .color(p.text),
                 );
                 for (perm, label) in [
@@ -4838,21 +5552,20 @@ impl SkyStrikeApp {
                 }
             });
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new("Target window (--private):")
-                        .font(font_body(13.0))
-                        .color(p.text_secondary),
+                    RichText::new("Private target app")
+                        .font(font_semibold(13.0))
+                        .color(p.text),
                 );
                 ui.add(
                     egui::TextEdit::singleline(&mut self.private_app_input)
-                        .desired_width(180.0)
+                        .desired_width(190.0)
                         .hint_text("notepad.exe, code.exe..."),
                 );
                 let can_bind = !self.private_app_input.trim().is_empty();
-                if ui
-                    .add_enabled_ui(can_bind, |ui| primary_button(ui, p, "Bind app"))
-                    .inner
+                if primary_button_enabled(ui, p, "Bind app", can_bind)
+                    .on_disabled_hover_text("Enter an executable name such as notepad.exe first")
                     .clicked()
                 {
                     let trimmed = self.private_app_input.trim().to_string();
@@ -4873,54 +5586,24 @@ impl SkyStrikeApp {
                 }
             });
             if !has_private_target {
-                ui.add_space(4.0);
+                ui.add_space(2.0);
                 ui.label(
                     RichText::new(
-                        "Enter a target app name (e.g. notepad.exe) to enable Background mode",
+                        "Bind a specific app to restrict all actions to that window in Background mode.",
                     )
                     .font(font_body(12.0))
                     .color(p.weak_text),
                 );
             }
-        });
-
-        ui.add_space(12.0);
-        studio_card(ui, p, "Windows hooks and integrity levels", |ui| {
-            let uipi_line = format_uipi_diagnostic_line(
-                &check_uipi_for_hwnd(snap.target_hwnd).unwrap_or(UipiCheckResult {
-                    caller_rid: 0,
-                    target_rid: 0,
-                    allowed: false,
-                }),
-                snap.target_window_summary.is_some(),
-            );
-            ui.label(RichText::new(uipi_line).font(font_mono(12.0)).color(p.text));
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
+            ui.separator();
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
                 ui.label(
-                    RichText::new(format!(
-                        "Aborted: {}  ·  F8 Approvals: {}",
-                        self.safety_hooks.is_aborted(),
-                        self.safety_hooks.approval_sequence()
-                    ))
-                    .color(p.text_secondary),
+                    RichText::new("Screen target badges")
+                        .font(font_semibold(13.0))
+                        .color(p.text),
                 );
-            });
-        });
-
-        ui.add_space(12.0);
-        studio_card(ui, p, "DSL safety preview", |ui| {
-            ui.add(
-                egui::TextEdit::multiline(&mut self.dsl_script)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                if primary_button(ui, p, "Evaluate safety").clicked() {
-                    self.evaluate_dsl();
-                }
                 if quiet_pill_button(
                     ui,
                     p,
@@ -4935,107 +5618,487 @@ impl SkyStrikeApp {
                 {
                     self.toggle_overlay();
                 }
+                ui.label(
+                    RichText::new(
+                        "Label interactive buttons on the tracked window for spoken selection.",
+                    )
+                    .font(font_body(12.0))
+                    .color(p.weak_text),
+                );
+            });
+        });
+
+        ui.add_space(12.0);
+        studio_card(ui, p, "Emergency stop & window protection", |ui| {
+            let uipi = check_uipi_for_hwnd(snap.target_hwnd).unwrap_or(UipiCheckResult {
+                caller_rid: 0,
+                target_rid: 0,
+                allowed: false,
+            });
+            let target_perm_summary = match &snap.target_window_summary {
+                Some(name) if uipi.allowed => format!("Target window \"{name}\" · Input allowed"),
+                Some(name) if uipi.target_rid != 0 => {
+                    format!("Target window \"{name}\" · Elevated window (input blocked)")
+                }
+                Some(name) => format!("Target window \"{name}\" · Ready"),
+                None => "No target window selected yet".to_string(),
+            };
+            ui.label(
+                RichText::new(target_perm_summary)
+                    .font(font_body(13.0))
+                    .color(p.text),
+            );
+            ui.add_space(4.0);
+            ui.label(
+                RichText::new(format!(
+                    "Emergency stop: {}  ·  F8 confirmations approved: {}",
+                    if self.safety_hooks.is_aborted() {
+                        "Triggered"
+                    } else {
+                        "Armed"
+                    },
+                    self.safety_hooks.approval_sequence()
+                ))
+                .font(font_body(12.5))
+                .color(p.text_secondary),
+            );
+            ui.add_space(6.0);
+            ui.collapsing("Advanced safety timings & Windows integrity", |ui| {
+                let uipi_line = format_uipi_diagnostic_line(&uipi, snap.target_window_summary.is_some());
+                ui.label(RichText::new(uipi_line).font(font_mono(12.0)).color(p.text_secondary));
+                ui.label(
+                    RichText::new(format!(
+                        "Esc×2 hardware kill <= {DOUBLE_ESC_WINDOW_MS} ms  ·  Takeover grace {TAKEOVER_GRACE_MS} ms  ·  SendInput {TYPE_BATCH_UNITS}-UTF16 ({RICHEDIT_CHAR_DELAY_MS} ms RichEdit fallback)"
+                    ))
+                    .font(font_mono(12.0))
+                    .color(p.weak_text),
+                );
+            });
+        });
+
+        ui.add_space(12.0);
+        ui.collapsing("Test action safety rules (Advanced)", |ui| {
+            studio_card(ui, p, "Command safety preview", |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut self.dsl_script)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY),
+                );
+                ui.add_space(6.0);
+                if primary_button(ui, p, "Evaluate safety").clicked() {
+                    self.evaluate_dsl();
+                }
+                ui.add_space(6.0);
+                for (cmd_text, decision) in &self.safety_decisions {
+                    let (badge, col) = match decision {
+                        SafetyDecision::Allow => ("Allowed", p.ok_dot),
+                        SafetyDecision::RequireConfirm { .. } => ("Confirm", p.warn_text),
+                        SafetyDecision::Block { .. } => ("Blocked", p.error_text),
+                    };
+                    ui.horizontal(|ui| {
+                        status_pill(ui, badge, col, p.surface, col, p.border);
+                        ui.label(RichText::new(cmd_text).font(font_body(13.0)).color(p.text));
+                    });
+                }
+            });
+        });
+    }
+
+    fn render_workflows_view(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
+        ui.label(
+            RichText::new(
+                "Create parameterized desktop macros and connect local MCP tool servers with safety approvals.",
+            )
+            .font(font_body(13.0))
+            .color(p.text_secondary),
+        );
+        ui.add_space(10.0);
+
+        studio_card(ui, p, "Reusable workflow", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Name")
+                        .font(font_semibold(12.5))
+                        .color(p.text_secondary),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.workflow_name)
+                        .desired_width(190.0)
+                        .hint_text("find-and-jump"),
+                );
+                if quiet_pill_button(ui, p, "Compile & preview", false).clicked() {
+                    self.evaluate_workflow();
+                }
+                let can_save =
+                    !self.workflow_name.trim().is_empty() && self.workflow_error.is_none();
+                if quiet_pill_button_enabled(ui, p, "Save workflow", false, can_save)
+                    .on_hover_text("Save this workflow to settings.json for 1-click replay")
+                    .on_disabled_hover_text("Fix syntax issues and enter a workflow name first")
+                    .clicked()
+                {
+                    self.evaluate_workflow();
+                    if self.workflow_error.is_none() {
+                        self.session
+                            .send(LiveSessionCommand::SaveWorkflow(SavedWorkflow {
+                                name: self.workflow_name.clone(),
+                                source: self.workflow_source.clone(),
+                                fields: self.workflow_fields.clone(),
+                            }));
+                    }
+                }
+                let can_run = !self.workflow_bound_steps.is_empty() && !s.busy;
+                let run_label = if matches!(self.mode, AgentMode::DryRun | AgentMode::Guide) {
+                    "Preview run"
+                } else {
+                    "Run workflow"
+                };
+                if primary_button_enabled(ui, p, run_label, can_run)
+                    .on_hover_text("Execute the compiled steps under the active safety mode")
+                    .on_disabled_hover_text("Compile a valid workflow first")
+                    .clicked()
+                {
+                    self.evaluate_workflow();
+                    if !self.workflow_bound_steps.is_empty() {
+                        self.session.send(LiveSessionCommand::RunWorkflow {
+                            name: self.workflow_name.clone(),
+                            steps: self.workflow_bound_steps.clone(),
+                        });
+                    }
+                }
             });
             ui.add_space(6.0);
-            for (cmd_text, decision) in &self.safety_decisions {
-                let (badge, col) = match decision {
-                    SafetyDecision::Allow => ("Allowed", p.ok_dot),
-                    SafetyDecision::RequireConfirm { .. } => ("Confirm", p.warn_text),
-                    SafetyDecision::Block { .. } => ("Blocked", p.error_text),
-                };
-                ui.horizontal(|ui| {
-                    status_pill(ui, badge, col, p.surface, col, p.border);
-                    ui.label(RichText::new(cmd_text).font(font_body(13.0)).color(p.text));
-                });
+            ui.label(
+                RichText::new(
+                    "Steps (click <label> · type {{field}} · press <combo> · wait · wait for <label> · expect <label>)",
+                )
+                .font(font_body(12.0))
+                .color(p.weak_text),
+            );
+            let source_changed = ui
+                .add(
+                    egui::TextEdit::multiline(&mut self.workflow_source)
+                        .font(egui::TextStyle::Monospace)
+                        .desired_rows(4)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed();
+            ui.add_space(6.0);
+            ui.label(
+                RichText::new("Fields (one key=value per line)")
+                    .font(font_body(12.0))
+                    .color(p.text_secondary),
+            );
+            let fields_changed = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.workflow_fields)
+                        .desired_width(f32::INFINITY),
+                )
+                .changed();
+            if source_changed || fields_changed {
+                self.evaluate_workflow();
+            }
+            ui.add_space(6.0);
+            let preview_col = if self.workflow_error.is_some() {
+                p.error_text
+            } else {
+                p.ok_dot
+            };
+            ui.label(
+                RichText::new(&self.workflow_output)
+                    .font(font_mono(12.0))
+                    .color(preview_col),
+            );
+            if let Some(status) = &s.last_workflow_status {
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(status)
+                        .font(font_body(12.5))
+                        .color(p.text_secondary),
+                );
+            }
+
+            if !s.saved_workflows.is_empty() {
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Saved workflows")
+                        .font(font_semibold(13.0))
+                        .color(p.text),
+                );
+                let mut load_wf: Option<SavedWorkflow> = None;
+                let mut delete_name: Option<String> = None;
+                for wf in &s.saved_workflows {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(&wf.name)
+                                .font(font_semibold(12.5))
+                                .color(p.text),
+                        );
+                        if quiet_pill_button(ui, p, "Load", false).clicked() {
+                            load_wf = Some(wf.clone());
+                        }
+                        if quiet_pill_button(ui, p, "Delete", false).clicked() {
+                            delete_name = Some(wf.name.clone());
+                        }
+                    });
+                }
+                if let Some(wf) = load_wf {
+                    self.workflow_name = wf.name;
+                    self.workflow_source = wf.source;
+                    self.workflow_fields = wf.fields;
+                    self.evaluate_workflow();
+                }
+                if let Some(name) = delete_name {
+                    self.session.send(LiveSessionCommand::DeleteWorkflow(name));
+                }
             }
         });
     }
 
-    fn render_workflows_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
-        ui.label(
-            RichText::new("Workflows and tool permissions")
-                .font(font_display(20.0))
-                .color(p.text),
-        );
-        ui.add_space(10.0);
-        studio_card(ui, p, "Workflow with {{field}} parameters", |ui| {
-            ui.horizontal(|ui| {
-                ui.label("Name");
-                ui.text_edit_singleline(&mut self.workflow_name);
-                if primary_button(ui, p, "Compile and bind").clicked() {
-                    self.evaluate_workflow();
-                }
-            });
-            ui.add_space(6.0);
-            ui.add(
-                egui::TextEdit::multiline(&mut self.workflow_source)
-                    .font(egui::TextStyle::Monospace)
-                    .desired_rows(4)
-                    .desired_width(f32::INFINITY),
-            );
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Fields (key=value)")
-                    .font(font_body(12.5))
-                    .color(p.text_secondary),
-            );
-            ui.text_edit_singleline(&mut self.workflow_fields);
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new(&self.workflow_output)
-                    .font(font_mono(12.0))
-                    .color(p.accent_text),
-            );
-        });
-    }
-
-    fn render_mcp_view(&mut self, ui: &mut egui::Ui, p: &Palette) {
+    fn render_mcp_view(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
         let policy = McpApprovalPolicy::from_permission(self.permission);
-        studio_card(ui, p, "MCP permission examples", |ui| {
+        studio_card(ui, p, "MCP tool servers", |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Active approval policy:")
+                        .font(font_semibold(12.5))
+                        .color(p.text_secondary),
+                );
+                inline_tag_pill(
+                    ui,
+                    policy.plain_label(),
+                    p.accent_soft,
+                    p.accent_text,
+                    p.accent,
+                );
+            });
             ui.label(
-                RichText::new(format!("Example tools using the {policy:?} policy"))
-                    .font(font_body(12.5))
-                    .color(p.text_secondary),
+                RichText::new(policy.plain_description())
+                    .font(font_body(12.0))
+                    .color(p.weak_text),
             );
             ui.add_space(8.0);
-            for tool in &self.sample_mcp_tools {
-                let res = check_mcp_tool_policy(tool, policy, false);
-                let (tag, col) = match res {
-                    Ok(()) => ("Permitted", p.ok_dot),
-                    Err(skystrike_providers::ProviderError::ConfirmationRequired(_)) => {
-                        ("Approval required", p.warn_text)
-                    }
-                    Err(_) => ("Blocked", p.error_text),
-                };
-                ui.horizontal(|ui| {
-                    status_pill(ui, tag, col, p.surface, col, p.border);
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.mcp_name_input)
+                        .hint_text("Server name")
+                        .desired_width(130.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.mcp_cmd_input)
+                        .hint_text("Command (npx, uvx, node)")
+                        .desired_width(190.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.mcp_args_input)
+                        .hint_text("Arguments (optional)")
+                        .desired_width(190.0),
+                );
+                let can_add =
+                    !self.mcp_name_input.trim().is_empty() && !self.mcp_cmd_input.trim().is_empty();
+                if primary_button_enabled(ui, p, "Add server", can_add)
+                    .on_disabled_hover_text("Enter a server name and executable command")
+                    .clicked()
+                {
+                    let args = self
+                        .mcp_args_input
+                        .split_whitespace()
+                        .map(str::to_string)
+                        .collect();
+                    self.session
+                        .send(LiveSessionCommand::AddMcpServer(McpServerConfig {
+                            name: std::mem::take(&mut self.mcp_name_input),
+                            command: std::mem::take(&mut self.mcp_cmd_input),
+                            args,
+                        }));
+                    self.mcp_args_input.clear();
+                }
+            });
+            ui.add_space(8.0);
+            if s.mcp_servers.is_empty() {
+                ui.label(
+                    RichText::new(
+                        "No MCP tool servers configured. Add a local stdio server above to discover live tools with API secrets stripped from child environments.",
+                    )
+                    .font(font_body(12.5))
+                    .color(p.text_secondary),
+                );
+            } else {
+                for server in &s.mcp_servers {
+                    let inspecting = s.mcp_inspecting.as_deref() == Some(server.name.as_str());
+                    let status = s
+                        .mcp_server_status
+                        .get(&server.name)
+                        .map(String::as_str)
+                        .unwrap_or("Not connected yet");
+                    ui.separator();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new(&server.name)
+                                .font(font_semibold(13.0))
+                                .color(p.text),
+                        );
+                        ui.label(
+                            RichText::new(if server.args.is_empty() {
+                                server.command.clone()
+                            } else {
+                                format!("{} {}", server.command, server.args.join(" "))
+                            })
+                            .font(font_mono(12.0))
+                            .color(p.weak_text),
+                        );
+                        if quiet_pill_button_enabled(
+                            ui,
+                            p,
+                            if inspecting {
+                                "Discovering…"
+                            } else {
+                                "Discover tools"
+                            },
+                            false,
+                            !inspecting,
+                        )
+                        .clicked()
+                        {
+                            self.session
+                                .send(LiveSessionCommand::InspectMcpServer(server.name.clone()));
+                        }
+                        if quiet_pill_button(ui, p, "Remove", false).clicked() {
+                            self.session
+                                .send(LiveSessionCommand::RemoveMcpServer(server.name.clone()));
+                        }
+                    });
                     ui.label(
-                        RichText::new(format!("{} — {}", tool.name, tool.description))
-                            .font(font_body(13.0))
-                            .color(p.text),
+                        RichText::new(status)
+                            .font(font_body(12.0))
+                            .color(p.text_secondary),
                     );
-                });
+                    if let Some(tools) = s.mcp_discovered_tools.get(&server.name) {
+                        for tool in tools {
+                            let res = check_mcp_tool_policy(tool, policy, false);
+                            let (tag, col) = match res {
+                                Ok(()) => ("Permitted", p.ok_dot),
+                                Err(skystrike_providers::ProviderError::ConfirmationRequired(
+                                    _,
+                                )) => ("Approval required", p.warn_text),
+                                Err(_) => ("Blocked", p.error_text),
+                            };
+                            ui.horizontal_wrapped(|ui| {
+                                status_pill(ui, tag, col, p.surface, col, p.border);
+                                ui.label(
+                                    RichText::new(if tool.description.is_empty() {
+                                        tool.name.clone()
+                                    } else {
+                                        format!("{} — {}", tool.name, tool.description)
+                                    })
+                                    .font(font_body(12.5))
+                                    .color(p.text),
+                                );
+                            });
+                        }
+                    }
+                }
             }
         });
     }
 
     fn render_skyproto_view(&mut self, ui: &mut egui::Ui, p: &Palette, snap: &LiveSessionSnapshot) {
         ui.label(
-            RichText::new("Engine diagnostics and SkyProto")
-                .font(font_display(20.0))
-                .color(p.text),
-        );
-        ui.label(
             RichText::new(
-                "24-byte packed headers, str0m Sans-IO WebRTC (48 kHz Opus + 90 kHz H.264 + dcid=0 SCTP), SHM ring/arena, and 64x64 dirty tiles.",
+                "Verify live session health, real-time media loopback, and detected screen controls.",
             )
             .font(font_body(13.0))
             .color(p.text_secondary),
         );
-        ui.add_space(12.0);
+        ui.add_space(10.0);
 
-        studio_card(ui, p, "WebRTC media engine", |ui| {
-            ui.horizontal(|ui| {
+        studio_card(ui, p, "Live session health", |ui| {
+            let (verify_text, verify_col) = verification_label(snap, p);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Active model")
+                        .font(font_body(12.0))
+                        .color(p.weak_text),
+                );
+                ui.label(
+                    RichText::new(snap.active_model.display_summary())
+                        .font(font_semibold(12.5))
+                        .color(p.text),
+                );
+                inline_tag_pill(ui, &verify_text, p.surface, verify_col, verify_col);
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Speech")
+                        .font(font_body(12.0))
+                        .color(p.weak_text),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{} · {}",
+                        snap.actual_engine_label,
+                        if snap.actual_accelerator_label.is_empty() {
+                            "Idle"
+                        } else {
+                            snap.actual_accelerator_label.as_str()
+                        }
+                    ))
+                    .font(font_semibold(12.5))
+                    .color(p.text),
+                );
+                if let Some(ms) = snap.last_transcribe_ms {
+                    ui.label(
+                        RichText::new(format!("({ms} ms last transcription)"))
+                            .font(font_mono(12.0))
+                            .color(p.ok_dot),
+                    );
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    RichText::new("Safety mode")
+                        .font(font_body(12.0))
+                        .color(p.weak_text),
+                );
+                ui.label(
+                    RichText::new(mode_short_label(self.mode))
+                        .font(font_semibold(12.5))
+                        .color(p.text),
+                );
+                ui.label(RichText::new("·").color(p.weak_text));
+                ui.label(
+                    RichText::new("Target window")
+                        .font(font_body(12.0))
+                        .color(p.weak_text),
+                );
+                ui.label(
+                    RichText::new(
+                        snap.target_window_summary
+                            .as_deref()
+                            .unwrap_or("None detected"),
+                    )
+                    .font(font_body(12.5))
+                    .color(p.text_secondary),
+                );
+                ui.label(RichText::new("·").color(p.weak_text));
+                ui.label(
+                    RichText::new(format!(
+                        "Turns {} · Audio devices {} · GPUs {}",
+                        snap.turn_log.len(),
+                        self.audio_endpoints.len(),
+                        self.gpu_adapters.len()
+                    ))
+                    .font(font_body(12.0))
+                    .color(p.weak_text),
+                );
+            });
+        });
+
+        ui.add_space(12.0);
+        studio_card(ui, p, "Real-time media loopback", |ui| {
+            ui.horizontal_wrapped(|ui| {
                 if primary_button(ui, p, "Test WebRTC loopback").clicked() {
                     self.session.send(LiveSessionCommand::RunWebRtcSelfTest);
                 }
@@ -5043,63 +6106,37 @@ impl SkyStrikeApp {
                     ui.label(RichText::new(summary).font(font_mono(12.0)).color(p.ok_dot));
                 } else {
                     ui.label(
-                        RichText::new("Loopback has not been tested yet.")
-                            .font(font_body(12.5))
-                            .color(p.text_secondary),
+                        RichText::new(
+                            "Run a local audio/video loopback check to verify the media pipeline.",
+                        )
+                        .font(font_body(12.5))
+                        .color(p.text_secondary),
                     );
                 }
             });
-        });
-        ui.add_space(12.0);
-
-        studio_card(ui, p, "Transport priority", |ui| {
-            let lanes = [
-                (
-                    Lane::Action,
-                    "Lane 3 — Actions, risk checks and cancellation",
-                    FrameFlags::PREEMPT,
-                ),
-                (
-                    Lane::Voice,
-                    "Lane 0 — 20 ms Opus or PCM16 audio and voice detection",
-                    FrameFlags::NONE,
-                ),
-                (
-                    Lane::Uia,
-                    "Lane 2 — UI Automation and shared memory updates",
-                    FrameFlags::DELTA,
-                ),
-                (
-                    Lane::Visual,
-                    "Lane 1 — Changed DXGI tiles and JPEG keyframes",
-                    FrameFlags::KEYFRAME,
-                ),
-            ];
-            for (lane, desc, flags) in lanes {
-                let hdr = SkyProtoFrameHeader::new(lane, flags, 42, 123_456, 0, 512);
-                let mut raw = [0u8; SKYPROTO_HEADER_LEN];
-                hdr.encode_into(&mut raw);
-                ui.horizontal(|ui| {
-                    status_pill(
-                        ui,
-                        &format!("L{} P{}", lane as u8, lane.priority_rank(flags)),
-                        p.accent,
-                        p.accent_soft,
-                        p.accent_text,
-                        p.accent,
-                    );
-                    ui.label(RichText::new(desc).color(p.text));
-                });
-                ui.add_space(2.0);
-            }
+            ui.add_space(6.0);
+            ui.collapsing("Technical protocol details", |ui| {
+                ui.label(
+                    RichText::new(format!(
+                        "SkyProto packed binary frames · WebRTC Opus 48 kHz + H.264 90 kHz loopback · UIA watchdog {UIA_WATCHDOG_TIMEOUT_MS} ms · WinEvent debounce {WINEVENT_DEBOUNCE_MS} ms"
+                    ))
+                    .font(font_mono(12.0))
+                    .color(p.weak_text),
+                );
+            });
         });
     }
 
     fn render_uia_view(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
-        studio_card(ui, p, "Live UI Automation controls", |ui| {
-            ui.label(format!("Worker timeout {UIA_WATCHDOG_TIMEOUT_MS} ms · Refresh debounce {WINEVENT_DEBOUNCE_MS} ms"));
+        studio_card(ui, p, "Detected screen controls", |ui| {
             if s.latest_ui_elements.is_empty() {
-                ui.label("No live controls available.");
+                ui.label(
+                    RichText::new(
+                        "No live controls captured yet. Focus another desktop window to inspect its accessible controls.",
+                    )
+                    .font(font_body(12.5))
+                    .color(p.text_secondary),
+                );
             }
             for (i, e) in s
                 .latest_ui_elements
@@ -5107,7 +6144,11 @@ impl SkyStrikeApp {
                 .enumerate()
                 .filter(|(_, e)| !e.is_password)
             {
-                ui.label(format!("#{} · {} · {}", i + 1, e.name, e.control_type));
+                ui.label(
+                    RichText::new(format!("#{} · {} · {}", i + 1, e.name, e.control_type))
+                        .font(font_body(12.5))
+                        .color(p.text),
+                );
             }
         });
     }
@@ -5148,12 +6189,12 @@ impl SkyStrikeApp {
                 action: PaletteAction::SwitchView(StudioView::Safety),
             },
             PaletteEntry {
-                label: "Workflows and MCP",
+                label: "Workflows & MCP",
                 category: "Settings",
                 action: PaletteAction::SwitchView(StudioView::Workflows),
             },
             PaletteEntry {
-                label: "Engine diagnostics",
+                label: "Diagnostics",
                 category: "Settings",
                 action: PaletteAction::SwitchView(StudioView::SkyProto),
             },
@@ -5173,6 +6214,11 @@ impl SkyStrikeApp {
                 action: PaletteAction::SetTheme(ThemeChoice::Light),
             },
             PaletteEntry {
+                label: "System theme",
+                category: "Appearance",
+                action: PaletteAction::SetTheme(ThemeChoice::System),
+            },
+            PaletteEntry {
                 label: "About SkyStrike",
                 category: "Help",
                 action: PaletteAction::OpenAbout,
@@ -5184,13 +6230,43 @@ impl SkyStrikeApp {
             },
         ];
 
+        if self.palette_query != self.palette_last_query {
+            self.palette_last_query = self.palette_query.clone();
+            self.palette_highlight = 0;
+        }
+
         let query = self.palette_query.trim().to_ascii_lowercase();
         let filtered: Vec<PaletteEntry> = entries
             .into_iter()
-            .filter(|e| query.is_empty() || e.label.to_ascii_lowercase().contains(&query))
+            .filter(|e| {
+                query.is_empty()
+                    || e.label.to_ascii_lowercase().contains(&query)
+                    || e.category.to_ascii_lowercase().contains(&query)
+            })
             .collect();
 
+        if filtered.is_empty() {
+            self.palette_highlight = 0;
+        } else {
+            self.palette_highlight = self.palette_highlight.min(filtered.len() - 1);
+        }
+
         let mut picked: Option<PaletteAction> = None;
+        ctx.input_mut(|i| {
+            if !filtered.is_empty() {
+                if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
+                    self.palette_highlight = (self.palette_highlight + 1) % filtered.len();
+                } else if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
+                    self.palette_highlight = self
+                        .palette_highlight
+                        .checked_sub(1)
+                        .unwrap_or(filtered.len() - 1);
+                } else if i.consume_key(Modifiers::NONE, Key::Enter) {
+                    picked = Some(filtered[self.palette_highlight].action);
+                }
+            }
+        });
+
         egui::Modal::new(Id::new("skystrike-command-palette")).show(ctx, |ui| {
             ui.set_min_width(440.0);
             ui.label(
@@ -5199,35 +6275,58 @@ impl SkyStrikeApp {
                     .color(p.text),
             );
             ui.add_space(6.0);
-            ui.add(
+            let search_edit = ui.add(
                 egui::TextEdit::singleline(&mut self.palette_query)
-                    .hint_text("Search views, voice controls, or theme...")
+                    .hint_text("Search views, voice controls, or theme… (↑↓ Enter)")
                     .desired_width(f32::INFINITY),
             );
-            ui.add_space(8.0);
-            for entry in &filtered {
-                let row = egui::Button::new(
-                    RichText::new(format!("{}  ·  {}", entry.category, entry.label))
-                        .font(font_body(13.5))
-                        .color(p.text),
-                )
-                .fill(p.panel)
-                .stroke(Stroke::new(1.0, p.border))
-                .corner_radius(CornerRadius::same(8))
-                .min_size(Vec2::new(420.0, 30.0));
-                if ui.add(row).clicked() {
-                    picked = Some(entry.action);
-                }
+            if std::mem::take(&mut self.focus_palette) {
+                search_edit.request_focus();
             }
+            ui.add_space(8.0);
+            egui::ScrollArea::vertical()
+                .max_height(320.0)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .show(ui, |ui| {
+                    if filtered.is_empty() {
+                        ui.label(
+                            RichText::new("No matching commands.")
+                                .font(font_body(12.5))
+                                .color(p.text_secondary),
+                        );
+                    }
+                    for (idx, entry) in filtered.iter().enumerate() {
+                        let focused = idx == self.palette_highlight;
+                        let row = egui::Button::new(
+                            RichText::new(format!("{}  ·  {}", entry.category, entry.label))
+                                .font(if focused {
+                                    font_semibold(13.5)
+                                } else {
+                                    font_body(13.5)
+                                })
+                                .color(if focused { p.accent_text } else { p.text }),
+                        )
+                        .fill(if focused { p.accent_soft } else { p.panel })
+                        .stroke(Stroke::new(1.0, if focused { p.accent } else { p.border }))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(420.0, 34.0));
+                        if ui.add(row).clicked() {
+                            picked = Some(entry.action);
+                        }
+                    }
+                });
             ui.add_space(6.0);
             if quiet_pill_button(ui, p, "Close (Esc)", false).clicked() {
                 self.palette_open = false;
+                self.focus_composer = true;
             }
         });
 
         if let Some(action) = picked {
             self.palette_open = false;
             self.palette_query.clear();
+            self.palette_last_query.clear();
+            self.palette_highlight = 0;
             match action {
                 PaletteAction::SwitchView(v) => self.view = v,
                 PaletteAction::SetTheme(t) => self.set_theme(t),
@@ -5381,17 +6480,204 @@ fn click_area(ui: &mut egui::Ui, size: Vec2, label: &str) -> egui::Response {
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-/// Glowing Strike Orange animated Drop / Mic button on the left of the floating Command Pill.
+/// Accessible Model Picker row with full AccessKit labeling, keyboard highlight, and favorite star.
+#[allow(clippy::too_many_arguments)]
+fn render_picker_model_row(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    glass: &GlassTokens,
+    s: &LiveSessionSnapshot,
+    pin: &PinnedModel,
+    show_provider_prefix: bool,
+    kb_focused: bool,
+    scroll_into_view: bool,
+    picked: &mut Option<(PinnedModel, Option<String>)>,
+    toggle_pin: &mut Option<PinnedModel>,
+) {
+    let model = s.model_config(pin);
+    let locality = model.effective_locality();
+    let chosen = s.active_model.route == Some(pin.route)
+        && s.active_model.model_id.as_ref() == Some(&pin.model_id)
+        && s.active_model.base_url == pin.base_url;
+    let pinned = s.pinned_models.contains(pin);
+    let row_w = ui.available_width();
+    let (row, _) = ui.allocate_exact_size(Vec2::new(row_w, 30.0), Sense::empty());
+    if scroll_into_view {
+        ui.scroll_to_rect(row, Some(Align::Center));
+    }
+    if !ui.is_rect_visible(row) {
+        return;
+    }
+    let id = ui.make_persistent_id((
+        "t3-model-row",
+        show_provider_prefix,
+        pin.route,
+        &pin.model_id,
+        &pin.base_url,
+    ));
+    let mut select = row;
+    select.max.x -= 32.0;
+    let base_name = friendly_name(&pin.model_id);
+    let display_name = if show_provider_prefix {
+        format!("{} · {base_name}", provider_pill_name(pin.route))
+    } else {
+        base_name.clone()
+    };
+    let loc_text = locality_label(locality);
+    let item = ui
+        .interact(select, id, Sense::click())
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    item.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            format!(
+                "Select {} ({}, {})",
+                base_name,
+                provider_name(pin.route),
+                loc_text
+            ),
+        )
+    });
+    let star = ui
+        .interact(
+            Rect::from_min_max(select.right_top(), row.max),
+            id.with("star"),
+            Sense::click(),
+        )
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+    star.widget_info(|| {
+        egui::WidgetInfo::labeled(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            if pinned {
+                format!("Remove {base_name} from favorites")
+            } else {
+                format!("Pin {base_name} as favorite")
+            },
+        )
+    });
+
+    let painter = ui.painter();
+    if chosen || kb_focused || item.hovered() || item.has_focus() {
+        painter.rect(
+            row,
+            CornerRadius::same(8),
+            if chosen {
+                glass.row_selected
+            } else {
+                glass.row_hover
+            },
+            Stroke::new(
+                if kb_focused || item.has_focus() {
+                    1.5
+                } else {
+                    1.0
+                },
+                if chosen || kb_focused || item.has_focus() {
+                    p.accent
+                } else {
+                    glass.border
+                },
+            ),
+            StrokeKind::Inside,
+        );
+    }
+    if chosen {
+        icon(
+            painter,
+            Icon::Check,
+            row.left_center() + Vec2::new(14.0, 0.0),
+            0.95,
+            p.accent,
+        );
+    }
+    let loc_w = 50.0;
+    let loc_rect = Rect::from_center_size(
+        select.right_center() - Vec2::new(loc_w * 0.5 + 4.0, 0.0),
+        Vec2::new(loc_w, 22.0),
+    );
+    painter.rect_filled(loc_rect, CornerRadius::same(10), glass.card_bg);
+    painter.text(
+        loc_rect.center(),
+        Align2::CENTER_CENTER,
+        loc_text,
+        font_body(12.0),
+        p.weak_text,
+    );
+    let name_x = row.left() + 28.0;
+    let name_w = (loc_rect.left() - name_x - 8.0).max(40.0);
+    fit_label(
+        ui,
+        Pos2::new(name_x, row.center().y),
+        name_w,
+        &display_name,
+        if chosen {
+            font_semibold(13.0)
+        } else {
+            font_body(13.0)
+        },
+        p.text,
+    );
+
+    if star.hovered() || star.has_focus() {
+        painter.rect_stroke(
+            star.rect.shrink(2.0),
+            CornerRadius::same(6),
+            Stroke::new(
+                1.0,
+                if star.has_focus() {
+                    p.accent
+                } else {
+                    glass.border
+                },
+            ),
+            StrokeKind::Inside,
+        );
+    }
+    icon(
+        painter,
+        Icon::Star(pinned),
+        star.rect.center(),
+        0.9,
+        if pinned { p.accent_text } else { p.weak_text },
+    );
+
+    let hover = format!(
+        "{}\n{}",
+        pin_chip_label(pin, locality),
+        crate::session::destination(&model)
+    );
+    if star
+        .on_hover_text(if pinned {
+            "Remove favorite"
+        } else {
+            "Pin as favorite"
+        })
+        .clicked()
+    {
+        *toggle_pin = Some(pin.clone());
+    } else if item.on_hover_text(hover).clicked() {
+        let disclosed = (locality == ModelLocality::Cloud && !s.allows(&model))
+            .then(|| crate::session::destination(&model));
+        *picked = Some((pin.clone(), disclosed));
+    }
+}
+
+/// Primary Strike Orange Mic button on the left of the Command Pill.
+/// Uses `p.accent_ink` (`#0b0d11` obsidian on `#f97316` in Dark -> 6.41:1, white on `#c2410c` in
+/// Light -> 5.22:1) to guarantee WCAG AA contrast for functional graphics across both themes.
 fn paint_drop_mic_button(
     ui: &mut egui::Ui,
     p: &Palette,
     s: &LiveSessionSnapshot,
     aborted: bool,
+    reduced_motion: bool,
 ) -> egui::Response {
     let label = if s.listening {
-        "Stop listening"
+        "Stop listening (right-click for voice menu)"
     } else if s.voice_setup.is_ready() {
-        "Start listening"
+        "Start listening (right-click for voice menu)"
     } else {
         "Set up voice input"
     };
@@ -5402,71 +6688,60 @@ fn paint_drop_mic_button(
     let now = ui.ctx().input(|i| i.time);
     let vu = s.vu_level_rms.clamp(0.0, 1.0);
 
-    let (core_hi, core_mid, halo_col) = if aborted {
-        (
-            Color32::from_rgb(0xFB, 0x71, 0x85),
-            Color32::from_rgb(0xE1, 0x1D, 0x48),
-            p.error_text,
-        )
-    } else if s.listening {
-        (Color32::from_rgb(0xFF, 0x8A, 0x3D), p.accent, p.accent)
+    let (body_fill, icon_ink, ring_col) = if aborted {
+        (p.danger_fill, Color32::WHITE, p.error_text)
     } else {
-        (Color32::from_rgb(0xFF, 0x7E, 0x29), p.accent, p.accent)
+        (p.accent, p.accent_ink, p.accent)
     };
 
-    // Animated VU / breathing halo rings
+    let body_r = 15.0;
+
+    // Subtle offset shadow underneath the orb (Craft Floor: offset shadow, never zero-offset halo).
+    painter.circle_filled(center + Vec2::new(0.0, 2.0), body_r, p.shadow_color);
+
+    // Listening / busy ring indicator (respects Windows Reduce Motion).
     if s.listening {
-        let pulse = (0.5 + 0.5 * (now * 5.0).sin()) as f32;
-        let outer_r = 16.5 + vu * 5.5 + pulse * 1.5;
-        painter.circle_filled(
-            center,
-            outer_r,
-            Color32::from_rgba_unmultiplied(halo_col.r(), halo_col.g(), halo_col.b(), 46),
-        );
+        let outer_r = if reduced_motion {
+            body_r + 3.0
+        } else {
+            let pulse = (0.5 + 0.5 * (now * 5.0).sin()) as f32;
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(24));
+            body_r + 2.0 + vu * 3.5 + pulse * 1.2
+        };
+        painter.circle_stroke(center, outer_r, Stroke::new(1.5, ring_col));
+    } else if s.busy && !reduced_motion {
+        let pulse = (0.5 + 0.5 * (now * 3.8).cos()) as f32;
         painter.circle_stroke(
             center,
-            outer_r,
-            Stroke::new(
-                1.2,
-                Color32::from_rgba_unmultiplied(halo_col.r(), halo_col.g(), halo_col.b(), 150),
-            ),
-        );
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(24));
-    } else if s.busy {
-        let pulse = (0.5 + 0.5 * (now * 3.8).cos()) as f32;
-        painter.circle_filled(
-            center,
-            16.5 + pulse * 2.5,
-            Color32::from_rgba_unmultiplied(halo_col.r(), halo_col.g(), halo_col.b(), 44),
+            body_r + 1.5 + pulse * 1.8,
+            Stroke::new(1.2, ring_col),
         );
         ui.ctx()
             .request_repaint_after(std::time::Duration::from_millis(32));
-    } else if response.hovered() || response.has_focus() {
-        painter.circle_filled(
-            center,
-            17.5,
-            Color32::from_rgba_unmultiplied(halo_col.r(), halo_col.g(), halo_col.b(), 48),
-        );
     }
 
-    // Glossy Strike Orange Drop orb body + top-left specular crescent
-    let body_r = 14.5;
-    painter.circle_filled(center, body_r, core_mid);
-    painter.circle_filled(
-        center - Vec2::new(2.2, 2.5),
-        body_r * 0.72,
-        Color32::from_rgba_unmultiplied(core_hi.r(), core_hi.g(), core_hi.b(), 110),
-    );
+    // Crisp solid orb body + clean border.
+    painter.circle_filled(center, body_r, body_fill);
     painter.circle_stroke(
         center,
         body_r,
         Stroke::new(
-            1.1,
-            Color32::from_rgba_unmultiplied(0xFF, 0xFF, 0xFF, if s.listening { 185 } else { 96 }),
+            1.0,
+            if response.hovered() {
+                p.text
+            } else {
+                p.border_strong
+            },
         ),
     );
-    icon(painter, Icon::Mic, center, 0.95, Color32::WHITE);
+
+    // High-contrast keyboard focus ring (>= 4.5:1 against pill background).
+    if response.has_focus() {
+        painter.circle_stroke(center, body_r + 2.5, Stroke::new(2.0, p.text));
+    }
+
+    icon(painter, Icon::Mic, center, 0.95, icon_ink);
     response.on_hover_text(label)
 }
 
@@ -5519,14 +6794,7 @@ fn model_picker_pill(
     );
 
     let dot_center = rect.left_center() + Vec2::new(13.0, 0.0);
-    if signed_in {
-        ui.painter().circle_filled(
-            dot_center,
-            5.5,
-            Color32::from_rgba_unmultiplied(dot_color.r(), dot_color.g(), dot_color.b(), 64),
-        );
-    }
-    ui.painter().circle_filled(dot_center, 3.4, dot_color);
+    ui.painter().circle_filled(dot_center, 3.6, dot_color);
 
     fit_label(
         ui,
@@ -5607,7 +6875,7 @@ fn mode_pill_button(
     r.on_hover_text(format!("{label}: {}", mode_plain_description(mode)))
 }
 
-/// Compact 28×28 icon-only button for tucked-away History, Settings, Refresh, and Close actions.
+/// Accessible 32×32 icon button for History, Settings, Refresh, and Close actions.
 fn icon_square_button(
     ui: &mut egui::Ui,
     p: &Palette,
@@ -5616,7 +6884,7 @@ fn icon_square_button(
     active: bool,
     label: &str,
 ) -> egui::Response {
-    let r = click_area(ui, Vec2::splat(28.0), label);
+    let r = click_area(ui, Vec2::splat(32.0), label);
     let fill = if active {
         glass.row_selected
     } else if r.hovered() {
@@ -5670,27 +6938,31 @@ fn stop_pill_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Respon
     )
 }
 
-/// Paints Freefall's 115-degree diagonal Strike Orange shimmer bar via a smooth GPU mesh.
+/// Paints the diagonal Strike Orange shimmer bar via GPU mesh, falling back to a calm static
+/// indicator bar when Windows Reduce Motion is active.
 fn paint_thinking_shimmer_bar(
     painter: &egui::Painter,
     rect: Rect,
     time_sec: f64,
     p: &Palette,
     dark: bool,
+    reduced_motion: bool,
 ) {
     if rect.width() <= 1.0 || rect.height() <= 1.0 {
         return;
     }
     let radius = (rect.height() * 0.5).min(6.0);
-    let track = if dark {
-        Color32::from_rgb(0x0B, 0x0E, 0x15)
-    } else {
-        Color32::from_rgb(0xE5, 0xE7, 0xEB)
-    };
+    let track = if dark { p.viewport } else { p.control };
     painter.rect_filled(rect, radius, track);
 
     let inner = rect.shrink(0.5);
     if inner.width() <= 1.0 || inner.height() <= 1.0 {
+        return;
+    }
+    if reduced_motion {
+        let bar_w = (inner.width() * 0.45).clamp(48.0, inner.width());
+        let bar = Rect::from_min_size(inner.min, Vec2::new(bar_w, inner.height()));
+        painter.rect_filled(bar, radius, p.accent);
         return;
     }
     let phase = if time_sec.is_finite() {
@@ -5914,21 +7186,18 @@ fn render_task_queue_pill(
     p: &Palette,
     glass: &GlassTokens,
     queued_tasks: &[String],
-) -> bool {
+) -> (bool, Rect) {
     if queued_tasks.is_empty() {
-        return false;
+        return (false, Rect::NOTHING);
     }
     let dark = ui.visuals().dark_mode;
     let count_label = format!("Queue · {}", queued_tasks.len());
     let preview = format_bounded_history_summary(&queued_tasks[0], 42);
     let tooltip = format_task_queue_tooltip(queued_tasks);
     let bg = if dark { glass.card_bg } else { p.surface };
-    let border_color = if dark {
-        Color32::from_rgba_unmultiplied(p.accent.r(), p.accent.g(), p.accent.b(), 128)
-    } else {
-        p.accent
-    };
+    let border_color = p.accent;
     let mut cleared = false;
+    let mut clear_rect = Rect::NOTHING;
 
     let pill_resp = ui
         .horizontal(|ui| {
@@ -5937,7 +7206,7 @@ fn render_task_queue_pill(
             egui::Frame::new()
                 .fill(bg)
                 .stroke(Stroke::new(1.0, border_color))
-                .corner_radius(CornerRadius::same(13))
+                .corner_radius(CornerRadius::same(14))
                 .inner_margin(Margin::symmetric(10, 4))
                 .show(ui, |ui| {
                     ui.set_max_width((max_w - 22.0).max(80.0));
@@ -5945,23 +7214,13 @@ fn render_task_queue_pill(
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let (dot_rect, _) =
                             ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
-                        ui.painter().circle_filled(
-                            dot_rect.center(),
-                            4.0,
-                            Color32::from_rgba_unmultiplied(
-                                p.accent.r(),
-                                p.accent.g(),
-                                p.accent.b(),
-                                64,
-                            ),
-                        );
-                        ui.painter().circle_filled(dot_rect.center(), 2.8, p.accent);
+                        ui.painter().circle_filled(dot_rect.center(), 3.2, p.accent);
                         ui.label(
                             RichText::new(&count_label)
                                 .font(font_semibold(12.0))
                                 .color(p.accent_text),
                         );
-                        let clear_reserve = 26.0;
+                        let clear_reserve = 34.0;
                         if !preview.is_empty() && ui.available_width() > clear_reserve + 28.0 {
                             ui.label(RichText::new("·").font(font_body(12.0)).color(p.weak_text));
                             let preview_max_w = (ui.available_width() - clear_reserve).max(16.0);
@@ -5977,25 +7236,40 @@ fn render_task_queue_pill(
                                 );
                             });
                         }
-                        let clear_fill = if dark {
-                            Color32::from_rgba_unmultiplied(255, 255, 255, 16)
+                        let clear_btn = click_area(ui, Vec2::splat(28.0), "Clear queued tasks");
+                        clear_rect = clear_btn.rect;
+                        let clear_fill = if clear_btn.hovered() {
+                            glass.row_hover
                         } else {
                             p.control
                         };
-                        let clear_btn = ui
-                            .add(
-                                egui::Button::new(
-                                    RichText::new("×")
-                                        .font(font_semibold(12.0))
-                                        .color(p.text_secondary),
-                                )
-                                .fill(clear_fill)
-                                .stroke(Stroke::new(1.0, p.border))
-                                .corner_radius(CornerRadius::same(9))
-                                .min_size(Vec2::new(18.0, 18.0)),
-                            )
-                            .on_hover_text("Clear queued tasks & stop");
-                        if clear_btn.clicked() {
+                        let clear_stroke = if clear_btn.has_focus() {
+                            p.accent
+                        } else {
+                            p.border
+                        };
+                        ui.painter().rect(
+                            clear_btn.rect,
+                            CornerRadius::same(8),
+                            clear_fill,
+                            Stroke::new(1.0, clear_stroke),
+                            StrokeKind::Inside,
+                        );
+                        icon(
+                            ui.painter(),
+                            Icon::Close,
+                            clear_btn.rect.center(),
+                            0.85,
+                            if clear_btn.hovered() {
+                                p.text
+                            } else {
+                                p.text_secondary
+                            },
+                        );
+                        if clear_btn
+                            .on_hover_text("Clear queued tasks & stop")
+                            .clicked()
+                        {
                             cleared = true;
                         }
                     });
@@ -6009,7 +7283,7 @@ fn render_task_queue_pill(
         Sense::hover(),
     )
     .on_hover_text(tooltip);
-    cleared
+    (cleared, clear_rect)
 }
 
 fn desired_buddy_state(snap: &LiveSessionSnapshot, aborted: bool) -> (BuddyMode, Option<String>) {
@@ -6400,18 +7674,36 @@ fn fit_label(ui: &egui::Ui, pos: Pos2, width: f32, text: &str, font: egui::FontI
         .galley(pos - Vec2::new(0., galley.size().y * 0.5), galley, col);
 }
 
+fn friendly_destination_label(dest: &str) -> String {
+    let trimmed = dest.trim();
+    if let Some((route_id, rest)) = trimmed.split_once(" · ") {
+        let name = ProviderRoute::ALL
+            .iter()
+            .find(|r| r.id() == route_id)
+            .map(|r| provider_name(*r))
+            .unwrap_or(route_id);
+        if rest.starts_with("stdio://") {
+            return format!("{name} (local CLI account)");
+        }
+        return format!("{name} · {rest}");
+    }
+    trimmed.to_string()
+}
+
 fn studio_card<R>(
     ui: &mut egui::Ui,
     p: &Palette,
     title: &str,
     add_contents: impl FnOnce(&mut egui::Ui) -> R,
 ) {
+    let full_w = ui.available_width();
     egui::Frame::new()
         .fill(p.panel)
         .stroke(Stroke::new(1.0, p.border))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(14, 10))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::symmetric(14, 9))
         .show(ui, |ui| {
+            ui.set_width((full_w - 30.0).max(160.0));
             ui.label(RichText::new(title).font(font_semibold(15.0)).color(p.text));
             ui.add_space(4.0);
             add_contents(ui);
@@ -6434,11 +7726,55 @@ fn primary_button(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Response
     ui.add(primary_button_widget(p, label))
 }
 
+fn primary_button_compact(ui: &mut egui::Ui, p: &Palette, label: &str) -> egui::Response {
+    ui.add(
+        egui::Button::new(
+            RichText::new(label)
+                .font(font_semibold(12.5))
+                .color(p.accent_ink),
+        )
+        .fill(p.accent)
+        .stroke(Stroke::NONE)
+        .corner_radius(CornerRadius::same(14))
+        .min_size(Vec2::new(50.0, 30.0)),
+    )
+}
+
+/// Primary action button with WCAG AA-compliant disabled colors (never alpha-muddied orange).
+fn primary_button_enabled(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    if enabled {
+        primary_button(ui, p, label)
+    } else {
+        ui.scope(|ui| {
+            ui.visuals_mut().disabled_alpha = 1.0;
+            ui.add_enabled(
+                false,
+                egui::Button::new(
+                    RichText::new(label)
+                        .font(font_semibold(13.0))
+                        .color(p.disabled_fg),
+                )
+                .fill(p.disabled_bg)
+                .stroke(Stroke::new(1.0, p.disabled_border))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(68.0, 30.0)),
+            )
+        })
+        .inner
+    }
+}
+
+/// Unified Strike Orange active pill button across Workspace and Settings.
 fn quiet_pill_button(ui: &mut egui::Ui, p: &Palette, label: &str, active: bool) -> egui::Response {
-    let fill = if active { p.sky_soft } else { p.surface };
-    let border = if active { p.sky_accent } else { p.border };
+    let fill = if active { p.accent_soft } else { p.surface };
+    let border = if active { p.accent } else { p.border };
     let text_col = if active {
-        p.sky_accent
+        p.accent_text
     } else {
         p.text_secondary
     };
@@ -6450,9 +7786,158 @@ fn quiet_pill_button(ui: &mut egui::Ui, p: &Palette, label: &str, active: bool) 
         )
         .fill(fill)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(16))
-        .min_size(Vec2::new(0.0, 28.0)),
+        .corner_radius(CornerRadius::same(15))
+        .min_size(Vec2::new(0.0, 30.0)),
     )
+}
+
+/// Quiet pill button with WCAG AA-compliant disabled styling.
+fn quiet_pill_button_enabled(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    active: bool,
+    enabled: bool,
+) -> egui::Response {
+    if enabled {
+        quiet_pill_button(ui, p, label, active)
+    } else {
+        ui.scope(|ui| {
+            ui.visuals_mut().disabled_alpha = 1.0;
+            ui.add_enabled(
+                false,
+                egui::Button::new(
+                    RichText::new(label)
+                        .font(font_semibold(12.5))
+                        .color(p.disabled_fg),
+                )
+                .fill(p.disabled_bg)
+                .stroke(Stroke::new(1.0, p.disabled_border))
+                .corner_radius(CornerRadius::same(15))
+                .min_size(Vec2::new(0.0, 30.0)),
+            )
+        })
+        .inner
+    }
+}
+
+/// Paints a crisp 20×20 vector thumbnail preview of each selectable companion cursor silhouette.
+fn paint_cursor_style_thumbnail(
+    painter: &egui::Painter,
+    center: Pos2,
+    style: CursorStyle,
+    fill: Color32,
+    rim: Color32,
+) {
+    let s = 0.56_f32;
+    let pt = |x: f32, y: f32| center + Vec2::new((x - 18.0) * s, (y - 18.0) * s);
+    let outline = Stroke::new(1.2, rim);
+    let poly = |pts: &[(f32, f32)]| {
+        let vertices: Vec<Pos2> = pts.iter().map(|&(x, y)| pt(x, y)).collect();
+        painter.add(Shape::convex_polygon(vertices, fill, outline));
+    };
+    match style {
+        CursorStyle::OgDrop => {
+            painter.circle_filled(pt(18.5, 18.5), 6.2, fill);
+            poly(&[(4.0, 4.0), (19.0, 12.0), (12.0, 19.0)]);
+            painter.circle_stroke(pt(18.5, 18.5), 6.2, outline);
+        }
+        CursorStyle::BadgePin => {
+            poly(&[(4.0, 4.0), (16.0, 11.0), (11.0, 16.0)]);
+            painter.circle_filled(pt(19.0, 19.0), 6.2, fill);
+            painter.circle_stroke(pt(19.0, 19.0), 6.2, outline);
+        }
+        CursorStyle::ShieldCrest => {
+            poly(&[
+                (4.0, 4.0),
+                (23.0, 7.0),
+                (29.0, 16.0),
+                (26.5, 26.5),
+                (16.0, 29.0),
+                (7.0, 23.0),
+            ]);
+        }
+        CursorStyle::AeroGem => {
+            poly(&[
+                (4.0, 4.0),
+                (21.0, 6.0),
+                (30.0, 15.5),
+                (27.0, 27.0),
+                (15.5, 30.0),
+                (6.0, 21.0),
+            ]);
+            painter.line_segment([pt(4.0, 4.0), pt(14.0, 14.0)], Stroke::new(1.0, rim));
+        }
+        CursorStyle::OrbitalBadge => {
+            poly(&[(4.0, 4.0), (19.0, 8.0), (8.0, 19.0)]);
+            let sq = Rect::from_center_size(pt(19.0, 19.0), Vec2::splat(11.5));
+            painter.rect(sq, CornerRadius::same(4), fill, outline, StrokeKind::Middle);
+            let arc: Vec<Pos2> = (0..=10)
+                .map(|i| {
+                    let a = (-24.0 + 138.0 * (i as f32 / 10.0)).to_radians();
+                    pt(18.5 + 14.5 * a.cos(), 18.5 + 14.5 * a.sin())
+                })
+                .collect();
+            painter.add(Shape::line(arc, Stroke::new(1.2, fill)));
+        }
+        CursorStyle::CometCore => {
+            poly(&[(4.0, 4.0), (24.0, 9.5), (31.0, 31.0), (9.5, 24.0)]);
+            painter.circle_stroke(pt(18.0, 18.0), 3.6, Stroke::new(1.0, rim));
+        }
+    }
+}
+
+/// Selectable Cursor Style card chip showing a live vector silhouette thumbnail beside the name.
+fn cursor_style_preview_chip(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    style: CursorStyle,
+    active: bool,
+) -> egui::Response {
+    let label = style.label();
+    let font = font_semibold(12.5);
+    let text_w = measure_text_width(ui, label, font.clone()).ceil();
+    let total_w = (text_w + 42.0).max(116.0);
+    let r = click_area(ui, Vec2::new(total_w, 34.0), label);
+    let fill = if active {
+        p.accent_soft
+    } else if r.hovered() {
+        p.control_hover
+    } else {
+        p.surface
+    };
+    let border = if active || r.has_focus() {
+        p.accent
+    } else {
+        p.border
+    };
+    ui.painter().rect(
+        r.rect,
+        CornerRadius::same(10),
+        fill,
+        Stroke::new(if active { 1.4 } else { 1.0 }, border),
+        StrokeKind::Inside,
+    );
+    let icon_center = r.rect.left_center() + Vec2::new(17.0, 0.0);
+    paint_cursor_style_thumbnail(
+        ui.painter(),
+        icon_center,
+        style,
+        p.accent,
+        if ui.visuals().dark_mode {
+            p.text
+        } else {
+            p.surface
+        },
+    );
+    ui.painter().text(
+        r.rect.left_center() + Vec2::new(32.0, 0.0),
+        Align2::LEFT_CENTER,
+        label,
+        font,
+        if active { p.accent_text } else { p.text },
+    );
+    r
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -6542,29 +8027,53 @@ fn compact_pill_button(
     label: &str,
     active: bool,
 ) -> egui::Response {
-    let dark = ui.visuals().dark_mode;
-    let fill = if active {
-        if dark { p.sky_soft } else { p.surface }
-    } else {
-        p.surface
-    };
-    let border = if active { p.sky_accent } else { p.border };
+    let fill = if active { p.accent_soft } else { p.surface };
+    let border = if active { p.accent } else { p.border };
     let text_col = if active {
-        p.sky_accent
+        p.accent_text
     } else {
         p.text_secondary
     };
     ui.add(
         egui::Button::new(
             RichText::new(label)
-                .font(font_semibold(11.5))
+                .font(font_semibold(12.0))
                 .color(text_col),
         )
         .fill(fill)
         .stroke(Stroke::new(1.0, border))
-        .corner_radius(CornerRadius::same(12))
-        .min_size(Vec2::new(0.0, 22.0)),
+        .corner_radius(CornerRadius::same(13))
+        .min_size(Vec2::new(0.0, 28.0)),
     )
+}
+
+fn compact_pill_button_enabled(
+    ui: &mut egui::Ui,
+    p: &Palette,
+    label: &str,
+    active: bool,
+    enabled: bool,
+) -> egui::Response {
+    if enabled {
+        compact_pill_button(ui, p, label, active)
+    } else {
+        ui.scope(|ui| {
+            ui.visuals_mut().disabled_alpha = 1.0;
+            ui.add_enabled(
+                false,
+                egui::Button::new(
+                    RichText::new(label)
+                        .font(font_semibold(12.0))
+                        .color(p.disabled_fg),
+                )
+                .fill(p.disabled_bg)
+                .stroke(Stroke::new(1.0, p.disabled_border))
+                .corner_radius(CornerRadius::same(13))
+                .min_size(Vec2::new(0.0, 28.0)),
+            )
+        })
+        .inner
+    }
 }
 
 fn compact_dot_pill(
@@ -6579,14 +8088,14 @@ fn compact_dot_pill(
         .fill(bg)
         .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(7, 2))
+        .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 5.0;
                 let (dot_rect, _) = ui.allocate_exact_size(Vec2::splat(7.0), Sense::hover());
                 ui.painter()
                     .circle_filled(dot_rect.center(), 3.2, dot_color);
-                ui.label(RichText::new(text).font(font_semibold(11.0)).color(fg));
+                ui.label(RichText::new(text).font(font_semibold(12.0)).color(fg));
             });
         });
 }
@@ -6596,9 +8105,9 @@ fn inline_tag_pill(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32, bord
         .fill(bg)
         .stroke(Stroke::new(1.0, border))
         .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::symmetric(7, 2))
+        .inner_margin(Margin::symmetric(8, 3))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).font(font_semibold(11.0)).color(fg));
+            ui.label(RichText::new(text).font(font_semibold(12.0)).color(fg));
         });
 }
 
@@ -6681,6 +8190,10 @@ fn status_pill(
             });
         });
 }
+
+#[cfg(test)]
+#[path = "e2e_smoke.rs"]
+mod e2e_smoke;
 
 #[cfg(test)]
 mod tests {
@@ -8645,7 +10158,6 @@ mod tests {
         let mut rx = app.session.capture_headless_commands();
 
         let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(820.0, 300.0));
-        let mut clear_pos = None;
         for _ in 0..3 {
             let mut out = ctx.run_ui(
                 egui::RawInput {
@@ -8655,14 +10167,22 @@ mod tests {
                 |ui| eframe::App::ui(&mut app, ui, &mut frame),
             );
             out.textures_delta.clear();
-            clear_pos = out.shapes.iter().find_map(|shape| {
-                let egui::Shape::Text(text) = &shape.shape else {
-                    return None;
-                };
-                (text.galley.text() == "×").then(|| text.visual_bounding_rect().center())
-            });
+            // Craft Floor: must NOT use raw Unicode `×` glyph for the clear button.
+            assert!(
+                !out.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == "×")
+                }),
+                "task queue clear button must use vector Icon::Close, never raw Unicode ×"
+            );
         }
-        let pos = clear_pos.expect("inline × clear button should render on non-empty queue pill");
+        assert!(
+            app.queue_clear_rect.is_positive()
+                && app.queue_clear_rect.width() >= 28.0
+                && app.queue_clear_rect.height() >= 28.0,
+            "vector close clear button should be >= 28x28, got {:?}",
+            app.queue_clear_rect
+        );
+        let pos = app.queue_clear_rect.center();
 
         for pressed in [true, false] {
             let mut out = ctx.run_ui(

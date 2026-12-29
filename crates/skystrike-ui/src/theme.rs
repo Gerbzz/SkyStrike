@@ -23,14 +23,11 @@ pub fn theme_preference(choice: ThemeChoice) -> egui::ThemePreference {
 
 /// Cohesive PWDS 2026 Strike Studio color tokens.
 ///
-/// Dark Studio uses:
-/// - `#111318` canvas
-/// - `#181b22` chrome/panels
-/// - `#20242e` elevated surfaces
-/// - `#0c0e13` optical viewport
-/// - `#f97316` Strike orange primary accent with `#0b0d11` obsidian ink
-/// - `#38bdf8` telemetry sky accent for voice readiness, setup progress, and voice-back
-/// - `#f3f5f8` / `#b0b8c6` / `#8b95a7` WCAG AA-verified text hierarchy
+/// Unified across both Workspace and Settings so every surface shares one intentional tonal ramp:
+/// - Dark Studio: `#0e1015` obsidian canvas, `#151821` chrome/panels, `#1c202c` elevated surfaces,
+///   `#f97316` Strike Orange primary accent with `#0b0d11` obsidian ink, and `#38bdf8` telemetry sky.
+/// - Light Studio: `#f3f1ec` warm stone canvas, `#eae6de` chrome/panels, `#fcfbf8` ivory elevated
+///   surfaces, `#c2410c` burnt Strike Orange with white ink, and `#0369a1` telemetry sky.
 #[derive(Debug, Clone, Copy)]
 pub struct Palette {
     pub canvas: Color32,
@@ -41,6 +38,10 @@ pub struct Palette {
     pub control_hover: Color32,
     pub control_active: Color32,
     pub border: Color32,
+    pub border_strong: Color32,
+    pub disabled_bg: Color32,
+    pub disabled_fg: Color32,
+    pub disabled_border: Color32,
     pub text: Color32,
     pub text_secondary: Color32,
     pub weak_text: Color32,
@@ -55,56 +56,67 @@ pub struct Palette {
     pub error_text: Color32,
     pub danger_fill: Color32,
     pub selection_bg: Color32,
+    pub shadow_color: Color32,
 }
 
 pub const DARK: Palette = Palette {
-    canvas: Color32::from_rgb(0x11, 0x13, 0x18),
-    panel: Color32::from_rgb(0x18, 0x1B, 0x22),
-    surface: Color32::from_rgb(0x20, 0x24, 0x2E),
-    viewport: Color32::from_rgb(0x0C, 0x0E, 0x13),
-    control: Color32::from_rgb(0x23, 0x29, 0x36),
-    control_hover: Color32::from_rgb(0x2C, 0x33, 0x44),
-    control_active: Color32::from_rgb(0x34, 0x3D, 0x52),
-    border: Color32::from_rgb(0x2A, 0x30, 0x3D),
-    text: Color32::from_rgb(0xF3, 0xF5, 0xF8),
-    text_secondary: Color32::from_rgb(0xB0, 0xB8, 0xC6),
-    weak_text: Color32::from_rgb(0x8B, 0x95, 0xA7),
+    canvas: Color32::from_rgb(0x0E, 0x10, 0x15),
+    panel: Color32::from_rgb(0x15, 0x18, 0x21),
+    surface: Color32::from_rgb(0x1C, 0x20, 0x2C),
+    viewport: Color32::from_rgb(0x0A, 0x0C, 0x10),
+    control: Color32::from_rgb(0x24, 0x29, 0x37),
+    control_hover: Color32::from_rgb(0x2D, 0x33, 0x45),
+    control_active: Color32::from_rgb(0x36, 0x3E, 0x52),
+    border: Color32::from_rgb(0x2B, 0x31, 0x40),
+    border_strong: Color32::from_rgb(0x3F, 0x48, 0x5E),
+    disabled_bg: Color32::from_rgb(0x1A, 0x1E, 0x28),
+    disabled_fg: Color32::from_rgb(0x8D, 0x97, 0xAB),
+    disabled_border: Color32::from_rgb(0x29, 0x2F, 0x3E),
+    text: Color32::from_rgb(0xF3, 0xF4, 0xF7),
+    text_secondary: Color32::from_rgb(0xB6, 0xBE, 0xCC),
+    weak_text: Color32::from_rgb(0x92, 0x9C, 0xB0),
     accent: Color32::from_rgb(0xF9, 0x73, 0x16),
     accent_ink: Color32::from_rgb(0x0B, 0x0D, 0x11),
     accent_text: Color32::from_rgb(0xFB, 0x92, 0x3C),
-    accent_soft: Color32::from_rgba_unmultiplied_const(0xF9, 0x73, 0x16, 42),
+    accent_soft: Color32::from_rgba_unmultiplied_const(0xF9, 0x73, 0x16, 34),
     sky_accent: Color32::from_rgb(0x38, 0xBD, 0xF8),
-    sky_soft: Color32::from_rgba_unmultiplied_const(0x38, 0xBD, 0xF8, 36),
+    sky_soft: Color32::from_rgba_unmultiplied_const(0x38, 0xBD, 0xF8, 32),
     ok_dot: Color32::from_rgb(0x22, 0xC5, 0x5E),
     warn_text: Color32::from_rgb(0xFB, 0xBF, 0x24),
     error_text: Color32::from_rgb(0xF8, 0x71, 0x71),
     danger_fill: Color32::from_rgb(0xDC, 0x26, 0x26),
-    selection_bg: Color32::from_rgba_unmultiplied_const(0xF9, 0x73, 0x16, 76),
+    selection_bg: Color32::from_rgba_unmultiplied_const(0xF9, 0x73, 0x16, 72),
+    shadow_color: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 118),
 };
 
 pub const LIGHT: Palette = Palette {
-    canvas: Color32::WHITE,
-    panel: Color32::from_rgb(0xF3, 0xF4, 0xF6),
-    surface: Color32::WHITE,
+    canvas: Color32::from_rgb(0xF3, 0xF1, 0xEC),
+    panel: Color32::from_rgb(0xEA, 0xE6, 0xDE),
+    surface: Color32::from_rgb(0xFC, 0xFB, 0xF8),
     viewport: Color32::from_rgb(0x0C, 0x0E, 0x13),
-    control: Color32::from_rgb(0xE5, 0xE7, 0xEB),
-    control_hover: Color32::from_rgb(0xD1, 0xD5, 0xDB),
-    control_active: Color32::from_rgb(0xC4, 0xC9, 0xD4),
-    border: Color32::from_rgb(0xD1, 0xD5, 0xDB),
-    text: Color32::from_rgb(0x11, 0x18, 0x27),
-    text_secondary: Color32::from_rgb(0x33, 0x41, 0x55),
-    weak_text: Color32::from_rgb(0x47, 0x55, 0x69),
+    control: Color32::from_rgb(0xE2, 0xDD, 0xD3),
+    control_hover: Color32::from_rgb(0xD6, 0xD0, 0xC4),
+    control_active: Color32::from_rgb(0xC8, 0xC1, 0xB4),
+    border: Color32::from_rgb(0xCD, 0xC7, 0xBC),
+    border_strong: Color32::from_rgb(0x9E, 0x97, 0x8B),
+    disabled_bg: Color32::from_rgb(0xE5, 0xE0, 0xD7),
+    disabled_fg: Color32::from_rgb(0x4A, 0x52, 0x60),
+    disabled_border: Color32::from_rgb(0xCF, 0xC9, 0xBE),
+    text: Color32::from_rgb(0x14, 0x18, 0x21),
+    text_secondary: Color32::from_rgb(0x33, 0x3C, 0x4D),
+    weak_text: Color32::from_rgb(0x47, 0x52, 0x63),
     accent: Color32::from_rgb(0xC2, 0x41, 0x0C),
     accent_ink: Color32::WHITE,
     accent_text: Color32::from_rgb(0x9A, 0x34, 0x12),
-    accent_soft: Color32::from_rgba_unmultiplied_const(0xEA, 0x58, 0x0C, 28),
+    accent_soft: Color32::from_rgba_unmultiplied_const(0xC2, 0x41, 0x0C, 22),
     sky_accent: Color32::from_rgb(0x03, 0x69, 0xA1),
-    sky_soft: Color32::from_rgba_unmultiplied_const(0x03, 0x69, 0xA1, 24),
-    ok_dot: Color32::from_rgb(0x14, 0x7A, 0x38),
-    warn_text: Color32::from_rgb(0x9A, 0x34, 0x12),
+    sky_soft: Color32::from_rgba_unmultiplied_const(0x03, 0x69, 0xA1, 20),
+    ok_dot: Color32::from_rgb(0x12, 0x6E, 0x32),
+    warn_text: Color32::from_rgb(0x92, 0x40, 0x0E),
     error_text: Color32::from_rgb(0xB9, 0x1C, 0x1C),
     danger_fill: Color32::from_rgb(0xB9, 0x1C, 0x1C),
-    selection_bg: Color32::from_rgba_unmultiplied_const(0xEA, 0x58, 0x0C, 54),
+    selection_bg: Color32::from_rgba_unmultiplied_const(0xC2, 0x41, 0x0C, 50),
+    shadow_color: Color32::from_rgba_unmultiplied_const(0x14, 0x18, 0x21, 34),
 };
 
 pub mod palette {
@@ -213,6 +225,14 @@ pub fn apply_studio_visuals(ctx: &egui::Context) {
             style.spacing.button_padding = egui::vec2(12.0, 6.0);
             style.spacing.menu_margin = Margin::same(8);
             style.spacing.window_margin = Margin::same(16);
+            style.spacing.scroll = egui::style::ScrollStyle {
+                floating: false,
+                bar_width: 7.0,
+                handle_min_length: 28.0,
+                bar_inner_margin: 4.0,
+                bar_outer_margin: 2.0,
+                ..egui::style::ScrollStyle::solid()
+            };
             style
                 .text_styles
                 .insert(egui::TextStyle::Body, font_body(14.0));
@@ -245,6 +265,7 @@ pub fn apply_studio_visuals(ctx: &egui::Context) {
             v.selection.bg_fill = p.selection_bg;
             v.selection.stroke = Stroke::new(1.0, p.accent);
             v.text_cursor.stroke = Stroke::new(2.0, p.accent);
+            v.disabled_alpha = 0.78;
 
             v.widgets.noninteractive.bg_fill = p.panel;
             v.widgets.noninteractive.weak_bg_fill = p.panel;
@@ -425,11 +446,22 @@ mod tests {
                 ("weak text on canvas", p.weak_text, p.canvas),
                 ("weak text on panel", p.weak_text, p.panel),
                 ("weak text on surface", p.weak_text, p.surface),
+                (
+                    "disabled text on disabled fill",
+                    p.disabled_fg,
+                    p.disabled_bg,
+                ),
                 ("accent text on panel", p.accent_text, p.panel),
                 ("accent text on surface", p.accent_text, p.surface),
-                ("accent ink on accent button", p.accent_ink, p.accent),
+                (
+                    "accent ink on accent button and mic orb",
+                    p.accent_ink,
+                    p.accent,
+                ),
                 ("sky accent on canvas", p.sky_accent, p.canvas),
+                ("sky accent on panel", p.sky_accent, p.panel),
                 ("sky accent on surface", p.sky_accent, p.surface),
+                ("ok status dot on panel", p.ok_dot, p.panel),
                 ("ok status dot on surface", p.ok_dot, p.surface),
                 ("warn text on panel", v.warn_fg_color, p.panel),
                 ("error text on surface", v.error_fg_color, p.surface),

@@ -15,7 +15,7 @@ const DEFAULT_GUI_HEIGHT: f32 = 300.0;
 const DEFAULT_CAPTURE_WIDTH: f32 = 1280.0;
 const DEFAULT_CAPTURE_HEIGHT: f32 = 800.0;
 const MIN_GUI_WIDTH: f32 = 560.0;
-const MIN_GUI_HEIGHT: f32 = 220.0;
+const MIN_GUI_HEIGHT: f32 = 268.0;
 
 #[cfg(windows)]
 mod single_instance {
