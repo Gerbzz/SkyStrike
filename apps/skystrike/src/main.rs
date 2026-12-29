@@ -197,6 +197,7 @@ enum LaunchCommand {
         height: f32,
         enable_overlay: bool,
         preferred_renderer: Option<eframe::Renderer>,
+        initial_prompt: Option<String>,
     },
 }
 
@@ -218,6 +219,7 @@ where
     let mut enable_overlay = true;
     let mut demo_state = None;
     let mut preferred_renderer = None;
+    let mut initial_prompt = None;
 
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -303,6 +305,13 @@ where
                     other => return Err(format!("unknown renderer: {other}")),
                 });
             }
+            "--prompt" => {
+                let text = iter.next().ok_or("--prompt requires a prompt string")?;
+                if text.trim().is_empty() {
+                    return Err("--prompt cannot be empty".into());
+                }
+                initial_prompt = Some(text);
+            }
             other => {
                 return Err(format!("unknown flag: {other}"));
             }
@@ -343,6 +352,7 @@ where
         height,
         enable_overlay,
         preferred_renderer,
+        initial_prompt,
     })
 }
 
@@ -499,6 +509,7 @@ fn main() -> eframe::Result {
             height,
             enable_overlay,
             preferred_renderer,
+            initial_prompt,
         } => {
             let capture_path_for_log = capture_out.clone();
             let is_capture = capture_out.is_some();
@@ -512,6 +523,7 @@ fn main() -> eframe::Result {
                 enable_native_overlay: enable_overlay,
                 enable_hooks: !is_capture,
                 auto_setup_voice: !is_capture,
+                initial_prompt,
             };
 
             // Warm instant grammar and ONNX Runtime off the UI thread right before
@@ -618,6 +630,7 @@ mod tests {
                 enable_overlay: false,
                 demo_state: Some(DemoState::Ready),
                 preferred_renderer: None,
+                initial_prompt: None,
             }
         );
     }

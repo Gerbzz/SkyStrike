@@ -4439,7 +4439,14 @@ mod win_layered {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
 
-        let excluded = skystrike_win::capture::apply_and_verify_capture_exclusion(hwnd.0 as isize);
+        let allow_capture = std::env::var("SKYSTRIKE_ALLOW_OVERLAY_CAPTURE")
+            .map(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+            .unwrap_or(false);
+        let excluded = if allow_capture {
+            false
+        } else {
+            skystrike_win::capture::apply_and_verify_capture_exclusion(hwnd.0 as isize)
+        };
         state.lock().capture_excluded = excluded;
         *redraw_hwnd.lock() = Some(hwnd.0 as isize);
 

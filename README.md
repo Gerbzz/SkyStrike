@@ -1,124 +1,107 @@
 <p align="center">
-  <img src="docs/assets/skystrike-hero-banner.png" alt="SkyStrike — Native Rust Voice &amp; Vision Companion for Windows" width="100%" />
+  <a href="https://gerbzz.github.io/SkyStrike/"><strong>SkyStrike website</strong></a>
+  &nbsp; · &nbsp; <a href="https://github.com/Gerbzz/SkyStrike/releases/latest">Windows download</a>
+  &nbsp; · &nbsp; <a href="https://gerbzz.github.io/SkyStrike/#ch-film">Film (0:48)</a>
 </p>
 
 <p align="center">
-  <img src="assets/branding/SkyStrike.png" alt="SkyStrike Orbital Badge Logo" width="84" />
-</p>
-
-<h1 align="center">SkyStrike</h1>
-
-<p align="center">
-  <strong>Native pure-Rust Windows voice &amp; vision companion for operating any desktop app by speech or text.</strong><br/>
-  Always-on-top draggable HUD bar · Pokémon-style paged dialogue · Sub-100ms local fast path · Independent visual critic
+  <a href="https://gerbzz.github.io/SkyStrike/"><img src="docs/assets/skystrike-hero-banner.png" width="100%" alt="SkyStrike — voice control for Windows 11" /></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/Gerbzz/SkyStrike/releases"><img src="https://img.shields.io/badge/Windows%2011-x64%20Native%20Rust-F97316?style=for-the-badge&logo=rust&logoColor=white" alt="Windows 11 Native Rust"/></a>
-  <a href="https://github.com/Gerbzz/SkyStrike/actions"><img src="https://img.shields.io/badge/CI-Windows%20Verified-10B981?style=for-the-badge&logo=githubactions&logoColor=white" alt="CI Verified"/></a>
-  <a href="CODE_SIGNING_POLICY.md"><img src="https://img.shields.io/badge/Code%20Signing-SignPath%20Foundation-1E293B?style=for-the-badge" alt="SignPath Code Signing"/></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-334155?style=for-the-badge" alt="MIT License"/></a>
+  <strong>Speak or type a request. SkyStrike can point to a control, run a shortcut, or work through a task in the app you’re using.</strong>
 </p>
-
----
-
-## Performance & Architecture
 
 <p align="center">
-  <img src="docs/assets/skystrike-speed-blobs.svg" alt="SkyStrike Verified Hardware Speed Benchmarks" width="100%" />
+  Native Rust &nbsp; · &nbsp; Windows 11 x64 &nbsp; · &nbsp; <a href="LICENSE">MIT license</a> &nbsp; · &nbsp; <a href="https://github.com/Gerbzz/SkyStrike/actions/workflows/release-windows.yml">Windows builds</a> &nbsp; · &nbsp; <a href="CODE_SIGNING_POLICY.md">Code signing</a>
 </p>
 
-- **Draggable Always-On-Top Floating Bar & Pokémon-Style Dialogue**: Grab the left 6-dot grip handle (`⋮⋮`) to dock the bar anywhere across any monitor (top, bottom, left, or right; double-click the grip to reset). Replies wrap cleanly into multi-page Pokémon-style dialogue with a bouncing Strike Orange `▼` prompt—zero `...` truncation, auto-advancing across pages, and auto-flipping above the bar when docked near the bottom edge.
-- **Orbital Badge Companion Cursor**: Six selectable 60 FPS liquid-glass companion silhouettes (**Orbital Badge** default, OG Drop, Badge Pin, Shield Crest, Aero Gem, Comet Core) with embedded state icons, click shockwaves, and `HTTRANSPARENT` click-through hit testing.
-- **Instant Local Execution & Express Parallel Lane**: Routine commands (`scroll down`, smooth 30 FPS `scroll down slowly` until `"stop"`, `open Chrome`, tabs, hot UIA `"do you see that search bar?"` highlights) fire in microseconds to milliseconds without waiting on a cloud model—and zero-conflict hardware commands (`volume up/down/set %`, `mute`, `play/pause`, `next/prev`) bypass the queue immediately even while a long creative task is running.
-- **Deep Verified Multi-Step Automation**: Complex creative tasks (drawing in Paint, modeling in Blender, multi-step UI workflows) automatically engage full 48-round observe-act-settle iteration with live checklist tracking, 1:1 region zoom, pixel-diff stall detection, multi-monitor awareness, and an independent visual quality critic.
-- **Hardwired Safety**: Start in **Guide** or **Dry-Run**, preview any action, and switch to **Drive** when ready. Physical `Esc×2` (`<= 600 ms`) or touching your physical mouse/keyboard immediately halts input; sensitive controls require a physical `F8` hardware key edge; password managers and password fields are masked `#000000` before JPEG encoding.
+## Try a command
 
----
+<p align="center">
+  <img src="docs/assets/skystrike-commands.svg" alt="Speak a command, preview the steps, or press Esc twice to stop." width="100%" />
+</p>
 
-## Interface Showcase
+1. Download the [latest Windows ZIP](https://github.com/Gerbzz/SkyStrike/releases/latest), extract it, and open `skystrike.exe`.
+2. Choose **Instant only**, type **Scroll down**, and press **Run**. In **Dry-Run**, SkyStrike previews the command without sending input. No model or account is needed.
+3. For speech, select **Enable local voice** and approve the voice pack download. Hold <kbd>Right Ctrl</kbd> while you speak, or use **Talk** on the floating bar.
+4. Use **Guide** to have SkyStrike point things out. Switch to **Drive** when you want it to click, type, or draw. For visual tasks, choose a compatible model in the switcher.
+
+> Press <kbd>Esc</kbd> twice or say **Stop** to cancel a task. Moving your mouse takes back control. Sensitive actions need a physical <kbd>F8</kbd> press. Press <kbd>Esc</kbd> to decline.
+
+## See it on Windows
+
+### “Can you see the sidebar?”
+
+SkyStrike marks the sidebar without taking focus. Watch it highlight the search bar, circle **Deploy Release**, then label 22 controls in response to **Show numbers**.
+
+[![Windows recording of SkyStrike highlighting controls and displaying numbered targets](docs/assets/demo-sidebar-highlight.gif)](https://gerbzz.github.io/SkyStrike/#ch-timeline)
+
+### “Draw a golden cartoon dog in Paint.”
+
+The same request spans a canvas resize, brush strokes, color fills, and a final visual check. This time-lapse condenses the original Windows Paint recording.
+
+[![SkyStrike draws a golden dog with brown ears and a red collar in Windows Paint](docs/assets/demo-paint-dog.gif)](https://gerbzz.github.io/SkyStrike/#ch-film)
+
+[Watch the 48-second launch film with captions and a transcript](https://gerbzz.github.io/SkyStrike/#ch-film)
+
+## Choose where your requests run
 
 <table>
   <tr>
-    <td width="50%">
-      <img src="docs/assets/skystrike-hud-dark.png" alt="SkyStrike Dark Studio Workspace" width="100%" />
-      <p align="center"><strong>Dark Studio Workspace</strong> — Voice orb, live transcript, Drive mode &amp; turn history</p>
+    <td width="50%" valign="top">
+      <a href="docs/assets/skystrike-hud-settings.png"><img src="docs/assets/skystrike-hud-settings.png" width="100%" alt="Voice and model settings with Parakeet V3 selected and six cursor styles" /></a>
+      <br/><strong>On-device speech</strong><br/>
+      Use Parakeet V3 or Moonshine Base for local transcription. Pick a voice, theme, and cursor in Settings.
     </td>
-    <td width="50%">
-      <img src="docs/assets/skystrike-hud-settings.png" alt="SkyStrike Settings &amp; Orbital Badge Appearance" width="100%" />
-      <p align="center"><strong>Settings &amp; Appearance</strong> — Parakeet V3 / Moonshine STT, KittenTTS voices &amp; 6 cursor styles</p>
-    </td>
-  </tr>
-  <tr>
-    <td width="50%">
-      <img src="docs/assets/skystrike-hud-switcher.png" alt="SkyStrike Model &amp; Provider Switcher" width="100%" />
-      <p align="center"><strong>Model &amp; Provider Switcher</strong> — Local Ollama/LM Studio/vLLM, Antigravity, Codex, Claude &amp; APIs</p>
-    </td>
-    <td width="50%">
-      <img src="docs/assets/skystrike-hud-light.png" alt="SkyStrike Light Studio Workspace" width="100%" />
-      <p align="center"><strong>Light Studio Theme</strong> — Clean high-contrast desktop companion workspace</p>
+    <td width="50%" valign="top">
+      <a href="docs/assets/skystrike-hud-switcher.png"><img src="docs/assets/skystrike-hud-switcher.png" width="100%" alt="Model switcher with favorites, provider accounts, and a connection test" /></a>
+      <br/><strong>Local and cloud models</strong><br/>
+      Connect Ollama, LM Studio, or vLLM. You can also use a supported cloud account, CLI, or API key.
     </td>
   </tr>
 </table>
 
----
+**Instant only** handles everyday commands locally, including scrolling, opening apps, and changing volume. Try **Scroll down slowly**, then say **Stop**. Drag the floating bar between monitors and double-click its handle to reset its position.
 
-## Get Started
+**Cloud sharing** is separate from local speech. An approved cloud destination can receive your prompt and visible window context. Review or revoke access in **Settings → AI & Providers**. [Read the privacy policy](CODE_SIGNING_POLICY.md#4-privacy-policy).
 
-Type `"Scroll down"` in the composer and press **Run**. To speak, select **Enable local voice** for an approved SHA-256 verified background download (~493 MB for Parakeet V3 INT8 + Silero VAD v4 + ONNX Runtime). Click **TALK** on the floating bar, click the orb, or hold **Right Ctrl** to talk.
+## Development
 
-Open the model selector to search, star a favorite, or enter an exact model ID. **Instant only** runs local commands completely offline. Use **Add provider** for subscription sign-in (Antigravity CLI, ChatGPT Codex, Claude Code, Gemini CLI), API keys (stored in Windows Credential Manager), or a local loopback server (`Ollama`, `LM Studio`, `vLLM`).
+<details>
+<summary><strong>Workspace guide</strong> · Six libraries and two applications</summary>
 
-> **Privacy & Cloud Disclosure:** Cloud models receive your prompt and visible window context only after explicit destination approval. Manage or revoke sharing anytime in **Settings → AI & Providers**. Press physical **F8** to confirm sensitive actions, **Escape** to cancel, or **Escape twice** to stop immediately.
-
----
-
-## Architecture Crates
-
-| Crate / App | Responsibility |
+| Package | What it does |
 | --- | --- |
-| **`crates/skyproto`** | Fixed 24-byte `#[repr(C, packed)]` framing, 4-lane QUIC TLS 1.3 (`quinn`), native Rust WebRTC (`str0m`), WebSocket adapter, zero-copy Windows Shared-Memory SPSC ring buffer & double-buffered UIA arena, `OVERLAPPED` Named Pipe, 64×64 dirty-tile packetizer, and Postcard UIA delta codec. |
-| **`crates/skystrike-core`** | Streaming 1-command/line `<actions>` DSL parser (`pixels` & `norm1000`), `<10 µs` precompiled `regex-automata` instant grammar + smooth auto-scroll + hot UIA semantic matcher, `TaskTier` fast/deep router, `SafetyGate` + `patchMatches` drift guard, and `show numbers` badge indexer. |
-| **`crates/skystrike-win`** | Per-Monitor DPI v2 aware DXGI Desktop Duplication with speculative speech-start capture & pixel-diff sensor, `#000000` password redaction, WGC `--private APP` capture, Job-Object `--uia-worker` with visible-window clipping & `SetWinEventHook` hot prefetch, frame-safe `SendInput` strokes/clicks with click-through overlay pass-through, and `THREAD_PRIORITY_HIGHEST` LL safety hooks. |
-| **`crates/skystrike-voice`** | Offline multi-engine STT (`Parakeet V3 INT8` default, `Moonshine Base`, `Whisper`), hybrid `earshot` + Silero v4 neural VAD (`120 ms` early-STT, `260 ms` act-while-talking pause, `600 ms` smart endpointing), local `KittenTTS-2 Nano` with RAM `StaticClipBank` (`4.5 µs`), WASAPI streams, and `TranscriptEcho` barge-in suppression. |
-| **`crates/skystrike-providers`** | Windows Credential Manager key storage, live model discovery, streaming SSE / ACP / CLI adapters (Antigravity CLI, Codex, Claude Code, Gemini CLI, OpenAI, Anthropic, Gemini, Ollama, LM Studio, vLLM, Azure), and guarded MCP connections. |
-| **`crates/skystrike-ui`** | Native `eframe`/`egui` workspace, draggable always-on-top layered Win32 overlay (`tiny-skia` + `UpdateLayeredWindowIndirect`), Pokémon-style paged dialogue drawer, 6 liquid-glass companion cursors, and live task queue HUD. |
-| **`apps/skystrike` & `apps/skystrike-cli`** | Windows GUI host (`skystrike.exe`) and diagnostics/benchmark CLI (`skystrike-cli.exe` `inspect`, `bench-ipc`, `bench-shootout`, `dry-run`, `verify-uipi`, `proto-selftest`, `e2e-verify`). |
+| [skystrike-ui](crates/skystrike-ui) | Renders the egui workspace, floating bar, paged replies, and click-through overlays with tiny-skia. |
+| [skystrike-core](crates/skystrike-core) | Parses commands and action plans, matches controls, and handles interruptions and approvals. |
+| [skystrike-win](crates/skystrike-win) | Captures Windows displays, masks detected password fields, and manages UI Automation and input. |
+| [skystrike-voice](crates/skystrike-voice) | Handles audio, voice activity detection, local transcription, and speech synthesis. |
+| [skystrike-providers](crates/skystrike-providers) | Discovers models and connects local servers, cloud APIs, and command-line tools. |
+| [skyproto](crates/skyproto) | Carries messages and control updates between processes using shared memory, named pipes, and network transports. |
+| [skystrike](apps/skystrike) and [skystrike-cli](apps/skystrike-cli) | Launch the desktop companion or run diagnostics and benchmarks. |
 
----
+</details>
 
-## CLI Quick Start
+<details>
+<summary><strong>Build and verify on Windows</strong></summary>
 
-```powershell
-skystrike-cli.exe inspect
-skystrike-cli.exe proto-selftest
-skystrike-cli.exe bench-ipc --iterations 20000
-skystrike-cli.exe bench-shootout
-skystrike-cli.exe dry-run --line "scroll 0 -360"
-skystrike-cli.exe dry-run --natural "scroll down"
-skystrike-cli.exe verify-uipi
-skystrike-cli.exe e2e-verify --approve-downloads
-```
-
-## Build & Verification (Windows)
+Run these commands in PowerShell from the repository root with Rust and Python 3 installed.
 
 ```powershell
-python scripts/verify_branding.py --root .
+py -3 scripts/verify_branding.py --root .
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo check --locked --workspace --all-targets
 cargo test --locked --workspace
 $env:STRIKE_REQUIRE_ICON = "1"
 cargo build --locked --release
-python scripts/verify_branding.py --root . --exe target\release\skystrike.exe
+py -3 scripts/verify_branding.py --root . --exe target\release\skystrike.exe
 ```
 
-## Code Signing & Security
+</details>
+
+### Code signing
+
+Official Windows builds run on GitHub-hosted runners. See the [code signing policy](CODE_SIGNING_POLICY.md) for release checks and instructions to verify your download.
 
 Free code signing provided by [SignPath.io](https://signpath.io), certificate by [SignPath Foundation](https://signpath.org).
-
-Official Windows release binaries are built exclusively on GitHub-hosted runners and governed by our public [Code Signing Policy](CODE_SIGNING_POLICY.md).
-
-## License & Attribution
-
-Licensed under the MIT License ([LICENSE](LICENSE)). See [ATTRIBUTION.md](ATTRIBUTION.md) for upstream inspirations and research credits.

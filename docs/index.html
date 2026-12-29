@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>SkyStrike — Voice control for Windows 11</title>
+  <meta name="description" content="Speak or type a request. SkyStrike can point out a button, scroll a page, or draw in Paint. Explore the free, open-source voice companion for Windows 11.">
+  <link rel="canonical" href="https://gerbzz.github.io/SkyStrike/">
+  <meta property="og:title" content="SkyStrike — Voice control for Windows 11">
+  <meta property="og:description" content="See real Windows recordings, watch the 48-second launch film, and download SkyStrike.">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://gerbzz.github.io/SkyStrike/">
+  <meta property="og:image" content="https://gerbzz.github.io/SkyStrike/assets/skystrike-hero-banner.png">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="theme-color" content="#07080c">
+  <link rel="icon" href="assets/favicon.ico" sizes="any">
+  <link rel="apple-touch-icon" href="assets/skystrike-logo.png">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&amp;display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body class="nv-body">
+  <a class="nv-skip" href="#nv-main">Skip to content</a>
+
+  <canvas id="sky-canvas" class="nv-canvas" aria-hidden="true"></canvas>
+
+  <div class="nv-canvas-tip" id="nv-canvas-tip" role="status" aria-live="polite" aria-hidden="true">
+    <div class="nv-canvas-tip-head">
+      <span class="nv-canvas-tip-dot" id="nv-canvas-tip-dot" aria-hidden="true"></span>
+      <span class="nv-canvas-tip-title" id="nv-canvas-tip-title"></span>
+    </div>
+    <span class="nv-canvas-tip-sub" id="nv-canvas-tip-sub"></span>
+  </div>
+
+  <header class="nv-chrome">
+    <a href="#ch-hero" class="nv-brand" id="nv-brand" aria-label="SkyStrike home">
+      <img src="assets/skystrike-logo.png" alt="" width="38" height="38">
+      <span class="nv-brand-text">SkyStrike</span>
+    </a>
+    <nav class="nv-links" aria-label="Main">
+      <a href="#ch-timeline" id="nv-scroll-down">Gallery</a>
+      <a href="#ch-film">Launch film</a>
+      <a href="#ch-demos">Setup</a>
+      <a href="#ch-ecosystem">Inside SkyStrike</a>
+    </nav>
+    <a class="nv-repository" href="https://github.com/Gerbzz/SkyStrike">
+      GitHub
+      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><path d="M3 13 13 3M4 3h9v9"/></svg>
+    </a>
+    <button
+      type="button"
+      class="nv-menu-pill"
+      id="nv-about-btn"
+      aria-label="Open site menu"
+      aria-expanded="false"
+      aria-controls="nv-about-card" aria-haspopup="dialog"
+    >
+      <span class="nv-menu-bars" aria-hidden="true">
+        <span></span>
+        <span></span>
+      </span>
+    </button>
+  </header>
+
+  <div class="nv-overlay-backdrop" id="nv-about-backdrop" aria-hidden="true"></div>
+  <div class="nv-about-card" id="nv-about-card" role="dialog" aria-modal="true" aria-label="About SkyStrike" inert>
+    <div class="nv-about-head">
+      <span class="nv-about-kicker">About SkyStrike</span>
+      <button type="button" class="nv-icon-close" id="nv-about-close" aria-label="Close about panel">&times;</button>
+    </div>
+    <h2 class="nv-about-title">Voice control for Windows 11</h2>
+    <p class="nv-about-copy">
+      A free, open-source desktop companion built in Rust. Preview commands in Dry-Run, use Guide for on-screen help, or switch to Drive to send input.
+    </p>
+    <nav class="nv-about-nav" aria-label="On this page">
+      <ul>
+        <li><a href="#ch-timeline">Gallery</a></li>
+        <li><a href="#ch-film">Launch film</a></li>
+        <li><a href="#ch-demos">Setup</a></li>
+        <li><a href="#ch-ecosystem">Inside SkyStrike</a></li>
+      </ul>
+    </nav>
+    <div class="nv-about-actions">
+      <a class="nv-glass-btn nv-glass-btn-orange" id="drawer-download-btn" href="https://github.com/Gerbzz/SkyStrike/releases/latest" target="_blank" rel="noopener">Download for Windows 11</a>
+      <button type="button" class="nv-glass-btn" id="nv-open-chapters-from-about">Chapters</button>
+      <button type="button" class="nv-glass-btn" id="nv-open-index-btn">Project index</button>
+    </div>
+    <nav class="nv-about-nav" aria-label="Project links">
+      <span class="nv-about-nav-label">Repository &amp; Verification</span>
+      <ul>
+        <li><a href="https://github.com/Gerbzz/SkyStrike" target="_blank" rel="noopener">Source on GitHub</a></li>
+        <li><a href="https://github.com/Gerbzz/SkyStrike/releases/latest" target="_blank" rel="noopener">Latest Release</a></li>
+        <li><a href="https://github.com/Gerbzz/SkyStrike/blob/main/CODE_SIGNING_POLICY.md" target="_blank" rel="noopener">SignPath Policy</a></li>
+        <li><a href="https://github.com/Gerbzz/SkyStrike/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a></li>
+      </ul>
+    </nav>
+    <div class="nv-about-foot">
+      <img src="assets/pwds-logo-orange.svg" alt="ProWebDevSolutions" class="nv-foot-logo" width="60" height="26" loading="eager">
+      <span class="nv-about-legal">Built in pure Rust by ProWebDevSolutions (@Gerbzz). Free code signing by SignPath Foundation.</span>
+    </div>
+  </div>
+
+  <button
+    type="button"
+    class="nv-progress-pill"
+    id="nv-chapters-btn"
+    aria-label="Open chapters"
+    aria-expanded="false"
+    aria-controls="nv-chapters-drawer" aria-haspopup="dialog"
+  >
+    <span class="nv-pill-track" aria-hidden="true">
+      <span class="nv-pill-fill" id="nv-pill-fill"></span>
+    </span>
+    <span class="nv-pill-ticks" aria-hidden="true">
+      <span class="nv-pill-dot is-active" data-pill-ch="1"></span>
+      <span class="nv-pill-dot" data-pill-ch="2"></span>
+      <span class="nv-pill-dot" data-pill-ch="3"></span>
+    </span>
+  </button>
+
+  <div class="nv-overlay-backdrop" id="nv-chapters-backdrop" aria-hidden="true"></div>
+  <div class="nv-chapters-drawer" id="nv-chapters-drawer" role="dialog" aria-modal="true" aria-label="Page chapters" inert>
+    <div class="nv-drawer-head">
+      <span class="nv-drawer-heading">Chapters</span>
+      <button type="button" class="nv-icon-close" id="nv-chapters-close" aria-label="Close chapters drawer">&times;</button>
+    </div>
+
+    <ol class="nv-chapter-list">
+      <li class="nv-chapter-item is-active" data-drawer-ch="1">
+        <button type="button" class="nv-chapter-jump" data-jump="#ch-timeline">
+          <span class="nv-chapter-num">1</span>
+          <span class="nv-chapter-name">Gallery and desktop recordings</span>
+        </button>
+        <div class="nv-chapter-bar" aria-hidden="true">
+          <div class="nv-chapter-bar-fill" id="nv-ch-bar-1"></div>
+        </div>
+      </li>
+
+      <li class="nv-chapter-item" data-drawer-ch="2">
+        <button type="button" class="nv-chapter-jump" data-jump="#ch-film">
+          <span class="nv-chapter-num">2</span>
+          <span class="nv-chapter-name">Launch film and setup</span>
+        </button>
+        <div class="nv-chapter-bar" aria-hidden="true">
+          <div class="nv-chapter-bar-fill" id="nv-ch-bar-2"></div>
+        </div>
+      </li>
+
+      <li class="nv-chapter-item" data-drawer-ch="3">
+        <button type="button" class="nv-chapter-jump" data-jump="#ch-ecosystem">
+          <span class="nv-chapter-num">3</span>
+          <span class="nv-chapter-name">Inside SkyStrike and downloads</span>
+        </button>
+        <div class="nv-chapter-bar" aria-hidden="true">
+          <div class="nv-chapter-bar-fill" id="nv-ch-bar-3"></div>
+        </div>
+      </li>
+    </ol>
+
+    <div class="nv-drawer-foot">
+      <img src="assets/pwds-logo-orange.svg" alt="ProWebDevSolutions" class="nv-foot-logo" width="60" height="26" loading="eager">
+      <span class="nv-drawer-legal">SkyStrike &middot; Windows 11 &middot; MIT license</span>
+    </div>
+  </div>
+
+  <main id="nv-main" class="nv-main">
+    <section class="nv-section nv-hero" id="ch-hero" data-tint="obsidian" data-chapter-id="0">
+      <div class="nv-hero-art" aria-hidden="true">
+        <div class="nv-orbit">
+          <span></span>
+          <span></span>
+          <span></span>
+        </div>
+        <img src="assets/skystrike-logo.png" width="174" height="174" alt="">
+      </div>
+      <div class="nv-hero-inner">
+        <h1 class="nv-hero-title">Speak to your Windows apps.</h1>
+        <p class="nv-hero-sub">Ask SkyStrike to find a button, scroll a page, or draw in Paint. Preview the steps before it takes control.</p>
+        <div class="nv-hero-actions">
+          <a class="nv-cta-primary" id="hero-download-btn" href="https://github.com/Gerbzz/SkyStrike/releases/latest">
+            <svg width="18" height="18" viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><path d="M1 1h7v7H1zM10 1h7v7h-7zM1 10h7v7H1zM10 10h7v7h-7z"/></svg>
+            Download for Windows 11
+          </a>
+          <a class="nv-scroll-pill" href="#ch-film">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M3 2.4Q3 .9 4.4 1.7L14 7.2Q15.3 8 14 8.8L4.4 14.3Q3 15.1 3 13.6Z"/></svg>
+            Watch film <span>0:48</span>
+          </a>
+        </div>
+        <p class="nv-hero-meta">Free and open source &nbsp;·&nbsp; Windows x64<span id="nv-version"></span></p>
+      </div>
+    </section>
+
+    <section class="nv-section nv-timeline-wrap" id="ch-timeline" data-tint="slate" data-chapter-id="1" aria-label="SkyStrike gallery">
+      <div class="nv-timeline-sticky">
+        <div class="nv-focal-stage" id="nv-focal-stage">
+          <figure class="nv-focal-figure">
+            <button type="button" class="nv-plate-trigger nv-vitrine-trigger" id="nv-focal-btn" data-open-id="skystrike-ui" aria-label="Open capture in detail" aria-haspopup="dialog">
+              <span class="nv-vitrine-case" id="nv-focal-vitrine">
+                <span class="nv-vitrine-glow" aria-hidden="true"></span>
+                <img id="nv-focal-img" src="assets/skystrike-sidebar.webp" alt="SkyStrike points at the navigation sidebar in a Windows workspace" width="1920" height="1080">
+              </span>
+            </button>
+            <figcaption class="nv-caption">
+              <div class="nv-caption-primary">
+                <button type="button" class="nv-caption-link" id="nv-focal-title-link" data-open-id="skystrike-ui">“Can you see the sidebar?”</button>
+                <button type="button" class="nv-motion-toggle" id="nv-motion-toggle" hidden>Play recording</button>
+              </div>
+              <p class="nv-narrative-text" id="nv-focal-narrative">SkyStrike marks the sidebar while you keep working in the same window.</p>
+            </figcaption>
+          </figure>
+          <nav class="nv-scrubber" id="nv-scrubber" aria-label="Capture gallery">
+            <div class="nv-scrubber-inner">
+              <div class="nv-scrubber-top">
+                <button type="button" class="nv-scrub-arrow" id="nv-scrub-prev" aria-label="Previous capture">&larr;</button>
+                <div
+                  class="nv-scrubber-track"
+                  id="nv-scrubber-track"
+                  role="slider"
+                  tabindex="0"
+                  aria-label="Select a capture"
+                  aria-valuemin="1"
+                  aria-valuemax="6"
+                  aria-valuenow="1"
+                  aria-valuetext="01 Sidebar"
+                >
+                  <div class="nv-scrubber-fill" id="nv-scrubber-fill"></div>
+                  <span class="nv-scrubber-thumb" id="nv-scrubber-thumb" aria-hidden="true"></span>
+                </div>
+                <button type="button" class="nv-scrub-arrow" id="nv-scrub-next" aria-label="Next capture">&rarr;</button>
+              </div>
+              <div class="nv-scrubber-stops" id="nv-scrubber-stops">
+                <button type="button" class="nv-scrub-stop is-active" data-stop-idx="0"><span>01</span><em>Sidebar</em></button>
+                <button type="button" class="nv-scrub-stop" data-stop-idx="1"><span>02</span><em>Paint</em></button>
+                <button type="button" class="nv-scrub-stop" data-stop-idx="2"><span>03</span><em>Voice</em></button>
+                <button type="button" class="nv-scrub-stop" data-stop-idx="3"><span>04</span><em>Settings</em></button>
+                <button type="button" class="nv-scrub-stop" data-stop-idx="4"><span>05</span><em>Models</em></button>
+                <button type="button" class="nv-scrub-stop" data-stop-idx="5"><span>06</span><em>Compact</em></button>
+              </div>
+            </div>
+          </nav>
+        </div>
+      </div>
+    </section>
+
+    <section class="nv-section nv-monument-section" id="ch-film" data-tint="bronze" data-chapter-id="2">
+      <h2 class="nv-chapter-statement">SkyStrike in 48 seconds</h2>
+      <div class="nv-film-figure">
+        <div class="nv-film-vitrine">
+          <video id="launch-video" controls preload="metadata" playsinline width="1920" height="1080"
+            poster="assets/skystrike-film-poster.jpg?v=4" aria-describedby="film-caption">
+            <source src="assets/skystrike-launch-film.mp4?v=4" type="video/mp4">
+            <track kind="captions" src="assets/skystrike-launch-film.en.vtt" srclang="en" label="English">
+            <a href="assets/skystrike-launch-film.mp4?v=4">Open the MP4</a>
+          </video>
+        </div>
+        <p class="nv-caption" id="film-caption">
+          Windows 11 screen recordings with a narrated Paint time-lapse.
+          <a href="assets/skystrike-launch-film.mp4?v=4" download>Download the 1080p film</a>
+        </p>
+        <div class="nv-film-chapters" role="group" aria-label="Play film from chapter">
+          <button type="button" class="nv-chapter-jump-pill is-active" data-seek="0" aria-current="true"><span>0:00</span><em>Meet SkyStrike</em></button>
+          <button type="button" class="nv-chapter-jump-pill" data-seek="8"><span>0:08</span><em>Highlights</em></button>
+          <button type="button" class="nv-chapter-jump-pill" data-seek="17.5"><span>0:17.5</span><em>Show numbers</em></button>
+          <button type="button" class="nv-chapter-jump-pill" data-seek="22"><span>0:22</span><em>Paint</em></button>
+          <button type="button" class="nv-chapter-jump-pill" data-seek="36"><span>0:36</span><em>Voice and safety</em></button>
+        </div>
+        <p class="nv-playback-note" role="status" id="nv-playback-note" hidden></p>
+        <details class="nv-transcript">
+          <summary>Read the transcript</summary>
+          <div class="nv-transcript-body">
+            <p><strong>0:00</strong> Stop hunting through menus. Just speak. Meet SkyStrike. Voice control for Windows 11.</p>
+            <p><strong>0:08</strong> “Can you see the sidebar?” SkyStrike points it out, right where you’re working. “Highlight the search bar and circle Deploy Release.”</p>
+            <p><strong>0:17.5</strong> “Show numbers.” Twenty-two controls. Each with its own number.</p>
+            <p><strong>0:22</strong> Now try a blank canvas. “Draw a golden cartoon dog in Paint.” Watch the brush trace the ears. Then the colors go in. SkyStrike even checks the finished drawing.</p>
+            <p><strong>0:36</strong> Speech recognition runs on your PC. Press Escape twice to stop a task. SkyStrike. Free and open source for Windows 11.</p>
+          </div>
+        </details>
+      </div>
+    </section>
+
+    <section class="nv-section nv-monument-section" id="ch-demos" data-tint="prussian" data-chapter-id="2">
+      <h2 class="nv-chapter-statement">Set up your workspace</h2>
+      <div class="nv-vitrine-pair">
+        <div class="nv-vitrine-item">
+          <button type="button" class="nv-plate-trigger nv-pair-vitrine" data-open-id="skystrike-voice" aria-label="Inspect voice settings and cursor options">
+            <img src="assets/skystrike-hud-settings.png" alt="Voice and model settings with Parakeet V3 selected and six cursor options" width="1280" height="800" loading="lazy">
+          </button>
+          <div class="nv-caption">
+            <h3>Use your voice offline</h3>
+            <p>Choose <strong>Enable local voice</strong> to install the speech pack. Hold <kbd>Right Ctrl</kbd> to talk, or type a command at any time.</p>
+          </div>
+          <div class="nv-cursor-bar" id="nv-cursor-bar" role="group" aria-label="Learn about cursor styles">
+            <p class="nv-cursor-heading">Cursor styles</p>
+            <button type="button" class="nv-cursor-chip is-active" data-cursor="orbital">Orbital Badge</button>
+            <button type="button" class="nv-cursor-chip" data-cursor="og">OG Drop</button>
+            <button type="button" class="nv-cursor-chip" data-cursor="pin">Badge Pin</button>
+            <button type="button" class="nv-cursor-chip" data-cursor="shield">Shield Crest</button>
+            <button type="button" class="nv-cursor-chip" data-cursor="aero">Aero Gem</button>
+            <button type="button" class="nv-cursor-chip" data-cursor="comet">Comet Core</button>
+            <p class="nv-cursor-note" id="nv-cursor-note" aria-live="polite">An orange badge with a fine orbit around its edge.</p>
+          </div>
+        </div>
+        <figure class="nv-vitrine-item">
+          <button type="button" class="nv-plate-trigger nv-pair-vitrine" data-open-id="skystrike-providers" aria-label="Inspect the model switcher">
+            <img src="assets/skystrike-hud-switcher.png" alt="SkyStrike model picker with favorites, provider accounts, and the Test button" width="1280" height="800" loading="lazy">
+          </button>
+          <figcaption class="nv-caption">
+            <h3>Choose a model</h3>
+            <p>Try <strong>Instant only</strong> for everyday shortcuts. For more complex tasks, connect a local model server or choose a supported cloud provider.</p>
+            <p>Approved cloud providers can receive your prompt and visible window context. Manage sharing in <strong>Settings → AI &amp; Providers</strong>.</p>
+          </figcaption>
+        </figure>
+      </div>
+    </section>
+
+    <section class="nv-section nv-sphere-section" id="ch-ecosystem" data-tint="indigo" data-chapter-id="3">
+      <div class="nv-sphere-stage" id="ch-sphere">
+        <div class="nv-sphere-editorial">
+          <h2 class="nv-sphere-statement">Inside SkyStrike</h2>
+          <p>Explore the six Rust libraries, six cursor styles, and the voice and safety features behind the app.</p>
+          <p class="nv-sphere-controls-note">Drag to rotate. Hover to hold a capture still, or select it to see details.</p>
+          <a class="nv-scroll-pill" href="#ch-download">Browse all 18 entries</a>
+        </div>
+      </div>
+    </section>
+
+    <section class="nv-section nv-archive-section" id="ch-download" data-tint="obsidian" data-chapter-id="3">
+      <div class="nv-archive-inner">
+        <div class="nv-archive-header">
+          <h2 class="nv-archive-title">Project index</h2>
+          <div class="nv-filter-bar" id="nv-filter-bar" role="group" aria-label="Filter entries"></div>
+        </div>
+        <ol class="nv-catalogue-list" id="nv-catalogue-list"></ol>
+      </div>
+
+      <div class="nv-closing-cta">
+        <h2 class="nv-closing-statement">Try your first command</h2>
+        <p>Extract the ZIP and open <strong>skystrike.exe</strong>. In Dry-Run, type “Scroll down” and press Run to preview the action.</p>
+        <div class="nv-release-actions">
+          <a class="nv-cta-primary nv-cta-lg" id="closing-download-btn" href="https://github.com/Gerbzz/SkyStrike/releases/latest" target="_blank" rel="noopener">
+            Download SkyStrike for Windows 11
+          </a>
+          <a class="nv-scroll-pill nv-cta-lg" href="https://github.com/Gerbzz/SkyStrike" target="_blank" rel="noopener">
+            Explore Repository
+          </a>
+        </div>
+
+        <p class="nv-release-meta" id="release-meta">
+          Windows x64 ZIP from GitHub Releases &middot; MIT license
+        </p>
+
+        <details class="nv-verify-disclosure">
+          <summary>Check your download (SHA-256)</summary>
+          <div class="nv-verify-body">
+            <p>Run this command in PowerShell from the download folder. Compare the hash with the .sha256 file attached to the same release.</p>
+            <div class="nv-code-row">
+              <code id="verify-cmd">Get-FileHash .\SkyStrike-windows-x64.zip -Algorithm SHA256</code>
+              <button type="button" class="nv-copy-btn" id="copy-verify-btn">Copy</button>
+            </div>
+            <p class="nv-verify-links">
+              <a href="https://github.com/Gerbzz/SkyStrike/blob/main/CODE_SIGNING_POLICY.md" target="_blank" rel="noopener">Read Code Signing Policy</a>
+              <a href="https://github.com/Gerbzz/SkyStrike/releases" target="_blank" rel="noopener">View all releases &amp; checksums</a>
+            </p>
+          </div>
+        </details>
+      </div>
+
+      <footer class="nv-footer">
+        <div class="nv-footer-inner">
+          <div class="nv-footer-brand">
+            <a href="#ch-hero" class="nv-footer-logo-link" aria-label="Back to top">
+              <img src="assets/pwds-logo-orange.svg" alt="ProWebDevSolutions" width="76" height="33" loading="eager">
+            </a>
+            <p class="nv-footer-sub">Built in Rust by ProWebDevSolutions (<a href="https://github.com/Gerbzz" target="_blank" rel="noopener">@Gerbzz</a>)</p>
+          </div>
+
+          <nav class="nv-footer-nav" aria-label="SkyStrike GitHub and release links">
+            <a href="https://github.com/Gerbzz/SkyStrike" target="_blank" rel="noopener">GitHub Repository</a>
+            <a href="https://github.com/Gerbzz/SkyStrike/releases" target="_blank" rel="noopener">Windows Releases</a>
+            <a href="https://github.com/Gerbzz/SkyStrike/actions" target="_blank" rel="noopener">Windows CI Builds</a>
+            <a href="https://github.com/Gerbzz/SkyStrike/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
+          </nav>
+
+          <p class="nv-footer-legal">
+            Free code signing provided by <a href="https://signpath.io" target="_blank" rel="noopener">SignPath.io</a>, certificate by <a href="https://signpath.org" target="_blank" rel="noopener">SignPath Foundation</a>.
+          </p>
+        </div>
+      </footer>
+    </section>
+
+  </main>
+
+  <dialog class="nv-modal" id="nv-plate-modal" closedby="any" aria-labelledby="nv-modal-title">
+    <div class="nv-modal-shell">
+      <button type="button" class="nv-icon-close" id="nv-modal-close" aria-label="Close details" autofocus>&times;</button>
+      <div class="nv-modal-media" id="nv-modal-media">
+        <div class="nv-modal-mat" id="nv-modal-mat">
+          <span class="nv-modal-spotlight" id="nv-modal-spotlight" aria-hidden="true"></span>
+          <img id="nv-modal-img" src="assets/skystrike-logo.png" alt="" width="512" height="512">
+        </div>
+        <div class="nv-modal-media-toggle" id="nv-modal-media-toggle" hidden>
+          <button type="button" class="nv-media-tab is-active" data-view="preview">Capture</button>
+          <button type="button" class="nv-media-tab" data-view="icon">SkyStrike Badge</button>
+        </div>
+        <p class="nv-modal-plate-note" id="nv-modal-plate-note"></p>
+      </div>
+
+      <div class="nv-modal-body">
+        <div class="nv-modal-top">
+          <span class="nv-modal-index" id="nv-modal-index">Module 01 of 18</span>
+        </div>
+
+        <h2 class="nv-modal-title" id="nv-modal-title">SkyStrike</h2>
+        <p class="nv-modal-meta" id="nv-modal-meta">Rust Crate &middot; Pure Rust / Win32</p>
+
+        <p class="nv-modal-headline" id="nv-modal-headline"></p>
+        <p class="nv-modal-about" id="nv-modal-about"></p>
+
+        <ul class="nv-modal-features" id="nv-modal-features"></ul>
+
+        <dl class="nv-modal-specs" id="nv-modal-specs"></dl>
+
+        <div class="nv-modal-foot">
+          <button type="button" class="nv-step-btn" id="nv-modal-prev">&larr; Prev</button>
+          <span class="nv-step-counter" id="nv-modal-counter">01 / 18</span>
+          <button type="button" class="nv-step-btn" id="nv-modal-next">Next &rarr;</button>
+        </div>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="app.js" defer></script>
+</body>
+</html>
