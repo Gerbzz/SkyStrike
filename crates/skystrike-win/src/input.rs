@@ -4057,9 +4057,22 @@ pub fn resolve_monitor_rect_for_request(
 
     // 2. Mention of an open visible window/app on ANY monitor (e.g. "blender", "paint", "discord",
     //    "chrome", "path of exile", "spotify") automatically switches vision to that app's monitor.
+    //    Prioritize apps explicitly targeted via "in <app>" / "on <app>" / "using <app>" so
+    //    "make a discord profile picture in paint" selects Paint over Discord!
     let req_tokens: Vec<&str> = lower
         .split(|c: char| !c.is_ascii_alphanumeric())
         .filter(|s| s.len() >= 3)
+        .collect();
+    let prep_targets: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .windows(2)
+        .filter_map(|w| {
+            matches!(w[0], "in" | "on" | "using" | "inside")
+                .then_some(w[1])
+                .filter(|t| t.len() >= 3 && !matches!(*t, "the" | "my" | "this" | "that"))
+        })
         .collect();
     if !req_tokens.is_empty() {
         let mut best: Option<(usize, &DesktopWindowEntry)> = None;
@@ -4081,6 +4094,13 @@ pub fn resolve_monitor_rect_for_request(
                 && (req_tokens.contains(&"chrome") || req_tokens.contains(&"google"))
             {
                 score += 8;
+            }
+            if (stem.len() >= 3 && prep_targets.iter().any(|&tok| tok == stem))
+                || (stem == "mspaint" && prep_targets.contains(&"paint"))
+                || (stem == "chrome"
+                    && (prep_targets.contains(&"chrome") || prep_targets.contains(&"google")))
+            {
+                score += 20;
             }
             for &tok in &req_tokens {
                 if matches!(
@@ -7258,5 +7278,48 @@ mod tests {
         assert_eq!(parse_key_combo("numpad1").unwrap(), vec![0x61]);
         assert_eq!(parse_key_combo("numpad7").unwrap(), vec![0x67]);
         assert_eq!(parse_key_combo("/").unwrap(), vec![0xBF]);
+
+        // "make a discord profile picture in paint" must pick Paint's monitor over Discord's!
+        let monitors = vec![
+            MonitorDescriptor {
+                index: 1,
+                rect: [0, 0, 2560, 1440],
+                is_primary: true,
+                summary: "Monitor 1 (2560x1440)".into(),
+            },
+            MonitorDescriptor {
+                index: 2,
+                rect: [2560, 0, 4480, 1080],
+                is_primary: false,
+                summary: "Monitor 2 (1920x1080)".into(),
+            },
+        ];
+        let windows = vec![
+            DesktopWindowEntry {
+                hwnd: 10,
+                title: "Discord".into(),
+                process_name: "Discord.exe".into(),
+                monitor_index: 1,
+                monitor_rect: [0, 0, 2560, 1440],
+                is_active: false,
+            },
+            DesktopWindowEntry {
+                hwnd: 20,
+                title: "Untitled - Paint".into(),
+                process_name: "mspaint.exe".into(),
+                monitor_index: 2,
+                monitor_rect: [2560, 0, 4480, 1080],
+                is_active: true,
+            },
+        ];
+        let resolved = resolve_monitor_rect_for_request(
+            "make a discord profile picture in paint",
+            &monitors,
+            &windows,
+            Some(20),
+        )
+        .unwrap();
+        assert_eq!(resolved.0, 2);
+        assert_eq!(resolved.2.as_deref(), Some("Untitled - Paint"));
     }
 }

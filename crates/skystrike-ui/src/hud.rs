@@ -222,6 +222,7 @@ pub struct HudLaunchConfig {
     pub enable_native_overlay: bool,
     pub enable_hooks: bool,
     pub auto_setup_voice: bool,
+    pub initial_prompt: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -838,6 +839,8 @@ pub struct SkyStrikeApp {
     capture_out: Option<PathBuf>,
     capture_frames: u32,
     screenshot_requested: bool,
+    pending_initial_prompt: Option<(String, std::time::Instant)>,
+    last_record_status_sig: String,
 }
 
 impl SkyStrikeApp {
@@ -877,6 +880,7 @@ impl SkyStrikeApp {
         let initial_cursor_style = state.cursor_style;
         if overlay_enabled {
             overlay.set_cursor_style(initial_cursor_style);
+            overlay.set_top_bar_pos(state.top_bar_pos.map(|[x, y]| (x, y)));
             overlay.set_buddy_mode(BuddyMode::Idle, Some("SkyStrike".into()));
         }
         let sample_mcp_tools = vec![
@@ -980,6 +984,17 @@ impl SkyStrikeApp {
             capture_out: config.capture_out,
             capture_frames: 0,
             screenshot_requested: false,
+            pending_initial_prompt: config
+                .initial_prompt
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .map(|p| {
+                    (
+                        p,
+                        std::time::Instant::now() + std::time::Duration::from_millis(1500),
+                    )
+                }),
+            last_record_status_sig: String::new(),
         };
         app.evaluate_prompt("scroll down");
         app.evaluate_dsl();
@@ -1355,6 +1370,47 @@ impl eframe::App for SkyStrikeApp {
         self.handle_shortcuts(&ctx);
 
         let snap = self.session.snapshot();
+        if let Some((prompt, ready_at)) = self.pending_initial_prompt.clone() {
+            if std::time::Instant::now() >= ready_at {
+                self.pending_initial_prompt = None;
+                self.session
+                    .send(LiveSessionCommand::SubmitTextTurn(prompt));
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+            }
+        }
+        if let Ok(status_path) = std::env::var("SKYSTRIKE_RECORD_STATUS_PATH")
+            && !status_path.trim().is_empty()
+        {
+            let sig = format!(
+                "{}:{}:{}:{}",
+                snap.busy,
+                snap.turn_log.len(),
+                snap.pending_annotations.len(),
+                snap.show_numbers
+            );
+            if sig != self.last_record_status_sig {
+                self.last_record_status_sig = sig;
+                let last_reply = snap
+                    .turn_log
+                    .front()
+                    .map(|t| {
+                        t.spoken_reply
+                            .as_deref()
+                            .unwrap_or(t.action_summary.as_str())
+                    })
+                    .unwrap_or_default();
+                let payload = serde_json::json!({
+                    "busy": snap.busy,
+                    "turns": snap.turn_log.len(),
+                    "annotations": snap.pending_annotations.len(),
+                    "show_numbers": snap.show_numbers,
+                    "error": snap.status_message,
+                    "last_reply": last_reply,
+                });
+                let _ = std::fs::write(&status_path, payload.to_string());
+            }
+        }
         let prompt_id = snap.pending_confirmation.as_ref().map(|c| c.prompt_id);
 
         self.show_numbers = snap.show_numbers;

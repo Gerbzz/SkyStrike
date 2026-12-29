@@ -41,7 +41,10 @@ struct InstantPatterns {
     type_cmd: Regex,
     search_web_cmd: Regex,
     open_cmd: Regex,
+    close_app_cmd: Regex,
     stop: Regex,
+    abandon_tail: Regex,
+    pivot_prefix: Regex,
     undo: Regex,
     redo: Regex,
     shortcut: Regex,
@@ -97,8 +100,17 @@ fn patterns() -> &'static InstantPatterns {
             open_cmd: rx(
                 r"(?i)^(?:open(?:\s+up)?|launch|switch\s+to|focus(?:\s+on)?|bring\s+up|abrir|ouvrir|[oö]ffnen)\s+(?:the\s+|my\s+)?([a-z0-9 ._'&/-]{1,60})$",
             ),
+            close_app_cmd: rx(
+                r"(?i)^(?:close(?:\s+out(?:\s+of)?)?|exit(?:\s+out(?:\s+of)?)?|quit)\s+(?:the\s+|my\s+)?([a-z0-9 ._'&-]{2,48})$",
+            ),
             stop: rx(
-                r"(?i)^(?:stop(?:\s+(?:auto[\s-]+)?scrolling)?|pause(?:\s+(?:auto[\s-]+)?scrolling)|cancel|abort|never\s*mind|halt|wait|freeze|shut\s+up|quiet|that'?s\s+enough|parar|detener|arr[eê]ter|stopp|停止|やめて)$",
+                r"(?i)^(?:stop(?:\s+(?:(?:auto[\s-]+)?scrolling|painting|drawing|working|running|doing\s+(?:that|this|it)|that|it|everything|all|now))?|pause(?:\s+(?:auto[\s-]+)?scrolling)|cancel(?:\s+(?:that|this|it|everything|all))?|abort|never\s*mind|forget(?:\s+(?:it|that|this|about\s+it))?|scratch\s+that|drop\s+it|quit\s+(?:that|it|painting|drawing)|(?:i\s+)?don'?t\s+(?:want\s+to\s+[a-z]+(?:\s+[a-z]+){0,3}\s+anymore|do\s+(?:that|this|it)\s+anymore|bother)|halt|wait|freeze|shut\s+up|quiet|that'?s\s+enough|parar|detener|arr[eê]ter|stopp|停止|やめて)$",
+            ),
+            abandon_tail: rx(
+                r"(?i)(?:[,\s]+(?:i\s+)?don'?t\s+(?:want\s+to\s+.*|do\s+(?:that|this|it)\s+anymore|bother.*)|[,\s]+never\s*mind\b.*|[,\s]+forget\s+(?:it|that|this)\b.*|[,\s]+stop\s+(?:painting|drawing|doing\s+(?:that|this|it))\b.*)$",
+            ),
+            pivot_prefix: rx(
+                r"(?i)^(?:stop(?:\s+(?:painting|drawing|doing\s+(?:that|this|it)|that|it|working))?|cancel(?:\s+(?:that|this|it))?|never\s*mind|forget(?:\s+(?:it|that|this|about\s+it))?|scratch\s+that|actually|instead)[,.\s]+(?:and\s+|just\s+|please\s+|can\s+you\s+|could\s+you\s+)?(.+)$",
             ),
             undo: rx(r"(?i)^(?:undo(?:\s+(?:that|it|this|last))?|deshac(?:er|e)|annuler|r[uü]ckg[aä]ngig|元に戻す)$"),
             redo: rx(r"(?i)^(?:redo(?:\s+(?:that|it|this))?|rehacer|r[eé]tablir|wiederherstellen)$"),
@@ -288,6 +300,94 @@ pub(crate) fn clean_command(input: &str) -> String {
 pub fn is_stop_command(text: &str) -> bool {
     let pats = patterns();
     pats.stop.is_match(&strip_polite(text, pats))
+}
+
+/// Action to take when a spoken/typed utterance arrives while SkyStrike is busy executing a task.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreemptIntent {
+    /// Cancel the running task and clear any queued follow-ups without starting a new task.
+    StopOnly,
+    /// Immediately abort the running task, discard stale queued tasks, and execute the replacement
+    /// command right now (e.g. `"close out of paint i don't want to paint anymore"` -> `"close out of paint"`).
+    PreemptAndRun(String),
+}
+
+fn canonical_close_window_title(raw_target: &str) -> Option<String> {
+    let target =
+        strip_suffix_ascii_ci(strip_suffix_ascii_ci(raw_target.trim(), " app"), " window").trim();
+    if target.is_empty() {
+        return None;
+    }
+    let lower = target
+        .split_whitespace()
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let disallowed = ["tab", "window", "it", "this", "that"];
+    if !crate::parser::single_launch_target(target)
+        || target
+            .split_whitespace()
+            .any(|w| disallowed.contains(&w.to_ascii_lowercase().as_str()))
+    {
+        return None;
+    }
+    let mapped = match lower.as_str() {
+        "paint" | "ms paint" | "microsoft paint" | "mspaint" => "Paint",
+        "chrome" | "google chrome" | "google" => "Chrome",
+        "edge" | "microsoft edge" | "msedge" => "Edge",
+        "firefox" | "mozilla firefox" => "Firefox",
+        "blender" => "Blender",
+        "discord" => "Discord",
+        "notepad" | "windows notepad" => "Notepad",
+        "spotify" => "Spotify",
+        "steam" => "Steam",
+        "vscode" | "vs code" | "visual studio code" => "Visual Studio Code",
+        _ => target,
+    };
+    Some(mapped.to_owned())
+}
+
+/// Detects whether an incoming utterance while SkyStrike is busy should immediately cancel/preempt
+/// the active task instead of waiting behind it in the FIFO queue.
+pub fn detect_busy_preemption(text: &str, active_app: Option<&str>) -> Option<PreemptIntent> {
+    let pats = patterns();
+    let clean = strip_polite(text, pats);
+    if clean.is_empty() {
+        return None;
+    }
+    if pats.stop.is_match(&clean) {
+        return Some(PreemptIntent::StopOnly);
+    }
+    // 1. Trailing abandonment clause (e.g. "close out of paint i don't want to paint anymore").
+    if let Some(m) = pats.abandon_tail.find(&clean) {
+        let head = clean[..m.start()]
+            .trim()
+            .trim_end_matches([',', '.', ';', '!', '?'])
+            .trim();
+        if head.is_empty() || pats.stop.is_match(head) {
+            return Some(PreemptIntent::StopOnly);
+        }
+        return Some(PreemptIntent::PreemptAndRun(head.to_owned()));
+    }
+    // 2. Leading cancellation/pivot preamble (e.g. "stop painting and open chrome",
+    //    "never mind, close paint", "cancel that, search weather").
+    if let Some(caps) = try_captures(&pats.pivot_prefix, &clean) {
+        let rest = clean[caps.get_group(1)?.range()].trim();
+        if rest.is_empty() || pats.stop.is_match(rest) {
+            return Some(PreemptIntent::StopOnly);
+        }
+        return Some(PreemptIntent::PreemptAndRun(rest.to_owned()));
+    }
+    // 3. Direct request to close/exit an app while busy (especially the app being driven, e.g.
+    //    "close out of paint" while SkyStrike is mid-drawing in Paint).
+    if let Some(caps) = try_captures(&pats.close_app_cmd, &clean) {
+        let raw_target = clean[caps.get_group(1)?.range()].trim();
+        if let Some(title) = canonical_close_window_title(raw_target) {
+            let _ = active_app;
+            return Some(PreemptIntent::PreemptAndRun(format!("close {title}")));
+        }
+    }
+    None
 }
 
 /// A missing cursor must not turn an instant click into a planner request.
@@ -927,6 +1027,13 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
             return Some(ActionCommand::MediaKey {
                 action: MediaAction::Prev,
             });
+        }
+    }
+
+    if let Some(caps) = try_captures(&pats.close_app_cmd, &clean) {
+        let raw_target = clean[caps.get_group(1)?.range()].trim();
+        if let Some(title) = canonical_close_window_title(raw_target) {
+            return Some(ActionCommand::CloseWindow { title });
         }
     }
 
@@ -3350,5 +3457,66 @@ mod tests {
             confirm_followup: true,
         };
         assert_eq!(resolve_ui_target_from_elements(&follow, &elements), None);
+    }
+
+    #[test]
+    fn voice_preemption_and_close_out_of_app_cancel_busy_tasks_immediately() {
+        let ctx = InstantContext::default();
+        assert_eq!(
+            match_instant("close out of paint", &ctx),
+            Some(ActionCommand::CloseWindow {
+                title: "Paint".into()
+            })
+        );
+        assert_eq!(
+            match_instant("hey can you exit blender please", &ctx),
+            Some(ActionCommand::CloseWindow {
+                title: "Blender".into()
+            })
+        );
+        assert_eq!(
+            match_instant("take a screenshot", &ctx),
+            Some(ActionCommand::Press {
+                combo: "win+shift+s".into()
+            })
+        );
+        assert_eq!(
+            match_instant("take a screenshot and put it on paint", &ctx),
+            None
+        );
+
+        assert!(is_stop_command("stop painting"));
+        assert!(is_stop_command("i don't want to paint anymore"));
+        assert!(is_stop_command("forget it"));
+        assert!(is_stop_command("cancel that"));
+
+        assert_eq!(
+            detect_busy_preemption(
+                "close out of paint i don't want to paint anymore",
+                Some("mspaint.exe")
+            ),
+            Some(PreemptIntent::PreemptAndRun("close out of paint".into()))
+        );
+        assert_eq!(
+            detect_busy_preemption("stop painting and open chrome", Some("mspaint.exe")),
+            Some(PreemptIntent::PreemptAndRun("open chrome".into()))
+        );
+        assert_eq!(
+            detect_busy_preemption("close out of paint", Some("mspaint.exe")),
+            Some(PreemptIntent::PreemptAndRun("close Paint".into()))
+        );
+        assert_eq!(
+            detect_busy_preemption("never mind, open discord", Some("mspaint.exe")),
+            Some(PreemptIntent::PreemptAndRun("open discord".into()))
+        );
+        assert_eq!(
+            detect_busy_preemption("i don't want to paint anymore", Some("mspaint.exe")),
+            Some(PreemptIntent::StopOnly)
+        );
+        // Normal follow-up commands stay queued rather than preempting.
+        assert_eq!(
+            detect_busy_preemption("open chrome", Some("mspaint.exe")),
+            None
+        );
     }
 }

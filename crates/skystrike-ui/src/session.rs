@@ -17,9 +17,9 @@ use skystrike_core::{
     ActionCommand, AgentMode, CoordinateSpace, MediaAction, MouseButton, SYSTEM_AUTOMATION_PROMPT,
     SnapDirection, UiElement, VISUAL_VERIFIER_PROMPT, VerifierVerdict, WindowIdentity,
     instant::{
-        InstantContext, UiTargetVerb, is_cursor_click, is_deictic_confirm_click,
-        is_fast_shortcut_safe, is_stop_command, match_instant, parse_ui_target_query,
-        resolve_ui_target_from_elements, split_leading_live_clause,
+        InstantContext, PreemptIntent, UiTargetVerb, detect_busy_preemption, is_cursor_click,
+        is_deictic_confirm_click, is_fast_shortcut_safe, is_stop_command, match_instant,
+        parse_ui_target_query, resolve_ui_target_from_elements, split_leading_live_clause,
     },
     numbers::{
         BADGE_HELP, BadgeTarget, NumberCommand, NumbersIndex, parse_number_command,
@@ -103,7 +103,7 @@ const NO_WINDOW: &str =
 const MAX_TURN_LOG: usize = 32;
 const MAX_VU_HISTORY: usize = 28;
 const MAX_AGENT_ROUNDS: u8 = 48;
-const MAX_VERIFY_RETRIES: u8 = 4;
+const MAX_VERIFY_RETRIES: u8 = 2;
 const MAX_TASK_QUEUE: usize = 16;
 const SMART_ENDPOINT_SILENCE_MS: u32 = 600;
 const DRIFT: &str = "The target changed. I stopped before sending input.";
@@ -2171,6 +2171,7 @@ struct Session {
     turn_baseline_fp: Option<VisionFingerprint>,
     prev_round_fp: Option<VisionFingerprint>,
     no_change_streak: u8,
+    turn_max_diff_pct: f32,
     round_steps: Vec<String>,
     last_vision: Option<VisionGeometry>,
     stream_parser: Option<IncrementalActionParser>,
@@ -2258,6 +2259,7 @@ impl Session {
             turn_baseline_fp: None,
             prev_round_fp: None,
             no_change_streak: 0,
+            turn_max_diff_pct: 0.0,
             round_steps: Vec::new(),
             last_vision: None,
             stream_parser: None,
@@ -3866,6 +3868,12 @@ impl Session {
             Event::VisionCaptured(id, geom, fp, is_zoom_crop) if id == self.turn => {
                 self.last_vision = Some(geom);
                 if !is_zoom_crop && let Some(curr_fp) = fp.map(|b| *b) {
+                    if let Some(base) = &self.turn_baseline_fp {
+                        let total_diff = base.diff(&curr_fp);
+                        if total_diff.diff_pct > self.turn_max_diff_pct {
+                            self.turn_max_diff_pct = total_diff.diff_pct;
+                        }
+                    }
                     if self.turn_baseline_fp.is_none() {
                         self.turn_baseline_fp = Some(curr_fp.clone());
                     } else if let Some(prev) = &self.prev_round_fp {
@@ -4938,6 +4946,7 @@ impl Session {
         self.turn_baseline_fp = None;
         self.prev_round_fp = None;
         self.no_change_streak = 0;
+        self.turn_max_diff_pct = 0.0;
         self.s.active_plan_steps.clear();
         self.s.verifying_summary = None;
         self.round_steps.clear();
@@ -5732,13 +5741,35 @@ impl Session {
             self.tick();
             return;
         }
+        let mut owned_text = text.to_owned();
         if self.s.busy {
-            if self.try_dispatch_parallel_fast_command(text, source, stt_ms) {
+            let active_app = self
+                .desktop
+                .target
+                .as_ref()
+                .map(|t| t.process_name.as_str());
+            if let Some(preempt) = detect_busy_preemption(&owned_text, active_app) {
+                match preempt {
+                    PreemptIntent::StopOnly => {
+                        self.stop("Stopped");
+                        return;
+                    }
+                    PreemptIntent::PreemptAndRun(replacement) => {
+                        // Immediately cancel the active task and drop stale queued steps while
+                        // keeping the microphone open, then execute the new command right away.
+                        self.cancel_turn("Switched to new request");
+                        owned_text = replacement;
+                    }
+                }
+            } else {
+                if self.try_dispatch_parallel_fast_command(&owned_text, source, stt_ms) {
+                    return;
+                }
+                self.enqueue_task(&owned_text, source, stt_ms, displayed);
                 return;
             }
-            self.enqueue_task(text, source, stt_ms, displayed);
-            return;
         }
+        let text = owned_text.as_str();
         self.interrupt_speech();
         self.s.speaking = false;
         self.audio.transcription += 1;
@@ -5778,6 +5809,7 @@ impl Session {
         self.turn_baseline_fp = None;
         self.prev_round_fp = None;
         self.no_change_streak = 0;
+        self.turn_max_diff_pct = 0.0;
         self.s.active_plan_steps.clear();
         self.s.verifying_summary = None;
         self.round_steps.clear();
@@ -6033,7 +6065,12 @@ impl Session {
                 cmd,
                 &self.s.latest_ui_elements,
             )) || (matches!(cmd, ActionCommand::Press { .. })
-                && is_explicit_user_send_enter(&self.turn_request, reason, cmd)))
+                && is_explicit_user_send_enter(&self.turn_request, reason, cmd))
+                || matches!(
+                    cmd,
+                    ActionCommand::CloseWindow { title }
+                        if is_explicit_user_close_window(&self.turn_request, title)
+                ))
         {
             return SafetyDecision::Allow;
         }
@@ -7421,6 +7458,14 @@ impl Session {
             && !self.hooks.physical_takeover_detected()
             && self.hooks.turn_cancel_gen() == self.turn_cancel_gen
         {
+            let zero_progress_stall = (self.round >= 5 && self.no_change_streak >= 4)
+                || (self.round >= 8 && self.turn_max_diff_pct < 0.12 && self.turn_ever_mutated);
+            if zero_progress_stall {
+                let msg = "Stopped after repeated rounds produced no visible screen progress. Check the active tool (e.g. Brush instead of Selection) and try again.".to_owned();
+                self.spoken_reply_override = Some(msg.clone());
+                self.finish(msg, true);
+                return;
+            }
             self.round += 1;
             self.round_mutated = false;
             self.round_had_canvas_mutation = false;
@@ -8240,6 +8285,27 @@ pub(crate) fn is_explicit_user_send_enter(
         || r.contains("submit")
 }
 
+/// Returns `true` when the user's OWN request explicitly asked to close/exit the named app window
+/// (e.g. `"close out of paint"`, `"close paint"`, `"exit blender"`), allowing Drive mode to close
+/// it directly without stalling on F8 while keeping unrequested model-initiated closes F8-gated.
+pub(crate) fn is_explicit_user_close_window(request: &str, title: &str) -> bool {
+    let req = request.trim().to_ascii_lowercase();
+    let title_low = title.trim().to_ascii_lowercase();
+    if title_low.len() < 3 {
+        return false;
+    }
+    let asks_close = ["close ", "close out", "exit ", "quit "]
+        .iter()
+        .any(|verb| req.contains(verb));
+    if !asks_close {
+        return false;
+    }
+    title_low
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| tok.len() >= 3)
+        .any(|tok| req.contains(tok))
+}
+
 /// Returns `true` for hardware/media instant commands that never touch pointer position,
 /// keyboard focus, or the active target window, so they can execute immediately in parallel
 /// without waiting behind a slow multi-step drawing or LLM task in `task_queue`.
@@ -8746,7 +8812,17 @@ pub(crate) fn format_compact_ui_controls(
             .clamp(0.0, 1000.0) as i32;
         let w = ((px_w / mw) * 1000.0).round().clamp(0.0, 1000.0) as i32;
         let h = ((px_h / mh) * 1000.0).round().clamp(0.0, 1000.0) as i32;
-        lines.push(format!("{}|{role}|{name}|{cx},{cy},{w},{h}", i + 1));
+        let state_tag = if e.is_selected == Some(true) {
+            " [SELECTED]"
+        } else if e.is_checked == Some(true) {
+            " [CHECKED]"
+        } else {
+            ""
+        };
+        lines.push(format!(
+            "{}|{role}|{name}{state_tag}|{cx},{cy},{w},{h}",
+            i + 1
+        ));
     }
     if lines.is_empty() {
         "\nVisible controls: none".into()
@@ -14256,5 +14332,31 @@ mod tests {
         assert!(!independent(&ActionCommand::Press {
             combo: "ctrl+c".into()
         }));
+
+        // Smart voice preemption: saying "close out of paint i don't want to paint anymore"
+        // while busy painting MUST cancel the active Paint task, drop the stale queue, and
+        // run the close command immediately instead of queuing behind the drawing task!
+        session.submit(
+            "close out of paint i don't want to paint anymore",
+            "Voice",
+            14.0,
+        );
+        assert!(
+            session.task_queue.is_empty(),
+            "stale queue must be cleared on voice preemption"
+        );
+        assert_eq!(session.s.turn_log[0].transcript, "close out of paint");
+
+        // Explicit user close matches Paint; unrequested close stays F8-gated.
+        assert!(is_explicit_user_close_window("close out of paint", "Paint"));
+        assert!(is_explicit_user_close_window("exit blender", "Blender"));
+        assert!(!is_explicit_user_close_window(
+            "draw a dog in paint",
+            "Paint"
+        ));
+        assert!(!is_explicit_user_close_window(
+            "close out of paint",
+            "Chrome"
+        ));
     }
 }
