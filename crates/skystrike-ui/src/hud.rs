@@ -2447,16 +2447,7 @@ impl SkyStrikeApp {
 
                 ui.add_space(6.0);
                 ui.horizontal(|ui| {
-                    let (dot_col, status_text) = if s.listening {
-                        (
-                            p.accent,
-                            if s.last_transcript.trim().is_empty() {
-                                "Listening...".to_string()
-                            } else {
-                                format!("Listening · {}", s.last_transcript.trim())
-                            },
-                        )
-                    } else if let Some(verifying) = &s.verifying_summary {
+                    let (dot_col, status_text) = if let Some(verifying) = &s.verifying_summary {
                         (p.sky_accent, verifying.clone())
                     } else if let Some(thinking) = &s.thinking_summary {
                         let label = if !s.active_plan_steps.is_empty() {
@@ -2467,13 +2458,24 @@ impl SkyStrikeApp {
                             thinking.clone()
                         };
                         (p.accent, label)
+                    } else if s.busy {
+                        (p.accent, "Working...".to_string())
                     } else if s.speaking {
                         (p.sky_accent, "Speaking...".to_string())
+                    } else if s.listening {
+                        (
+                            p.accent,
+                            if s.vad_speech_active {
+                                "Hearing speech...".to_string()
+                            } else {
+                                "Listening...".to_string()
+                            },
+                        )
                     } else {
                         (p.accent, "Working...".to_string())
                     };
 
-                    if s.listening {
+                    if s.listening && !s.busy && !s.speaking {
                         paint_mini_mic_waveform(
                             ui,
                             p,

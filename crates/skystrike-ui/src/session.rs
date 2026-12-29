@@ -1802,6 +1802,7 @@ struct Audio {
     held_pcm: Vec<i16>,
     resume_after_ptt: bool,
     check_started: Option<Instant>,
+    last_voice_dispatch: Option<(String, Instant)>,
 }
 
 impl Audio {
@@ -1878,6 +1879,7 @@ impl Audio {
             held_pcm: vec![],
             resume_after_ptt: false,
             check_started: None,
+            last_voice_dispatch: None,
         }
     }
 
@@ -2402,6 +2404,17 @@ impl Session {
     ) -> bool {
         let text = text.trim();
         if text.is_empty() {
+            return false;
+        }
+        let norm = normalize_voice_dedup_key(text);
+        if source != "Typed"
+            && !norm.is_empty()
+            && (normalize_voice_dedup_key(&self.turn_request) == norm
+                || self
+                    .task_queue
+                    .iter()
+                    .any(|q| normalize_voice_dedup_key(&q.text) == norm))
+        {
             return false;
         }
         if self.task_queue.len() >= MAX_TASK_QUEUE {
@@ -5001,6 +5014,7 @@ impl Session {
         }
         self.audio.vad.reset();
         self.audio.held_pcm.clear();
+        self.audio.last_voice_dispatch = None;
         self.s.listening = false;
         self.s.ptt_pressed = false;
         self.s.vad_speech_active = false;
@@ -5282,6 +5296,8 @@ impl Session {
             .take()
             .expect("validated smart-endpoint early_stt_result");
         let live_clause = self.audio.live_dispatched_clause.take().map(|(_, cmd)| cmd);
+        self.audio.transcription += 1;
+        self.audio.pending_heard_live_clause = None;
         self.audio.vad.reset();
         self.audio.reset_early_stt();
         self.heard_with_live_clause(out, live_clause);
@@ -5337,8 +5353,14 @@ impl Session {
             .early_stt_result
             .take()
             .expect("validated early_stt_result");
+        self.audio.transcription += 1;
+        self.audio.pending_heard_live_clause = None;
         self.audio.vad.reset();
         self.audio.reset_early_stt();
+        if self.should_suppress_duplicate_voice(&text, true) {
+            return true;
+        }
+        self.record_voice_dispatch(&text);
         self.s.actual_engine_label = engine_name(out.engine_used).into();
         self.s.actual_accelerator_label = out.accelerator_label;
         self.s.last_transcribe_ms = Some(out.stt_ms.round() as u32);
@@ -5619,11 +5641,51 @@ impl Session {
                 return;
             }
         }
+        self.refresh_instant_context();
+        let is_repeatable_step = match_instant(&effective_text, &self.instant).is_some();
+        if self.should_suppress_duplicate_voice(&effective_text, is_repeatable_step) {
+            return;
+        }
+        self.record_voice_dispatch(&effective_text);
         self.submit(
             &effective_text,
             short_engine_name(out.engine_used),
             out.stt_ms,
         );
+    }
+
+    fn should_suppress_duplicate_voice(&self, text: &str, is_repeatable_step: bool) -> bool {
+        let norm = normalize_voice_dedup_key(text);
+        if norm.is_empty() || is_stop_command(text) {
+            return false;
+        }
+        if self.s.busy
+            && (normalize_voice_dedup_key(&self.turn_request) == norm
+                || self
+                    .task_queue
+                    .iter()
+                    .any(|q| normalize_voice_dedup_key(&q.text) == norm))
+        {
+            return true;
+        }
+        if let Some((prev, at)) = &self.audio.last_voice_dispatch {
+            let cooldown = if is_repeatable_step {
+                Duration::from_millis(1_200)
+            } else {
+                Duration::from_secs(4)
+            };
+            if prev == &norm && at.elapsed() < cooldown {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn record_voice_dispatch(&mut self, text: &str) {
+        let norm = normalize_voice_dedup_key(text);
+        if !norm.is_empty() {
+            self.audio.last_voice_dispatch = Some((norm, Instant::now()));
+        }
     }
 
     fn interrupt_speech(&mut self) {
@@ -8973,6 +9035,15 @@ pub(crate) fn build_antigravity_prompt(
     )
 }
 
+fn normalize_voice_dedup_key(text: &str) -> String {
+    text.split_whitespace()
+        .map(|w| w.trim_matches(|c: char| !c.is_alphanumeric()))
+        .filter(|w| !w.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 pub(crate) fn desired_caption_banner(
     snap: &LiveSessionSnapshot,
     aborted: bool,
@@ -9092,19 +9163,9 @@ pub(crate) fn desired_caption_banner(
 
     if snap.listening {
         let text = if snap.vad_speech_active {
-            if !transcript.is_empty() {
-                format!("Listening · “{transcript}”")
-            } else {
-                "Listening...".to_owned()
-            }
+            "Hearing speech...".to_owned()
         } else if let Some(reply) = latest_spoken.or(latest_action) {
-            if !transcript.is_empty() && !reply.eq_ignore_ascii_case(transcript) {
-                format!("“{transcript}” · {reply}")
-            } else {
-                reply.to_owned()
-            }
-        } else if !transcript.is_empty() {
-            format!("“{transcript}”")
+            reply.to_owned()
         } else {
             "Listening...".to_owned()
         };
@@ -14776,5 +14837,33 @@ mod tests {
             "close out of paint",
             "Chrome"
         ));
+    }
+
+    #[test]
+    fn listening_banner_never_repeats_stale_transcript_and_dedups_voice_commands() {
+        let mut session = actor();
+        session.s.listening = true;
+        session.s.vad_speech_active = true;
+        session.s.last_transcript = "open notepad".into();
+        let banner = desired_caption_banner(&session.s, false).expect("listening banner");
+        assert_eq!(banner.header, "Listening");
+        assert_eq!(banner.text, "Hearing speech...");
+        assert!(
+            !banner.text.contains("open notepad"),
+            "stale transcript must never repeat inside listening indicator"
+        );
+
+        session.s.busy = true;
+        session.turn_request = "Open Notepad.".into();
+        assert!(session.should_suppress_duplicate_voice("open notepad", false));
+        assert!(!session.should_suppress_duplicate_voice("stop", false));
+        assert!(!session.enqueue_task("open notepad", "Voice", 10.0, None));
+        assert!(session.enqueue_task("open calculator", "Voice", 10.0, None));
+        assert!(!session.enqueue_task("Open Calculator!", "Voice", 10.0, None));
+
+        session.s.busy = false;
+        session.record_voice_dispatch("open notepad");
+        assert!(session.should_suppress_duplicate_voice("Open Notepad!", false));
+        assert!(!session.should_suppress_duplicate_voice("open paint", false));
     }
 }
