@@ -1031,8 +1031,11 @@ bad_id not_a_number\n\
     #[test]
     #[ignore = "requires cached Parakeet V3 INT8 model and ONNX Runtime"]
     fn live_fast_parakeet_release_benchmark() {
+        #[cfg(windows)]
         use std::time::Instant;
+        #[cfg(windows)]
         use transcribe_rs::onnx::Quantization;
+        #[cfg(windows)]
         use transcribe_rs::onnx::parakeet::{ParakeetModel, ParakeetParams};
 
         let root = crate::models::default_models_root();
@@ -1045,8 +1048,10 @@ bad_id not_a_number\n\
         );
         crate::models::ensure_ort_for_root(&root).unwrap();
 
+        #[cfg(windows)]
         let t_load = Instant::now();
         let mut fast = FastParakeetV3::load(&model_dir).unwrap();
+        #[cfg(windows)]
         let load_ms = t_load.elapsed().as_secs_f64() * 1000.0;
         assert_eq!(fast.transcribe_samples(&[]).unwrap(), "");
         let warmup_text = fast.transcribe_samples(&[0.0; 16_000]).unwrap();

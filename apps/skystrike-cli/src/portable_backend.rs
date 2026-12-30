@@ -16,11 +16,13 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use skystrike_core::affine::IntRect;
+#[cfg(windows)]
+use skystrike_core::desktop_backend::HeadlessBackend;
 #[cfg(unix)]
 use skystrike_core::desktop_backend::PtySpawnSpec;
 use skystrike_core::desktop_backend::{
     AccessibilityQuery, CaptureRequest, CaptureTarget, DesktopBackend, FramePixelFormat,
-    HeadlessBackend, KeyboardEvent, MonitorDescriptor as CoreMonitor, OcrRequest, PointerEvent,
+    KeyboardEvent, MonitorDescriptor as CoreMonitor, OcrRequest, PointerEvent,
     is_password_manager_window as core_is_password_manager_window,
 };
 use skystrike_core::hold::Modifier;

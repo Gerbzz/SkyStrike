@@ -16,6 +16,7 @@ use skystrike_core::region_guard::ScreenRect;
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
 
 #[cfg(any(not(windows), feature = "portable-backend"))]
+#[cfg_attr(not(windows), allow(unused_imports))]
 use crate::portable_backend as skystrike_win;
 #[cfg(all(windows, not(feature = "portable-backend")))]
 use ::skystrike_win;
@@ -3227,6 +3228,7 @@ impl OverlaySceneState {
         self.desired_animation_timer_ms_at(now_s, Instant::now())
     }
 
+    #[cfg_attr(not(windows), allow(dead_code))]
     pub(crate) fn desired_animation_timer_ms_at(
         &self,
         now_s: f64,

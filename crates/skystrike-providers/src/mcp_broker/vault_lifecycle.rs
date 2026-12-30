@@ -385,10 +385,12 @@ pub trait SecretBackend: Send + Sync {
 ///   with `CryptProtectData` (`CRYPTPROTECT_UI_FORBIDDEN`) and stored atomically
 ///   in `<overflow_dir>/<sha256(reference)>.dpapi`.
 #[derive(Debug, Clone)]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub struct DpapiVaultBackend {
     overflow_dir: PathBuf,
 }
 
+#[cfg_attr(not(windows), allow(dead_code))]
 impl DpapiVaultBackend {
     pub fn new(overflow_dir: impl Into<PathBuf>) -> Self {
         Self {

@@ -3286,7 +3286,9 @@ impl Session {
         self.emit_overlay(OverlayEffect::SetCursorStyle(self.s.settings.cursor_style));
         self.set_buddy_mode(BuddyMode::Idle, None);
         let auto = auto && std::env::var_os("SKYSTRIKE_NO_AUTO_SETUP").is_none();
-        self.refresh_catalog(auto);
+        if auto || !self.s.voice_setup.is_ready() {
+            self.refresh_catalog(auto);
+        }
         self.refresh_live_stream_availability();
         self.maybe_prewarm_antigravity();
         if auto {

@@ -13,7 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(any(not(windows), feature = "portable-backend"))]
 use crate::portable_backend as skystrike_win;
 use serde_json::{Value, json};
-use skyproto::pipe::{ControlRequest, ControlResponse, OverlappedPipeClient};
+#[cfg(windows)]
+use skyproto::pipe::OverlappedPipeClient;
+use skyproto::pipe::{ControlRequest, ControlResponse};
 use skyproto::security::validate_pipe_endpoint;
 use skystrike_core::authority::{ExecutionEpoch, StrikeError, SurfaceBindingRef};
 use skystrike_core::connect::{HostClient, print_config_snippet};
