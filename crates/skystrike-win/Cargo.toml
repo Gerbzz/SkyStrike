@@ -6,8 +6,13 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = ["winrt-ocr"]
+winrt-ocr = []
+
 [dependencies]
 bytes.workspace = true
+futures-util.workspace = true
 half.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -15,15 +20,20 @@ skyproto.workspace = true
 skystrike-core.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [
     "Foundation",
+    "Foundation_Collections",
     "Graphics",
     "Graphics_Capture",
     "Graphics_DirectX",
     "Graphics_DirectX_Direct3D11",
+    "Graphics_Imaging",
+    "Media_Ocr",
+    "Storage_Streams",
     "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",

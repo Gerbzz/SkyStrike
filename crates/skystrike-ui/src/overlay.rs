@@ -12,13 +12,21 @@ use std::time::Instant;
 
 use parking_lot::Mutex;
 use skystrike_core::numbers::{BadgeTarget, NumberBadge};
+use skystrike_core::region_guard::ScreenRect;
 use tiny_skia::{FillRule, LineCap, LineJoin, Paint, PathBuilder, Pixmap, Rect, Stroke, Transform};
+
+#[cfg(any(not(windows), feature = "portable-backend"))]
+use crate::portable_backend as skystrike_win;
+#[cfg(all(windows, not(feature = "portable-backend")))]
+use ::skystrike_win;
 
 use crate::buddy::{BuddyMode, BuddyState, CursorStyle, render_buddy};
 use crate::draw_layer::{
     TimedAnnotation, draw_vector_text, measure_vector_text, paint_scaled, render_timed_annotations,
     scale_alpha,
 };
+use crate::overlay_guard::PriorStop;
+use crate::spotify_theme::overlay_tokens;
 use crate::theme::companion;
 
 /// Hold duration before an inactive top-of-monitor caption banner starts fading out (`6.5 s`).
@@ -1904,7 +1912,7 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation, origin_x: i32, 
         line_join: LineJoin::Round,
         ..Default::default()
     };
-    let halo_paint = paint_rgba([0x0b, 0x0d, 0x11, 0xb8]);
+    let halo_paint = paint_rgba([0x00, 0x00, 0x00, 0xb8]);
     let edge_paint = paint_rgba(ann.color);
     let fill_color = [
         ann.color[0],
@@ -2118,7 +2126,7 @@ fn draw_annotation(pixmap: &mut Pixmap, ann: &OverlayAnnotation, origin_x: i32, 
                 label,
                 (lx as i32) - (label.len() as i32 * 3),
                 (ly as i32) - 4,
-                [0x0b, 0x0d, 0x11, 0xff],
+                overlay_tokens::STRIKE_ORANGE_INK,
             );
         }
     }
@@ -2140,8 +2148,8 @@ fn draw_number_badge(
     let Some(path) = rounded_rect_path(x as f32, y as f32, w as f32, h as f32, 6.0) else {
         return;
     };
-    let bg = paint_rgba([0x11, 0x13, 0x18, 0xf2]);
-    let border = paint_rgba([0xf9, 0x73, 0x16, 0xff]);
+    let bg = paint_rgba(overlay_tokens::CANVAS_BASE);
+    let border = paint_rgba(overlay_tokens::STRIKE_ORANGE);
     pixmap.fill_path(&path, &bg, FillRule::Winding, Transform::identity(), None);
     let stroke = Stroke {
         width: 1.5,
@@ -2153,7 +2161,7 @@ fn draw_number_badge(
         &badge.index.to_string(),
         x + 6,
         y + 6,
-        [0xf5, 0xf7, 0xfa, 0xff],
+        overlay_tokens::TEXT_PRIMARY,
     );
 }
 
@@ -2172,8 +2180,8 @@ fn draw_control_pill(
         container_h,
         container_h * 0.5,
     ) {
-        let shell_paint = paint_rgba([0x18, 0x1b, 0x22, 0xf2]);
-        let border_paint = paint_rgba([0x33, 0x3b, 0x4c, 0xff]);
+        let shell_paint = paint_rgba(overlay_tokens::PANEL_CARD);
+        let border_paint = paint_rgba(overlay_tokens::BORDER_STRONG);
         pixmap.fill_path(
             &bg_path,
             &shell_paint,
@@ -2240,7 +2248,7 @@ fn draw_control_pill(
                 &label,
                 confirm.left + 10,
                 confirm.top + 9,
-                [0x0b, 0x0d, 0x11, 0xff],
+                overlay_tokens::STRIKE_ORANGE_INK,
             );
         }
     }
@@ -2446,13 +2454,13 @@ fn draw_caption_banner_in_monitor(
 
     // 1. Soft dark drop shadow for clean legibility over bright apps & dark games alike
     if let Some(shadow) = rounded_rect_path(x - 1.5, y + 3.0, w + 3.0, h + 1.5, radius + 1.5) {
-        let sp = paint_scaled([0x04, 0x06, 0x0A, 0x7A], alpha);
+        let sp = paint_scaled([0x00, 0x00, 0x00, 0x7A], alpha);
         pixmap.fill_path(&shadow, &sp, FillRule::Winding, Transform::identity(), None);
     }
 
-    // 2. Translucent obsidian-glass pill body + subtle upper specular sheen + crisp accent border
+    // 2. Matte neutral dark pill body + subtle upper specular sheen + crisp accent border
     if let Some(pill) = rounded_rect_path(x, y, w, h, radius) {
-        let bg = paint_scaled([0x0D, 0x10, 0x17, 0xEC], alpha);
+        let bg = paint_scaled(overlay_tokens::PANEL_CARD, alpha);
         pixmap.fill_path(&pill, &bg, FillRule::Winding, Transform::identity(), None);
 
         if let Some(sheen) = rounded_rect_path(x + 2.0, y + 1.5, w - 4.0, h * 0.44, radius * 0.55) {
@@ -2469,7 +2477,7 @@ fn draw_caption_banner_in_monitor(
         let border_color = if banner.active {
             [0xF9, 0x73, 0x16, 0xB8]
         } else {
-            [0x64, 0x74, 0x8B, 0x99]
+            [0x33, 0x33, 0x33, 0xD8]
         };
         let border = paint_scaled(border_color, alpha);
         let stroke = Stroke {
@@ -2505,7 +2513,7 @@ fn draw_caption_banner_in_monitor(
         layout.header_x,
         header_y,
         header_fs,
-        scale_alpha([0xF8, 0xFA, 0xFC, 0xFF], alpha),
+        scale_alpha(overlay_tokens::TEXT_PRIMARY, alpha),
     );
 
     // 5. Optional compact `Queue · N` pill when tasks are queued
@@ -2557,7 +2565,7 @@ fn draw_caption_banner_in_monitor(
             layout.body_x,
             body_y,
             body_fs,
-            scale_alpha([0xE5, 0xE9, 0xF0, 0xFF], alpha),
+            scale_alpha(overlay_tokens::TEXT_SECONDARY, alpha),
         );
     }
 }
@@ -2579,13 +2587,13 @@ fn draw_unified_top_bar(
 
     // 1. Soft dark drop shadow for crisp separation on bright or dark desktops
     if let Some(shadow) = rounded_rect_path(x - 1.5, y + 3.0, w + 3.0, h + 1.5, radius + 1.5) {
-        let sp = paint_rgba([0x04, 0x06, 0x0A, 0x82]);
+        let sp = paint_rgba([0x00, 0x00, 0x00, 0x82]);
         pixmap.fill_path(&shadow, &sp, FillRule::Winding, Transform::identity(), None);
     }
 
-    // 2. Unified obsidian-glass top bar body + upper glass sheen + phase-aware rim border
+    // 2. Unified Spotify Matte Neutral Dark top bar body + upper sheen + phase-aware rim border
     if let Some(shell) = rounded_rect_path(x, y, w, h, radius) {
-        let bg = paint_rgba([0x0D, 0x10, 0x17, 0xF0]);
+        let bg = paint_rgba(overlay_tokens::PANEL_CARD);
         pixmap.fill_path(&shell, &bg, FillRule::Winding, Transform::identity(), None);
 
         if let Some(sheen) = rounded_rect_path(x + 2.5, y + 1.5, w - 5.0, h * 0.44, radius * 0.55) {
@@ -2604,7 +2612,7 @@ fn draw_unified_top_bar(
         } else if active {
             [0xF9, 0x73, 0x16, 0xC8]
         } else {
-            [0x64, 0x74, 0x8B, 0xA8]
+            [0x33, 0x33, 0x33, 0xE0]
         };
         let border = paint_rgba(border_color);
         let stroke = Stroke {
@@ -2618,7 +2626,7 @@ fn draw_unified_top_bar(
     {
         let gx = (layout.drag_handle.left + layout.drag_handle.right) as f32 * 0.5;
         let gy = (layout.drag_handle.top + layout.drag_handle.bottom) as f32 * 0.5;
-        let dot_paint = paint_rgba([0x94, 0xA3, 0xB8, 0xB8]);
+        let dot_paint = paint_rgba([0xB3, 0xB3, 0xB3, 0xB8]);
         for dx in [-2.6_f32, 2.6_f32] {
             for dy in [-5.2_f32, 0.0_f32, 5.2_f32] {
                 if let Some(dot) = PathBuilder::from_circle(gx + dx, gy + dy, 1.25) {
@@ -2659,7 +2667,7 @@ fn draw_unified_top_bar(
             }
         }
 
-        let ink = [0x0B, 0x0D, 0x11, 0xFF];
+        let ink = overlay_tokens::STRIKE_ORANGE_INK;
         let ink_paint = paint_rgba(ink);
         let cy = by + bh * 0.5;
         let label_fs = 11.6_f32;
@@ -2766,7 +2774,7 @@ fn draw_unified_top_bar(
                 &label,
                 confirm.left + 10,
                 confirm.top + ((confirm.bottom - confirm.top - 7) / 2).max(1),
-                [0x0B, 0x0D, 0x11, 0xFF],
+                overlay_tokens::STRIKE_ORANGE_INK,
             );
         }
     }
@@ -2795,7 +2803,7 @@ fn draw_unified_top_bar(
         } else if active {
             companion::STRIKE_ORANGE
         } else {
-            [0x34, 0xD3, 0x99, 0xF0]
+            overlay_tokens::STRIKE_ORANGE
         };
         if let Some(glow) = PathBuilder::from_circle(dot_cx, dot_cy, 6.2) {
             let gp = paint_rgba([dot_col[0], dot_col[1], dot_col[2], 0x48]);
@@ -2813,7 +2821,7 @@ fn draw_unified_top_bar(
             layout.phase_x,
             y + (h - phase_fs) * 0.5 + 0.5,
             phase_fs,
-            [0xF8, 0xFA, 0xFC, 0xFF],
+            overlay_tokens::TEXT_PRIMARY,
         );
     }
 
@@ -2867,7 +2875,7 @@ fn draw_unified_top_bar(
             layout.inline_reply_x,
             y + (h - body_fs) * 0.5 + 0.5,
             body_fs,
-            scale_alpha([0xE5, 0xE9, 0xF0, 0xFF], layout.inline_reply_alpha),
+            scale_alpha(overlay_tokens::TEXT_SECONDARY, layout.inline_reply_alpha),
         );
     }
 
@@ -2888,12 +2896,12 @@ fn draw_reply_drawer(pixmap: &mut Pixmap, drawer: &ReplyDrawerLayout, active: bo
     let radius = 14.0_f32.min(h * 0.45);
 
     if let Some(shadow) = rounded_rect_path(x - 1.5, y + 2.5, w + 3.0, h + 1.5, radius + 1.5) {
-        let sp = paint_scaled([0x04, 0x06, 0x0A, 0x6E], alpha);
+        let sp = paint_scaled([0x00, 0x00, 0x00, 0x6E], alpha);
         pixmap.fill_path(&shadow, &sp, FillRule::Winding, Transform::identity(), None);
     }
 
     if let Some(panel) = rounded_rect_path(x, y, w, h, radius) {
-        let bg = paint_scaled([0x0D, 0x10, 0x17, 0xEC], alpha);
+        let bg = paint_scaled(overlay_tokens::PANEL_CARD, alpha);
         pixmap.fill_path(&panel, &bg, FillRule::Winding, Transform::identity(), None);
 
         if let Some(sheen) = rounded_rect_path(
@@ -2916,7 +2924,7 @@ fn draw_reply_drawer(pixmap: &mut Pixmap, drawer: &ReplyDrawerLayout, active: bo
         let border_col = if active || drawer.total_pages > 1 {
             [0xF9, 0x73, 0x16, 0xAA]
         } else {
-            [0x64, 0x74, 0x8B, 0x8C]
+            [0x33, 0x33, 0x33, 0xCC]
         };
         let border = paint_scaled(border_col, alpha);
         let stroke = Stroke {
@@ -2935,7 +2943,7 @@ fn draw_reply_drawer(pixmap: &mut Pixmap, drawer: &ReplyDrawerLayout, active: bo
     let drawer_fs = 12.4_f32;
     let line_h = 18.0_f32;
     let text_x = x + 20.0;
-    let text_col = scale_alpha([0xF1, 0xF5, 0xF9, 0xFF], alpha);
+    let text_col = scale_alpha(overlay_tokens::TEXT_PRIMARY, alpha);
     for (idx, line) in drawer.lines.iter().enumerate() {
         let line_y = y + 9.0 + idx as f32 * line_h + (line_h - drawer_fs) * 0.5;
         draw_vector_text(pixmap, line, text_x, line_y, drawer_fs, text_col);
@@ -3296,10 +3304,110 @@ impl OverlaySceneState {
 
 type ActionWaker = Arc<dyn Fn() + Send + Sync>;
 
+/// Converts an overlay-local [`HitRect`] into a [`ScreenRect`] for [`PriorStop`] tracking.
+fn hit_rect_to_screen_rect(rect: HitRect) -> Option<ScreenRect> {
+    let width = rect.right.saturating_sub(rect.left);
+    let height = rect.bottom.saturating_sub(rect.top);
+    if width <= 0 || height <= 0 {
+        None
+    } else {
+        Some(ScreenRect {
+            x: rect.left,
+            y: rect.top,
+            width: width as u32,
+            height: height as u32,
+        })
+    }
+}
+
+/// Extracts the active Stop-button rectangle (in overlay-local coordinates) for a presented scene.
+pub fn active_stop_rect_in_scene(
+    st: &OverlaySceneState,
+    rendered_top_bar: Option<&UnifiedTopBarLayout>,
+) -> Option<ScreenRect> {
+    if st.top_bar_always_visible {
+        return rendered_top_bar
+            .and_then(|bar| bar.stop_button)
+            .and_then(hit_rect_to_screen_rect);
+    }
+    if st.show_pill {
+        let monitor_rect =
+            primary_monitor_rect_in_frame(st.origin_x, st.origin_y, st.width, st.height);
+        return PillLayout::compute_in_monitor(
+            monitor_rect,
+            st.show_confirm,
+            st.confirmation_context.as_deref(),
+        )
+        .and_then(|pill| hit_rect_to_screen_rect(pill.stop_button));
+    }
+    None
+}
+
+/// Hit-tests a presented overlay scene and falls back to the 8-entry `250 ms` [`PriorStop`] ring
+/// so in-flight clicks targeting a Stop button displaced by a DPI or layout shift still stop safely.
+pub fn hit_test_presented_with_prior_stop(
+    st: &OverlaySceneState,
+    rendered_top_bar: Option<&UnifiedTopBarLayout>,
+    prior_stop: &PriorStop,
+    local_x: i32,
+    local_y: i32,
+    now_ms: u64,
+) -> OverlayAction {
+    let direct = if st.top_bar_always_visible {
+        if let Some(bar) = rendered_top_bar {
+            let action = bar.hit_test(local_x, local_y);
+            if action != OverlayAction::None {
+                action
+            } else {
+                hit_test_badges(
+                    st.width,
+                    st.height,
+                    st.origin_x,
+                    st.origin_y,
+                    &st.badges,
+                    local_x,
+                    local_y,
+                )
+            }
+        } else {
+            hit_test_badges(
+                st.width,
+                st.height,
+                st.origin_x,
+                st.origin_y,
+                &st.badges,
+                local_x,
+                local_y,
+            )
+        }
+    } else {
+        hit_test_scene(
+            st.width,
+            st.height,
+            st.origin_x,
+            st.origin_y,
+            st.show_pill,
+            st.show_confirm,
+            st.confirmation_context.as_deref(),
+            &st.badges,
+            local_x,
+            local_y,
+        )
+    };
+    if direct != OverlayAction::None {
+        return direct;
+    }
+    if prior_stop.hit_test(local_x, local_y, now_ms).is_stop() {
+        return OverlayAction::StopClicked;
+    }
+    OverlayAction::None
+}
+
 /// Handle to a running or headless SkyStrike per-monitor click-through layered overlay session.
 pub struct OverlaySession {
     state: Arc<Mutex<OverlaySceneState>>,
     displayed: Arc<Mutex<OverlaySceneState>>,
+    prior_stop: Arc<Mutex<PriorStop>>,
     actions: Arc<Mutex<Vec<OverlayAction>>>,
     action_waker: Arc<Mutex<Option<ActionWaker>>>,
     has_action_waker: AtomicBool,
@@ -3328,6 +3436,7 @@ impl OverlaySession {
         let actions = Arc::new(Mutex::new(Vec::new()));
         let action_waker: Arc<Mutex<Option<ActionWaker>>> = Arc::new(Mutex::new(None));
         let displayed = Arc::new(Mutex::new(OverlaySceneState::default()));
+        let prior_stop = Arc::new(Mutex::new(PriorStop::new()));
         let shutdown = Arc::new(AtomicBool::new(false));
         let redraw_count = Arc::new(AtomicU64::new(0));
 
@@ -3338,6 +3447,7 @@ impl OverlaySession {
             let thread = if spawn_native_window {
                 let s = Arc::clone(&state);
                 let shown = Arc::clone(&displayed);
+                let ps = Arc::clone(&prior_stop);
                 let a = Arc::clone(&actions);
                 let waker = Arc::clone(&action_waker);
                 let stop = Arc::clone(&shutdown);
@@ -3345,7 +3455,7 @@ impl OverlaySession {
                 let done = Arc::clone(&worker_done);
                 Some(std::thread::spawn(move || {
                     win_layered::run_layered_overlay_thread(
-                        s, shown, a, waker, stop, h, started_at,
+                        s, shown, ps, a, waker, stop, h, started_at,
                     );
                     done.store(true, Ordering::Release);
                 }))
@@ -3355,6 +3465,7 @@ impl OverlaySession {
             Self {
                 state,
                 displayed,
+                prior_stop,
                 actions,
                 action_waker,
                 has_action_waker: AtomicBool::new(false),
@@ -3373,6 +3484,7 @@ impl OverlaySession {
             Self {
                 state,
                 displayed,
+                prior_stop,
                 actions,
                 action_waker,
                 has_action_waker: AtomicBool::new(false),
@@ -3381,6 +3493,11 @@ impl OverlaySession {
                 started_at,
             }
         }
+    }
+
+    /// Returns a clone of the 8-entry `250 ms` displaced Stop-button guard ring.
+    pub fn prior_stop_snapshot(&self) -> PriorStop {
+        self.prior_stop.lock().clone()
     }
 
     fn now_s(&self) -> f64 {
@@ -4028,6 +4145,8 @@ mod win_layered {
         state: Arc<Mutex<OverlaySceneState>>,
         live_state: Arc<Mutex<OverlaySceneState>>,
         rendered_top_bar: Mutex<Option<UnifiedTopBarLayout>>,
+        prior_stop: Arc<Mutex<PriorStop>>,
+        started_at: Instant,
         pressed_badge: Mutex<Option<BadgeTarget>>,
         bar_drag: Mutex<Option<BarDragState>>,
         last_grip_click: Mutex<Option<Instant>>,
@@ -4126,37 +4245,18 @@ mod win_layered {
     fn hit_test_presented(
         st: &OverlaySceneState,
         rendered_top_bar: Option<&UnifiedTopBarLayout>,
+        prior_stop: &PriorStop,
         local_x: i32,
         local_y: i32,
+        now_ms: u64,
     ) -> OverlayAction {
-        if st.top_bar_always_visible {
-            if let Some(bar) = rendered_top_bar {
-                let action = bar.hit_test(local_x, local_y);
-                if action != OverlayAction::None {
-                    return action;
-                }
-            }
-            return hit_test_badges(
-                st.width,
-                st.height,
-                st.origin_x,
-                st.origin_y,
-                &st.badges,
-                local_x,
-                local_y,
-            );
-        }
-        hit_test_scene(
-            st.width,
-            st.height,
-            st.origin_x,
-            st.origin_y,
-            st.show_pill,
-            st.show_confirm,
-            st.confirmation_context.as_deref(),
-            &st.badges,
+        hit_test_presented_with_prior_stop(
+            st,
+            rendered_top_bar,
+            prior_stop,
             local_x,
             local_y,
+            now_ms,
         )
     }
 
@@ -4173,10 +4273,18 @@ mod win_layered {
                     let ctx = unsafe { &*ctx_ptr };
                     let st = ctx.state.lock();
                     let top_bar = ctx.rendered_top_bar.lock();
+                    let prior_stop = ctx.prior_stop.lock();
+                    let now_ms = ctx.started_at.elapsed().as_millis() as u64;
                     let local_x = signed_lo_word(lparam.0 as usize).saturating_sub(st.origin_x);
                     let local_y = signed_hi_word(lparam.0 as usize).saturating_sub(st.origin_y);
-                    if hit_test_presented(&st, top_bar.as_ref(), local_x, local_y)
-                        != OverlayAction::None
+                    if hit_test_presented(
+                        &st,
+                        top_bar.as_ref(),
+                        &prior_stop,
+                        local_x,
+                        local_y,
+                        now_ms,
+                    ) != OverlayAction::None
                     {
                         return LRESULT(HTCLIENT as isize);
                     }
@@ -4271,7 +4379,16 @@ mod win_layered {
                     let (action, capture, start_drag) = {
                         let st = ctx.state.lock();
                         let top_bar = ctx.rendered_top_bar.lock();
-                        let hit = hit_test_presented(&st, top_bar.as_ref(), local_x, local_y);
+                        let prior_stop = ctx.prior_stop.lock();
+                        let now_ms = ctx.started_at.elapsed().as_millis() as u64;
+                        let hit = hit_test_presented(
+                            &st,
+                            top_bar.as_ref(),
+                            &prior_stop,
+                            local_x,
+                            local_y,
+                            now_ms,
+                        );
                         if down && hit == OverlayAction::DragBar {
                             let drag_info = top_bar.as_ref().map(|bar| BarDragState {
                                 grab_dx: local_x.saturating_sub(bar.container.left),
@@ -4356,9 +4473,11 @@ mod win_layered {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn run_layered_overlay_thread(
         state: Arc<Mutex<OverlaySceneState>>,
         displayed: Arc<Mutex<OverlaySceneState>>,
+        prior_stop: Arc<Mutex<PriorStop>>,
         actions: Arc<Mutex<Vec<OverlayAction>>>,
         action_waker: Arc<Mutex<Option<ActionWaker>>>,
         shutdown: Arc<AtomicBool>,
@@ -4418,6 +4537,8 @@ mod win_layered {
             state: Arc::clone(&displayed),
             live_state: Arc::clone(&state),
             rendered_top_bar: Mutex::new(None),
+            prior_stop,
+            started_at,
             pressed_badge: Mutex::new(None),
             bar_drag: Mutex::new(None),
             last_grip_click: Mutex::new(None),
@@ -4644,6 +4765,9 @@ mod win_layered {
             let cancelled = {
                 let mut displayed = host.state.lock();
                 let mut shown_top_bar = host.rendered_top_bar.lock();
+                let next_stop = active_stop_rect_in_scene(&scene, top_bar.as_ref());
+                let now_ms = host.started_at.elapsed().as_millis() as u64;
+                host.prior_stop.lock().update_stop_rect(next_stop, now_ms);
                 let cancelled =
                     cancel_stale_press(&mut host.pressed_badge.lock(), &scene.badge_targets);
                 *displayed = scene;
@@ -4763,9 +4887,9 @@ mod tests {
 
     #[test]
     fn state_only_shm_change_cancels_a_pressed_badge() {
+        use super::skystrike_win::uia_worker::{from_compact_nodes, to_compact_nodes};
         use skyproto::shm::UiaShmArena;
         use skystrike_core::{UiElement, numbers::NumbersIndex};
-        use skystrike_win::uia_worker::{from_compact_nodes, to_compact_nodes};
         let arena =
             UiaShmArena::create_or_open(&format!("Local\\BadgeState-{}", std::process::id()))
                 .unwrap();
@@ -5001,8 +5125,8 @@ mod tests {
 
     #[test]
     fn matched_badge_release_submits_after_the_physical_hook_without_takeover() {
+        use super::skystrike_win::hooks::SafetyHookState;
         use skystrike_core::{UiElement, numbers::NumbersIndex};
-        use skystrike_win::hooks::SafetyHookState;
         let element = UiElement {
             runtime_id: vec![3, 22],
             name: "Open".into(),
@@ -6104,6 +6228,84 @@ mod tests {
                 (next_btn.top + next_btn.bottom) / 2,
             ),
             OverlayAction::DialogueNextPage
+        );
+    }
+
+    #[test]
+    fn prior_stop_catches_in_flight_click_after_stop_button_displaces() {
+        let mut state = OverlaySceneState {
+            width: 1280,
+            height: 720,
+            top_bar_always_visible: true,
+            top_bar_active: true,
+            show_pill: true,
+            status_label: "DRIVING".into(),
+            ..Default::default()
+        };
+        let bar_a = compute_unified_top_bar_layout_ex(
+            (0.0, 0.0, 1280.0, 720.0),
+            (0.0, 0.0, 1280.0, 720.0),
+            Some((120, 20)),
+            None,
+            false,
+            true,
+            true,
+            false,
+            None,
+            "DRIVING",
+            None,
+        )
+        .unwrap();
+        let stop_a = active_stop_rect_in_scene(&state, Some(&bar_a))
+            .expect("stop rect should exist when show_pill is active");
+        let click_x = stop_a.x + (stop_a.width / 2) as i32;
+        let click_y = stop_a.y + (stop_a.height / 2) as i32;
+
+        let mut prior_stop = PriorStop::new();
+        prior_stop.update_stop_rect(Some(stop_a), 1_000);
+
+        // Layout shifts far right on DPI/drag update; old Stop coordinates are now outside the bar.
+        state.top_bar_pos = Some((700, 20));
+        let bar_b = compute_unified_top_bar_layout_ex(
+            (0.0, 0.0, 1280.0, 720.0),
+            (0.0, 0.0, 1280.0, 720.0),
+            Some((700, 20)),
+            None,
+            false,
+            true,
+            true,
+            false,
+            None,
+            "DRIVING",
+            None,
+        )
+        .unwrap();
+        let stop_b = active_stop_rect_in_scene(&state, Some(&bar_b)).unwrap();
+        prior_stop.update_stop_rect(Some(stop_b), 1_050);
+
+        // Within 250 ms of displacement, clicking the old Stop position still triggers StopClicked!
+        assert_eq!(
+            hit_test_presented_with_prior_stop(
+                &state,
+                Some(&bar_b),
+                &prior_stop,
+                click_x,
+                click_y,
+                1_200
+            ),
+            OverlayAction::StopClicked
+        );
+        // After 250 ms TTL expires, the old Stop rect becomes click-through again.
+        assert_eq!(
+            hit_test_presented_with_prior_stop(
+                &state,
+                Some(&bar_b),
+                &prior_stop,
+                click_x,
+                click_y,
+                1_350
+            ),
+            OverlayAction::None
         );
     }
 }

@@ -195,6 +195,7 @@ plan \"step 1 | step 2 | step 3\" | step_done N | monitor N
 click X Y [left|right|middle] [xN] | click_norm X Y | double_click X Y | right_click X Y | move X Y | drag X1 Y1 X2 Y2 | stroke X1 Y1 X2 Y2 X3 Y3 ...
 click_el #N (prefer listed UIA #N) | type \"text\" | type #N \"text\" | press KEY[+KEY] (ctrl+l, enter, alt+tab) | scroll [X Y] DX DY
 invoke \"name\" | focus \"title\" | open_url \"https://...\" | launch \"app\" | wait MS | set_volume 0..100 | zoom X Y [W H] | look \"reason\"
+terminal \"cmd\" | browser open|new_tab|switch_tab|close_tab|click|type|select|scroll|scroll_to|back|refresh|options|observe \"target\" [\"val\"] | ground_click \"label\" [left|right|middle] [xN] | game_hold \"w+shift\" MS | game_look DX DY [steps]
 say \"short reply\" | ask \"question\" | done \"summary\"
 
 Rules:
@@ -1293,6 +1294,210 @@ pub fn parse_action_line_in_space(
                 ));
             }
             Ok(ActionCommand::RunPowershellSafe { script })
+        }
+        "terminal" | "conpty" => {
+            let command = unquote(rest);
+            if command.is_empty() || command.contains('\0') {
+                return Err(DslError::InvalidArgs(verb, "missing command".into()));
+            }
+            if command.chars().count() > 4_096 {
+                return Err(DslError::InvalidArgs(verb, "command too long".into()));
+            }
+            Ok(ActionCommand::TerminalExec { command })
+        }
+        "browser" => {
+            let tokens = tokenize_overlay_args("browser", rest)?;
+            if tokens.is_empty() {
+                return Err(DslError::InvalidArgs(
+                    "browser".into(),
+                    "missing browser op".into(),
+                ));
+            }
+            let op = unquote(&tokens[0]).to_ascii_lowercase();
+            let supported = matches!(
+                op.as_str(),
+                "open"
+                    | "new_tab"
+                    | "switch_tab"
+                    | "close_tab"
+                    | "click"
+                    | "type"
+                    | "select"
+                    | "scroll"
+                    | "scroll_to"
+                    | "back"
+                    | "refresh"
+                    | "options"
+                    | "observe"
+                    | "close"
+            );
+            if !supported {
+                return Err(DslError::InvalidArgs(
+                    "browser".into(),
+                    format!("unsupported browser op '{op}'"),
+                ));
+            }
+            let (target, value) = match op.as_str() {
+                "back" | "refresh" | "observe" | "close" => (String::new(), None),
+                "scroll" => {
+                    if tokens.len() < 3 {
+                        return Err(DslError::InvalidArgs(
+                            "browser".into(),
+                            "browser scroll requires DX DY".into(),
+                        ));
+                    }
+                    let dx = parse_i32("browser", &unquote(&tokens[1]))?;
+                    let dy = parse_i32("browser", &unquote(&tokens[2]))?;
+                    (format!("{dx},{dy}"), None)
+                }
+                "type" | "select" => {
+                    if tokens.len() < 3 {
+                        return Err(DslError::InvalidArgs(
+                            "browser".into(),
+                            format!("browser {op} requires target and value"),
+                        ));
+                    }
+                    let t = unquote(&tokens[1]);
+                    let v = tokens[2..]
+                        .iter()
+                        .map(|s| unquote(s))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if t.is_empty() {
+                        return Err(DslError::InvalidArgs(
+                            "browser".into(),
+                            "missing browser target".into(),
+                        ));
+                    }
+                    (t, Some(v))
+                }
+                _ => {
+                    if tokens.len() < 2 {
+                        return Err(DslError::InvalidArgs(
+                            "browser".into(),
+                            format!("browser {op} requires a target"),
+                        ));
+                    }
+                    let t = tokens[1..]
+                        .iter()
+                        .map(|s| unquote(s))
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    if t.is_empty() {
+                        return Err(DslError::InvalidArgs(
+                            "browser".into(),
+                            "missing browser target".into(),
+                        ));
+                    }
+                    (t, None)
+                }
+            };
+            Ok(ActionCommand::BrowserAct { op, target, value })
+        }
+        "ground_click" | "locate_click" => {
+            let tokens = tokenize_overlay_args(&verb, rest)?;
+            if tokens.is_empty() {
+                return Err(DslError::InvalidArgs(verb, "missing target query".into()));
+            }
+            let mut end = tokens.len();
+            let mut button = MouseButton::Left;
+            let mut count = 1u8;
+            while end > 1 {
+                let raw_tok = unquote(&tokens[end - 1]);
+                let lower = raw_tok.to_ascii_lowercase();
+                if lower == "left" {
+                    button = MouseButton::Left;
+                    end -= 1;
+                } else if lower == "right" {
+                    button = MouseButton::Right;
+                    end -= 1;
+                } else if lower == "middle" {
+                    button = MouseButton::Middle;
+                    end -= 1;
+                } else if let Some(n) = lower
+                    .strip_prefix('x')
+                    .unwrap_or(&lower)
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|n| (1..=3).contains(n))
+                {
+                    count = n;
+                    end -= 1;
+                } else {
+                    break;
+                }
+            }
+            let query = tokens[..end]
+                .iter()
+                .map(|s| unquote(s))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if query.trim().is_empty() {
+                return Err(DslError::InvalidArgs(verb, "missing target query".into()));
+            }
+            Ok(ActionCommand::GroundClick {
+                query,
+                button,
+                count,
+            })
+        }
+        "game_hold" | "hold_key" => {
+            let tokens = tokenize_overlay_args(&verb, rest)?;
+            if tokens.len() < 2 {
+                return Err(DslError::InvalidArgs(
+                    verb,
+                    "expected key(s) and duration_ms".into(),
+                ));
+            }
+            let keys_raw = unquote(&tokens[0]);
+            let keys: Vec<String> = keys_raw
+                .split('+')
+                .map(canonical_key_name)
+                .filter(|k| !k.is_empty())
+                .collect();
+            if keys.is_empty() {
+                return Err(DslError::InvalidArgs(verb, "empty hold keys".into()));
+            }
+            let dur = unquote(&tokens[1])
+                .parse::<u16>()
+                .map_err(|_| DslError::InvalidArgs(verb.clone(), tokens[1].clone()))?;
+            if dur == 0 {
+                return Err(DslError::InvalidArgs(
+                    verb,
+                    "duration_ms must be >= 1".into(),
+                ));
+            }
+            let dur = dur.min(crate::hold::MAX_RENEWABLE_HOLD_MS);
+            Ok(ActionCommand::GameHold {
+                keys,
+                duration_ms: dur,
+            })
+        }
+        "game_look" => {
+            let tokens = tokenize_overlay_args("game_look", rest)?;
+            if tokens.len() < 2 || tokens.len() > 3 {
+                return Err(DslError::InvalidArgs(
+                    "game_look".into(),
+                    "expected DX DY [steps]".into(),
+                ));
+            }
+            let dx = parse_i32("game_look", &unquote(&tokens[0]))?.clamp(-4096, 4096);
+            let dy = parse_i32("game_look", &unquote(&tokens[1]))?.clamp(-4096, 4096);
+            let steps = if tokens.len() == 3 {
+                let raw = unquote(&tokens[2])
+                    .parse::<u16>()
+                    .map_err(|_| DslError::InvalidArgs("game_look".into(), tokens[2].clone()))?;
+                if raw == 0 {
+                    return Err(DslError::InvalidArgs(
+                        "game_look".into(),
+                        "steps must be >= 1".into(),
+                    ));
+                }
+                raw.min(120)
+            } else {
+                8
+            };
+            Ok(ActionCommand::GameLook { dx, dy, steps })
         }
         "expect_window" => {
             let (title, timeout_ms) = parse_expect_args("expect_window", rest)?;
@@ -2681,5 +2886,57 @@ mod tests {
         assert!(!is_global_os_press_combo("shift+a"));
         assert!(!is_global_os_press_combo("alt+f4"));
         assert!(!is_global_os_press_combo("ctrl+s"));
+    }
+
+    #[test]
+    fn wave_c_controller_dsl_verbs_parse_and_validate_cleanly() {
+        assert_eq!(
+            parse_action_line(r#"terminal "blender --background --python build.py""#).unwrap(),
+            ActionCommand::TerminalExec {
+                command: "blender --background --python build.py".into(),
+            }
+        );
+        assert_eq!(
+            parse_action_line(r#"browser open "https://docs.rs/skystrike""#).unwrap(),
+            ActionCommand::BrowserAct {
+                op: "open".into(),
+                target: "https://docs.rs/skystrike".into(),
+                value: None,
+            }
+        );
+        assert_eq!(
+            parse_action_line(r#"browser type "Search" "rust conpty""#).unwrap(),
+            ActionCommand::BrowserAct {
+                op: "type".into(),
+                target: "Search".into(),
+                value: Some("rust conpty".into()),
+            }
+        );
+        assert_eq!(
+            parse_action_line(r#"ground_click "Render Animation" right 2"#).unwrap(),
+            ActionCommand::GroundClick {
+                query: "Render Animation".into(),
+                button: MouseButton::Right,
+                count: 2,
+            }
+        );
+        assert_eq!(
+            parse_action_line("game_hold shift+w 650").unwrap(),
+            ActionCommand::GameHold {
+                keys: vec!["shift".into(), "w".into()],
+                duration_ms: 650,
+            }
+        );
+        assert_eq!(
+            parse_action_line("game_look -180 45 12").unwrap(),
+            ActionCommand::GameLook {
+                dx: -180,
+                dy: 45,
+                steps: 12,
+            }
+        );
+        assert!(parse_action_line(r#"terminal """#).is_err());
+        assert!(parse_action_line("game_hold w 0").is_err());
+        assert!(parse_action_line("game_look 0 0 0").is_err());
     }
 }

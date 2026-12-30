@@ -1479,6 +1479,7 @@ impl Drop for UiaPrefetchSupervisor {
 #[cfg(windows)]
 struct WinSupervisedWorker {
     child: std::process::Child,
+    identity: Option<crate::contained_process::ProcessIdentity>,
     pipe: skyproto::pipe::OverlappedPipeClient,
     job_handle: isize,
     arena: UiaShmArena,
@@ -1559,10 +1560,13 @@ fn supervised_capture(
         Some(hwnd) => Some(window_identity(hwnd).ok_or("UIA target unavailable")?),
         None => None,
     };
-    if worker_slot
-        .as_mut()
-        .is_some_and(|worker| !matches!(worker.child.try_wait(), Ok(None)))
-    {
+    if worker_slot.as_mut().is_some_and(|worker| {
+        !matches!(worker.child.try_wait(), Ok(None))
+            || worker
+                .identity
+                .as_ref()
+                .is_some_and(|id| !id.matches_live())
+    }) {
         *worker_slot = None;
     }
     if worker_slot.is_none() {
@@ -1654,6 +1658,9 @@ fn spawn_uia_worker_from(exe: &std::path::Path) -> Result<WinSupervisedWorker, S
         skyproto::pipe::control_pipe_name(std::process::id())
     );
 
+    crate::contained_process::validate_program_path(exe.as_os_str())
+        .map_err(|e| format!("refused --uia-worker executable: {e}"))?;
+
     let mut child = Command::new(exe)
         .args(["--uia-worker", "--pipe", &temp_pipe, "--shm", &shm_name])
         .stdin(Stdio::null())
@@ -1662,6 +1669,7 @@ fn spawn_uia_worker_from(exe: &std::path::Path) -> Result<WinSupervisedWorker, S
         .creation_flags(0x0800_0000) // CREATE_NO_WINDOW
         .spawn()
         .map_err(|e| format!("failed to spawn --uia-worker: {e}"))?;
+    let identity = crate::contained_process::ProcessIdentity::query_pid(child.id()).ok();
 
     let Some(job_handle) = create_kill_on_close_job() else {
         let _ = child.kill();
@@ -1692,8 +1700,23 @@ fn spawn_uia_worker_from(exe: &std::path::Path) -> Result<WinSupervisedWorker, S
         }
         match skyproto::pipe::OverlappedPipeClient::connect(&temp_pipe) {
             Ok(pipe) => {
+                if let Some(ref id) = identity
+                    && !id.matches_live()
+                {
+                    drop(pipe);
+                    let _ = child.kill();
+                    if job_handle != 0 {
+                        unsafe {
+                            let _ = windows::Win32::Foundation::CloseHandle(HANDLE(
+                                job_handle as *mut std::ffi::c_void,
+                            ));
+                        }
+                    }
+                    return Err("--uia-worker PID identity changed before handshake".into());
+                }
                 return Ok(WinSupervisedWorker {
                     child,
+                    identity,
                     pipe,
                     job_handle,
                     arena,
@@ -2095,6 +2118,93 @@ unsafe fn walk_cached_uia_element(
     complete
 }
 
+/// Stateful lifecycle machine backing `ControlRequest::{Pause, Resume, Stop, Status}` inside
+/// [`run_uia_worker_loop`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerControlState {
+    paused: bool,
+    stopped: bool,
+}
+
+impl WorkerControlState {
+    pub const fn is_paused(&self) -> bool {
+        self.paused
+    }
+
+    pub const fn is_stopped(&self) -> bool {
+        self.stopped
+    }
+
+    pub const fn state_label(&self) -> &'static str {
+        if self.stopped {
+            "stopped"
+        } else if self.paused {
+            "paused"
+        } else {
+            "running"
+        }
+    }
+
+    /// Applies a control request and returns `(response, should_exit_loop)`.
+    pub fn apply(
+        &mut self,
+        req: &skyproto::pipe::ControlRequest,
+    ) -> (skyproto::pipe::ControlResponse, bool) {
+        use skyproto::pipe::{ControlRequest, ControlResponse};
+        match req {
+            ControlRequest::Pause => {
+                if !self.stopped {
+                    self.paused = true;
+                }
+                (
+                    ControlResponse::StatusReport {
+                        state: self.state_label().into(),
+                        paused: self.paused,
+                    },
+                    false,
+                )
+            }
+            ControlRequest::Resume => {
+                if !self.stopped {
+                    self.paused = false;
+                }
+                (
+                    ControlResponse::StatusReport {
+                        state: self.state_label().into(),
+                        paused: self.paused,
+                    },
+                    false,
+                )
+            }
+            ControlRequest::Stop => {
+                self.paused = true;
+                self.stopped = true;
+                (
+                    ControlResponse::StatusReport {
+                        state: "stopped".into(),
+                        paused: true,
+                    },
+                    true,
+                )
+            }
+            ControlRequest::Status => (
+                ControlResponse::StatusReport {
+                    state: self.state_label().into(),
+                    paused: self.paused,
+                },
+                false,
+            ),
+            _ => (
+                ControlResponse::StatusReport {
+                    state: self.state_label().into(),
+                    paused: self.paused,
+                },
+                false,
+            ),
+        }
+    }
+}
+
 /// Entry point executed inside `skystrike.exe --uia-worker --pipe <NAME> --shm <NAME>`.
 /// Initializes STA COM `IUIAutomation` (never bulk-caching `Value.Value`), listens on
 /// `OVERLAPPED` Named Pipe, and publishes snapshots into double-buffered SHM Arena.
@@ -2129,6 +2239,7 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
             server.wait_for_client(5_000).map_err(|e| e.to_string())?;
             let mut elements = Vec::with_capacity(128);
             let mut focused = Vec::with_capacity(4);
+            let mut control = WorkerControlState::default();
 
             loop {
                 let raw = match server.read_message(60_000) {
@@ -2158,8 +2269,27 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
                         let _ = server.write_message(&msg, 1_100);
                         break;
                     }
+                    ControlRequest::Pause
+                    | ControlRequest::Resume
+                    | ControlRequest::Stop
+                    | ControlRequest::Status => {
+                        let (resp, should_exit) = control.apply(&req);
+                        let msg = encode_control_response(&resp).map_err(|e| e.to_string())?;
+                        let _ = server.write_message(&msg, 1_100);
+                        if should_exit {
+                            break;
+                        }
+                    }
                     ControlRequest::Snapshot { hwnd }
                     | ControlRequest::SnapshotFor { hwnd, .. } => {
+                        if control.is_paused() {
+                            let msg = encode_control_response(&ControlResponse::Error(
+                                "UIA worker is paused".into(),
+                            ))
+                            .map_err(|e| e.to_string())?;
+                            let _ = server.write_message(&msg, 1_100);
+                            continue;
+                        }
                         let request_id = match req {
                             ControlRequest::SnapshotFor { request_id, .. } => request_id,
                             _ => 0,
@@ -2750,5 +2880,63 @@ mod tests {
         el.name = "Save".into();
         el.bounds = [-33000, 10, -32000, 20];
         assert_eq!(to_compact_nodes(&[el])[0].flags & node_flags::ENABLED, 0);
+    }
+
+    #[test]
+    fn worker_control_state_tracks_pause_resume_stop_and_status() {
+        use skyproto::pipe::{ControlRequest, ControlResponse};
+        let mut ctl = WorkerControlState::default();
+        assert_eq!(
+            ctl.apply(&ControlRequest::Status),
+            (
+                ControlResponse::StatusReport {
+                    state: "running".into(),
+                    paused: false,
+                },
+                false
+            )
+        );
+        assert_eq!(
+            ctl.apply(&ControlRequest::Pause),
+            (
+                ControlResponse::StatusReport {
+                    state: "paused".into(),
+                    paused: true,
+                },
+                false
+            )
+        );
+        assert_eq!(
+            ctl.apply(&ControlRequest::Status),
+            (
+                ControlResponse::StatusReport {
+                    state: "paused".into(),
+                    paused: true,
+                },
+                false
+            )
+        );
+        assert_eq!(
+            ctl.apply(&ControlRequest::Resume),
+            (
+                ControlResponse::StatusReport {
+                    state: "running".into(),
+                    paused: false,
+                },
+                false
+            )
+        );
+        assert_eq!(
+            ctl.apply(&ControlRequest::Stop),
+            (
+                ControlResponse::StatusReport {
+                    state: "stopped".into(),
+                    paused: true,
+                },
+                true
+            )
+        );
+        assert!(ctl.is_stopped());
+        assert!(ctl.is_paused());
     }
 }

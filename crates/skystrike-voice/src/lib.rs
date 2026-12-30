@@ -1,37 +1,43 @@
 //! `skystrike-voice`: Handy-powered multi-engine local STT (Parakeet V3 INT8, Moonshine Base,
-//! Whisper fallback), Silero/Earshot neural VAD + adaptive timing (`260 ms` shortcut + `120 ms`
-//! early-STT + `1.0 s` partial-intent triggers), native Windows two-way TTS, 20 ms Opus/PCM16
-//! packetizer, fast Rust `PlaybackMatch` & `TranscriptEcho` barge-in suppression, and WASAPI I/O.
+//! Whisper fallback), Silero/Earshot neural VAD + in-process CPU `SmartTurn` EoT + adaptive timing
+//! (`260 ms` shortcut + `120 ms` early-STT + `1.0 s` partial-intent triggers), KittenTTS-2 Nano &
+//! native TTS, 20 ms Opus/PCM16 packetizer, fast Rust `PlaybackMatch` & `TranscriptEcho` +
+//! sample-accurate `HeardPrefix` barge-in & `-12 dB` ducking, 48 kHz dual-source `AudioMixer`,
+//! WASAPI hotplug supervision on Windows, and cross-platform `cpal` audio on Linux/macOS.
 
+pub mod barge_in;
 pub mod echo;
 pub mod engine;
 pub mod fast_parakeet;
-pub mod ff_audio_sources;
-pub mod ff_audio_vad_tests;
-pub mod ff_languages;
-pub mod ff_live_echo;
-pub mod ff_local_speech;
-pub mod ff_on_device_stt;
-pub mod ff_stt_router;
-pub mod ff_utterance;
-pub mod ff_vad_state;
-pub mod ff_voice_bargein;
-pub mod ff_voice_loop;
 pub mod kitten_tts;
 pub mod local_bridge;
+pub mod mixer;
 pub mod models;
 pub mod neural_vad;
-pub mod os_audio;
-pub mod os_on_device;
-pub mod os_speech;
-pub mod os_voice_back;
-pub mod os_wave;
-pub mod os_wave_view;
-pub mod os_whisper;
 pub mod packetizer;
+pub mod smart_turn;
+pub mod supervise;
 pub mod tts;
 pub mod vad;
 pub mod wasapi;
+
+pub use barge_in::{
+    CaptureGate, FractionalAudioCodec, HeardPrefix, PlaybackAckCapabilities, PlaybackAckFrame,
+    PlaybackAckTracker, PlaybackCursorTracker, PlaybackDucker, PlaybackKey, PlaybackPosition,
+    PlaybackPrecision, RemotePcmStreamValidator, SentenceCursor, SentenceSpeech,
+    duck_playback_samples, has_tool_delta, heard_prefix, speech_text, strip_private_tags,
+};
+pub use mixer::{AudioMixer, MixerPrivacyState, SessionClock};
+pub use smart_turn::{
+    DownloadRetryPolicy, SmartTurnBackend, SmartTurnConfig, SmartTurnDecision, SmartTurnDetector,
+    SmartTurnFeatures, SmartTurnOnnxModel, SmartTurnRingWindow, SmartTurnStatus,
+    VerifiedDownloadRetry, verify_loaded_ort_module,
+};
+pub use supervise::{
+    AudioDrops, AudioTopologyConfig, AudioTopologyGuard, MicHealth, MicrophoneDiagnostics,
+    SampleCursor, VoiceDeviceState, WasapiFailureKind, WasapiStreamError, WasapiSupervisePolicy,
+    measure_microphone, negotiate_capture_format, supervise_capture,
+};
 
 use thiserror::Error;
 

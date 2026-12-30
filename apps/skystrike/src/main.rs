@@ -2,12 +2,22 @@
 
 use std::path::PathBuf;
 
-use skystrike_core::{AgentMode, instant::warmup_instant_grammar};
+#[cfg(any(not(windows), feature = "portable-backend"))]
+use skystrike_core::desktop_backend::validate_private_target_name;
+use skystrike_core::{
+    AgentMode,
+    instant::warmup_instant_grammar,
+    logging::{
+        LogFilter, LogFormat, LogWorkerGuard, OperationalLayer, Redactor,
+        install_sanitized_panic_hook, start_logger_with_filter,
+    },
+};
 use skystrike_ui::{
     SkyStrikeApp, StudioView, ThemeChoice,
     hud::{DemoState, HudLaunchConfig},
     window_icon,
 };
+#[cfg(all(windows, not(feature = "portable-backend")))]
 use skystrike_win::{uia_worker::run_uia_worker_loop, wgc::validate_private_target_name};
 
 const DEFAULT_GUI_WIDTH: f32 = 760.0;
@@ -456,10 +466,44 @@ fn write_capture_error_log(capture_path: &std::path::Path, msg: &str) {
     let _ = std::fs::write(log_path, msg);
 }
 
+fn init_operational_logging(is_live_gui: bool) -> Option<LogWorkerGuard> {
+    if !is_live_gui {
+        return None;
+    }
+    let log_path = std::env::var_os("APPDATA").map(PathBuf::from).map(|root| {
+        root.join("PWDS")
+            .join("SkyStrike")
+            .join("logs")
+            .join("skystrike.jsonl")
+    });
+    let filter = std::env::var("SKYSTRIKE_LOG")
+        .ok()
+        .and_then(|spec| LogFilter::parse_env(&spec).ok())
+        .unwrap_or_default();
+    let redactor = Redactor::from_process_home();
+    let started = start_logger_with_filter(
+        log_path.as_deref(),
+        LogFormat::Jsonl,
+        2 * 1024 * 1024,
+        256,
+        filter.clone(),
+        redactor.clone(),
+    )
+    .or_else(|_| start_logger_with_filter(None, LogFormat::Jsonl, 0, 256, filter, redactor));
+    match started {
+        Ok((logger, guard)) => {
+            install_sanitized_panic_hook(logger.clone());
+            let _ = OperationalLayer::new(logger).install_global();
+            Some(guard)
+        }
+        Err(_) => None,
+    }
+}
+
 fn main() -> eframe::Result {
     // Establish Per-Monitor DPI Awareness v2 before ANY Win32 monitor, capture, or layered
     // overlay geometry query so multi-monitor highlights and clicks stay 1:1 physical-pixel exact.
-    #[cfg(windows)]
+    #[cfg(all(windows, not(feature = "portable-backend")))]
     let _ = skystrike_win::ff_win_displays::ensure_dpi_aware();
 
     let cmd = match parse_args(std::env::args()) {
@@ -469,6 +513,8 @@ fn main() -> eframe::Result {
             std::process::exit(2);
         }
     };
+
+    let _operational_log_guard = init_operational_logging(requires_single_instance_guard(&cmd));
 
     #[cfg(windows)]
     let _single_instance_guard = if requires_single_instance_guard(&cmd) {
@@ -492,11 +538,21 @@ fn main() -> eframe::Result {
 
     match cmd {
         LaunchCommand::UiaWorker { pipe, shm } => {
-            if let Err(e) = run_uia_worker_loop(&pipe, &shm) {
-                eprintln!("SkyStrike UIA worker exited with error: {e}");
+            #[cfg(all(windows, not(feature = "portable-backend")))]
+            {
+                if let Err(e) = run_uia_worker_loop(&pipe, &shm) {
+                    eprintln!("SkyStrike UIA worker exited with error: {e}");
+                    std::process::exit(1);
+                }
+                Ok(())
+            }
+            #[cfg(any(not(windows), feature = "portable-backend"))]
+            {
+                eprintln!(
+                    "SkyStrike --uia-worker ({pipe}, {shm}) is Windows-only; Linux/macOS use native AT-SPI2 / AXUIElement via DesktopBackend."
+                );
                 std::process::exit(1);
             }
-            Ok(())
         }
         LaunchCommand::Gui {
             capture_out,

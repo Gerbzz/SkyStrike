@@ -1,61 +1,38 @@
 //! `skystrike-providers`: API key routing, Windows Credential Manager vault,
 //! text-only Codex, Claude Code and Gemini CLI runners, OpenAI Realtime / Gemini Live / keep-alive SSE
-//! streaming client, and guarded MCP JSON-RPC 2.0 stdio client.
+//! streaming client, guarded MCP JSON-RPC 2.0 stdio client, Wave B multi-transport outbound MCP broker
+//! (BM25 catalog, OAuth 2.1 PKCE, DPAPI vault lifecycle), sans-I/O `ShellDriver`, loopback `CliModelProxy`,
+//! and Wave C 5-role 4-stage `Grounder`, conservative `json_repair`, multi-provider `native_tools`,
+//! fail-closed `InputRailGuard`, and exact nanodollar `SessionMeter`.
 
 pub mod antigravity;
 pub mod cli_agents;
 mod cli_diagnostics;
 pub use cli_diagnostics::auth_failure;
 pub mod codex;
-pub mod ff_accounts;
-pub mod ff_anthropic;
-pub mod ff_audio_early;
-pub mod ff_catalog;
-pub mod ff_chatgpt_plan;
-pub mod ff_decide_gemini;
-pub mod ff_decide_local_llm;
-pub mod ff_decide_openai;
-pub mod ff_decide_struct;
-pub mod ff_deepseek;
-pub mod ff_gemini_cua;
-pub mod ff_gemini_http;
-pub mod ff_key_check;
-pub mod ff_keychain;
-pub mod ff_live_agent;
 pub mod ff_live_gemini;
-pub mod ff_live_interact;
 pub mod ff_live_openai;
-pub mod ff_live_qwen;
-pub mod ff_live_support;
-pub mod ff_openai_compat;
-pub mod ff_openai_resp;
-pub mod ff_openrouter;
-pub mod ff_redact;
-pub mod ff_vercel;
+pub mod grounder;
+pub mod input_rail;
+pub mod json_repair;
 pub mod live_bridge;
 pub mod mcp;
-pub mod os_ai;
-pub mod os_certs;
-pub mod os_chat_stream;
-pub mod os_codex;
-pub mod os_connections;
-pub mod os_connector;
-pub mod os_deepseek;
-pub mod os_gateway_url;
-pub mod os_gemini;
-pub mod os_gemini_wire;
-pub mod os_local_svc;
-pub mod os_local_vision;
-pub mod os_openai;
-pub mod os_openrouter;
-pub mod os_providers;
-pub mod os_proxy;
-pub mod os_realtime;
-pub mod os_trustedrouter;
-pub mod os_vercel;
+pub mod mcp_broker;
+pub mod metering;
+pub mod model_proxy;
+pub mod native_tools;
+pub mod realtime_guard;
 pub mod router;
+pub mod shell_driver;
 pub mod streaming;
 pub mod vault;
+
+pub use realtime_guard::{
+    AccumulatedToolCall, ColdSetupAudioBuffer, OmniAudioEncoding, OmniAudioFormat,
+    OmniCapabilities, OmniDialect, OmniPreflight, RealtimeCompletion, RealtimeGuardEvent,
+    ResponseCallAccumulator, ResumePacketAction, ResumeTicket, SetupBufferedItem, SocketProgress,
+    ToolAnswerPayload, ToolTurnState, ZeroizingString, poll_socket_progress,
+};
 
 pub use antigravity::{
     antigravity_auth_status, antigravity_signed_in, discover_antigravity_models,
@@ -63,9 +40,30 @@ pub use antigravity::{
     run_hardened_antigravity_turn_streaming, shutdown_warm_antigravity_pool,
     verify_antigravity_identity,
 };
+pub use grounder::{
+    FiveRoleRouter, Grounder, GroundingCache, GroundingOutcome, GroundingStage, MotorMode,
+    RefineMode, RgbaFrame, RoleId, RoleRoute,
+};
+pub use input_rail::{
+    BenignProbeReport, InputRailConfig, InputRailError, InputRailGuard, LocalScreeningPolicy,
+    RailDecision, RemoteRailConfig,
+};
+pub use json_repair::{
+    JsonRepairError, RepairOutcome, decode_json_strings, decode_json_strings_for_tool,
+    is_approval_bound_mcp_tool, parse_json_strict,
+};
 pub use live_bridge::{
     LiveBridgeConfig, LiveBridgeEvent, LiveBridgeHandle, LiveTransportKind, LiveVoiceVisionBridge,
     detect_live_transport, resolve_live_model, start_live_bridge,
+};
+pub use metering::{
+    AttemptGuard, MeterError, MeterRole, MeterUsage, MeteredRoute, SessionMeter, SpendReservation,
+    Tariff, UsageOrigin,
+};
+pub use native_tools::{
+    ModelCompatibility, ModelRetryPolicy, ModelRole, MotorTargetMode, NativeToolCodec,
+    ProviderWireDialect, RejectedBatch, RoleCompatibilityTable, SchemaCompat,
+    SchemaCorrectionTracker, ToolSchemaProfile, TruncationEffortLadder,
 };
 // Identity-aware result types. Existing module paths remain valid for clients
 // that construct the original results with struct literals.

@@ -1,15 +1,17 @@
-//! PWDS 2026 Dark-Studio `eframe`/`egui` Freefall Command Pill & Voice Companion HUD (`v0.4.0`):
-//! - Sleek compact floating obsidian-glass Command Pill (`#0d1017` / `#131722` + Strike Orange
-//!   `#f97316`) with glowing animated Drop/Mic button, `"Ask SkyStrike..."` command input,
-//!   1-click T3-style Model Picker with live signed-in dots and inline Reasoning Effort pills,
-//!   Mode pill (`Guide` / `Drive` / `Dry-Run`), and tucked-away History & Settings buttons.
+//! PWDS Studio HUD 2.0 `eframe`/`egui` Command Pill & Voice Companion HUD (`v0.5.0`):
+//! - Spotify Matte Neutral Dark (`#000000` / `#121212` / `#181818` / `#242424` / `#282828`)
+//!   with PWDS Strike Orange (`#F97316`) accents, animated Drop/Mic button, `"Ask SkyStrike..."`
+//!   command input, `Ctrl+K` Command Palette, 1-click Model Picker with live signed-in dots and
+//!   inline Reasoning Effort pills, Mode pill (`Guide` / `Drive` / `Dry-Run`), and History/Settings.
 //! - Live diagonal Strike Orange shimmer strip while thinking/working, idle 1-click first-try
-//!   chips, translucent obsidian Answer Card with Copy & dismiss, and live Drop overlay sync.
+//!   chips, matte neutral Answer Card with Copy & dismiss, and live Drop overlay sync.
 //! - Settings for Voice & Models, AI & Providers, Safety, Workflows and Diagnostics stay tucked
 //!   away until clicked.
 
 use std::{path::PathBuf, sync::Arc};
 
+#[cfg(any(not(windows), feature = "portable-backend"))]
+use crate::portable_backend as skystrike_win;
 use egui::{
     Align, Align2, Color32, ColorImage, CornerRadius, Id, Key, KeyboardShortcut, Layout, Margin,
     Mesh, Modifiers, Pos2, Rect, RichText, Sense, Shadow, Shape, Stroke, StrokeKind, TextureHandle,
@@ -22,6 +24,10 @@ use skystrike_core::{
     parser::LineParser,
     patch::MAX_CHANGED_FRACTION,
     safety::{PermissionMode, SafetyDecision, SafetyGate},
+    tray::{
+        OwnWindows, ShowPlace, TrayAction, TrayActionReceiver, TrayAvailability,
+        TrayAvailabilityWatcher, TrayHost, TrayIndicator, TraySnapshot, TrayVisibilityController,
+    },
     workflows::{BoundWorkflowStep, bind_workflow, compile_workflow},
 };
 use skystrike_providers::{
@@ -50,11 +56,13 @@ use skystrike_win::{
 use crate::{
     buddy::{BuddyMode, CursorStyle},
     overlay::{OverlayAnnotation, OverlayCaptionBanner, OverlaySession, OverlayShape},
+    palette::{CommandPalette, PaletteActivation, PaletteCommand, UserAliasTable},
     session::{
         LiveSessionCommand, LiveSessionHandle, LiveSessionSnapshot, McpServerConfig, SavedWorkflow,
         SessionTurnRecord, TurnLatencyMetrics, VoiceSetupState, attribution,
         desired_caption_banner, engine_name, provider_name,
     },
+    snapshot::{RuntimeSnapshot, SnapshotSubscriber},
     theme::{
         Palette, ThemeChoice, apply_studio_visuals, font_body, font_display, font_mono,
         font_semibold, palette, theme_preference,
@@ -641,21 +649,103 @@ fn capture_state(s: &mut LiveSessionSnapshot, demo: DemoState) {
     });
 }
 
-#[derive(Debug, Clone)]
-struct PaletteEntry {
-    label: &'static str,
-    category: &'static str,
-    action: PaletteAction,
-}
-
 #[derive(Debug, Clone, Copy)]
 enum PaletteAction {
     SwitchView(StudioView),
     SetTheme(ThemeChoice),
     ToggleListening,
     ToggleNumbers,
+    StopSession,
+    RunPrompt,
     OpenAbout,
     CloseApp,
+}
+
+fn build_hud_command_palette() -> CommandPalette {
+    let commands = vec![
+        PaletteCommand::new("voice.toggle", "Start listening", "Voice")
+            .with_subtitle("Toggle live hands-free microphone capture")
+            .with_shortcut("Right Ctrl")
+            .with_keywords(["pause", "resume", "mic", "talk", "listen"]),
+        PaletteCommand::new("view.workspace", "Voice companion", "View")
+            .with_subtitle("Switch to the primary Studio HUD 2.0 command pill")
+            .with_keywords(["home", "main", "companion"]),
+        PaletteCommand::new("settings.voice", "Voice & Models", "Settings")
+            .with_subtitle("Configure Parakeet V3, Moonshine, Silero VAD, and KittenTTS-2")
+            .with_keywords(["stt", "tts", "microphone", "smartturn"]),
+        PaletteCommand::new("settings.providers", "AI & Providers", "Settings")
+            .with_subtitle("Manage Codex, Claude, Gemini, Ollama, and BYOK routes")
+            .with_keywords(["keys", "models", "llm", "providers"]),
+        PaletteCommand::new("settings.safety", "Safety", "Settings")
+            .with_subtitle("Configure Guide/Drive/Background modes, guardrails, and boundaries")
+            .with_keywords(["privacy", "guardrail", "boundaries"]),
+        PaletteCommand::new("settings.workflows", "Workflows & MCP", "Settings")
+            .with_subtitle("Manage saved workflows and MCP tool servers")
+            .with_keywords(["tools", "mcp", "automation"]),
+        PaletteCommand::new("settings.diagnostics", "Diagnostics", "Settings")
+            .with_subtitle("Inspect SkyProto health, WebRTC loopback, and live telemetry")
+            .with_keywords(["skyproto", "doctor", "telemetry"]),
+        PaletteCommand::new("screen.numbers", "Toggle numbers", "Screen")
+            .with_subtitle("Show or hide clickable UIA number badges on screen")
+            .with_keywords(["badges", "overlay", "uia"]),
+        PaletteCommand::new("theme.dark", "Dark theme", "Appearance")
+            .with_subtitle("Spotify Matte Neutral Dark + PWDS Strike Orange")
+            .with_keywords(["spotify", "matte", "dark"]),
+        PaletteCommand::new("theme.light", "Light theme", "Appearance")
+            .with_subtitle("Warm Stone Light Studio palette")
+            .with_keywords(["light", "day"]),
+        PaletteCommand::new("theme.system", "System theme", "Appearance")
+            .with_subtitle("Follow the operating system appearance preference")
+            .with_keywords(["auto", "system"]),
+        PaletteCommand::new("app.about", "About SkyStrike", "Help")
+            .with_subtitle("Version, privacy guarantees, and license info")
+            .with_keywords(["version", "help"]),
+        PaletteCommand::new("app.quit", "Quit SkyStrike", "App")
+            .with_subtitle("Stop active session and exit cleanly")
+            .with_keywords(["exit", "close"]),
+        PaletteCommand::new("session.stop", "Stop active session", "Session")
+            .with_subtitle("Immediately abort voice, speech, and desktop actuation")
+            .with_shortcut("Esc×2")
+            .with_keywords(["abort", "cancel", "halt"]),
+        PaletteCommand::new("prompt.run", "Run prompt", "Action")
+            .with_subtitle("Type 'Run prompt <instruction>' to dispatch immediately")
+            .with_keywords(["ask", "execute", "command"])
+            .with_run_with_initial(true),
+    ];
+    CommandPalette::new(commands)
+}
+
+fn palette_action_for_id(id: &str) -> Option<PaletteAction> {
+    match id {
+        "voice.toggle" => Some(PaletteAction::ToggleListening),
+        "view.workspace" => Some(PaletteAction::SwitchView(StudioView::Workspace)),
+        "settings.voice" => Some(PaletteAction::SwitchView(StudioView::ModelsSpeech)),
+        "settings.providers" => Some(PaletteAction::SwitchView(StudioView::Providers)),
+        "settings.safety" => Some(PaletteAction::SwitchView(StudioView::Safety)),
+        "settings.workflows" => Some(PaletteAction::SwitchView(StudioView::Workflows)),
+        "settings.diagnostics" => Some(PaletteAction::SwitchView(StudioView::SkyProto)),
+        "screen.numbers" => Some(PaletteAction::ToggleNumbers),
+        "theme.dark" => Some(PaletteAction::SetTheme(ThemeChoice::Dark)),
+        "theme.light" => Some(PaletteAction::SetTheme(ThemeChoice::Light)),
+        "theme.system" => Some(PaletteAction::SetTheme(ThemeChoice::System)),
+        "session.stop" => Some(PaletteAction::StopSession),
+        "prompt.run" => Some(PaletteAction::RunPrompt),
+        "app.about" => Some(PaletteAction::OpenAbout),
+        "app.quit" => Some(PaletteAction::CloseApp),
+        _ => None,
+    }
+}
+
+fn start_platform_tray_host(own_windows: Arc<OwnWindows>) -> Arc<dyn TrayHost> {
+    #[cfg(all(windows, not(feature = "portable-backend")))]
+    {
+        skystrike_win::tray::platform_tray(Some(own_windows))
+    }
+    #[cfg(any(not(windows), feature = "portable-backend"))]
+    {
+        let _ = own_windows;
+        Arc::new(skystrike_core::tray::NoopTrayHost::new())
+    }
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -735,8 +825,19 @@ pub struct SkyStrikeApp {
 
     // Live Voice & Desktop Agent Session
     session: LiveSessionHandle,
+    runtime_sub: SnapshotSubscriber,
+    latest_runtime_snapshot: Arc<RuntimeSnapshot>,
     private_app_input: String,
     live_tts_phrase: String,
+
+    // Native System Tray Host (Win32 Shell_NotifyIconW on Windows, NoopTrayHost elsewhere)
+    own_windows: Arc<OwnWindows>,
+    tray_host: Option<Arc<dyn TrayHost>>,
+    tray_actions: Option<TrayActionReceiver>,
+    tray_availability: Option<TrayAvailabilityWatcher>,
+    tray_visibility: TrayVisibilityController,
+    tray_recording_active: bool,
+    last_tray_snapshot: Option<TraySnapshot>,
 
     // Audio & GPU diagnostics
     audio_endpoints: Vec<AudioEndpointInfo>,
@@ -763,6 +864,8 @@ pub struct SkyStrikeApp {
     brand_tex: Option<TextureHandle>,
     pwds_tex: Option<TextureHandle>,
     about_open: bool,
+    command_palette: CommandPalette,
+    user_aliases: UserAliasTable,
     palette_open: bool,
     palette_query: String,
     palette_last_query: String,
@@ -844,6 +947,24 @@ impl SkyStrikeApp {
         };
         let session =
             LiveSessionHandle::start(safety_hooks.clone(), state, live, config.auto_setup_voice);
+        let runtime_sub = session.subscribe_runtime_snapshots();
+        let latest_runtime_snapshot = runtime_sub.latest();
+
+        let own_windows = OwnWindows::new();
+        let (tray_host, tray_actions, tray_availability, tray_visibility) = if live && !cfg!(test) {
+            let host = start_platform_tray_host(Arc::clone(&own_windows));
+            let actions = host.subscribe_actions();
+            let avail_watch = host.subscribe_availability();
+            let visibility = TrayVisibilityController::new(ShowPlace::Both, host.availability());
+            (Some(host), Some(actions), Some(avail_watch), visibility)
+        } else {
+            (
+                None,
+                None,
+                None,
+                TrayVisibilityController::new(ShowPlace::Both, TrayAvailability::Unavailable),
+            )
+        };
 
         let mut app = Self {
             view,
@@ -899,8 +1020,17 @@ impl SkyStrikeApp {
             banner: ConfirmationBanner::Hidden,
             reported_prompt: None,
             session,
+            runtime_sub,
+            latest_runtime_snapshot,
             private_app_input,
             live_tts_phrase: "SkyStrike voice is ready.".into(),
+            own_windows,
+            tray_host,
+            tray_actions,
+            tray_availability,
+            tray_visibility,
+            tray_recording_active: false,
+            last_tray_snapshot: None,
             audio_endpoints,
             gpu_adapters,
             vad_silence_threshold_db: AdaptiveEnergyVad::new(16_000).noise_floor_db(),
@@ -919,6 +1049,8 @@ impl SkyStrikeApp {
             brand_tex: None,
             pwds_tex: None,
             about_open: false,
+            command_palette: build_hud_command_palette(),
+            user_aliases: UserAliasTable::new(),
             palette_open: false,
             palette_query: String::new(),
             palette_last_query: String::new(),
@@ -959,6 +1091,142 @@ impl SkyStrikeApp {
 
     pub fn active_view(&self) -> StudioView {
         self.view
+    }
+
+    /// Returns the latest lock-free immutable [`Arc<RuntimeSnapshot>`] published by the session.
+    pub fn runtime_snapshot(&self) -> Arc<RuntimeSnapshot> {
+        Arc::clone(&self.latest_runtime_snapshot)
+    }
+
+    /// Attaches an explicit [`TrayHost`] (such as a mock/in-memory tray host in tests or a
+    /// platform-specific tray host) and subscribes to its availability and action streams.
+    pub fn attach_tray_host(&mut self, host: Arc<dyn TrayHost>) {
+        self.tray_actions = Some(host.subscribe_actions());
+        self.tray_availability = Some(host.subscribe_availability());
+        self.tray_visibility.set_availability(host.availability());
+        self.tray_host = Some(host);
+        self.last_tray_snapshot = None;
+    }
+
+    /// Returns the shared [`OwnWindows`] registry populated by the HUD and native tray host.
+    pub fn own_windows(&self) -> &Arc<OwnWindows> {
+        &self.own_windows
+    }
+
+    /// Returns the active [`TrayVisibilityController`] state (auto-fallback when tray is absent).
+    pub fn tray_visibility(&self) -> TrayVisibilityController {
+        self.tray_visibility
+    }
+
+    fn poll_tray(&mut self, ctx: &egui::Context, snap: &LiveSessionSnapshot) {
+        if let Some(watcher) = &self.tray_availability {
+            let current = watcher.current();
+            if current != self.tray_visibility.availability() {
+                self.tray_visibility.set_availability(current);
+            }
+        }
+        let mut drained = Vec::new();
+        if let Some(rx) = &self.tray_actions {
+            while let Ok(action) = rx.try_recv() {
+                drained.push(action);
+            }
+        }
+        for action in drained {
+            match action {
+                TrayAction::ToggleHud => {
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayAction::OpenConsole => {
+                    self.view = StudioView::SkyProto;
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                TrayAction::PauseSession => {
+                    if snap.listening {
+                        self.toggle_listening(true);
+                    }
+                }
+                TrayAction::ResumeSession => {
+                    if !snap.listening {
+                        self.toggle_listening(false);
+                    }
+                }
+                TrayAction::StopSession => {
+                    self.session.send(LiveSessionCommand::StopAll);
+                }
+                TrayAction::SetShowPlace(place) => {
+                    self.tray_visibility.set_desired_place(place);
+                }
+                TrayAction::Quit => {
+                    self.session.send(LiveSessionCommand::StopAll);
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                TrayAction::StartRecording => {
+                    self.tray_recording_active = true;
+                    self.last_record_status_sig = "recording:active".into();
+                }
+                TrayAction::StopRecording => {
+                    self.tray_recording_active = false;
+                    self.last_record_status_sig = "recording:stopped".into();
+                }
+                TrayAction::ReplayHistory {
+                    session_id,
+                    timestamp_ms: _,
+                } => {
+                    self.history_open = true;
+                    if let Some(turn) = snap
+                        .turn_log
+                        .iter()
+                        .find(|t| t.id.to_string() == session_id)
+                        .or_else(|| snap.turn_log.front())
+                    {
+                        self.composer_input = turn.transcript.clone();
+                    }
+                    ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+            }
+        }
+
+        if let Some(host) = &self.tray_host {
+            let private_pause = snap.pending_confirmation.is_some();
+            let indicator = if private_pause {
+                TrayIndicator::NeedsAttention
+            } else if self.tray_recording_active {
+                TrayIndicator::Recording
+            } else {
+                TrayIndicator::Active
+            };
+            let status_label = if snap.pending_confirmation.is_some() {
+                "Needs Confirmation".to_owned()
+            } else if self.tray_recording_active {
+                "Recording".to_owned()
+            } else if snap.busy {
+                "Working".to_owned()
+            } else if snap.speaking {
+                "Speaking".to_owned()
+            } else if snap.listening {
+                "Listening".to_owned()
+            } else {
+                "Ready".to_owned()
+            };
+            let tray_snap = TraySnapshot {
+                tooltip: format!("SkyStrike · {status_label}"),
+                status_label,
+                indicator,
+                show_place: self.tray_visibility.effective_place(),
+                hud_visible: self.tray_visibility.is_hud_visible(),
+                private_pause,
+                session_active: snap.busy || snap.listening || snap.speaking,
+                session_paused: !snap.listening && !snap.busy,
+                ..TraySnapshot::default()
+            };
+            if self.last_tray_snapshot.as_ref() != Some(&tray_snap) {
+                let _ = host.update(tray_snap.clone());
+                self.last_tray_snapshot = Some(tray_snap);
+            }
+        }
     }
 
     #[cfg(test)]
@@ -1123,18 +1391,38 @@ impl SkyStrikeApp {
     }
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
+        let ctrl_k_chord = KeyboardShortcut::new(Modifiers::COMMAND, Key::K);
         let palette_chord = KeyboardShortcut::new(Modifiers::CTRL | Modifiers::SHIFT, Key::P);
         let f1_chord = KeyboardShortcut::new(Modifiers::NONE, Key::F1);
-        let pressed_palette =
-            ctx.input_mut(|i| i.consume_shortcut(&palette_chord) || i.consume_shortcut(&f1_chord));
+        let pressed_palette = ctx.input_mut(|i| {
+            let ctrl_k_event = i.events.iter().any(|ev| {
+                matches!(
+                    ev,
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if CommandPalette::is_toggle_shortcut(*modifiers, *key)
+                )
+            });
+            i.consume_shortcut(&ctrl_k_chord)
+                || ctrl_k_event
+                || i.consume_shortcut(&palette_chord)
+                || i.consume_shortcut(&f1_chord)
+        });
         if pressed_palette {
-            self.palette_open = !self.palette_open;
+            self.command_palette.toggle();
+            self.palette_open = self.command_palette.is_open();
             if self.palette_open {
-                self.palette_highlight = 0;
+                self.palette_query.clear();
                 self.palette_last_query.clear();
+                self.palette_highlight = self.command_palette.selected_index();
                 self.focus_palette = true;
             } else {
                 self.palette_query.clear();
+                self.palette_last_query.clear();
+                self.palette_highlight = 0;
                 self.focus_composer = true;
             }
         }
@@ -1288,6 +1576,9 @@ impl SkyStrikeApp {
         }
         self.session.wait_until(deadline);
         self.overlay.wait_until(deadline);
+        if let Some(tray) = self.tray_host.take() {
+            let _ = tray.shutdown();
+        }
         #[cfg(windows)]
         if let Some(hooks) = &mut self._hook_monitor {
             hooks.wait_until(deadline);
@@ -1330,7 +1621,9 @@ impl eframe::App for SkyStrikeApp {
         }
         self.handle_shortcuts(&ctx);
 
+        self.latest_runtime_snapshot = self.runtime_sub.latest_and_mark_seen();
         let snap = self.session.snapshot();
+        self.poll_tray(&ctx, &snap);
         if let Some((prompt, ready_at)) = self.pending_initial_prompt.clone() {
             if std::time::Instant::now() >= ready_at {
                 self.pending_initial_prompt = None;
@@ -1502,6 +1795,7 @@ impl eframe::App for SkyStrikeApp {
                 self.session
                     .send(LiveSessionCommand::CancelPendingConfirmation);
             } else if self.switcher.is_some() || self.palette_open || self.about_open {
+                self.command_palette.close();
                 self.palette_open = false;
                 self.about_open = false;
                 self.close_switcher();
@@ -1517,6 +1811,7 @@ impl eframe::App for SkyStrikeApp {
         }
         if prompt_id.is_some() {
             self.view = StudioView::Workspace;
+            self.command_palette.close();
             self.palette_open = false;
             self.about_open = false;
             self.close_switcher();
@@ -2219,7 +2514,7 @@ impl SkyStrikeApp {
             if total_w >= 640.0 {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(
-                        RichText::new("Right Ctrl talk · Esc×2 stop · F1 commands")
+                        RichText::new("Right Ctrl talk · Esc×2 stop · Ctrl+K commands")
                             .font(font_body(12.0))
                             .color(p.weak_text),
                     );
@@ -3468,7 +3763,7 @@ impl SkyStrikeApp {
                 let transport = s.live_stream_transport_label.trim();
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("Live Voice+Vision WebSocket (Skydive Speed)")
+                        RichText::new("Live Voice+Vision WebSocket (Turbo)")
                             .font(font_semibold(12.5))
                             .color(p.text),
                     );
@@ -3518,7 +3813,7 @@ impl SkyStrikeApp {
             } else {
                 let mut job = egui::text::LayoutJob::default();
                 job.append(
-                    "Live Voice+Vision WebSocket (Skydive Speed)",
+                    "Live Voice+Vision WebSocket (Turbo)",
                     0.0,
                     egui::TextFormat::simple(font_semibold(12.0), p.text),
                 );
@@ -6136,133 +6431,68 @@ impl SkyStrikeApp {
         p: &Palette,
         snap: &LiveSessionSnapshot,
     ) {
-        let entries = [
-            PaletteEntry {
-                label: if snap.listening {
-                    "Pause listening"
-                } else {
-                    "Start listening"
-                },
-                category: "Voice",
-                action: PaletteAction::ToggleListening,
-            },
-            PaletteEntry {
-                label: "Voice companion",
-                category: "View",
-                action: PaletteAction::SwitchView(StudioView::Workspace),
-            },
-            PaletteEntry {
-                label: "Voice & Models",
-                category: "Settings",
-                action: PaletteAction::SwitchView(StudioView::ModelsSpeech),
-            },
-            PaletteEntry {
-                label: "AI & Providers",
-                category: "Settings",
-                action: PaletteAction::SwitchView(StudioView::Providers),
-            },
-            PaletteEntry {
-                label: "Safety",
-                category: "Settings",
-                action: PaletteAction::SwitchView(StudioView::Safety),
-            },
-            PaletteEntry {
-                label: "Workflows & MCP",
-                category: "Settings",
-                action: PaletteAction::SwitchView(StudioView::Workflows),
-            },
-            PaletteEntry {
-                label: "Diagnostics",
-                category: "Settings",
-                action: PaletteAction::SwitchView(StudioView::SkyProto),
-            },
-            PaletteEntry {
-                label: "Toggle numbers",
-                category: "Screen",
-                action: PaletteAction::ToggleNumbers,
-            },
-            PaletteEntry {
-                label: "Dark theme",
-                category: "Appearance",
-                action: PaletteAction::SetTheme(ThemeChoice::Dark),
-            },
-            PaletteEntry {
-                label: "Light theme",
-                category: "Appearance",
-                action: PaletteAction::SetTheme(ThemeChoice::Light),
-            },
-            PaletteEntry {
-                label: "System theme",
-                category: "Appearance",
-                action: PaletteAction::SetTheme(ThemeChoice::System),
-            },
-            PaletteEntry {
-                label: "About SkyStrike",
-                category: "Help",
-                action: PaletteAction::OpenAbout,
-            },
-            PaletteEntry {
-                label: "Quit SkyStrike",
-                category: "App",
-                action: PaletteAction::CloseApp,
-            },
-        ];
-
+        if self.palette_open && !self.command_palette.is_open() {
+            self.command_palette.open();
+        }
         if self.palette_query != self.palette_last_query {
             self.palette_last_query = self.palette_query.clone();
-            self.palette_highlight = 0;
+            self.command_palette.set_query(&self.palette_query);
         }
+        self.palette_highlight = self.command_palette.selected_index();
 
-        let query = self.palette_query.trim().to_ascii_lowercase();
-        let filtered: Vec<PaletteEntry> = entries
-            .into_iter()
-            .filter(|e| {
-                query.is_empty()
-                    || e.label.to_ascii_lowercase().contains(&query)
-                    || e.category.to_ascii_lowercase().contains(&query)
-            })
-            .collect();
-
-        if filtered.is_empty() {
-            self.palette_highlight = 0;
-        } else {
-            self.palette_highlight = self.palette_highlight.min(filtered.len() - 1);
-        }
-
-        let mut picked: Option<PaletteAction> = None;
+        let mut activation: Option<PaletteActivation> = None;
         let mut kb_moved = false;
         ctx.input_mut(|i| {
-            if !filtered.is_empty() {
+            if !self.command_palette.hits().is_empty() {
                 if i.consume_key(Modifiers::NONE, Key::ArrowDown) {
-                    self.palette_highlight = (self.palette_highlight + 1) % filtered.len();
+                    self.command_palette.move_selection(1);
+                    self.palette_highlight = self.command_palette.selected_index();
                     kb_moved = true;
                 } else if i.consume_key(Modifiers::NONE, Key::ArrowUp) {
-                    self.palette_highlight = self
-                        .palette_highlight
-                        .checked_sub(1)
-                        .unwrap_or(filtered.len() - 1);
+                    self.command_palette.move_selection(-1);
+                    self.palette_highlight = self.command_palette.selected_index();
                     kb_moved = true;
                 } else if i.consume_key(Modifiers::NONE, Key::Enter) {
-                    picked = Some(filtered[self.palette_highlight].action);
+                    activation = self
+                        .command_palette
+                        .activate_selected(Some(&self.user_aliases));
                 }
             }
         });
 
+        let hits = self.command_palette.hits().to_vec();
+        let commands = self.command_palette.commands().to_vec();
+        let mut clicked_index: Option<usize> = None;
+
         egui::Modal::new(Id::new("skystrike-command-palette")).show(ctx, |ui| {
-            ui.set_min_width(440.0);
-            ui.label(
-                RichText::new("Quick actions")
-                    .font(font_semibold(17.0))
-                    .color(p.text),
-            );
+            ui.set_min_width(460.0);
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Command Palette")
+                        .font(font_semibold(17.0))
+                        .color(p.text),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    ui.label(
+                        RichText::new("Ctrl+K")
+                            .font(font_mono(11.5))
+                            .color(p.accent_text),
+                    );
+                });
+            });
             ui.add_space(6.0);
             let search_edit = ui.add_sized(
-                [ui.available_width(), 30.0],
+                [ui.available_width(), 32.0],
                 egui::TextEdit::singleline(&mut self.palette_query)
-                    .hint_text("Search views, voice controls, or theme… (↑↓ Enter)")
+                    .hint_text("Search views, voice controls, aliases, or theme… (↑↓ Enter)")
                     .vertical_align(Align::Center)
                     .margin(Margin::symmetric(8, 5)),
             );
+            if search_edit.changed() {
+                self.palette_last_query = self.palette_query.clone();
+                self.command_palette.set_query(&self.palette_query);
+                self.palette_highlight = self.command_palette.selected_index();
+            }
             if std::mem::take(&mut self.focus_palette) {
                 search_edit.request_focus();
             }
@@ -6271,56 +6501,126 @@ impl SkyStrikeApp {
                 .max_height(320.0)
                 .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
                 .show(ui, |ui| {
-                    if filtered.is_empty() {
+                    if hits.is_empty() {
                         ui.label(
                             RichText::new("No matching commands.")
                                 .font(font_body(12.5))
                                 .color(p.text_secondary),
                         );
                     }
-                    for (idx, entry) in filtered.iter().enumerate() {
+                    for (idx, hit) in hits.iter().enumerate() {
+                        let cmd = &commands[hit.command_index];
+                        let title = if cmd.id == "voice.toggle" {
+                            if snap.listening {
+                                "Pause listening"
+                            } else {
+                                "Start listening"
+                            }
+                        } else {
+                            cmd.title.as_str()
+                        };
                         let focused = idx == self.palette_highlight;
+                        let shortcut_suffix = cmd
+                            .shortcut
+                            .as_deref()
+                            .map(|s| format!("   [{s}]"))
+                            .unwrap_or_default();
                         let row = egui::Button::new(
-                            RichText::new(format!("{}  ·  {}", entry.category, entry.label))
-                                .font(if focused {
-                                    font_semibold(13.5)
-                                } else {
-                                    font_body(13.5)
-                                })
-                                .color(if focused { p.accent_text } else { p.text }),
+                            RichText::new(format!(
+                                "{}  ·  {}{}",
+                                cmd.category, title, shortcut_suffix
+                            ))
+                            .font(if focused {
+                                font_semibold(13.5)
+                            } else {
+                                font_body(13.5)
+                            })
+                            .color(if focused {
+                                p.accent_text
+                            } else {
+                                p.text
+                            }),
                         )
                         .fill(if focused { p.accent_soft } else { p.panel })
                         .stroke(Stroke::new(1.0, if focused { p.accent } else { p.border }))
                         .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(420.0, 34.0));
+                        .min_size(Vec2::new(440.0, 34.0));
                         let resp = ui.add(row);
                         if kb_moved && focused {
                             resp.scroll_to_me(Some(Align::Center));
                         }
                         if resp.clicked() {
-                            picked = Some(entry.action);
+                            clicked_index = Some(idx);
                         }
                     }
                 });
             ui.add_space(6.0);
             if quiet_pill_button(ui, p, "Close (Esc)", false).clicked() {
+                self.command_palette.close();
                 self.palette_open = false;
                 self.focus_composer = true;
             }
         });
 
-        if let Some(action) = picked {
+        if let Some(idx) = clicked_index {
+            let delta = idx as isize - self.command_palette.selected_index() as isize;
+            self.command_palette.move_selection(delta);
+            activation = self
+                .command_palette
+                .activate_selected(Some(&self.user_aliases));
+        }
+
+        if let Some(activated) = activation {
             self.palette_open = false;
             self.palette_query.clear();
             self.palette_last_query.clear();
             self.palette_highlight = 0;
-            match action {
-                PaletteAction::SwitchView(v) => self.view = v,
-                PaletteAction::SetTheme(t) => self.set_theme(t),
-                PaletteAction::ToggleListening => self.toggle_listening(snap.listening),
-                PaletteAction::ToggleNumbers => self.toggle_overlay(),
-                PaletteAction::OpenAbout => self.about_open = true,
-                PaletteAction::CloseApp => ctx.send_viewport_cmd(ViewportCommand::Close),
+            match activated {
+                PaletteActivation::Execute { command_id } => {
+                    if let Some(action) = palette_action_for_id(&command_id) {
+                        match action {
+                            PaletteAction::SwitchView(v) => self.view = v,
+                            PaletteAction::SetTheme(t) => self.set_theme(t),
+                            PaletteAction::ToggleListening => self.toggle_listening(snap.listening),
+                            PaletteAction::ToggleNumbers => self.toggle_overlay(),
+                            PaletteAction::StopSession => {
+                                self.session.send(LiveSessionCommand::StopAll)
+                            }
+                            PaletteAction::RunPrompt => {
+                                self.view = StudioView::Workspace;
+                                self.focus_composer = true;
+                            }
+                            PaletteAction::OpenAbout => self.about_open = true,
+                            PaletteAction::CloseApp => {
+                                ctx.send_viewport_cmd(ViewportCommand::Close)
+                            }
+                        }
+                    }
+                }
+                PaletteActivation::RunWithInitial {
+                    command_id,
+                    initial_input,
+                } => {
+                    if command_id == "prompt.run" && !initial_input.trim().is_empty() {
+                        self.view = StudioView::Workspace;
+                        self.session
+                            .send(LiveSessionCommand::SubmitTextTurn(initial_input));
+                    }
+                }
+                PaletteActivation::AliasMatched {
+                    expansion,
+                    trailing_args,
+                    ..
+                } => {
+                    let prompt = if trailing_args.is_empty() {
+                        expansion
+                    } else {
+                        format!("{expansion} {trailing_args}")
+                    };
+                    self.view = StudioView::Workspace;
+                    self.session
+                        .send(LiveSessionCommand::SubmitTextTurn(prompt));
+                }
             }
         }
     }
@@ -8102,7 +8402,7 @@ fn format_mic_dbfs(vu_dbfs: f32) -> String {
 
 fn live_ok_pill_bg(p: &Palette, dark: bool) -> Color32 {
     if dark {
-        Color32::from_rgba_unmultiplied(0x22, 0xC5, 0x5E, 28)
+        Color32::from_rgba_unmultiplied(0xF9, 0x73, 0x16, 20)
     } else {
         p.surface
     }
@@ -9882,7 +10182,7 @@ mod tests {
                         })
                     };
                     assert!(
-                        find_visible("Live Voice+Vision WebSocket (Skydive Speed)"),
+                        find_visible("Live Voice+Vision WebSocket (Turbo)"),
                         "theme={theme:?} size={size:?}: missing Live WebSocket title"
                     );
                     assert!(
@@ -10404,5 +10704,65 @@ mod tests {
             saw_comet,
             "clicking Comet Core chip must dispatch LiveSessionCommand::SetCursorStyle(CometCore)"
         );
+    }
+
+    #[test]
+    fn studio_hud_2_wires_ctrl_k_palette_runtime_snapshot_and_spotify_dark_palette() {
+        // 1. Live DARK theme palette has zero navy/blue/purple tint and zero Spotify Green.
+        let p = palette::for_dark(true);
+        for (label, c) in [
+            ("canvas", p.canvas),
+            ("panel", p.panel),
+            ("surface", p.surface),
+            ("viewport", p.viewport),
+            ("control", p.control),
+            ("control_hover", p.control_hover),
+            ("control_active", p.control_active),
+            ("border", p.border),
+            ("border_strong", p.border_strong),
+            ("text", p.text),
+            ("text_secondary", p.text_secondary),
+            ("weak_text", p.weak_text),
+        ] {
+            assert!(
+                crate::spotify_theme::is_strictly_neutral(c),
+                "DARK.{label} ({c:?}) must be strictly achromatic neutral"
+            );
+        }
+        assert!(!crate::spotify_theme::is_spotify_green(p.accent));
+        assert!(!crate::spotify_theme::is_spotify_green(p.ok_dot));
+        assert_eq!(p.accent, crate::spotify_theme::STRIKE_ORANGE);
+
+        // 2. Ctrl+K opens CommandPalette and Arc<RuntimeSnapshot> is lock-free readable.
+        let ctx = egui::Context::default();
+        apply_studio_visuals(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut app = SkyStrikeApp::new(HudLaunchConfig::default());
+        assert_eq!(app.runtime_snapshot().revision, 1);
+
+        let screen = Rect::from_min_size(Pos2::ZERO, Vec2::new(960.0, 640.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(screen),
+                events: vec![egui::Event::Key {
+                    key: Key::K,
+                    physical_key: Some(Key::K),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: Modifiers::COMMAND,
+                }],
+                ..Default::default()
+            },
+            |ui| eframe::App::ui(&mut app, ui, &mut frame),
+        );
+        out.textures_delta.clear();
+        assert!(app.palette_open, "Ctrl+K must open CommandPalette");
+        assert!(app.command_palette.is_open());
+
+        // 3. TrayHost visibility auto-fallback keeps HUD visible when tray is unavailable.
+        app.attach_tray_host(Arc::new(skystrike_core::tray::NoopTrayHost::new()));
+        app.tray_visibility.set_desired_place(ShowPlace::Bar);
+        assert!(app.tray_visibility().is_fallback_active());
+        assert!(app.tray_visibility().is_hud_visible());
     }
 }

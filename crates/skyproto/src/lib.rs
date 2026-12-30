@@ -5,16 +5,28 @@
 //! - 64x64 dirty-rect tile packetization ([`tiles`]) and `postcard` binary UIA delta codecs ([`uia_codec`]).
 //! - Zero-copy Windows Shared-Memory SPSC ring buffer & double-buffered UIA arena ([`shm`]).
 //! - `OVERLAPPED` Named Pipe (`\\.\pipe\skystrike-ctrl-<pid>`) control plane ([`pipe`]).
+//! - Hardened Win32 SDDL pipe/SHM security, 25 ms/75 ms control watchdog, atomic `FrameBudget`,
+//!   and `HandoffIsolation` drain barrier ([`security`]).
 //! - 4-lane multiplexed `quinn` QUIC transport, binary `tokio-tungstenite` adapter, and `120 s`
 //!   HTTP keep-alive pool with `finish_later()` SSE socket drain ([`transport`]).
+//! - Pure-Rust X.509 DER SPKI extraction, constant-time `PinnedPeerVerifier` QUIC mTLS, and
+//!   zero-packet UDP route-table local IP probing ([`mtls`]).
 
 pub mod frame;
+pub mod mtls;
 pub mod pipe;
+pub mod security;
 pub mod shm;
 pub mod tiles;
 pub mod transport;
 pub mod uia_codec;
 pub mod webrtc;
+
+pub use mtls::{
+    MtlsError, PinnedPeerVerifier, RouteProbeResult, RouteScope, SpkiPin,
+    build_pinned_quic_mtls_client_config, build_pinned_quic_mtls_server_config, extract_spki_der,
+    probe_outbound_local_ip, probe_preferred_lan_ip,
+};
 
 use thiserror::Error;
 

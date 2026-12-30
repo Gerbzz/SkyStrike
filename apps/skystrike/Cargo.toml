@@ -10,6 +10,10 @@ rust-version.workspace = true
 name = "skystrike"
 path = "src/main.rs"
 
+[features]
+default = []
+portable-backend = ["skystrike-ui/portable-backend"]
+
 [dependencies]
 eframe.workspace = true
 egui.workspace = true
@@ -19,6 +23,8 @@ skystrike-core.workspace = true
 skystrike-providers.workspace = true
 skystrike-ui.workspace = true
 skystrike-voice.workspace = true
-skystrike-win.workspace = true
 tokio.workspace = true
 tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+skystrike-win.workspace = true

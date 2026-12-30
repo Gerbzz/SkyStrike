@@ -1,10 +1,36 @@
+mod commands_wave_b;
+mod commands_wave_c;
+mod commands_wave_d;
+mod exit_code;
+mod mcp_runtime;
+#[cfg(any(not(windows), feature = "portable-backend"))]
+mod portable_backend;
+
 use std::path::PathBuf;
 use std::time::Instant;
 
+#[cfg(any(not(windows), feature = "portable-backend"))]
+use crate::portable_backend as skystrike_win;
 use clap::{Parser, Subcommand, ValueEnum};
+use commands_wave_b::{
+    SkillAction, open_live_vault, run_connect, run_credentials_delete, run_credentials_doctor,
+    run_credentials_inspect, run_credentials_migrate, run_credentials_put_stdin, run_disconnect,
+    run_doctor, run_skill,
+};
+use commands_wave_c::{
+    GroundingBenchMode, GroundingBenchOptions, GuardrailCliOptions, run_bench_grounding,
+    run_guardrail_status, run_guardrail_verify,
+};
+use commands_wave_d::{AttachCliOptions, RecordAction, RecordCliOptions, run_attach, run_record};
+use exit_code::ExitStatusCode;
+use mcp_runtime::{McpCommandOptions, run_mcp_command};
 use serde_json::json;
 use skyproto::{
     frame::{FrameFlags, Lane, SKYPROTO_HEADER_LEN, decode_frame, encode_frame_into},
+    security::{
+        ControlWatchdog, FrameBudget, HandoffIsolation, current_user_sid, user_only_pipe_sddl,
+        validate_pipe_endpoint,
+    },
     shm::{ShmRingBuffer, UiaShmArena},
     tiles::{DirtyRect, decode_tile_packet, encode_tile_packet, packetize_dirty_tiles},
     uia_codec::{
@@ -19,8 +45,13 @@ use skystrike_core::{
         InstantContext, match_instant, parse_ui_target_query, resolve_ui_target_from_elements,
     },
     numbers::{BADGE_HELP, NumberCommand, parse_number_command},
+    op_journal::{OperationJournalStore, OperationResource, OperationStatus},
     parser::{LineParser, TaskTier, classify_task_tier, system_prompt_for_tier},
+    region_guard::BoundariesConfig,
     safety::{PermissionMode, SafetyDecision, SafetyGate},
+    signing::{
+        KeyStatus, PinnedKey, RELEASE_SIGNING_KEYS, ReleaseSignature, TrustAnchor, compute_key_id,
+    },
 };
 use skystrike_providers::{
     ModelVerificationState,
@@ -44,8 +75,10 @@ use skystrike_voice::{
 };
 use skystrike_win::{
     capture::DxgiScreenCapture,
+    contained_process::{ProcessIdentity, TrustedExe},
     hooks::current_cursor_pos,
     input::check_uipi_for_hwnd,
+    private_fs::{Win32SecurityOps, validate_png},
     uia_worker::{UiaPrefetchSupervisor, capture_foreground_window},
 };
 
@@ -53,9 +86,12 @@ use skystrike_win::{
 #[command(
     name = "skystrike-cli",
     version,
-    about = "SkyStrike diagnostic, IPC/codec microbenchmark, DSL dry-run, UIPI, and SkyProto self-test CLI"
+    about = "SkyStrike MCP server, coding-agent configurator, credential vault, diagnostics, and IPC/codec CLI"
 )]
 struct Cli {
+    /// Emit strictly pure machine-readable JSON on stdout (diagnostics go to stderr).
+    #[arg(long, global = true, default_value_t = false)]
+    json: bool,
     #[command(subcommand)]
     command: Command,
 }
@@ -160,6 +196,326 @@ enum Command {
     },
     /// Run head-to-head real-hardware millisecond shootout across SkyStrike's optimization paths.
     BenchShootout,
+    /// Release artifact integrity and Ed25519 signature verification commands.
+    Release {
+        #[command(subcommand)]
+        action: ReleaseCommand,
+    },
+    /// Serve SkyStrike's dual-protocol inbound MCP server (DXGI + SHM UIA + ConPTY + CDP) over stdio.
+    Mcp {
+        /// Require a live SkyStrike host IPC binding (SKYSTRIKE_IPC_ENDPOINT + SKYSTRIKE_IPC_INSTANCE).
+        #[arg(long, conflicts_with_all = ["headless", "print_config"])]
+        attach_only: bool,
+        /// Run standalone headless in-process without requiring a desktop GUI instance.
+        #[arg(long, conflicts_with_all = ["attach_only", "print_config"])]
+        headless: bool,
+        /// Print a copy/paste MCP configuration snippet for one host (or all 7 hosts if omitted).
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        print_config: Option<String>,
+        /// Execution mode for desktop actuation (default: drive).
+        #[arg(long, value_enum, default_value_t = ModeArg::Drive)]
+        mode: ModeArg,
+        /// Working directory for the persistent ConPTY terminal and shell-free FileOps.
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+    },
+    /// Atomically register SkyStrike's MCP server in a coding agent's configuration file.
+    Connect {
+        /// Host coding agent: claude-code, codex, cursor, antigravity, gemini-cli, opencode, github-copilot.
+        host: String,
+        /// Override path to the host's config file.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Override executable path registered in the host config (defaults to current skystrike-cli).
+        #[arg(long)]
+        binary: Option<PathBuf>,
+    },
+    /// Atomically remove SkyStrike's managed MCP server entry from a coding agent's configuration file.
+    Disconnect {
+        /// Host coding agent: claude-code, codex, cursor, antigravity, gemini-cli, opencode, github-copilot.
+        host: String,
+        /// Override path to the host's config file.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Expected binary path of the managed entry (defaults to current skystrike-cli).
+        #[arg(long)]
+        binary: Option<PathBuf>,
+    },
+    /// Install, uninstall, or inspect SkyStrike's SHA-256 manifest-verified SKILL.md.
+    Skill {
+        #[command(subcommand)]
+        action: SkillCommand,
+    },
+    /// Manage versioned DPAPI credential references (`sky1:...`), audit inline literals, and CAS-migrate configs.
+    Credentials {
+        /// Override vault directory (defaults to %APPDATA%\PWDS\SkyStrike\vault).
+        #[arg(long, global = true)]
+        vault_dir: Option<PathBuf>,
+        #[command(subcommand)]
+        action: CredentialsCommand,
+    },
+    /// Run live Wave A/B/C diagnostics across OS/DXGI/UIPI/MCP/ConPTY/CDP/Vault/ModelProxy/Grounder/Guardrail with typed exit codes.
+    Doctor {
+        /// Override vault directory for live DPAPI probe.
+        #[arg(long)]
+        vault_dir: Option<PathBuf>,
+    },
+    /// Inspect and verify Wave C prompt-injection input guardrails (local screener + fail-closed `/v1/checks`).
+    Guardrail {
+        #[command(subcommand)]
+        action: GuardrailCommand,
+    },
+    /// Run deterministic Wave C benchmark suites (`grounding`).
+    Bench {
+        #[command(subcommand)]
+        action: BenchCommand,
+    },
+    /// Attach an interactive detached-stdin operator console (`/pause`, `/resume`, `/stop`, `/status`, `/quit`).
+    Attach {
+        /// Optional SkyProto IPC endpoint (`\\.\pipe\skystrike-...` or Unix control socket); defaults to $SKYSTRIKE_IPC_ENDPOINT or local console.
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Execute a single slash command (`/pause`, `/resume`, `/stop`, `/status`, `/quit`) non-interactively and exit.
+        #[arg(long)]
+        once: Option<String>,
+        /// IPC exchange timeout in milliseconds (default: 2000).
+        #[arg(long, default_value_t = 2_000)]
+        timeout_ms: u32,
+        /// Forward `ControlRequest::Shutdown` to the host when `/quit` is issued.
+        #[arg(long, default_value_t = false)]
+        shutdown_host: bool,
+    },
+    /// Pure-Rust operator MP4 screen recording (`probe`, `status`, `start`, `stop`) with `ProtectedPaused` black keyframes + silence zeroing.
+    Record {
+        /// Output directory for MP4 recordings (defaults to ~/Videos/SkyStrike).
+        #[arg(long, global = true)]
+        output_dir: Option<PathBuf>,
+        /// Video frame rate in FPS (default: 30).
+        #[arg(long, global = true, default_value_t = 30)]
+        fps: u32,
+        /// Exclude SkyStrike HUD chrome (clean recording mode; fails closed if HUD leaks).
+        #[arg(long, global = true, default_value_t = false)]
+        no_hud: bool,
+        /// Disable 48 kHz dual-source AudioMixer capture.
+        #[arg(long, global = true, default_value_t = false)]
+        no_audio: bool,
+        /// Optional disk usage quota in MiB for the output directory.
+        #[arg(long, global = true)]
+        max_disk_mb: Option<u64>,
+        #[command(subcommand)]
+        action: RecordCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum RecordCommand {
+    /// Probe native H.264 + AAC Media Foundation / OS recording backend availability.
+    Probe,
+    /// Inspect the recording output directory, MP4 count, disk usage, and encoder readiness.
+    Status,
+    /// Start a bounded pure-Rust MP4 recording session with optional `ProtectedPaused` verification.
+    Start {
+        /// Recording duration in seconds before finalizing atomically (default: 5).
+        #[arg(long, default_value_t = 5)]
+        duration_secs: u64,
+        /// Immediately exercise `ProtectedPaused` black CleanPoint keyframe + PCM silence zeroing.
+        #[arg(long, default_value_t = false)]
+        protected_pause: bool,
+    },
+    /// Stop an active CLI recording session or report idle status.
+    Stop,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum GroundingModeArg {
+    SinglePass,
+    TwoPass,
+    Compare,
+}
+
+impl From<GroundingModeArg> for GroundingBenchMode {
+    fn from(value: GroundingModeArg) -> Self {
+        match value {
+            GroundingModeArg::SinglePass => Self::SinglePass,
+            GroundingModeArg::TwoPass => Self::TwoPass,
+            GroundingModeArg::Compare => Self::Compare,
+        }
+    }
+}
+
+#[derive(Debug, Subcommand)]
+enum GuardrailCommand {
+    /// Inspect active local/remote input guardrail policy and run zero-network local self-tests.
+    Status {
+        /// Optional JSON file containing an `InputRailConfig`.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Optional remote `/v1/checks` base URL override (https:// or loopback http://).
+        #[arg(long)]
+        remote_url: Option<String>,
+        /// Optional remote safety classifier model ID override.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional remote guardrails config_id override.
+        #[arg(long)]
+        config_id: Option<String>,
+        /// Enable fail-closed remote `/v1/checks` screening.
+        #[arg(long, default_value_t = false)]
+        enable_remote: bool,
+    },
+    /// Run fail-closed startup benign-probe verification against local and (when enabled) remote `/v1/checks`.
+    Verify {
+        /// Optional JSON file containing an `InputRailConfig`.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Optional remote `/v1/checks` base URL override (https:// or loopback http://).
+        #[arg(long)]
+        remote_url: Option<String>,
+        /// Optional remote safety classifier model ID override.
+        #[arg(long)]
+        model: Option<String>,
+        /// Optional remote guardrails config_id override.
+        #[arg(long)]
+        config_id: Option<String>,
+        /// Enable fail-closed remote `/v1/checks` screening.
+        #[arg(long, default_value_t = false)]
+        enable_remote: bool,
+        /// Custom benign probe phrase (defaults to "Hello").
+        #[arg(long)]
+        probe_text: Option<String>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum BenchCommand {
+    /// Run inscribed-circle GroundingBench comparing single-pass vs RefineMode::Auto 2-pass 1:1 zoom + WinRT OCR probe.
+    Grounding {
+        /// Number of dense <=20px toolbar/ribbon targets to score (3..=120).
+        #[arg(long, default_value_t = 24)]
+        cases: usize,
+        /// Fixture viewport width in pixels.
+        #[arg(long, default_value_t = 1920)]
+        width: u32,
+        /// Fixture viewport height in pixels.
+        #[arg(long, default_value_t = 1080)]
+        height: u32,
+        /// Evaluation mode: single-pass, two-pass, or compare (default).
+        #[arg(long, value_enum, default_value_t = GroundingModeArg::Compare)]
+        mode: GroundingModeArg,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum SkillCommand {
+    /// Install or upgrade embedded SKILL.md and .skystrike-skill-manifest.json.
+    Install {
+        /// Target a specific host coding agent's skills folder.
+        #[arg(long, conflicts_with_all = ["all", "shared", "dir"])]
+        host: Option<String>,
+        /// Target all 7 coding-agent hosts plus shared ~/.agents/skills/skystrike.
+        #[arg(long, conflicts_with_all = ["host", "shared", "dir"])]
+        all: bool,
+        /// Target ~/.agents/skills/skystrike (default when no target flag is set).
+        #[arg(long, conflicts_with_all = ["host", "all", "dir"])]
+        shared: bool,
+        /// Target an explicit directory path.
+        #[arg(long, conflicts_with_all = ["host", "all", "shared"])]
+        dir: Option<PathBuf>,
+        /// Overwrite locally modified or unmanaged SKILL.md files.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Remove installed SKILL.md and manifest (refuses locally modified files unless --force).
+    Uninstall {
+        #[arg(long, conflicts_with_all = ["all", "shared", "dir"])]
+        host: Option<String>,
+        #[arg(long, conflicts_with_all = ["host", "shared", "dir"])]
+        all: bool,
+        #[arg(long, conflicts_with_all = ["host", "all", "dir"])]
+        shared: bool,
+        #[arg(long, conflicts_with_all = ["host", "all", "shared"])]
+        dir: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Audit installed SKILL.md files against embedded SHA-256 and manifests.
+    Status {
+        #[arg(long, conflicts_with_all = ["all", "shared", "dir"])]
+        host: Option<String>,
+        #[arg(long, conflicts_with_all = ["host", "shared", "dir"])]
+        all: bool,
+        #[arg(long, conflicts_with_all = ["host", "all", "dir"])]
+        shared: bool,
+        #[arg(long, conflicts_with_all = ["host", "all", "shared"])]
+        dir: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum CredentialsCommand {
+    /// Run a live RAII DPAPI vault self-test probe and inspect generation journal health.
+    Doctor,
+    /// Store a secret read from stdin into the versioned DPAPI vault and print its `sky1:...` reference.
+    Put {
+        /// Credential family (`^[a-z][a-z0-9_-]{0,31}$`, e.g. `mcp-auth`, `oauth-token`).
+        #[arg(long)]
+        family: String,
+        /// Resource identifier hashed into the reference (e.g. `github`, `openai`).
+        #[arg(long)]
+        resource: String,
+        /// Read secret bytes strictly from stdin (default and only supported input channel).
+        #[arg(long, default_value_t = true)]
+        stdin: bool,
+    },
+    /// Delete a stored credential reference after verifying no active config or consumer still references it.
+    Delete {
+        /// Versioned credential reference (`sky1:<ns>:<family>:<sha256>:<gen>`).
+        #[arg(long, alias = "ref")]
+        reference: String,
+        /// Additional directories or files to scan for active consumer references.
+        #[arg(long = "scan-root")]
+        scan_roots: Vec<PathBuf>,
+    },
+    /// Audit a configuration or key file for inline secret literals versus `sky1:...` references.
+    Inspect {
+        /// Path to the JSON config or key file to audit.
+        #[arg(long)]
+        path: PathBuf,
+    },
+    /// Atomically migrate inline secret literals inside a JSON config file into the DPAPI vault with CAS protection.
+    Migrate {
+        /// Path to the JSON config file to migrate.
+        #[arg(long)]
+        path: PathBuf,
+        /// Credential family assigned to migrated secrets (default: `config-secret`).
+        #[arg(long, default_value = "config-secret")]
+        family: String,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ReleaseCommand {
+    /// Verify release directory artifacts (PE32+, ICO, PNG bomb/IEND, symlinks, forbidden files, and Ed25519 signatures).
+    VerifyArtifacts {
+        /// Release artifact directory to verify.
+        #[arg(long)]
+        dir: PathBuf,
+        /// Optional detached Ed25519 signature file (`v1:<key_id>:<sig>`).
+        #[arg(long)]
+        signature: Option<PathBuf>,
+        /// Signed payload file matching `--signature` (e.g. `skystrike-update.json`).
+        #[arg(long, requires = "signature")]
+        payload: Option<PathBuf>,
+        /// Optional hex-encoded 32-byte Ed25519 public key overriding the builtin release trust anchor.
+        #[arg(long)]
+        pubkey_hex: Option<String>,
+        /// Maximum permitted `.exe` artifact size in MiB (default: 25.0).
+        #[arg(long, default_value_t = 25.0)]
+        max_exe_mib: f64,
+        /// Optional directory in which to record an atomic hash-chained verification operation journal.
+        #[arg(long)]
+        journal_dir: Option<PathBuf>,
+    },
 }
 
 fn run_bench_ipc(iterations: usize) -> serde_json::Value {
@@ -359,12 +715,44 @@ fn run_proto_selftest() -> Result<serde_json::Value, String> {
 
     let webrtc = run_webrtc_loopback_selftest().map_err(|e| e.to_string())?;
 
+    // Verify Wave A SkyProto IPC security primitives (SDDL, FrameBudget, ControlWatchdog, HandoffIsolation).
+    let sample_pipe = skyproto::pipe::control_pipe_name(pid);
+    validate_pipe_endpoint(&sample_pipe).map_err(|e| e.to_string())?;
+    let sddl_checked = current_user_sid()
+        .and_then(|sid| user_only_pipe_sddl(&sid))
+        .is_ok();
+    let budget = FrameBudget::new(4096);
+    {
+        let reservation = budget.reserve(1024).map_err(|e| e.to_string())?;
+        if budget.used() != 1024 {
+            return Err("FrameBudget reserve accounting mismatch".into());
+        }
+        drop(reservation);
+    }
+    if budget.used() != 0 {
+        return Err("FrameBudget RAII refund mismatch".into());
+    }
+    let t0 = tokio::time::Instant::now();
+    let mut watchdog = ControlWatchdog::new(1, 1, t0);
+    let t1 = t0 + skyproto::security::HEARTBEAT_INTERVAL;
+    let challenge = watchdog
+        .poll(t1)
+        .map_err(|e| e.to_string())?
+        .ok_or("ControlWatchdog failed to emit heartbeat challenge")?;
+    watchdog.respond(challenge, t1).map_err(|e| e.to_string())?;
+    let isolation = HandoffIsolation::new();
+    let isolation_active = !isolation.is_isolated();
+
     Ok(json!({
         "status": "ok",
         "skyproto_header_bytes": SKYPROTO_HEADER_LEN,
         "shm_ring_checked": true,
         "uia_shm_arena_gen": generation,
         "tile_packet_bytes": encoded.len(),
+        "security_sddl_checked": sddl_checked,
+        "security_frame_budget_ok": true,
+        "security_watchdog_ok": !watchdog.is_control_lost(t1),
+        "security_handoff_isolation_ok": isolation_active,
         "webrtc_opus_hz": webrtc.opus_clock_hz,
         "webrtc_h264_hz": webrtc.h264_clock_hz,
         "webrtc_dcid": webrtc.dcid,
@@ -374,6 +762,362 @@ fn run_proto_selftest() -> Result<serde_json::Value, String> {
         "webrtc_h264_frames_rx": webrtc.h264_frames_received,
         "webrtc_zero_base64": webrtc.zero_base64_verified,
     }))
+}
+
+fn decode_hex_32(hex: &str) -> Result<[u8; 32], String> {
+    let trimmed = hex.trim();
+    if trimmed.len() != 64 {
+        return Err(format!(
+            "expected 64-char hex Ed25519 public key, got {} chars",
+            trimmed.len()
+        ));
+    }
+    let mut out = [0u8; 32];
+    let bytes = trimmed.as_bytes();
+    let nibble = |b: u8| -> Result<u8, String> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(format!("invalid hex character '{}'", b as char)),
+        }
+    };
+    for i in 0..32 {
+        out[i] = (nibble(bytes[2 * i])? << 4) | nibble(bytes[2 * i + 1])?;
+    }
+    Ok(out)
+}
+
+fn is_forbidden_release_artifact(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".pdb")
+        || lower.ends_with(".part")
+        || lower.ends_with(".tmp")
+        || lower.ends_with(".key")
+        || lower.ends_with(".pem")
+        || lower == "hive.md"
+        || lower == ".env"
+        || lower.starts_with(".tmp")
+}
+
+fn verify_pe32_plus_header(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 0x40 || &bytes[0..2] != b"MZ" {
+        return Err("missing DOS MZ header".into());
+    }
+    let pe_offset = u32::from_le_bytes(bytes[0x3c..0x40].try_into().unwrap()) as usize;
+    if pe_offset
+        .checked_add(26)
+        .is_none_or(|end| end > bytes.len())
+    {
+        return Err("PE header offset out of bounds".into());
+    }
+    if &bytes[pe_offset..pe_offset + 4] != b"PE\0\0" {
+        return Err("missing PE\\0\\0 signature".into());
+    }
+    let opt_magic = u16::from_le_bytes(bytes[pe_offset + 24..pe_offset + 26].try_into().unwrap());
+    if opt_magic != 0x020B {
+        return Err(format!(
+            "expected PE32+ optional header magic 0x020B, found 0x{opt_magic:04X}"
+        ));
+    }
+    Ok(())
+}
+
+fn verify_ico_header(bytes: &[u8]) -> Result<(), String> {
+    if bytes.len() < 6 {
+        return Err("truncated ICO header".into());
+    }
+    let reserved = u16::from_le_bytes([bytes[0], bytes[1]]);
+    let ico_type = u16::from_le_bytes([bytes[2], bytes[3]]);
+    let count = u16::from_le_bytes([bytes[4], bytes[5]]);
+    if reserved != 0 || ico_type != 1 || count == 0 {
+        return Err(format!(
+            "invalid ICO header (reserved={reserved}, type={ico_type}, count={count})"
+        ));
+    }
+    Ok(())
+}
+
+fn open_verified_release_file(path: &std::path::Path) -> Result<(std::fs::File, u64), String> {
+    let meta = Win32SecurityOps::reject_reparse_point(path)
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| format!("file does not exist: {}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("non-regular file rejected: {}", path.display()));
+    }
+    let mut opts = std::fs::File::options();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path).map_err(|e| format!("open failed: {e}"))?;
+    #[cfg(all(windows, not(feature = "portable-backend")))]
+    {
+        let id = Win32SecurityOps::query_file_identity(&file)
+            .map_err(|e| format!("handle identity check failed: {e}"))?;
+        if id.number_of_links != 1 {
+            return Err(format!(
+                "hardlink rejected (nNumberOfLinks={})",
+                id.number_of_links
+            ));
+        }
+    }
+    let len = file
+        .metadata()
+        .map_err(|e| format!("metadata failed: {e}"))?
+        .len();
+    Ok((file, len))
+}
+
+fn read_verified_release_bytes(path: &std::path::Path) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    let (mut file, _) = open_verified_release_file(path)?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|e| format!("read failed: {e}"))?;
+    Ok(bytes)
+}
+
+fn verify_release_artifacts(
+    dir: &std::path::Path,
+    signature: Option<&std::path::Path>,
+    payload: Option<&std::path::Path>,
+    pubkey_hex: Option<&str>,
+    max_exe_mib: f64,
+    journal_dir: Option<&std::path::Path>,
+) -> Result<serde_json::Value, String> {
+    let root_meta = Win32SecurityOps::reject_reparse_point(dir)
+        .map_err(|e| format!("root directory security check failed: {e}"))?
+        .ok_or_else(|| format!("release directory does not exist: {}", dir.display()))?;
+    if !root_meta.is_dir() {
+        return Err(format!("not a directory: {}", dir.display()));
+    }
+
+    let max_exe_bytes = (max_exe_mib.max(0.1) * 1024.0 * 1024.0) as u64;
+    let mut stack = vec![dir.to_path_buf()];
+    let mut files_checked = 0usize;
+    let mut pe_verified = 0usize;
+    let mut png_verified = 0usize;
+    let mut ico_verified = 0usize;
+    let mut violations = Vec::<String>::new();
+
+    while let Some(current) = stack.pop() {
+        let entries = std::fs::read_dir(&current)
+            .map_err(|e| format!("read_dir({}) failed: {e}", current.display()))?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| format!("directory entry error: {e}"))?;
+            let path = entry.path();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let rel = path
+                .strip_prefix(dir)
+                .unwrap_or(&path)
+                .display()
+                .to_string();
+
+            let meta = match Win32SecurityOps::reject_reparse_point(&path) {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    violations.push(format!("{rel}: disappeared during verification"));
+                    continue;
+                }
+                Err(e) => {
+                    violations.push(format!("{rel}: {e}"));
+                    continue;
+                }
+            };
+
+            if is_forbidden_release_artifact(&name) {
+                violations.push(format!("{rel}: forbidden release artifact"));
+                continue;
+            }
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if !meta.is_file() {
+                violations.push(format!("{rel}: non-regular file rejected"));
+                continue;
+            }
+
+            let (mut file, file_len) = match open_verified_release_file(&path) {
+                Ok(opened) => opened,
+                Err(e) => {
+                    violations.push(format!("{rel}: {e}"));
+                    continue;
+                }
+            };
+
+            files_checked += 1;
+            let ext = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            match ext.as_str() {
+                "exe" | "dll" => {
+                    if ext == "exe" && file_len > max_exe_bytes {
+                        violations.push(format!(
+                            "{rel}: executable size {:.2} MiB exceeds {:.2} MiB ceiling",
+                            file_len as f64 / (1024.0 * 1024.0),
+                            max_exe_mib
+                        ));
+                    }
+                    let mut bytes = Vec::new();
+                    match std::io::Read::read_to_end(&mut file, &mut bytes) {
+                        Ok(_) => {
+                            if let Err(e) = verify_pe32_plus_header(&bytes) {
+                                violations.push(format!("{rel}: invalid PE32+: {e}"));
+                            } else {
+                                pe_verified += 1;
+                            }
+                        }
+                        Err(e) => violations.push(format!("{rel}: read failed: {e}")),
+                    }
+                }
+                "png" => {
+                    let mut bytes = Vec::new();
+                    match std::io::Read::read_to_end(&mut file, &mut bytes) {
+                        Ok(_) => {
+                            if let Err(e) = validate_png(&bytes) {
+                                violations.push(format!("{rel}: PNG validation failed: {e}"));
+                            } else {
+                                png_verified += 1;
+                            }
+                        }
+                        Err(e) => violations.push(format!("{rel}: read failed: {e}")),
+                    }
+                }
+                "ico" => {
+                    let mut bytes = Vec::new();
+                    match std::io::Read::read_to_end(&mut file, &mut bytes) {
+                        Ok(_) => {
+                            if let Err(e) = verify_ico_header(&bytes) {
+                                violations.push(format!("{rel}: invalid ICO: {e}"));
+                            } else {
+                                ico_verified += 1;
+                            }
+                        }
+                        Err(e) => violations.push(format!("{rel}: read failed: {e}")),
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // Optional explicit or auto-discovered detached Ed25519 signature verification.
+    let auto_payload = dir.join("skystrike-update.json");
+    let auto_sig = dir.join("skystrike-update.json.sig");
+    let effective_sig = signature
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| auto_sig.is_file().then_some(auto_sig));
+    let effective_payload = payload
+        .map(std::path::Path::to_path_buf)
+        .or_else(|| auto_payload.is_file().then_some(auto_payload));
+
+    let mut signature_verified = false;
+    let mut verified_key_label: Option<String> = None;
+
+    if let Some(sig_path) = effective_sig {
+        let Some(payload_path) = effective_payload else {
+            violations.push(format!(
+                "signature {} present without matching payload",
+                sig_path.display()
+            ));
+            return Err(format!(
+                "release verification failed with {} violation(s): {}",
+                violations.len(),
+                violations.join("; ")
+            ));
+        };
+        let sig_bytes = read_verified_release_bytes(&sig_path)
+            .map_err(|e| format!("signature {} security/read error: {e}", sig_path.display()))?;
+        let sig_raw = String::from_utf8(sig_bytes)
+            .map_err(|e| format!("signature {} is not valid UTF-8: {e}", sig_path.display()))?;
+        let payload_bytes = read_verified_release_bytes(&payload_path).map_err(|e| {
+            format!(
+                "payload {} security/read error: {e}",
+                payload_path.display()
+            )
+        })?;
+        let parsed_sig = ReleaseSignature::parse_wire_str(&sig_raw)
+            .map_err(|e| format!("invalid detached signature {}: {e}", sig_path.display()))?;
+
+        let verify_res = if let Some(hex_key) = pubkey_hex {
+            let pk = decode_hex_32(hex_key)?;
+            let pinned = [PinnedKey {
+                key_id: compute_key_id(&pk),
+                public_key: pk,
+                status: KeyStatus::Active,
+                label: "cli-override-pubkey",
+            }];
+            let anchor = TrustAnchor::new(&pinned).map_err(|e| e.to_string())?;
+            anchor.verify_update(&payload_bytes, &parsed_sig)
+        } else {
+            TrustAnchor::builtin_release().verify_update(&payload_bytes, &parsed_sig)
+        };
+        match verify_res {
+            Ok(verified) => {
+                signature_verified = true;
+                verified_key_label = Some(verified.label.to_owned());
+            }
+            Err(e) => violations.push(format!("Ed25519 signature verification failed: {e}")),
+        }
+    }
+
+    if let Some(jdir) = journal_dir {
+        let journal_file = jdir.join("release-verify.jsonl");
+        let mut store =
+            OperationJournalStore::open_or_create(&journal_file).map_err(|e| e.to_string())?;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let op_id = format!("release-verify-{now_ms}");
+        let res = OperationResource::new("release", "artifacts").map_err(|e| e.to_string())?;
+        let status = if violations.is_empty() {
+            OperationStatus::Completed
+        } else {
+            OperationStatus::Failed
+        };
+        let summary_payload = skystrike_core::ledger::json_codec::JsonValue::object([(
+            "files_checked",
+            skystrike_core::ledger::json_codec::JsonValue::UInt(files_checked as u64),
+        )]);
+        store
+            .append_begin(
+                &op_id,
+                res,
+                "verify_artifacts",
+                "verifying",
+                summary_payload.clone(),
+                now_ms,
+            )
+            .map_err(|e| format!("operation journal begin failed: {e}"))?;
+        store
+            .append_terminal(&op_id, "finished", status, summary_payload, now_ms)
+            .map_err(|e| format!("operation journal finish failed: {e}"))?;
+    }
+
+    let report = json!({
+        "status": if violations.is_empty() { "verified" } else { "failed" },
+        "dir": dir,
+        "files_checked": files_checked,
+        "pe32_plus_verified": pe_verified,
+        "png_verified": png_verified,
+        "ico_verified": ico_verified,
+        "signature_verified": signature_verified,
+        "verified_key_label": verified_key_label,
+        "max_exe_mib": max_exe_mib,
+        "violations": violations,
+    });
+    if !violations.is_empty() {
+        return Err(serde_json::to_string_pretty(&report).unwrap());
+    }
+    Ok(report)
 }
 
 fn saved_model() -> ActiveModelConfig {
@@ -661,6 +1405,13 @@ fn main() {
                 })
                 .collect();
             let tts_voices = enumerate_tts_voices();
+            let trust_anchor_keys: Vec<serde_json::Value> = RELEASE_SIGNING_KEYS
+                .iter()
+                .map(|k| json!({ "label": k.label, "status": k.status }))
+                .collect();
+            let self_identity = ProcessIdentity::query_pid(std::process::id()).ok();
+            let system32_dir = TrustedExe::system32_dir().ok();
+            let default_boundaries = BoundariesConfig::default();
             let report = json!({
                 "version": env!("CARGO_PKG_VERSION"),
                 "skyproto_header_bytes": SKYPROTO_HEADER_LEN,
@@ -672,6 +1423,10 @@ fn main() {
                 "wasapi_endpoints": endpoints,
                 "default_mix_format": mix,
                 "gpu_adapters": gpus,
+                "release_trust_anchor": trust_anchor_keys,
+                "system32_dir": system32_dir,
+                "process_identity": self_identity,
+                "boundaries_protect_password_managers": default_boundaries.protect_password_managers,
                 "uipi": uipi.map(|u| json!({
                     "caller_rid": format!("0x{:04X}", u.caller_rid),
                     "target_rid": format!("0x{:04X}", u.target_rid),
@@ -1018,6 +1773,295 @@ fn main() {
             });
             println!("{}", serde_json::to_string_pretty(&report).unwrap());
         }
+        Command::Release { action } => match action {
+            ReleaseCommand::VerifyArtifacts {
+                dir,
+                signature,
+                payload,
+                pubkey_hex,
+                max_exe_mib,
+                journal_dir,
+            } => match verify_release_artifacts(
+                &dir,
+                signature.as_deref(),
+                payload.as_deref(),
+                pubkey_hex.as_deref(),
+                max_exe_mib,
+                journal_dir.as_deref(),
+            ) {
+                Ok(report) => {
+                    println!("{}", serde_json::to_string_pretty(&report).unwrap());
+                }
+                Err(err) => {
+                    eprintln!("{err}");
+                    ExitStatusCode::Runtime.exit();
+                }
+            },
+        },
+        Command::Mcp {
+            attach_only,
+            headless,
+            print_config,
+            mode,
+            cwd,
+        } => {
+            let print_cfg = print_config.map(|raw| {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_owned())
+                }
+            });
+            let code = run_mcp_command(McpCommandOptions {
+                attach_only,
+                headless,
+                print_config: print_cfg,
+                mode: mode.into(),
+                cwd,
+                json: cli.json,
+            });
+            if code != ExitStatusCode::Ok {
+                code.exit();
+            }
+        }
+        Command::Connect {
+            host,
+            config,
+            binary,
+        } => {
+            let code = run_connect(&host, binary.as_deref(), config.as_deref(), cli.json);
+            if code != ExitStatusCode::Ok {
+                code.exit();
+            }
+        }
+        Command::Disconnect {
+            host,
+            config,
+            binary,
+        } => {
+            let code = run_disconnect(&host, binary.as_deref(), config.as_deref(), cli.json);
+            if code != ExitStatusCode::Ok {
+                code.exit();
+            }
+        }
+        Command::Skill { action } => {
+            let code = match action {
+                SkillCommand::Install {
+                    host,
+                    all,
+                    shared,
+                    dir,
+                    force,
+                } => run_skill(
+                    SkillAction::Install,
+                    host.as_deref(),
+                    all,
+                    shared,
+                    dir.as_deref(),
+                    force,
+                    cli.json,
+                ),
+                SkillCommand::Uninstall {
+                    host,
+                    all,
+                    shared,
+                    dir,
+                    force,
+                } => run_skill(
+                    SkillAction::Uninstall,
+                    host.as_deref(),
+                    all,
+                    shared,
+                    dir.as_deref(),
+                    force,
+                    cli.json,
+                ),
+                SkillCommand::Status {
+                    host,
+                    all,
+                    shared,
+                    dir,
+                } => run_skill(
+                    SkillAction::Status,
+                    host.as_deref(),
+                    all,
+                    shared,
+                    dir.as_deref(),
+                    false,
+                    cli.json,
+                ),
+            };
+            if code != ExitStatusCode::Ok {
+                code.exit();
+            }
+        }
+        Command::Credentials { vault_dir, action } => {
+            let code = match action {
+                CredentialsCommand::Doctor => match open_live_vault(vault_dir.as_deref()) {
+                    Ok(vault) => run_credentials_doctor(&vault, cli.json).1,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        ExitStatusCode::Unavailable
+                    }
+                },
+                CredentialsCommand::Put {
+                    family,
+                    resource,
+                    stdin: _,
+                } => run_credentials_put_stdin(vault_dir.as_deref(), &family, &resource, cli.json),
+                CredentialsCommand::Delete {
+                    reference,
+                    scan_roots,
+                } => match open_live_vault(vault_dir.as_deref()) {
+                    Ok(vault) => {
+                        run_credentials_delete(&vault, &reference, &scan_roots, cli.json).1
+                    }
+                    Err(e) => {
+                        eprintln!("{e}");
+                        ExitStatusCode::Unavailable
+                    }
+                },
+                CredentialsCommand::Inspect { path } => run_credentials_inspect(&path, cli.json).1,
+                CredentialsCommand::Migrate { path, family } => {
+                    match open_live_vault(vault_dir.as_deref()) {
+                        Ok(vault) => run_credentials_migrate(&vault, &path, &family, cli.json).1,
+                        Err(e) => {
+                            eprintln!("{e}");
+                            ExitStatusCode::Unavailable
+                        }
+                    }
+                }
+            };
+            if code != ExitStatusCode::Ok {
+                code.exit();
+            }
+        }
+        Command::Doctor { vault_dir } => {
+            let code = run_doctor(vault_dir.as_deref(), cli.json);
+            if code != ExitStatusCode::Ok {
+                code.exit();
+            }
+        }
+        Command::Guardrail { action } => {
+            let code = match action {
+                GuardrailCommand::Status {
+                    config,
+                    remote_url,
+                    model,
+                    config_id,
+                    enable_remote,
+                } => run_guardrail_status(
+                    &GuardrailCliOptions {
+                        config_path: config,
+                        remote_url,
+                        model,
+                        config_id,
+                        enable_remote,
+                        probe_text: None,
+                    },
+                    cli.json,
+                ),
+                GuardrailCommand::Verify {
+                    config,
+                    remote_url,
+                    model,
+                    config_id,
+                    enable_remote,
+                    probe_text,
+                } => run_guardrail_verify(
+                    &GuardrailCliOptions {
+                        config_path: config,
+                        remote_url,
+                        model,
+                        config_id,
+                        enable_remote,
+                        probe_text,
+                    },
+                    cli.json,
+                ),
+            };
+            if code != ExitStatusCode::Ok {
+                code.exit();
+            }
+        }
+        Command::Bench { action } => {
+            let code = match action {
+                BenchCommand::Grounding {
+                    cases,
+                    width,
+                    height,
+                    mode,
+                } => run_bench_grounding(
+                    &GroundingBenchOptions {
+                        cases,
+                        width,
+                        height,
+                        mode: mode.into(),
+                    },
+                    cli.json,
+                ),
+            };
+            if code != ExitStatusCode::Ok {
+                code.exit();
+            }
+        }
+        Command::Attach {
+            endpoint,
+            once,
+            timeout_ms,
+            shutdown_host,
+        } => {
+            let code = run_attach(
+                &AttachCliOptions {
+                    endpoint,
+                    once,
+                    timeout_ms,
+                    shutdown_host,
+                },
+                cli.json,
+            );
+            if code != ExitStatusCode::Ok {
+                code.exit();
+            }
+        }
+        Command::Record {
+            output_dir,
+            fps,
+            no_hud,
+            no_audio,
+            max_disk_mb,
+            action,
+        } => {
+            let opts = RecordCliOptions {
+                output_dir,
+                fps,
+                include_hud: !no_hud,
+                capture_audio: !no_audio,
+                max_disk_mb,
+                prefer_hardware: true,
+            };
+            let rec_action = match action {
+                RecordCommand::Probe => RecordAction::Probe,
+                RecordCommand::Status => RecordAction::Status,
+                RecordCommand::Start {
+                    duration_secs,
+                    protected_pause,
+                } => RecordAction::Start {
+                    duration_secs,
+                    protected_pause,
+                },
+                RecordCommand::Stop => RecordAction::Stop,
+            };
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build tokio runtime for skystrike-cli record");
+            let code = rt.block_on(run_record(rec_action, &opts, cli.json));
+            if code != ExitStatusCode::Ok {
+                code.exit();
+            }
+        }
     }
 }
 
@@ -1044,6 +2088,57 @@ mod tests {
                 verify_provider: Some(id), output: Some(path), approve_downloads: false, verify_codex: false, ..
             } if id == "chatgpt" && path == std::path::Path::new("report.json")));
         }
+    }
+
+    #[test]
+    fn wave_d_attach_and_record_subcommands_parse_cleanly() {
+        let attach = Cli::try_parse_from([
+            "skystrike-cli",
+            "--json",
+            "attach",
+            "--once",
+            "/pause",
+            "--timeout-ms",
+            "1500",
+        ])
+        .unwrap();
+        assert!(attach.json);
+        assert!(matches!(
+            attach.command,
+            Command::Attach {
+                once: Some(ref cmd),
+                timeout_ms: 1500,
+                shutdown_host: false,
+                ..
+            } if cmd == "/pause"
+        ));
+
+        let record = Cli::try_parse_from([
+            "skystrike-cli",
+            "--json",
+            "record",
+            "--fps",
+            "60",
+            "--no-hud",
+            "start",
+            "--duration-secs",
+            "10",
+            "--protected-pause",
+        ])
+        .unwrap();
+        assert!(record.json);
+        assert!(matches!(
+            record.command,
+            Command::Record {
+                fps: 60,
+                no_hud: true,
+                action: RecordCommand::Start {
+                    duration_secs: 10,
+                    protected_pause: true,
+                },
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -1178,5 +2273,267 @@ mod tests {
         assert!(!blocked);
         assert_eq!(line[0]["decision"], "confirm");
         assert!(evaluate_commands([Ok(cmd)], Some(AgentMode::Drive), PermissionMode::Auto).1);
+    }
+
+    fn minimal_valid_pe32_plus() -> Vec<u8> {
+        let mut buf = vec![0u8; 0x80];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3c..0x40].copy_from_slice(&0x40u32.to_le_bytes());
+        buf[0x40..0x44].copy_from_slice(b"PE\0\0");
+        buf[0x40 + 24..0x40 + 26].copy_from_slice(&0x020Bu16.to_le_bytes());
+        buf
+    }
+
+    fn minimal_valid_ico() -> Vec<u8> {
+        vec![0, 0, 1, 0, 1, 0, 16, 16, 0, 0, 1, 0, 32, 0]
+    }
+
+    fn minimal_valid_png_1x1() -> Vec<u8> {
+        // Pre-validated 1x1 RGBA PNG (signature + IHDR + stored zlib IDAT + exact IEND).
+        let mut png = Vec::new();
+        png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        let append_chunk = |out: &mut Vec<u8>, ctype: &[u8; 4], data: &[u8]| {
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(ctype);
+            out.extend_from_slice(data);
+            let mut crc: u32 = 0xFFFF_FFFF;
+            for &b in ctype.iter().chain(data.iter()) {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 {
+                        (crc >> 1) ^ 0xEDB8_8320
+                    } else {
+                        crc >> 1
+                    };
+                }
+            }
+            out.extend_from_slice(&(!crc).to_be_bytes());
+        };
+        let mut ihdr = [0u8; 13];
+        ihdr[0..4].copy_from_slice(&1u32.to_be_bytes());
+        ihdr[4..8].copy_from_slice(&1u32.to_be_bytes());
+        ihdr[8] = 8; // bit depth
+        ihdr[9] = 6; // RGBA
+        append_chunk(&mut png, b"IHDR", &ihdr);
+        // zlib stream: CMF=0x78, FLG=0x01, stored block of 5 bytes [filter=0, R, G, B, A], Adler-32.
+        let raw = [0u8, 10, 20, 30, 255];
+        let mut s1: u32 = 1;
+        let mut s2: u32 = 0;
+        for &b in &raw {
+            s1 = (s1 + u32::from(b)) % 65521;
+            s2 = (s2 + s1) % 65521;
+        }
+        let adler = (s2 << 16) | s1;
+        let mut zlib = vec![0x78, 0x01, 0x01, 0x05, 0x00, 0xFA, 0xFF];
+        zlib.extend_from_slice(&raw);
+        zlib.extend_from_slice(&adler.to_be_bytes());
+        append_chunk(&mut png, b"IDAT", &zlib);
+        append_chunk(&mut png, b"IEND", &[]);
+        png
+    }
+
+    #[test]
+    fn release_verify_artifacts_validates_pe_png_ico_forbidden_files_and_ed25519_sig() {
+        let dir = std::env::temp_dir().join(format!(
+            "skystrike-release-verify-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        std::fs::write(dir.join("skystrike.exe"), minimal_valid_pe32_plus()).unwrap();
+        std::fs::write(dir.join("icon.ico"), minimal_valid_ico()).unwrap();
+        std::fs::write(dir.join("preview.png"), minimal_valid_png_1x1()).unwrap();
+
+        // Sign update manifest with deterministic Ed25519 key.
+        let key = skystrike_core::signing::Ed25519SigningKey::from_seed([0x42u8; 32]);
+        let payload_bytes = br#"{"version":"0.5.0","sha256":"abc123"}"#;
+        let sig = key.sign_update(payload_bytes);
+        let payload_path = dir.join("skystrike-update.json");
+        let sig_path = dir.join("skystrike-update.json.sig");
+        std::fs::write(&payload_path, payload_bytes).unwrap();
+        std::fs::write(&sig_path, sig.to_wire_string()).unwrap();
+
+        let pubkey_hex: String = key
+            .public_key()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+
+        // CLI argument parser check.
+        let parsed = Cli::try_parse_from([
+            "skystrike-cli",
+            "release",
+            "verify-artifacts",
+            "--dir",
+            dir.to_str().unwrap(),
+            "--pubkey-hex",
+            &pubkey_hex,
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Command::Release {
+                action: ReleaseCommand::VerifyArtifacts { .. }
+            }
+        ));
+
+        // 1. Clean directory + valid Ed25519 signature passes.
+        let ok = verify_release_artifacts(&dir, None, None, Some(&pubkey_hex), 25.0, None)
+            .expect("valid release artifacts should pass");
+        assert_eq!(ok["status"], "verified");
+        assert_eq!(ok["pe32_plus_verified"], 1);
+        assert_eq!(ok["png_verified"], 1);
+        assert_eq!(ok["ico_verified"], 1);
+        assert_eq!(ok["signature_verified"], true);
+
+        // 2. Tampered update payload fails signature check.
+        std::fs::write(&payload_path, br#"{"version":"0.5.0","sha256":"evil!!"}"#).unwrap();
+        let err =
+            verify_release_artifacts(&dir, None, None, Some(&pubkey_hex), 25.0, None).unwrap_err();
+        assert!(
+            err.contains("Ed25519 signature verification failed"),
+            "{err}"
+        );
+        std::fs::write(&payload_path, payload_bytes).unwrap();
+
+        // 3. Trailing bytes after PNG IEND fail validation.
+        let mut bad_png = minimal_valid_png_1x1();
+        bad_png.extend_from_slice(b"trailing-polyglot");
+        std::fs::write(dir.join("preview.png"), bad_png).unwrap();
+        let err =
+            verify_release_artifacts(&dir, None, None, Some(&pubkey_hex), 25.0, None).unwrap_err();
+        assert!(err.contains("PNG validation failed"), "{err}");
+        std::fs::write(dir.join("preview.png"), minimal_valid_png_1x1()).unwrap();
+
+        // 4. Forbidden .pdb file fails verification.
+        std::fs::write(dir.join("skystrike.pdb"), b"debug symbols").unwrap();
+        let err =
+            verify_release_artifacts(&dir, None, None, Some(&pubkey_hex), 25.0, None).unwrap_err();
+        assert!(err.contains("forbidden release artifact"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wave_b_cli_subcommands_parse_all_flags_cleanly() {
+        // mcp modes
+        assert!(Cli::try_parse_from(["skystrike-cli", "mcp"]).is_ok());
+        assert!(Cli::try_parse_from(["skystrike-cli", "mcp", "--attach-only"]).is_ok());
+        assert!(Cli::try_parse_from(["skystrike-cli", "mcp", "--headless"]).is_ok());
+        assert!(Cli::try_parse_from(["skystrike-cli", "mcp", "--print-config"]).is_ok());
+        assert!(Cli::try_parse_from(["skystrike-cli", "mcp", "--print-config", "codex"]).is_ok());
+        assert!(
+            Cli::try_parse_from(["skystrike-cli", "mcp", "--attach-only", "--headless"]).is_err()
+        );
+
+        // connect & disconnect for all 7 hosts
+        for host in [
+            "claude-code",
+            "codex",
+            "cursor",
+            "antigravity",
+            "gemini-cli",
+            "opencode",
+            "github-copilot",
+        ] {
+            assert!(Cli::try_parse_from(["skystrike-cli", "connect", host]).is_ok());
+            assert!(Cli::try_parse_from(["skystrike-cli", "disconnect", host, "--json"]).is_ok());
+        }
+
+        // skill install|uninstall|status
+        assert!(Cli::try_parse_from(["skystrike-cli", "skill", "install", "--all"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "skystrike-cli",
+                "skill",
+                "uninstall",
+                "--host",
+                "codex",
+                "--force"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["skystrike-cli", "skill", "status", "--json"]).is_ok());
+
+        // credentials doctor|put|delete|inspect|migrate
+        assert!(Cli::try_parse_from(["skystrike-cli", "credentials", "doctor", "--json"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "skystrike-cli",
+                "credentials",
+                "put",
+                "--family",
+                "mcp-auth",
+                "--resource",
+                "github",
+                "--stdin"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "skystrike-cli",
+                "credentials",
+                "delete",
+                "--reference",
+                "sky1:0123456789abcdef0123456789abcdef:mcp-auth:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef:0123456789abcdef0123456789abcdef"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "skystrike-cli",
+                "credentials",
+                "inspect",
+                "--path",
+                "mcp.json"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "skystrike-cli",
+                "credentials",
+                "migrate",
+                "--path",
+                "mcp.json"
+            ])
+            .is_ok()
+        );
+
+        // doctor --json (both before and after subcommand)
+        let d1 = Cli::try_parse_from(["skystrike-cli", "doctor", "--json"]).unwrap();
+        assert!(d1.json);
+        let d2 = Cli::try_parse_from(["skystrike-cli", "--json", "doctor"]).unwrap();
+        assert!(d2.json);
+
+        // Wave C: guardrail {status, verify} and bench grounding
+        assert!(Cli::try_parse_from(["skystrike-cli", "guardrail", "status", "--json"]).is_ok());
+        assert!(
+            Cli::try_parse_from([
+                "skystrike-cli",
+                "guardrail",
+                "verify",
+                "--remote-url",
+                "http://127.0.0.1:8000",
+                "--probe-text",
+                "Hello"
+            ])
+            .is_ok()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "skystrike-cli",
+                "bench",
+                "grounding",
+                "--cases",
+                "24",
+                "--mode",
+                "compare",
+                "--json"
+            ])
+            .is_ok()
+        );
     }
 }

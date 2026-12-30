@@ -544,12 +544,47 @@ impl WinInputInjector {
         Ok(())
     }
 
+    /// Exact integer center-of-pixel coordinate mapping into Win32 16-bit
+    /// `MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK` space via `skystrike_core::hold`.
+    pub fn map_sendinput_point(
+        x: i32,
+        y: i32,
+        vx: i32,
+        vy: i32,
+        vw: u32,
+        vh: u32,
+    ) -> Result<(i32, i32), skystrike_core::hold::CoordinateError> {
+        skystrike_core::hold::map_point_to_sendinput(x, y, vx, vy, vw, vh)
+    }
+
+    /// Runs fail-closed under-DPI-guard visual preflight on `target_hwnd` at optional `point`.
+    pub fn preflight_target_window(
+        target_hwnd: isize,
+        point: Option<(i32, i32)>,
+        policy: &crate::preflight::PreflightPolicy,
+    ) -> Result<crate::preflight::VisualPreflightFacts, WinError> {
+        let _pixels = crate::preflight::PhysicalPixels::enter()?;
+        let pts: Vec<(i32, i32)> = point.into_iter().collect();
+        let facts = crate::preflight::probe_visual_preflight(target_hwnd, &pts)?;
+        facts
+            .evaluate(*policy)
+            .map_err(|failure| WinError::PrivacyBlocked(failure.to_string()))?;
+        Ok(facts)
+    }
+
     fn ensure_safe(&self) -> Result<(), String> {
         if self.safety.is_aborted() {
             return Err(self.safety.abort_message().into());
         }
         if self.safety.is_user_takeover() || self.generation != self.safety.turn_cancel_gen() {
             return Err("Turn cancelled or physical user takeover".into());
+        }
+        #[cfg(windows)]
+        {
+            let desktop = crate::preflight::probe_input_desktop();
+            if desktop.secure_desktop_suspected {
+                return Err("Secure desktop (UAC/Winlogon) is active".into());
+            }
         }
         if self
             .window

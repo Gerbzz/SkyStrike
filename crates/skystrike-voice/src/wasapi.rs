@@ -1002,20 +1002,57 @@ pub fn enumerate_wasapi_endpoints() -> Result<Vec<AudioEndpointInfo>, VoiceError
     }
     #[cfg(not(windows))]
     {
-        Ok(vec![
-            AudioEndpointInfo {
-                id: "mock-mic-0".into(),
+        use cpal::traits::{DeviceTrait, HostTrait};
+        let host = cpal::default_host();
+        let mut out = Vec::new();
+
+        let default_in_name = host.default_input_device().and_then(|d| d.name().ok());
+        if let Ok(inputs) = host.input_devices() {
+            for (idx, dev) in inputs.enumerate() {
+                let name = dev
+                    .name()
+                    .unwrap_or_else(|_| format!("Input Device {}", idx + 1));
+                let is_default = default_in_name.as_deref() == Some(name.as_str());
+                out.push(AudioEndpointInfo {
+                    id: format!("cpal-in:{name}"),
+                    name,
+                    is_capture: true,
+                    is_default,
+                });
+            }
+        }
+
+        let default_out_name = host.default_output_device().and_then(|d| d.name().ok());
+        if let Ok(outputs) = host.output_devices() {
+            for (idx, dev) in outputs.enumerate() {
+                let name = dev
+                    .name()
+                    .unwrap_or_else(|_| format!("Output Device {}", idx + 1));
+                let is_default = default_out_name.as_deref() == Some(name.as_str());
+                out.push(AudioEndpointInfo {
+                    id: format!("cpal-out:{name}"),
+                    name,
+                    is_capture: false,
+                    is_default,
+                });
+            }
+        }
+
+        if out.is_empty() {
+            out.push(AudioEndpointInfo {
+                id: "cpal-in:default".into(),
                 name: "Default Microphone".into(),
                 is_capture: true,
                 is_default: true,
-            },
-            AudioEndpointInfo {
-                id: "mock-spk-0".into(),
+            });
+            out.push(AudioEndpointInfo {
+                id: "cpal-out:default".into(),
                 name: "Default Playback".into(),
                 is_capture: false,
                 is_default: true,
-            },
-        ])
+            });
+        }
+        Ok(out)
     }
 }
 
@@ -1109,6 +1146,13 @@ pub fn probe_default_wasapi_mix_format() -> Result<(u32, u16), VoiceError> {
     }
     #[cfg(not(windows))]
     {
+        use cpal::traits::{DeviceTrait, HostTrait};
+        let host = cpal::default_host();
+        if let Some(dev) = host.default_input_device()
+            && let Ok(cfg) = dev.default_input_config()
+        {
+            return Ok((cfg.sample_rate().0, cfg.channels()));
+        }
         Ok((48_000, 1))
     }
 }
@@ -1392,12 +1436,174 @@ impl WasapiCaptureStream {
 
         #[cfg(not(windows))]
         {
-            let _ = (tx, endpoint);
+            use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+            let (ready_tx, ready_rx) =
+                std::sync::mpsc::sync_channel::<Result<(u32, u16), VoiceError>>(1);
+            let worker_stop = Arc::clone(&stop);
+            let handle = std::thread::Builder::new()
+                .name("skystrike-cpal-capture".into())
+                .spawn(move || {
+                    let host = cpal::default_host();
+                    let target_name = endpoint
+                        .as_deref()
+                        .map(|s| s.strip_prefix("cpal-in:").unwrap_or(s));
+                    let device = target_name
+                        .and_then(|wanted| {
+                            host.input_devices().ok().and_then(|mut devs| {
+                                devs.find(|d| d.name().ok().as_deref() == Some(wanted))
+                            })
+                        })
+                        .or_else(|| host.default_input_device());
+                    let Some(device) = device else {
+                        let _ = ready_tx.send(Err(VoiceError::AudioDevice(
+                            "No cpal input audio device available".into(),
+                        )));
+                        return;
+                    };
+                    let supported = match device.default_input_config() {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(VoiceError::AudioDevice(format!(
+                                "cpal default_input_config: {e}"
+                            ))));
+                            return;
+                        }
+                    };
+                    let sample_rate = supported.sample_rate().0.max(8_000);
+                    let channels = supported.channels().max(1);
+                    let sample_format = supported.sample_format();
+                    let config: cpal::StreamConfig = supported.into();
+                    let resampler =
+                        Arc::new(Mutex::new(StreamingResampler::new(sample_rate, 16_000)));
+                    let scratch = Arc::new(Mutex::new(Vec::<i16>::with_capacity(
+                        (sample_rate as usize / 20).max(512),
+                    )));
+                    let err_fn = |err| {
+                        tracing::warn!(error = %err, "cpal input stream error");
+                    };
+                    let stream_res = match sample_format {
+                        cpal::SampleFormat::F32 => {
+                            let tx_c = tx.clone();
+                            let rs = Arc::clone(&resampler);
+                            let sc = Arc::clone(&scratch);
+                            let st = Arc::clone(&worker_stop);
+                            device.build_input_stream(
+                                &config,
+                                move |data: &[f32], _| {
+                                    if st.is_stopped() {
+                                        return;
+                                    }
+                                    let mut mono = sc.lock().unwrap_or_else(|e| e.into_inner());
+                                    downmix_f32_to_mono_i16_into(data, channels, &mut mono);
+                                    let chunk =
+                                        rs.lock().unwrap_or_else(|e| e.into_inner()).push(&mono);
+                                    if !chunk.is_empty() {
+                                        let _ = tx_c.send(chunk);
+                                    }
+                                },
+                                err_fn,
+                                None,
+                            )
+                        }
+                        cpal::SampleFormat::I16 => {
+                            let tx_c = tx.clone();
+                            let rs = Arc::clone(&resampler);
+                            let sc = Arc::clone(&scratch);
+                            let st = Arc::clone(&worker_stop);
+                            device.build_input_stream(
+                                &config,
+                                move |data: &[i16], _| {
+                                    if st.is_stopped() {
+                                        return;
+                                    }
+                                    let mut mono = sc.lock().unwrap_or_else(|e| e.into_inner());
+                                    downmix_i16_to_mono_i16_into(data, channels, &mut mono);
+                                    let chunk =
+                                        rs.lock().unwrap_or_else(|e| e.into_inner()).push(&mono);
+                                    if !chunk.is_empty() {
+                                        let _ = tx_c.send(chunk);
+                                    }
+                                },
+                                err_fn,
+                                None,
+                            )
+                        }
+                        cpal::SampleFormat::U16 => {
+                            let tx_c = tx.clone();
+                            let rs = Arc::clone(&resampler);
+                            let sc = Arc::clone(&scratch);
+                            let st = Arc::clone(&worker_stop);
+                            device.build_input_stream(
+                                &config,
+                                move |data: &[u16], _| {
+                                    if st.is_stopped() {
+                                        return;
+                                    }
+                                    let converted: Vec<i16> = data
+                                        .iter()
+                                        .map(|&s| (i32::from(s) - 32768) as i16)
+                                        .collect();
+                                    let mut mono = sc.lock().unwrap_or_else(|e| e.into_inner());
+                                    downmix_i16_to_mono_i16_into(&converted, channels, &mut mono);
+                                    let chunk =
+                                        rs.lock().unwrap_or_else(|e| e.into_inner()).push(&mono);
+                                    if !chunk.is_empty() {
+                                        let _ = tx_c.send(chunk);
+                                    }
+                                },
+                                err_fn,
+                                None,
+                            )
+                        }
+                        other => {
+                            let _ = ready_tx.send(Err(VoiceError::AudioDevice(format!(
+                                "Unsupported cpal input sample format: {other:?}"
+                            ))));
+                            return;
+                        }
+                    };
+                    let stream = match stream_res {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(VoiceError::AudioDevice(format!(
+                                "cpal build_input_stream: {e}"
+                            ))));
+                            return;
+                        }
+                    };
+                    if let Err(e) = stream.play() {
+                        let _ = ready_tx.send(Err(VoiceError::AudioDevice(format!(
+                            "cpal capture play: {e}"
+                        ))));
+                        return;
+                    }
+                    let _ = ready_tx.send(Ok((sample_rate, channels)));
+                    while !worker_stop.is_stopped() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    drop(stream);
+                })
+                .map_err(|e| VoiceError::AudioDevice(format!("Spawn cpal capture: {e}")))?;
+
+            let (mix_sample_rate, mix_channels) = match ready_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| VoiceError::AudioDevice("cpal capture startup timed out".into()))?
+            {
+                Ok(fmt) => fmt,
+                Err(err) => {
+                    stop_audio_worker(
+                        &stop,
+                        &mut Some(handle),
+                        Instant::now() + Duration::from_millis(90),
+                    );
+                    return Err(err);
+                }
+            };
             Ok(Self {
                 stop,
-                handle: None,
-                mix_sample_rate: 48_000,
-                mix_channels: 1,
+                handle: Some(handle),
+                mix_sample_rate,
+                mix_channels,
             })
         }
     }
@@ -1690,12 +1896,174 @@ impl WasapiRenderStream {
 
         #[cfg(not(windows))]
         {
+            use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+            let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<u32, VoiceError>>(1);
+            let queue_worker = Arc::clone(&queue);
+            let worker_generation = Arc::clone(&queued_generation);
+            let worker_stop = Arc::clone(&stop);
+            let handle = std::thread::Builder::new()
+                .name("skystrike-cpal-render".into())
+                .spawn(move || {
+                    let host = cpal::default_host();
+                    let Some(device) = host.default_output_device() else {
+                        let _ = ready_tx.send(Err(VoiceError::AudioDevice(
+                            "No cpal output audio device available".into(),
+                        )));
+                        return;
+                    };
+                    let supported = match device.default_output_config() {
+                        Ok(c) => c,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(VoiceError::AudioDevice(format!(
+                                "cpal default_output_config: {e}"
+                            ))));
+                            return;
+                        }
+                    };
+                    let mix_rate = supported.sample_rate().0.max(8_000);
+                    let channels = (supported.channels() as usize).max(1);
+                    let sample_format = supported.sample_format();
+                    let config: cpal::StreamConfig = supported.into();
+                    let err_fn = |err| {
+                        tracing::warn!(error = %err, "cpal output stream error");
+                    };
+                    fn drain_mono(
+                        q_arc: &Arc<Mutex<RenderQueueState>>,
+                        gen_arc: &Arc<AtomicU64>,
+                        frames: usize,
+                        mut write_frame: impl FnMut(usize, i16),
+                    ) {
+                        let active_gen = gen_arc.load(Ordering::Acquire);
+                        let mut q = q_arc.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.generation != active_gen {
+                            for i in 0..frames {
+                                write_frame(i, 0);
+                            }
+                            return;
+                        }
+                        let mut emitted = 0u64;
+                        for i in 0..frames {
+                            if let Some(s) = q.samples.pop_front() {
+                                write_frame(i, s);
+                                emitted += 1;
+                            } else {
+                                write_frame(i, 0);
+                            }
+                        }
+                        q.submitted += emitted;
+                        let played = q.submitted;
+                        while q.completions.front().is_some_and(|(end, _)| *end <= played) {
+                            if let Some((_, done_tx)) = q.completions.pop_front() {
+                                let _ = done_tx.send(());
+                            }
+                        }
+                    }
+                    let stream_res = match sample_format {
+                        cpal::SampleFormat::F32 => {
+                            let q_arc = Arc::clone(&queue_worker);
+                            let g_arc = Arc::clone(&worker_generation);
+                            device.build_output_stream(
+                                &config,
+                                move |data: &mut [f32], _| {
+                                    let frames = data.len() / channels;
+                                    drain_mono(&q_arc, &g_arc, frames, |i, s| {
+                                        let v = f32::from(s) / 32768.0;
+                                        let base = i * channels;
+                                        data[base..base + channels].fill(v);
+                                    });
+                                },
+                                err_fn,
+                                None,
+                            )
+                        }
+                        cpal::SampleFormat::I16 => {
+                            let q_arc = Arc::clone(&queue_worker);
+                            let g_arc = Arc::clone(&worker_generation);
+                            device.build_output_stream(
+                                &config,
+                                move |data: &mut [i16], _| {
+                                    let frames = data.len() / channels;
+                                    drain_mono(&q_arc, &g_arc, frames, |i, s| {
+                                        let base = i * channels;
+                                        data[base..base + channels].fill(s);
+                                    });
+                                },
+                                err_fn,
+                                None,
+                            )
+                        }
+                        cpal::SampleFormat::U16 => {
+                            let q_arc = Arc::clone(&queue_worker);
+                            let g_arc = Arc::clone(&worker_generation);
+                            device.build_output_stream(
+                                &config,
+                                move |data: &mut [u16], _| {
+                                    let frames = data.len() / channels;
+                                    drain_mono(&q_arc, &g_arc, frames, |i, s| {
+                                        let v = (i32::from(s) + 32768) as u16;
+                                        let base = i * channels;
+                                        data[base..base + channels].fill(v);
+                                    });
+                                },
+                                err_fn,
+                                None,
+                            )
+                        }
+                        other => {
+                            let _ = ready_tx.send(Err(VoiceError::AudioDevice(format!(
+                                "Unsupported cpal output sample format: {other:?}"
+                            ))));
+                            return;
+                        }
+                    };
+                    let stream = match stream_res {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(VoiceError::AudioDevice(format!(
+                                "cpal build_output_stream: {e}"
+                            ))));
+                            return;
+                        }
+                    };
+                    if let Err(e) = stream.play() {
+                        let _ = ready_tx.send(Err(VoiceError::AudioDevice(format!(
+                            "cpal render play: {e}"
+                        ))));
+                        return;
+                    }
+                    let _ = ready_tx.send(Ok(mix_rate));
+                    while !worker_stop.is_stopped() {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    drop(stream);
+                    worker_stop.signal();
+                    if let Ok(mut q) = queue_worker.lock() {
+                        q.cancel();
+                        worker_generation.store(q.generation, Ordering::Release);
+                    }
+                })
+                .map_err(|e| VoiceError::AudioDevice(format!("Spawn cpal render: {e}")))?;
+
+            let mix_sample_rate = match ready_rx
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| VoiceError::AudioDevice("cpal render startup timed out".into()))?
+            {
+                Ok(rate) => rate,
+                Err(err) => {
+                    stop_audio_worker(
+                        &stop,
+                        &mut Some(handle),
+                        Instant::now() + Duration::from_millis(90),
+                    );
+                    return Err(err);
+                }
+            };
             Ok(Self {
                 stop,
-                handle: Mutex::new(None),
+                handle: Mutex::new(Some(handle)),
                 queue,
                 playback_match,
-                mix_sample_rate: 48_000,
+                mix_sample_rate,
                 queued_generation,
                 epoch,
             })

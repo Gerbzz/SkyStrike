@@ -355,6 +355,24 @@ impl SafetyGate {
         {
             return SafetyDecision::Block { reason };
         }
+        if let ActionCommand::BrowserAct { op, target, .. } = cmd {
+            let op_norm = op.trim().to_ascii_lowercase();
+            if matches!(op_norm.as_str(), "open" | "new_tab")
+                && let Err(reason) = validate_open_url(target)
+            {
+                return SafetyDecision::Block { reason };
+            }
+            if matches!(op_norm.as_str(), "click" | "type" | "select")
+                && is_irreversible_control(target)
+            {
+                return irreversible_decision(target);
+            }
+        }
+        if let ActionCommand::GroundClick { query, .. } = cmd
+            && is_irreversible_control(query)
+        {
+            return irreversible_decision(query);
+        }
 
         if mode == AgentMode::Background && is_coordinate_gesture(cmd) {
             return SafetyDecision::Block {
@@ -382,20 +400,35 @@ impl SafetyGate {
         );
         if mode != AgentMode::DryRun
             && !global_os_press
-            && matches!(cmd, Action::Type { .. } | Action::Press { .. })
+            && matches!(
+                cmd,
+                Action::Type { .. } | Action::Press { .. } | ActionCommand::GameHold { .. }
+            )
         {
             let Some(focus) = focused_element.and_then(|el| verified_focus(el, elements)) else {
                 return SafetyDecision::Block {
                     reason: "Missing, unsafe or ambiguous keyboard focus".into(),
                 };
             };
-            if let Action::Press { combo } = cmd
-                && let Some(reason) = sensitive_shortcut(combo, focus, process)
-            {
-                return SafetyDecision::RequireConfirm {
-                    tier: RiskTier::Tier3Critical,
-                    reason,
-                };
+            match cmd {
+                Action::Press { combo } => {
+                    if let Some(reason) = sensitive_shortcut(combo, focus, process) {
+                        return SafetyDecision::RequireConfirm {
+                            tier: RiskTier::Tier3Critical,
+                            reason,
+                        };
+                    }
+                }
+                ActionCommand::GameHold { keys, .. } => {
+                    let combo = canonical_game_hold_combo(keys);
+                    if let Some(reason) = sensitive_shortcut(&combo, focus, process) {
+                        return SafetyDecision::RequireConfirm {
+                            tier: RiskTier::Tier3Critical,
+                            reason,
+                        };
+                    }
+                }
+                _ => {}
             }
         }
 
@@ -545,6 +578,9 @@ pub fn is_coordinate_gesture(cmd: &Action) -> bool {
             | Action::RightClick { .. }
             | Action::Drag { .. }
             | Action::Stroke { .. }
+            | Action::GroundClick { .. }
+            | Action::GameHold { .. }
+            | Action::GameLook { .. }
     )
 }
 
@@ -838,41 +874,62 @@ fn classify_text_risk(text: &str) -> Option<(RiskTier, String)> {
     None
 }
 
+fn normalize_key_token_for_risk(raw: &str) -> String {
+    match crate::parser::canonical_key_name(raw).as_str() {
+        "lshift" | "rshift" => "shift".into(),
+        "lctrl" | "rctrl" => "ctrl".into(),
+        "lalt" | "ralt" => "alt".into(),
+        "lwin" | "rwin" => "win".into(),
+        other => other.to_owned(),
+    }
+}
+
+fn canonical_game_hold_combo(keys: &[String]) -> String {
+    keys.iter()
+        .map(|k| normalize_key_token_for_risk(k))
+        .filter(|t| !t.is_empty())
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+fn classify_key_combo_risk(tokens: &[String], display: &str) -> (RiskTier, String) {
+    let has = |k: &str| tokens.iter().any(|t| t == k);
+    if has("shift") && (has("del") || has("delete")) {
+        return (
+            RiskTier::Tier3Critical,
+            "Permanent delete shortcut (Shift+Delete)".into(),
+        );
+    }
+    if (has("win") && (has("r") || has("x"))) || (has("ctrl") && has("shift") && has("esc")) {
+        return (
+            RiskTier::Tier3Critical,
+            format!("Privileged system shortcut ({display})"),
+        );
+    }
+    if has("alt") && has("f4") {
+        return (
+            RiskTier::Tier3Critical,
+            "Close active window (Alt+F4)".into(),
+        );
+    }
+    if has("win") && has("v") {
+        return (
+            RiskTier::Tier2High,
+            format!("Sensitive system shortcut ({display})"),
+        );
+    }
+    (RiskTier::Tier1Low, format!("Key combo: {display}"))
+}
+
 pub fn classify_risk(cmd: &ActionCommand) -> (RiskTier, String) {
     match cmd {
         ActionCommand::Press { combo } => {
             let tokens: Vec<String> = combo
                 .split('+')
-                .map(crate::parser::canonical_key_name)
+                .map(normalize_key_token_for_risk)
                 .filter(|t| !t.is_empty())
                 .collect();
-            let has = |k: &str| tokens.iter().any(|t| t == k);
-            if has("shift") && (has("del") || has("delete")) {
-                return (
-                    RiskTier::Tier3Critical,
-                    "Permanent delete shortcut (Shift+Delete)".into(),
-                );
-            }
-            if (has("win") && (has("r") || has("x"))) || (has("ctrl") && has("shift") && has("esc"))
-            {
-                return (
-                    RiskTier::Tier3Critical,
-                    format!("Privileged system shortcut ({combo})"),
-                );
-            }
-            if has("alt") && has("f4") {
-                return (
-                    RiskTier::Tier3Critical,
-                    "Close active window (Alt+F4)".into(),
-                );
-            }
-            if has("win") && has("v") {
-                return (
-                    RiskTier::Tier2High,
-                    format!("Sensitive system shortcut ({combo})"),
-                );
-            }
-            (RiskTier::Tier1Low, format!("Key combo: {combo}"))
+            classify_key_combo_risk(&tokens, combo)
         }
         ActionCommand::Type { text } | ActionCommand::TypeElement { text, .. } => {
             if let Some(risk) = classify_text_risk(text) {
@@ -948,6 +1005,65 @@ pub fn classify_risk(cmd: &ActionCommand) -> (RiskTier, String) {
                 "PowerShell execution requires explicit approval".into(),
             )
         }
+        ActionCommand::TerminalExec { command } => {
+            if let Some(risk) = classify_text_risk(command) {
+                return risk;
+            }
+            (
+                RiskTier::Tier2High,
+                format!("ConPTY terminal command: {}", command.trim()),
+            )
+        }
+        ActionCommand::BrowserAct { op, target, value } => {
+            let op_norm = op.trim().to_ascii_lowercase();
+            if matches!(op_norm.as_str(), "click" | "type" | "select")
+                && is_irreversible_control(target)
+            {
+                return (
+                    RiskTier::Tier3Critical,
+                    format!("Irreversible browser control ({op_norm}): {target}"),
+                );
+            }
+            if let Some(v) = value.as_deref()
+                && let Some(risk) = classify_text_risk(v)
+            {
+                return risk;
+            }
+            match op_norm.as_str() {
+                "type" | "select" => (RiskTier::Tier2High, format!("CDP browser {op}")),
+                _ => (RiskTier::Tier1Low, format!("CDP browser {op}")),
+            }
+        }
+        ActionCommand::GroundClick { query, .. } => {
+            if is_irreversible_control(query) {
+                return (
+                    RiskTier::Tier3Critical,
+                    format!("Irreversible grounded control: {query}"),
+                );
+            }
+            (RiskTier::Tier1Low, format!("Grounded click: {query}"))
+        }
+        ActionCommand::GameHold { keys, .. } => {
+            let tokens: Vec<String> = keys
+                .iter()
+                .map(|k| normalize_key_token_for_risk(k))
+                .filter(|t| !t.is_empty())
+                .collect();
+            let display = keys.join("+");
+            let (tier, reason) = classify_key_combo_risk(&tokens, &display);
+            if tier != RiskTier::Tier1Low {
+                (tier, reason)
+            } else {
+                (
+                    RiskTier::Tier1Low,
+                    format!("DirectInput key hold ({display})"),
+                )
+            }
+        }
+        ActionCommand::GameLook { .. } => (
+            RiskTier::Tier1Low,
+            "DirectInput / RawInput relative camera look".into(),
+        ),
         ActionCommand::InvokeElement { name } => {
             (RiskTier::Tier1Low, format!("Invoke element: {name}"))
         }
@@ -2138,5 +2254,343 @@ mod tests {
             ),
             SafetyDecision::RequireConfirm { .. }
         ));
+    }
+
+    #[test]
+    fn wave_c_controller_actions_enforce_safety_tiers_and_mode_guards() {
+        let gate = SafetyGate::default();
+        // Safe ConPTY command requires confirm in RequestReview, allowed in Turbo.
+        let safe_term = ActionCommand::TerminalExec {
+            command: "echo ok".into(),
+        };
+        assert!(matches!(
+            gate.evaluate_in_app(
+                AgentMode::Drive,
+                PermissionMode::RequestReview,
+                &safe_term,
+                &[],
+                None,
+                None
+            ),
+            SafetyDecision::RequireConfirm { .. }
+        ));
+        assert_eq!(
+            gate.evaluate_in_app(
+                AgentMode::Drive,
+                PermissionMode::Turbo,
+                &safe_term,
+                &[],
+                None,
+                None
+            ),
+            SafetyDecision::Allow
+        );
+        // Destructive ConPTY command ALWAYS triggers Tier3Critical review in Auto.
+        let danger_term = ActionCommand::TerminalExec {
+            command: "rm -rf C:\\Temp\\demo".into(),
+        };
+        assert!(matches!(
+            gate.evaluate_in_app(
+                AgentMode::Drive,
+                PermissionMode::Auto,
+                &danger_term,
+                &[],
+                None,
+                None
+            ),
+            SafetyDecision::RequireConfirm {
+                tier: RiskTier::Tier3Critical,
+                ..
+            }
+        ));
+        // Unsafe javascript: scheme blocked on BrowserAct open.
+        let bad_browser = ActionCommand::BrowserAct {
+            op: "open".into(),
+            target: "javascript:alert(1)".into(),
+            value: None,
+        };
+        assert!(matches!(
+            gate.evaluate_in_app(
+                AgentMode::Drive,
+                PermissionMode::Turbo,
+                &bad_browser,
+                &[],
+                None,
+                None
+            ),
+            SafetyDecision::Block { .. }
+        ));
+        // Irreversible GroundClick target triggers Tier3Critical confirmation.
+        let danger_ground = ActionCommand::GroundClick {
+            query: "Delete Account".into(),
+            button: crate::MouseButton::Left,
+            count: 1,
+        };
+        assert!(matches!(
+            gate.evaluate_in_app(
+                AgentMode::Drive,
+                PermissionMode::Auto,
+                &danger_ground,
+                &[],
+                None,
+                None
+            ),
+            SafetyDecision::RequireConfirm {
+                tier: RiskTier::Tier3Critical,
+                ..
+            }
+        ));
+        // GameHold / GameLook are blocked in Background & Guide modes; GameHold enforces
+        // verified non-password focus, sensitive shortcuts, and Tier3Critical privileged combos!
+        let hold = ActionCommand::GameHold {
+            keys: vec!["w".into()],
+            duration_ms: 400,
+        };
+        let look = ActionCommand::GameLook {
+            dx: 120,
+            dy: -30,
+            steps: 8,
+        };
+        let game_canvas = UiElement {
+            runtime_id: vec![9, 1],
+            name: "Viewport".into(),
+            control_type: "Pane".into(),
+            bounds: [0, 0, 1920, 1080],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        let els = vec![game_canvas.clone()];
+        for cmd in [&hold, &look] {
+            assert!(matches!(
+                gate.evaluate_in_app(
+                    AgentMode::Background,
+                    PermissionMode::Turbo,
+                    cmd,
+                    &els,
+                    Some(&game_canvas),
+                    None
+                ),
+                SafetyDecision::Block { .. }
+            ));
+            assert!(matches!(
+                gate.evaluate_in_app(
+                    AgentMode::Guide,
+                    PermissionMode::Turbo,
+                    cmd,
+                    &els,
+                    Some(&game_canvas),
+                    None
+                ),
+                SafetyDecision::Block { .. }
+            ));
+            assert_eq!(
+                gate.evaluate_in_app(
+                    AgentMode::Drive,
+                    PermissionMode::Auto,
+                    cmd,
+                    &els,
+                    Some(&game_canvas),
+                    None
+                ),
+                SafetyDecision::Allow
+            );
+        }
+
+        // Adversarial C1-03(1): GameHold without verified focus or on password field is BLOCKED.
+        assert!(matches!(
+            gate.evaluate_in_app(
+                AgentMode::Drive,
+                PermissionMode::Auto,
+                &hold,
+                &[],
+                None,
+                None
+            ),
+            SafetyDecision::Block { .. }
+        ));
+        let mut pw = game_canvas.clone();
+        pw.is_password = true;
+        assert!(matches!(
+            gate.evaluate_in_app(
+                AgentMode::Drive,
+                PermissionMode::Turbo,
+                &hold,
+                std::slice::from_ref(&pw),
+                Some(&pw),
+                None
+            ),
+            SafetyDecision::Block { .. }
+        ));
+
+        // Adversarial C1-03(1): GameHold with privileged/destructive combos (including lalt/lwin/lshift
+        // aliases) MUST classify Tier3Critical and require confirmation in Auto mode!
+        for dangerous_keys in [
+            vec!["alt", "f4"],
+            vec!["lalt", "f4"],
+            vec!["win", "r"],
+            vec!["lwin", "x"],
+            vec!["ctrl", "shift", "esc"],
+            vec!["lctrl", "lshift", "esc"],
+            vec!["shift", "delete"],
+            vec!["rshift", "del"],
+        ] {
+            let cmd = ActionCommand::GameHold {
+                keys: dangerous_keys.iter().map(|s| (*s).to_owned()).collect(),
+                duration_ms: 200,
+            };
+            let (tier, _) = classify_risk(&cmd);
+            assert_eq!(
+                tier,
+                RiskTier::Tier3Critical,
+                "expected Tier3Critical for GameHold {dangerous_keys:?}"
+            );
+            assert!(matches!(
+                gate.evaluate_in_app(
+                    AgentMode::Drive,
+                    PermissionMode::Auto,
+                    &cmd,
+                    &els,
+                    Some(&game_canvas),
+                    None
+                ),
+                SafetyDecision::RequireConfirm {
+                    tier: RiskTier::Tier3Critical,
+                    ..
+                }
+            ));
+        }
+
+        // Adversarial C1-03(1): GameHold Enter/Space on an irreversible "Delete" button requires Tier3Critical confirm!
+        let delete_btn = button("Delete", 10);
+        let hold_enter = ActionCommand::GameHold {
+            keys: vec!["enter".into()],
+            duration_ms: 150,
+        };
+        assert!(matches!(
+            gate.evaluate_in_app(
+                AgentMode::Drive,
+                PermissionMode::Auto,
+                &hold_enter,
+                std::slice::from_ref(&delete_btn),
+                Some(&delete_btn),
+                None
+            ),
+            SafetyDecision::RequireConfirm {
+                tier: RiskTier::Tier3Critical,
+                ..
+            }
+        ));
+
+        // Adversarial C1-03(3): Uppercase BrowserAct ops NEVER bypass validate_open_url or Tier2High!
+        for upper_open in ["OPEN", "Open", "NEW_TAB", "New_Tab"] {
+            let cmd = ActionCommand::BrowserAct {
+                op: upper_open.into(),
+                target: "javascript:alert(1)".into(),
+                value: None,
+            };
+            assert!(
+                matches!(
+                    gate.evaluate_in_app(
+                        AgentMode::Drive,
+                        PermissionMode::Turbo,
+                        &cmd,
+                        &[],
+                        None,
+                        None
+                    ),
+                    SafetyDecision::Block { .. }
+                ),
+                "uppercase BrowserAct op {upper_open} must still validate URL"
+            );
+        }
+        for upper_mutate in ["TYPE", "Type", "SELECT", "Select"] {
+            let cmd = ActionCommand::BrowserAct {
+                op: upper_mutate.into(),
+                target: "Search".into(),
+                value: Some("hello".into()),
+            };
+            let (tier, _) = classify_risk(&cmd);
+            assert_eq!(
+                tier,
+                RiskTier::Tier2High,
+                "uppercase BrowserAct op {upper_mutate} must stay Tier2High"
+            );
+        }
+    }
+
+    #[test]
+    fn browser_act_enforces_irreversible_control_gate_across_all_permission_modes() {
+        let gate = SafetyGate::default();
+        let irreversible_targets = [
+            "Delete Account",
+            "Place Order",
+            "Confirm Payment",
+            "Transfer",
+            "Send",
+        ];
+        for op in ["click", "CLICK", "type", "TYPE", "select", "SELECT"] {
+            for target in irreversible_targets {
+                let cmd = ActionCommand::BrowserAct {
+                    op: op.into(),
+                    target: target.into(),
+                    value: if op.eq_ignore_ascii_case("click") {
+                        None
+                    } else {
+                        Some("100".into())
+                    },
+                };
+                let (tier, _) = classify_risk(&cmd);
+                assert_eq!(
+                    tier,
+                    RiskTier::Tier3Critical,
+                    "BrowserAct({op}, {target}) must classify as Tier3Critical"
+                );
+                for perm in [
+                    PermissionMode::RequestReview,
+                    PermissionMode::Auto,
+                    PermissionMode::Turbo,
+                ] {
+                    assert!(
+                        matches!(
+                            gate.evaluate_in_app(
+                                AgentMode::Drive,
+                                perm,
+                                &cmd,
+                                &[],
+                                None,
+                                Some("chrome.exe")
+                            ),
+                            SafetyDecision::RequireConfirm {
+                                tier: RiskTier::Tier3Critical,
+                                ..
+                            }
+                        ),
+                        "BrowserAct({op}, {target}) must require Tier3Critical confirmation in {perm:?}"
+                    );
+                }
+            }
+        }
+
+        // Benign click target remains Tier1Low and Allow in Auto/Turbo.
+        let benign = ActionCommand::BrowserAct {
+            op: "click".into(),
+            target: "Next Page".into(),
+            value: None,
+        };
+        assert_eq!(classify_risk(&benign).0, RiskTier::Tier1Low);
+        assert_eq!(
+            gate.evaluate_in_app(
+                AgentMode::Drive,
+                PermissionMode::Auto,
+                &benign,
+                &[],
+                None,
+                Some("chrome.exe")
+            ),
+            SafetyDecision::Allow
+        );
     }
 }

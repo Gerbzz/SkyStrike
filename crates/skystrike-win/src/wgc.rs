@@ -311,7 +311,7 @@ impl WgcPrivateCapture {
             .CreateCaptureSession(&item)
             .map_err(|e| format!("WGC CreateCaptureSession: {e}"))?;
 
-        let (tx, rx) = mpsc::sync_channel(1);
+        let (tx, rx) = mpsc::sync_channel(4);
         pool.FrameArrived(&TypedEventHandler::<Direct3D11CaptureFramePool, _>::new(
             move |sender, _| {
                 if let Some(pool_ref) = sender.as_ref()
@@ -324,13 +324,51 @@ impl WgcPrivateCapture {
         ))
         .map_err(|e| format!("WGC FrameArrived: {e}"))?;
 
+        let mut qpc_barrier = crate::frame_gate::WgcQpcBarrier::now()
+            .map_err(|e| format!("WGC QPC barrier init failed: {e}"))?;
         session
             .StartCapture()
             .map_err(|e| format!("WGC StartCapture: {e}"))?;
 
-        let frame = rx
-            .recv_timeout(Duration::from_secs(2))
-            .map_err(|_| "WGC private capture timed out waiting for frame".to_string())?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let frame = loop {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                let _ = session.Close();
+                let _ = pool.Close();
+                return Err(
+                    "WGC private capture timed out waiting for a post-barrier fresh frame".into(),
+                );
+            }
+            let candidate = match rx.recv_timeout(remaining) {
+                Ok(f) => f,
+                Err(_) => {
+                    let _ = session.Close();
+                    let _ = pool.Close();
+                    return Err(
+                        "WGC private capture timed out waiting for a post-barrier fresh frame"
+                            .into(),
+                    );
+                }
+            };
+            let ts = match candidate.SystemRelativeTime() {
+                Ok(ts) => ts,
+                Err(e) => {
+                    drop(candidate);
+                    let _ = session.Close();
+                    let _ = pool.Close();
+                    return Err(format!("WGC SystemRelativeTime unavailable: {e}"));
+                }
+            };
+            if matches!(
+                qpc_barrier.check_frame(ts.Duration),
+                crate::frame_gate::FrameFreshness::Fresh { .. }
+            ) {
+                break candidate;
+            }
+            // Drop stale pre-barrier / non-monotonic frame immediately so its pool slot returns.
+            drop(candidate);
+        };
         let surface = frame.Surface().map_err(|e| format!("WGC Surface: {e}"))?;
         let access: IDirect3DDxgiInterfaceAccess = surface
             .cast()
@@ -340,6 +378,11 @@ impl WgcPrivateCapture {
 
         let mut desc = D3D11_TEXTURE2D_DESC::default();
         unsafe { tex.GetDesc(&mut desc) };
+        if crate::frame_gate::is_protected_d3d11_texture(desc.MiscFlags) {
+            let _ = session.Close();
+            let _ = pool.Close();
+            return Err("WGC refused DRM/protected D3D11 texture".into());
+        }
         let width = (size.Width.max(1) as u32).min(desc.Width);
         let height = (size.Height.max(1) as u32).min(desc.Height);
 

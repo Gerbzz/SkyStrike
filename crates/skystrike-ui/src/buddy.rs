@@ -855,7 +855,7 @@ pub fn render_buddy(pixmap: &mut Pixmap, buddy: &BuddyState, origin: (i32, i32),
         pixmap.stroke_path(shape_path, &paint, &stroke, shadow_xform, None);
     }
     let dark_shadow_xform = Transform::from_translate(0.0, 2.8).pre_concat(drop_xform);
-    let dp = paint_scaled([0x04, 0x06, 0x0A, 0x45], 1.0);
+    let dp = paint_scaled([0x00, 0x00, 0x00, 0x45], 1.0);
     pixmap.fill_path(shape_path, &dp, FillRule::Winding, dark_shadow_xform, None);
 
     // 5b. Style-specific ambient orbital arc behind OrbitalBadge

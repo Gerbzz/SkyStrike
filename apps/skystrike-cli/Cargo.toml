@@ -10,12 +10,22 @@ rust-version.workspace = true
 name = "skystrike-cli"
 path = "src/main.rs"
 
+[features]
+default = []
+portable-backend = []
+
 [dependencies]
 clap.workspace = true
+futures-util.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 skyproto.workspace = true
 skystrike-core.workspace = true
 skystrike-providers.workspace = true
 skystrike-voice.workspace = true
-skystrike-win.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
+tracing.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+skystrike-win.workspace = true

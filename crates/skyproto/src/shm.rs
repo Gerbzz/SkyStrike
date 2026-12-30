@@ -38,13 +38,12 @@ const CONTROL_BYTES: usize = std::mem::size_of::<ShmRingControl>();
 mod platform {
     use super::*;
     use std::ffi::c_void;
-    use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
+    use std::os::windows::io::IntoRawHandle;
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
     use windows::Win32::System::Memory::{
-        CreateFileMappingW, FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile,
-        OpenFileMappingW, PAGE_READWRITE, UnmapViewOfFile,
+        FILE_MAP_ALL_ACCESS, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile, UnmapViewOfFile,
     };
     use windows::Win32::System::Threading::{WaitOnAddress, WakeByAddressSingle};
-    use windows::core::PCWSTR;
 
     pub(super) struct MappedRegion {
         handle: HANDLE,
@@ -58,40 +57,25 @@ mod platform {
 
     impl MappedRegion {
         pub(super) fn create(name: &str, len: usize) -> Result<(Self, bool), ProtoError> {
-            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-            let size_hi = ((len as u64) >> 32) as u32;
-            let size_lo = (len as u64 & 0xFFFF_FFFF) as u32;
+            let (owned, created_new) = crate::security::create_secure_file_mapping(name, len)
+                .map_err(|e| ProtoError::Ipc(e.to_string()))?;
+            let handle = HANDLE(owned.into_raw_handle());
             unsafe {
-                let handle = CreateFileMappingW(
-                    INVALID_HANDLE_VALUE,
-                    None,
-                    PAGE_READWRITE,
-                    size_hi,
-                    size_lo,
-                    PCWSTR(wide.as_ptr()),
-                )
-                .map_err(|e| ProtoError::Ipc(format!("CreateFileMappingW({name}) failed: {e}")))?;
-
-                let already_existed = windows::Win32::Foundation::GetLastError()
-                    == windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
-
                 let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, len);
                 if view.Value.is_null() {
                     let _ = CloseHandle(handle);
                     return Err(ProtoError::Ipc(format!("MapViewOfFile({name}) failed")));
                 }
 
-                Ok((Self { handle, view }, !already_existed))
+                Ok((Self { handle, view }, created_new))
             }
         }
 
         pub(super) fn open(name: &str, len: usize) -> Result<Self, ProtoError> {
-            let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+            let owned = crate::security::open_verified_file_mapping(name, FILE_MAP_ALL_ACCESS.0)
+                .map_err(|e| ProtoError::Ipc(e.to_string()))?;
+            let handle = HANDLE(owned.into_raw_handle());
             unsafe {
-                let handle = OpenFileMappingW(FILE_MAP_ALL_ACCESS.0, false, PCWSTR(wide.as_ptr()))
-                    .map_err(|e| {
-                        ProtoError::Ipc(format!("OpenFileMappingW({name}) failed: {e}"))
-                    })?;
                 let view = MapViewOfFile(handle, FILE_MAP_ALL_ACCESS, 0, 0, len);
                 if view.Value.is_null() {
                     let _ = CloseHandle(handle);

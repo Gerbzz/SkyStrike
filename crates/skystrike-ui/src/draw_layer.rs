@@ -425,7 +425,7 @@ pub fn render_timed_annotation(
     }
 }
 
-/// Draws a sleek translucent obsidian-glass SkyStrike callout pill (`#0d1017`, subtle orange
+/// Draws a sleek translucent matte-neutral SkyStrike callout pill (`#181818`, Strike Orange
 /// border, glowing dot, crisp anti-aliased vector text). Shared by `draw_layer` and `buddy`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn draw_obsidian_callout_pill(
@@ -447,7 +447,7 @@ pub(crate) fn draw_obsidian_callout_pill(
 
     // Soft drop shadow behind pill
     if let Some(shadow) = rounded_rect_path(x - 1.0, y + 2.5, w + 2.0, h + 1.0, radius + 1.0) {
-        let shadow_paint = paint_scaled([0x04, 0x06, 0x0A, 0x70], alpha);
+        let shadow_paint = paint_scaled([0x00, 0x00, 0x00, 0x70], alpha);
         pixmap.fill_path(
             &shadow,
             &shadow_paint,

@@ -3,6 +3,9 @@ use serde::{Deserialize, Serialize};
 use crate::ProtoError;
 
 /// Canonical control-plane named pipe path for a given process ID.
+/// Canonical per-user control pipe endpoint used by `skystrike` GUI and `skystrike-cli attach`.
+pub const DEFAULT_ATTACH_PIPE_NAME: &str = r"\\.\pipe\skystrike-attach";
+
 pub fn control_pipe_name(pid: u32) -> String {
     format!(r"\\.\pipe\skystrike-ctrl-{pid}")
 }
@@ -14,14 +17,19 @@ pub enum ControlRequest {
     Snapshot { hwnd: Option<i64> },
     Shutdown,
     SnapshotFor { hwnd: Option<i64>, request_id: u64 },
+    Pause,
+    Resume,
+    Stop,
+    Status,
 }
 
-/// Control responses returned by the `--uia-worker` or sidecar.
+/// Control responses returned by the `--uia-worker`, host controller, or sidecar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlResponse {
     Pong { pid: u32 },
     SnapshotReady { generation: u64, node_count: u32 },
     AckShutdown,
+    StatusReport { state: String, paused: bool },
     Error(String),
 }
 
@@ -53,19 +61,17 @@ pub fn decode_control_response(bytes: &[u8]) -> Result<ControlResponse, ProtoErr
 mod win_pipe {
     use super::*;
     use std::cell::UnsafeCell;
+    use std::os::windows::io::{BorrowedHandle, IntoRawHandle};
     use windows::Win32::Foundation::{
         CloseHandle, ERROR_IO_INCOMPLETE, ERROR_IO_PENDING, ERROR_PIPE_CONNECTED, HANDLE,
-        INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
+        WAIT_OBJECT_0,
     };
     use windows::Win32::Storage::FileSystem::{
         CreateFileW, FILE_FLAG_OVERLAPPED, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_SHARE_NONE,
-        FlushFileBuffers, OPEN_EXISTING, PIPE_ACCESS_DUPLEX, ReadFile, WriteFile,
+        FlushFileBuffers, OPEN_EXISTING, ReadFile, WriteFile,
     };
     use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
-    use windows::Win32::System::Pipes::{
-        ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_MESSAGE,
-        PIPE_TYPE_MESSAGE, PIPE_WAIT,
-    };
+    use windows::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
     use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
     use windows::core::PCWSTR;
 
@@ -150,28 +156,11 @@ mod win_pipe {
 
     impl OverlappedPipeServer {
         pub fn create(pipe_name: &str) -> Result<Self, ProtoError> {
-            let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
-            let open_mode = PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED;
-            let pipe_mode = PIPE_TYPE_MESSAGE | PIPE_READMODE_MESSAGE | PIPE_WAIT;
-            let handle = unsafe {
-                CreateNamedPipeW(
-                    PCWSTR(wide.as_ptr()),
-                    open_mode,
-                    pipe_mode,
-                    1,
-                    65536,
-                    65536,
-                    0,
-                    None,
-                )
-            };
-            if handle == INVALID_HANDLE_VALUE {
-                return Err(ProtoError::Ipc(format!(
-                    "CreateNamedPipeW({pipe_name}) failed: {}",
-                    std::io::Error::last_os_error()
-                )));
-            }
-            Ok(Self { handle })
+            let owned = crate::security::create_secure_pipe_handle(pipe_name, true, 1, 65536)
+                .map_err(|e| ProtoError::Ipc(e.to_string()))?;
+            Ok(Self {
+                handle: HANDLE(owned.into_raw_handle()),
+            })
         }
 
         pub fn wait_for_client(&mut self, timeout_ms: u32) -> Result<(), ProtoError> {
@@ -216,6 +205,8 @@ mod win_pipe {
 
     impl OverlappedPipeClient {
         pub fn connect(pipe_name: &str) -> Result<Self, ProtoError> {
+            crate::security::validate_pipe_endpoint(pipe_name)
+                .map_err(|e| ProtoError::Ipc(e.to_string()))?;
             let wide: Vec<u16> = pipe_name.encode_utf16().chain(std::iter::once(0)).collect();
             let handle = unsafe {
                 CreateFileW(
@@ -229,6 +220,17 @@ mod win_pipe {
                 )
             }
             .map_err(|e| ProtoError::Ipc(format!("CreateFileW({pipe_name}) failed: {e}")))?;
+            // Verify server owner SID before exchanging any bytes over the pipe.
+            let verify_res = unsafe {
+                let borrowed = BorrowedHandle::borrow_raw(handle.0);
+                crate::security::verify_pipe_server_owner(borrowed)
+            };
+            if let Err(err) = verify_res {
+                unsafe {
+                    let _ = CloseHandle(handle);
+                }
+                return Err(ProtoError::Ipc(err.to_string()));
+            }
             Ok(Self { handle })
         }
 
@@ -285,6 +287,476 @@ mod win_pipe {
 
 #[cfg(windows)]
 pub use win_pipe::{OverlappedPipeClient, OverlappedPipeServer};
+
+#[cfg(unix)]
+mod unix_pipe {
+    use super::*;
+    use std::ffi::c_int;
+    use std::io::{Read, Write};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::{Path, PathBuf};
+    use std::time::{Duration, Instant};
+
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+        #[cfg(target_os = "linux")]
+        fn getsockopt(
+            sockfd: c_int,
+            level: c_int,
+            optname: c_int,
+            optval: *mut std::ffi::c_void,
+            optlen: *mut u32,
+        ) -> c_int;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        fn getpeereid(sockfd: c_int, euid: *mut u32, egid: *mut u32) -> c_int;
+    }
+
+    fn current_euid() -> u32 {
+        // SAFETY: `geteuid` is always safe and cannot fail.
+        unsafe { geteuid() }
+    }
+
+    fn verify_peer_uid(stream: &UnixStream, expected_uid: u32) -> Result<(), ProtoError> {
+        let fd = stream.as_raw_fd();
+        #[cfg(target_os = "linux")]
+        {
+            #[repr(C)]
+            struct UCred {
+                pid: i32,
+                uid: u32,
+                gid: u32,
+            }
+            const SOL_SOCKET: c_int = 1;
+            const SO_PEERCRED: c_int = 17;
+            let mut cred = UCred {
+                pid: 0,
+                uid: u32::MAX,
+                gid: u32::MAX,
+            };
+            let mut len = std::mem::size_of::<UCred>() as u32;
+            // SAFETY: `fd` is an open Unix domain socket and `cred` matches kernel `struct ucred`.
+            let rc = unsafe {
+                getsockopt(
+                    fd,
+                    SOL_SOCKET,
+                    SO_PEERCRED,
+                    (&mut cred as *mut UCred).cast::<std::ffi::c_void>(),
+                    &mut len,
+                )
+            };
+            if rc != 0 || (len as usize) < std::mem::size_of::<UCred>() {
+                return Err(ProtoError::Ipc(format!(
+                    "SO_PEERCRED verification failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            if cred.uid != expected_uid {
+                return Err(ProtoError::Ipc(format!(
+                    "peer UID {} does not match required UID {expected_uid}",
+                    cred.uid
+                )));
+            }
+            Ok(())
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        ))]
+        {
+            let mut peer_euid = u32::MAX;
+            let mut peer_egid = u32::MAX;
+            // SAFETY: `fd` is an open Unix domain socket and output pointers are valid.
+            let rc = unsafe { getpeereid(fd, &mut peer_euid, &mut peer_egid) };
+            if rc != 0 {
+                return Err(ProtoError::Ipc(format!(
+                    "getpeereid verification failed: {}",
+                    std::io::Error::last_os_error()
+                )));
+            }
+            if peer_euid != expected_uid {
+                return Err(ProtoError::Ipc(format!(
+                    "peer UID {peer_euid} does not match required UID {expected_uid}"
+                )));
+            }
+            Ok(())
+        }
+        #[cfg(not(any(
+            target_os = "linux",
+            target_os = "macos",
+            target_os = "freebsd",
+            target_os = "openbsd",
+            target_os = "netbsd",
+            target_os = "dragonfly"
+        )))]
+        {
+            let _ = (fd, expected_uid);
+            Err(ProtoError::Ipc(
+                "Unix peer credential verification unsupported on this OS".into(),
+            ))
+        }
+    }
+
+    fn ensure_private_runtime_dir(euid: u32) -> Result<PathBuf, ProtoError> {
+        let base = if let Some(xdg) = std::env::var_os("XDG_RUNTIME_DIR")
+            && !xdg.is_empty()
+        {
+            PathBuf::from(xdg).join("skystrike")
+        } else if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            PathBuf::from(home).join(".skystrike-run")
+        } else {
+            std::env::temp_dir().join(format!("skystrike-uid-{euid}"))
+        };
+
+        if let Some(parent) = base.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| {
+                ProtoError::Ipc(format!(
+                    "failed to prepare runtime parent dir {}: {e}",
+                    parent.display()
+                ))
+            })?;
+        }
+
+        match std::fs::symlink_metadata(&base) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&base)
+                    .map_err(|err| {
+                        ProtoError::Ipc(format!(
+                            "failed to create private runtime dir {}: {err}",
+                            base.display()
+                        ))
+                    })?;
+            }
+            Err(e) => {
+                return Err(ProtoError::Ipc(format!(
+                    "failed to stat runtime dir {}: {e}",
+                    base.display()
+                )));
+            }
+        }
+
+        let meta = std::fs::symlink_metadata(&base).map_err(|e| {
+            ProtoError::Ipc(format!(
+                "failed to verify runtime dir {}: {e}",
+                base.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(ProtoError::Ipc(format!(
+                "refusing non-directory or symlink runtime dir {}",
+                base.display()
+            )));
+        }
+        if meta.uid() != euid {
+            return Err(ProtoError::Ipc(format!(
+                "refusing runtime dir {} owned by UID {} (expected {euid})",
+                base.display(),
+                meta.uid()
+            )));
+        }
+        if (meta.mode() & 0o077) != 0 {
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700)).map_err(
+                |e| {
+                    ProtoError::Ipc(format!(
+                        "failed to enforce 0o700 permissions on {}: {e}",
+                        base.display()
+                    ))
+                },
+            )?;
+            let post = std::fs::symlink_metadata(&base).map_err(|e| {
+                ProtoError::Ipc(format!(
+                    "failed to re-verify runtime dir {}: {e}",
+                    base.display()
+                ))
+            })?;
+            if (post.mode() & 0o077) != 0 || post.uid() != euid {
+                return Err(ProtoError::Ipc(format!(
+                    "runtime dir {} failed owner/0o700 verification",
+                    base.display()
+                )));
+            }
+        }
+        Ok(base)
+    }
+
+    fn socket_path_for_pipe(pipe_name: &str, euid: u32) -> Result<PathBuf, ProtoError> {
+        let trimmed = pipe_name.trim();
+        if trimmed.is_empty()
+            || trimmed.contains('\0')
+            || trimmed.contains("..")
+            || trimmed.starts_with('/')
+        {
+            return Err(ProtoError::Ipc(format!(
+                "invalid pipe endpoint: {pipe_name}"
+            )));
+        }
+        let leaf = trimmed.strip_prefix(r"\\.\pipe\").unwrap_or(trimmed);
+        if leaf.is_empty()
+            || leaf.contains('/')
+            || leaf.contains('\\')
+            || !leaf
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            return Err(ProtoError::Ipc(format!(
+                "invalid pipe endpoint leaf: {pipe_name}"
+            )));
+        }
+        let dir = ensure_private_runtime_dir(euid)?;
+        Ok(dir.join(format!("{leaf}.sock")))
+    }
+
+    fn verify_existing_socket_owner(path: &Path, euid: u32) -> Result<bool, ProtoError> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(ProtoError::Ipc(format!(
+                        "refusing symlink at Unix control socket {}",
+                        path.display()
+                    )));
+                }
+                if !meta.file_type().is_socket() {
+                    return Err(ProtoError::Ipc(format!(
+                        "refusing non-socket path at Unix control socket {}",
+                        path.display()
+                    )));
+                }
+                if meta.uid() != euid {
+                    return Err(ProtoError::Ipc(format!(
+                        "refusing Unix control socket {} owned by UID {} (expected {euid})",
+                        path.display(),
+                        meta.uid()
+                    )));
+                }
+                Ok(true)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(ProtoError::Ipc(format!(
+                "failed to stat Unix control socket {}: {e}",
+                path.display()
+            ))),
+        }
+    }
+
+    pub struct OverlappedPipeServer {
+        path: PathBuf,
+        owner_uid: u32,
+        listener: UnixListener,
+        stream: Option<UnixStream>,
+    }
+
+    impl OverlappedPipeServer {
+        pub fn create(pipe_name: &str) -> Result<Self, ProtoError> {
+            let euid = current_euid();
+            let path = socket_path_for_pipe(pipe_name, euid)?;
+            if verify_existing_socket_owner(&path, euid)? {
+                std::fs::remove_file(&path).map_err(|e| {
+                    ProtoError::Ipc(format!(
+                        "failed to unlink stale socket {}: {e}",
+                        path.display()
+                    ))
+                })?;
+            }
+            // Parent directory is verified 0o700 + owner-only, closing bind->chmod exposure.
+            let listener = UnixListener::bind(&path).map_err(|e| {
+                ProtoError::Ipc(format!("UnixListener::bind({}): {e}", path.display()))
+            })?;
+            if let Err(e) = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            {
+                let _ = std::fs::remove_file(&path);
+                return Err(ProtoError::Ipc(format!(
+                    "failed to enforce 0o600 on {}: {e}",
+                    path.display()
+                )));
+            }
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                let _ = std::fs::remove_file(&path);
+                ProtoError::Ipc(format!(
+                    "failed to verify bound socket {}: {e}",
+                    path.display()
+                ))
+            })?;
+            if !meta.file_type().is_socket() || meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+                let _ = std::fs::remove_file(&path);
+                return Err(ProtoError::Ipc(format!(
+                    "bound socket {} failed 0o600/owner verification",
+                    path.display()
+                )));
+            }
+            listener
+                .set_nonblocking(true)
+                .map_err(|e| ProtoError::Ipc(format!("set_nonblocking failed: {e}")))?;
+            Ok(Self {
+                path,
+                owner_uid: euid,
+                listener,
+                stream: None,
+            })
+        }
+
+        pub fn wait_for_client(&mut self, timeout_ms: u32) -> Result<(), ProtoError> {
+            let deadline = Instant::now() + Duration::from_millis(u64::from(timeout_ms));
+            loop {
+                match self.listener.accept() {
+                    Ok((stream, _)) => {
+                        verify_peer_uid(&stream, self.owner_uid)?;
+                        let _ = stream.set_nonblocking(false);
+                        self.stream = Some(stream);
+                        return Ok(());
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= deadline {
+                            return Err(ProtoError::Ipc(format!(
+                                "Unix control socket timed out after {timeout_ms} ms"
+                            )));
+                        }
+                        std::thread::sleep(Duration::from_millis(2));
+                    }
+                    Err(err) => {
+                        return Err(ProtoError::Ipc(format!(
+                            "UnixListener::accept failed: {err}"
+                        )));
+                    }
+                }
+            }
+        }
+
+        pub fn read_message(&mut self, timeout_ms: u32) -> Result<Vec<u8>, ProtoError> {
+            let stream = self
+                .stream
+                .as_mut()
+                .ok_or_else(|| ProtoError::Ipc("No client connected".into()))?;
+            let timeout = Some(Duration::from_millis(u64::from(timeout_ms.max(1))));
+            let _ = stream.set_read_timeout(timeout);
+            let mut len_buf = [0u8; 4];
+            stream
+                .read_exact(&mut len_buf)
+                .map_err(|e| ProtoError::Ipc(format!("Unix control read header failed: {e}")))?;
+            let body_len = u32::from_le_bytes(len_buf) as usize;
+            if body_len > 65_536 {
+                return Err(ProtoError::Ipc(
+                    "Control message exceeds 64 KiB limit".into(),
+                ));
+            }
+            let mut framed = Vec::with_capacity(4 + body_len);
+            framed.extend_from_slice(&len_buf);
+            framed.resize(4 + body_len, 0);
+            stream
+                .read_exact(&mut framed[4..])
+                .map_err(|e| ProtoError::Ipc(format!("Unix control read body failed: {e}")))?;
+            Ok(framed)
+        }
+
+        pub fn write_message(&mut self, data: &[u8], timeout_ms: u32) -> Result<(), ProtoError> {
+            let stream = self
+                .stream
+                .as_mut()
+                .ok_or_else(|| ProtoError::Ipc("No client connected".into()))?;
+            let timeout = Some(Duration::from_millis(u64::from(timeout_ms.max(1))));
+            let _ = stream.set_write_timeout(timeout);
+            stream
+                .write_all(data)
+                .map_err(|e| ProtoError::Ipc(format!("Unix control write failed: {e}")))?;
+            stream
+                .flush()
+                .map_err(|e| ProtoError::Ipc(format!("Unix control flush failed: {e}")))
+        }
+
+        pub fn disconnect(&mut self) {
+            self.stream = None;
+        }
+    }
+
+    impl Drop for OverlappedPipeServer {
+        fn drop(&mut self) {
+            self.stream = None;
+            if verify_existing_socket_owner(&self.path, self.owner_uid).unwrap_or(false) {
+                let _ = std::fs::remove_file(&self.path);
+            }
+        }
+    }
+
+    pub struct OverlappedPipeClient {
+        stream: UnixStream,
+    }
+
+    impl OverlappedPipeClient {
+        pub fn connect(pipe_name: &str) -> Result<Self, ProtoError> {
+            let euid = current_euid();
+            let path = socket_path_for_pipe(pipe_name, euid)?;
+            if !verify_existing_socket_owner(&path, euid)? {
+                return Err(ProtoError::Ipc(format!(
+                    "Unix control socket not found: {}",
+                    path.display()
+                )));
+            }
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                ProtoError::Ipc(format!("failed to stat socket {}: {e}", path.display()))
+            })?;
+            if (meta.mode() & 0o077) != 0 {
+                return Err(ProtoError::Ipc(format!(
+                    "refusing overly permissive Unix control socket {}",
+                    path.display()
+                )));
+            }
+            let stream = UnixStream::connect(&path).map_err(|e| {
+                ProtoError::Ipc(format!("UnixStream::connect({}): {e}", path.display()))
+            })?;
+            verify_peer_uid(&stream, euid)?;
+            Ok(Self { stream })
+        }
+
+        pub fn exchange(
+            &mut self,
+            req: &ControlRequest,
+            timeout_ms: u32,
+        ) -> Result<ControlResponse, ProtoError> {
+            let timeout = Some(Duration::from_millis(u64::from(timeout_ms.max(1))));
+            let _ = self.stream.set_write_timeout(timeout);
+            let _ = self.stream.set_read_timeout(timeout);
+            let out = encode_control_request(req)?;
+            self.stream
+                .write_all(&out)
+                .map_err(|e| ProtoError::Ipc(format!("Unix control write failed: {e}")))?;
+            self.stream
+                .flush()
+                .map_err(|e| ProtoError::Ipc(format!("Unix control flush failed: {e}")))?;
+            let mut len_buf = [0u8; 4];
+            self.stream
+                .read_exact(&mut len_buf)
+                .map_err(|e| ProtoError::Ipc(format!("Unix control read header failed: {e}")))?;
+            let len = u32::from_le_bytes(len_buf) as usize;
+            if len > 65_536 {
+                return Err(ProtoError::Ipc("Invalid pipe response length".into()));
+            }
+            let mut body = vec![0u8; len];
+            self.stream
+                .read_exact(&mut body)
+                .map_err(|e| ProtoError::Ipc(format!("Unix control read body failed: {e}")))?;
+            decode_control_response(&body)
+        }
+    }
+}
+
+#[cfg(unix)]
+pub use unix_pipe::{OverlappedPipeClient, OverlappedPipeServer};
 
 #[cfg(test)]
 mod tests {

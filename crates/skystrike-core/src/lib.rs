@@ -1,123 +1,134 @@
 //! `skystrike-core`: Streaming DSL parser, `<10 µs` precompiled `instant.match` fast paths,
 //! `SafetyGate` + concurrent speculative `prefetch_risk`, `patchMatches` drift guard,
-//! UIA delta diffing, parameterized `{{field}}` workflows, and `show numbers` badge indexing.
+//! UIA delta diffing, parameterized `{{field}}` workflows, `show numbers` badge indexing,
+//! Wave A control-plane/safety/logging/signing primitives, Wave B inbound MCP server,
+//! coding-agent `connect`/`SKILL.md` configurator, bounded terminal output, shell-free file ops,
+//! Wave C precision affine geometry, evidence-cited `TaskDag` + `VerifierJob` + `Assessor`,
+//! `ReplaySpan` + `ContextCompactor` + secret-scanned `MemoryStore` + privacy handovers,
+//! daily sharded telemetry ledgers, grounding/liveness benchmark suites, and Wave D
+//! compile-time 9-locale `i18n`, OS-agnostic `tray`, cross-platform `DesktopBackend`
+//! (`linux_backend` + `macos_backend`), and self-removal-safe `os_service`.
 
-pub mod ff_bench_suite;
-pub mod ff_brain_conn;
-pub mod ff_brain_launch;
-pub mod ff_c_backend;
-pub mod ff_c_consent;
-pub mod ff_c_lines;
-pub mod ff_c_media;
-pub mod ff_c_owner;
-pub mod ff_c_plan;
-pub mod ff_c_privacy;
-pub mod ff_c_runner;
-pub mod ff_c_session;
-pub mod ff_c_transport;
-pub mod ff_c_typed;
-pub mod ff_cli_entry;
-pub mod ff_clock_console;
-pub mod ff_companion;
-pub mod ff_config;
-pub mod ff_decide;
-pub mod ff_disclosure;
-pub mod ff_draw_geom;
-pub mod ff_draw_model;
-pub mod ff_e2e_faults;
-pub mod ff_e2e_harness;
-pub mod ff_e2e_recall;
-pub mod ff_e2e_sim;
-pub mod ff_elements;
-pub mod ff_event_plan;
-pub mod ff_first_press;
-pub mod ff_focus_guard;
-pub mod ff_gate_agent;
-pub mod ff_gate_deny;
-pub mod ff_gate_rules;
-pub mod ff_instant;
-pub mod ff_keys;
-pub mod ff_lines_commands;
-pub mod ff_lines_draw;
-pub mod ff_lines_events;
-pub mod ff_lines_links;
-pub mod ff_live_resolve;
-pub mod ff_loop;
-pub mod ff_mapping;
-pub mod ff_memory_notes;
-pub mod ff_model_picks;
-pub mod ff_open_links;
-pub mod ff_open_targets;
-pub mod ff_perm_advance;
-pub mod ff_pill_place;
-pub mod ff_pipe_read;
-pub mod ff_planned_window;
-pub mod ff_point_gestures;
-pub mod ff_prompt;
-pub mod ff_protocol;
-pub mod ff_pw_managers;
-pub mod ff_safety_acting;
-pub mod ff_safety_egress;
-pub mod ff_safety_killswitch;
-pub mod ff_safety_policy;
-pub mod ff_safety_prompts;
-pub mod ff_safety_sysitems;
-pub mod ff_safety_terminal;
-pub mod ff_seen_cmds;
-pub mod ff_server_dispatch;
-pub mod ff_server_session;
-pub mod ff_session_log;
-pub mod ff_settle;
-pub mod ff_shortcuts;
-pub mod ff_stream_guard;
-pub mod ff_table_proof;
-pub mod ff_task_queue;
-pub mod ff_task_routines;
-pub mod ff_telemetry;
-pub mod ff_typed_text;
-pub mod ff_update_check;
-pub mod ff_update_install;
+pub mod affine;
+pub mod assessor;
+pub mod authority;
+pub mod bench_suite;
+pub mod compaction;
+pub mod connect;
+pub mod context_privacy;
+pub mod desktop_backend;
+pub mod file_ops;
+pub mod hold;
+pub mod i18n;
 pub mod instant;
+pub mod ledger;
+pub mod linux_backend;
+pub mod logging;
+pub mod macos_backend;
+pub mod mcp_server;
+pub mod memory_store;
 pub mod numbers;
+pub mod op_journal;
 pub mod os_browser_cmds;
-pub mod os_commands;
-pub mod os_complete;
-pub mod os_conversation;
-pub mod os_ctrl_answer;
-pub mod os_ctrl_cost;
-pub mod os_ctrl_guard;
-pub mod os_ctrl_map;
-pub mod os_ctrl_numbers;
-pub mod os_ctrl_outcome;
-pub mod os_ctrl_question;
-pub mod os_ctrl_review;
-pub mod os_ctrl_worker;
-pub mod os_diagnostics;
-pub mod os_download;
-pub mod os_hl_approve;
-pub mod os_hl_cli;
-pub mod os_i18n;
-pub mod os_options;
-pub mod os_permissions;
-pub mod os_save_file;
-pub mod os_settings;
-pub mod os_share;
-pub mod os_shortcuts;
-pub mod os_trouble;
-pub mod os_updates;
-pub mod os_window_only;
-pub mod os_workflows;
+pub mod os_service;
 pub mod parser;
 pub mod patch;
+pub mod region_guard;
+pub mod replay_span;
 pub mod safety;
+pub mod scheduler;
+pub mod session_events;
+pub mod signing;
+pub mod task_dag;
+pub mod telemetry_ledger;
+pub mod terminal_output;
+pub mod tray;
 pub mod types;
 pub mod uia_diff;
+pub mod verifier;
 pub mod workflows;
 
+pub use desktop_backend::{
+    AccessibilityQuery, AccessibilitySnapshot, BackendCapabilities, BackendError, CaptureRequest,
+    CaptureTarget, DesktopBackend, DesktopFrame, DisplayEnvSnapshot, DisplayProbe,
+    DisplayProbeReport, FrameMoveRect, FramePixelFormat, HeadlessBackend, InputReceipt,
+    KeyboardEvent, MonitorDescriptor, NativeBackend, OcrRequest, OcrResult, OcrWord, PlatformKind,
+    PointerEvent, PtyReadChunk, PtySessionId, PtySpawnSpec,
+};
+pub use i18n::{
+    ActionPhase, I18nError, Locale, TextDirection, UiMsgKey, VoiceLine, VoiceLineView, format_msg,
+    format_msg_lossy, translate,
+};
+pub use linux_backend::{LinuxBackend, LinuxBackendConfig, LinuxDisplayServer};
+pub use macos_backend::{MacOsBackend, MacOsPermissionStatus};
+pub use os_service::{
+    Launchd, NativeServiceBackend, RestartPolicy, ServiceBackend, ServiceBackendKind, ServiceError,
+    ServicePlan, ServiceScope, ServiceSpec, ServiceState, ServiceStatus, ServiceStep, SystemdUser,
+    UninstallMode, WindowsTaskScheduler,
+};
+pub use tray::{
+    MockTrayHost, MonotonicMenuIds, NoopTrayHost, OwnWindows, OwnedWindowGuard, ShowPlace,
+    TrayAction, TrayActionBus, TrayActionReceiver, TrayAvailability, TrayAvailabilityChannel,
+    TrayAvailabilityWatcher, TrayError, TrayHost, TrayIndicator, TrayLabels, TrayMenuEntry,
+    TrayMenuSnapshot, TraySnapshot, TrayVisibilityController,
+};
+
+pub use affine::{
+    Affine2D, FieldState, IntPoint2D, IntRect, LookTable, ObservationViewport, Point2D,
+    RegionAnchor, SemanticCapacitySlots, SemanticTruncation, ViewRegion,
+};
+pub use assessor::{
+    AssessmentSubmission, Assessor, AssessorDecision, AsyncOperationState, AsyncOperationStatus,
+    CompletionGap, EvidenceCitation, FinishCall, FinishStatus, RequirementAssessment,
+    RequirementStatus, StepCompletionStatus, StepEvidenceRecord, TargetEvidence,
+};
+pub use authority::{
+    Authority, DispatchDisposition, ExecutionEpoch, GrantLease, GrantOwner, StrikeError,
+};
+pub use bench_suite::{
+    BenchStatus, CallTrace, GroundingBench, GroundingCase, GroundingPrediction, LiveGui20Probe,
+    MotionTrace, StreamLivenessProbe,
+};
+pub use compaction::{
+    ArchiveManifest, CompactionMessage, ContextCompactor, MessagePart, StepLedger,
+};
+pub use connect::{
+    ConnectError, ConnectOutcome, ConnectReport, HostClient, SkillInstallOutcome, SkillStatus,
+    SkillTarget, SkillUninstallOutcome,
+};
+pub use context_privacy::{
+    CapabilityRole, ContextHandover, PrivacyScope, PromptContext, ScreenTruthFact, SessionContext,
+};
+pub use file_ops::{FileOps, FileOpsError, SafePath};
+pub use hold::{ControlTimeline, InputLedger, MotionRing};
+pub use logging::{
+    LogConfig, LogFilter, LogFormat, LogLevel, LogRecord, OperationalLayer, OperationalLogger,
+};
+pub use mcp_server::{McpBackend, McpProtocolState, McpServer, OutboundFrame};
+pub use memory_store::{
+    MemoryConfig, MemoryError, MemoryProfileId, MemoryRevision, MemorySnapshot, MemoryStore,
+    contains_sensitive_memory, scan_sensitive_memory,
+};
 pub use parser::{
     SYSTEM_AUTOMATION_PROMPT, VISUAL_VERIFIER_PROMPT, VerifierVerdict, parse_verifier_verdict,
 };
+pub use region_guard::{BoundariesConfig, BoundaryDecision, PolicyGate};
+pub use replay_span::{
+    BudgetAction, ContextCapabilities, HttpProjection, ProjectionKey, ProviderCacheConfig, Replay,
+    ReplaySpan,
+};
+pub use signing::{KeyStatus, PinnedKey, RELEASE_SIGNING_KEYS, ReleaseSignature, TrustAnchor};
+pub use task_dag::{
+    DagError, PlanLifecycle, PlanStep, ResourceLockSet, SkillLibrary, StepProfile, TaskDag,
+    TurnOutcome,
+};
+pub use telemetry_ledger::{HistoryRecord, HistoryStamp, JsonlLedger, TelemetryRing, UsageRecord};
+pub use terminal_output::{BoundedOutput, SentinelFramingParser};
 pub use types::{
     ActionCommand, AgentMode, CapturedFrame, CoordinateSpace, MediaAction, MouseButton,
     SnapDirection, UiElement, WindowIdentity, WindowInfo,
+};
+pub use verifier::{
+    DeferredCapture, Expectation, ExpectationMode, OsPredicate, SemanticAssertion, SemanticDiff,
+    VerificationReceipt, VerifierJob, VerifierJobStatus, VisualDiff,
 };

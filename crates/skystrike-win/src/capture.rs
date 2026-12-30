@@ -1809,6 +1809,8 @@ pub struct DxgiScreenCapture {
     acquire_timeout_ms: u32,
     password_rects: Arc<RwLock<Vec<[i32; 4]>>>,
     force_next_frame: bool,
+    capture_epoch: crate::frame_gate::CaptureEpoch,
+    virtual_adapter_detected: bool,
     #[cfg(windows)]
     state: Option<DxgiState>,
 }
@@ -1856,9 +1858,23 @@ impl DxgiScreenCapture {
             acquire_timeout_ms: DEFAULT_ACQUIRE_TIMEOUT_MS,
             password_rects: Arc::new(RwLock::new(Vec::new())),
             force_next_frame: true,
+            capture_epoch: crate::frame_gate::CaptureEpoch::new(),
+            virtual_adapter_detected: false,
             #[cfg(windows)]
             state: None,
         }
+    }
+
+    /// Returns the atomic [`CaptureEpoch`](crate::frame_gate::CaptureEpoch) guarding concurrent
+    /// reads against display/privacy transitions.
+    pub fn capture_epoch(&self) -> &crate::frame_gate::CaptureEpoch {
+        &self.capture_epoch
+    }
+
+    /// Returns `true` if the active DXGI adapter matches a known virtual/mirror display driver
+    /// that may ignore `WDA_EXCLUDEFROMCAPTURE` (requiring hide-and-restore fallback).
+    pub fn virtual_adapter_detected(&self) -> bool {
+        self.virtual_adapter_detected
     }
 
     pub fn set_password_rects(&self, rects: Vec<[i32; 4]>) {
@@ -1989,6 +2005,28 @@ impl DxgiScreenCapture {
             let adapter: IDXGIAdapter = dxgi_device
                 .GetAdapter()
                 .map_err(|e| format!("GetAdapter failed: {e}"))?;
+            if let Ok(adapter_desc) = adapter.GetDesc() {
+                let end = adapter_desc
+                    .Description
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(adapter_desc.Description.len());
+                let desc_str = String::from_utf16_lossy(&adapter_desc.Description[..end]);
+                let dev_id = format!(
+                    "VEN_{:04X}&DEV_{:04X}",
+                    adapter_desc.VendorId, adapter_desc.DeviceId
+                );
+                self.virtual_adapter_detected =
+                    crate::frame_gate::is_virtual_or_mirror_adapter(&desc_str, &dev_id);
+                if self.virtual_adapter_detected {
+                    tracing::warn!(
+                        target: "skystrike::capture",
+                        adapter = %desc_str,
+                        "Virtual or mirror DXGI adapter detected; WDA hide-fallback required"
+                    );
+                }
+            }
+            let _ = self.capture_epoch.retire();
             let output = adapter
                 .EnumOutputs(self.output_index)
                 .map_err(|e| format!("EnumOutputs({}) failed: {e}", self.output_index))?;
@@ -2146,6 +2184,9 @@ impl DxgiScreenCapture {
                 .map_err(|e| format!("ID3D11Texture2D cast failed: {e}"))?;
             let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { frame_tex.GetDesc(&mut tex_desc) };
+            if crate::frame_gate::is_protected_d3d11_texture(tex_desc.MiscFlags) {
+                return Err("DXGI refused DRM/protected D3D11 texture".into());
+            }
             let width = tex_desc.Width;
             let height = tex_desc.Height;
 
@@ -2490,6 +2531,11 @@ impl DxgiScreenCapture {
             };
             let mut tex_desc = D3D11_TEXTURE2D_DESC::default();
             unsafe { frame_tex.GetDesc(&mut tex_desc) };
+            if crate::frame_gate::is_protected_d3d11_texture(tex_desc.MiscFlags) {
+                return Err(WinError::PrivacyBlocked(
+                    "DXGI refused DRM/protected D3D11 texture".into(),
+                ));
+            }
             let width = tex_desc.Width;
             let height = tex_desc.Height;
             if width != mon_w || height != mon_h {

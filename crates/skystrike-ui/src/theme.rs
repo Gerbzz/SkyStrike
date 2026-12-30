@@ -21,11 +21,13 @@ pub fn theme_preference(choice: ThemeChoice) -> egui::ThemePreference {
     }
 }
 
-/// Cohesive PWDS 2026 Strike Studio color tokens.
+/// Cohesive Studio HUD 2.0 (Spotify Matte Neutral Dark + PWDS Strike Orange) & Light color tokens.
 ///
-/// Unified across both Workspace and Settings so every surface shares one intentional tonal ramp:
-/// - Dark Studio: `#0e1015` obsidian canvas, `#151821` chrome/panels, `#1c202c` elevated surfaces,
-///   `#f97316` Strike Orange primary accent with `#0b0d11` obsidian ink, and `#38bdf8` telemetry sky.
+/// Unified across both Workspace and Settings so every dark surface is strictly achromatic neutral
+/// (`r == g == b`, zero navy/blue/purple tint) with PWDS Strike Orange accents everywhere:
+/// - Dark Studio: `#000000` stage void, `#121212` matte canvas, `#181818` panels/cards,
+///   `#242424`/`#282828` elevated & hover surfaces, `#FFFFFF`/`#B3B3B3` text, and `#F97316`
+///   PWDS Strike Orange primary accent with `#000000` ink.
 /// - Light Studio: `#f3f1ec` warm stone canvas, `#eae6de` chrome/panels, `#fcfbf8` ivory elevated
 ///   surfaces, `#c2410c` burnt Strike Orange with white ink, and `#0369a1` telemetry sky.
 #[derive(Debug, Clone, Copy)]
@@ -60,33 +62,9 @@ pub struct Palette {
 }
 
 pub const DARK: Palette = Palette {
-    canvas: Color32::from_rgb(0x0E, 0x10, 0x15),
-    panel: Color32::from_rgb(0x15, 0x18, 0x21),
-    surface: Color32::from_rgb(0x1C, 0x20, 0x2C),
-    viewport: Color32::from_rgb(0x0A, 0x0C, 0x10),
-    control: Color32::from_rgb(0x24, 0x29, 0x37),
-    control_hover: Color32::from_rgb(0x2D, 0x33, 0x45),
-    control_active: Color32::from_rgb(0x36, 0x3E, 0x52),
-    border: Color32::from_rgb(0x2B, 0x31, 0x40),
-    border_strong: Color32::from_rgb(0x3F, 0x48, 0x5E),
-    disabled_bg: Color32::from_rgb(0x1A, 0x1E, 0x28),
-    disabled_fg: Color32::from_rgb(0x8D, 0x97, 0xAB),
-    disabled_border: Color32::from_rgb(0x29, 0x2F, 0x3E),
-    text: Color32::from_rgb(0xF3, 0xF4, 0xF7),
-    text_secondary: Color32::from_rgb(0xB6, 0xBE, 0xCC),
-    weak_text: Color32::from_rgb(0x92, 0x9C, 0xB0),
-    accent: Color32::from_rgb(0xF9, 0x73, 0x16),
-    accent_ink: Color32::from_rgb(0x0B, 0x0D, 0x11),
-    accent_text: Color32::from_rgb(0xFB, 0x92, 0x3C),
-    accent_soft: Color32::from_rgba_unmultiplied_const(0xF9, 0x73, 0x16, 34),
-    sky_accent: Color32::from_rgb(0x38, 0xBD, 0xF8),
-    sky_soft: Color32::from_rgba_unmultiplied_const(0x38, 0xBD, 0xF8, 32),
-    ok_dot: Color32::from_rgb(0x22, 0xC5, 0x5E),
-    warn_text: Color32::from_rgb(0xFB, 0xBF, 0x24),
-    error_text: Color32::from_rgb(0xF8, 0x71, 0x71),
-    danger_fill: Color32::from_rgb(0xDC, 0x26, 0x26),
-    selection_bg: Color32::from_rgba_unmultiplied_const(0xF9, 0x73, 0x16, 72),
-    shadow_color: Color32::from_rgba_unmultiplied_const(0x00, 0x00, 0x00, 118),
+    // Keep weak_text strictly neutral (#909090, r == g == b) at >= 4.5:1 WCAG AA on #242424 surfaces.
+    weak_text: Color32::from_rgb(0x90, 0x90, 0x90),
+    ..crate::spotify_theme::SPOTIFY_EGUI_PALETTE
 };
 
 pub const LIGHT: Palette = Palette {
@@ -139,8 +117,8 @@ pub mod companion {
     pub const STRIKE_ORANGE: [u8; 4] = [0xF9, 0x73, 0x16, 0xFF];
     pub const STRIKE_ORANGE_DEEP: [u8; 4] = [0xC2, 0x41, 0x0C, 0xFF];
 
-    /// Telemetry sky highlight (`#38bdf8`).
-    pub const SKY_ACCENT: [u8; 4] = [0x38, 0xBD, 0xF8, 0xFF];
+    /// Secondary warm PWDS Strike Orange highlight (`#fb923c`).
+    pub const SKY_ACCENT: [u8; 4] = [0xFB, 0x92, 0x3C, 0xFF];
 
     /// Paused / hold amber gradient stops.
     pub const HOLD_HI: [u8; 4] = [0xFD, 0xD8, 0x5D, 0xFF];
@@ -155,11 +133,11 @@ pub mod companion {
     /// Done / landed emerald ring & status dot (`#22c55e`).
     pub const LANDED_EMERALD: [u8; 4] = [0x22, 0xC5, 0x5E, 0xFF];
 
-    /// Floating obsidian-glass pill surface & ink tokens (`#0d1017`).
-    pub const OBSIDIAN_GLASS: [u8; 4] = [0x0D, 0x10, 0x17, 0xEB];
+    /// Floating Spotify Matte Neutral Dark pill surface & ink tokens (`#181818`, zero navy tint).
+    pub const OBSIDIAN_GLASS: [u8; 4] = crate::spotify_theme::overlay_tokens::PANEL_CARD;
     pub const OBSIDIAN_BORDER: [u8; 4] = [0xF9, 0x73, 0x16, 0x99];
-    pub const OBSIDIAN_TEXT: [u8; 4] = [0xF3, 0xF5, 0xF8, 0xFF];
-    pub const DARK_HALO: [u8; 4] = [0x0B, 0x0D, 0x11, 0x80];
+    pub const OBSIDIAN_TEXT: [u8; 4] = crate::spotify_theme::overlay_tokens::TEXT_PRIMARY;
+    pub const DARK_HALO: [u8; 4] = [0x00, 0x00, 0x00, 0x80];
     pub const SHIMMER_GOLD: [u8; 4] = [0xFF, 0xE6, 0xB3, 0xCC];
 
     /// Drop geometry: circle `r = 11` centered at `(18, 18)` tangent to pointer tip `(3, 3)`.
@@ -221,6 +199,13 @@ pub fn apply_studio_visuals(ctx: &egui::Context) {
     for theme in [Theme::Light, Theme::Dark] {
         let p = palette::for_theme(theme);
         ctx.style_mut_of(theme, |style| {
+            if theme == Theme::Dark {
+                crate::spotify_theme::configure_spotify_dark_style(
+                    style,
+                    &crate::spotify_theme::SPOTIFY_DARK,
+                );
+                return;
+            }
             style.spacing.item_spacing = egui::vec2(8.0, 8.0);
             style.spacing.button_padding = egui::vec2(12.0, 6.0);
             style.spacing.menu_margin = Margin::same(8);

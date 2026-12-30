@@ -1,7 +1,13 @@
 use std::collections::{BTreeSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use skystrike_core::hold::{
+    CleanupStatus, ControlTimeline, ControlTimelineEvent, HeldInput, InputLedger, Modifier,
+    MotionOrigin, MotionRing, MotionSample, PressOutcome, ReleaseScope, TakeoverAuditSummary,
+    TakeoverSource,
+};
 
 /// Unique `dwExtraInfo` tag (`"SKYS"`) identifying SkyStrike's synthetic `SendInput` events.
 pub const SKYSTRIKE_EXTRA_INFO: usize = 0x534B_5953;
@@ -67,7 +73,7 @@ pub fn classify_input_origin(injected: bool, extra: usize) -> InputOrigin {
 }
 
 /// Safety state shared between `THREAD_PRIORITY_HIGHEST` LL hooks and the agent loop.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SafetyHookState {
     aborted: AtomicBool,
     user_takeover: AtomicBool,
@@ -94,8 +100,66 @@ pub struct SafetyHookState {
     esc_press_seq: AtomicU64,
     last_esc_ms: AtomicU64,
     last_physical_mouse_pos: Mutex<Option<(i32, i32)>>,
+    motion_ring: Mutex<MotionRing>,
+    input_ledger: Mutex<InputLedger>,
+    modifier_gens: Mutex<std::collections::HashMap<u16, u64>>,
+    timeline: Mutex<ControlTimeline>,
+    timeline_origin: Instant,
+    motion_base_ms: AtomicU64,
+    last_takeover_ns: AtomicU64,
     held_modifiers: Mutex<BTreeSet<u16>>,
     drag_origin: Mutex<Option<DragOrigin>>,
+}
+
+impl Default for SafetyHookState {
+    fn default() -> Self {
+        Self {
+            aborted: AtomicBool::new(false),
+            user_takeover: AtomicBool::new(false),
+            takeover_generation: AtomicU64::new(0),
+            agent_driving: AtomicBool::new(false),
+            enter_down: AtomicBool::new(false),
+            submit_release: AtomicBool::new(false),
+            ptt_held: AtomicBool::new(false),
+            ptt_edge_seq: AtomicU64::new(0),
+            ptt_events: Mutex::new(VecDeque::new()),
+            abort_reason: AtomicU8::new(0),
+            abort_gen: AtomicU64::new(0),
+            emergency_stop_seq: AtomicU64::new(0),
+            emergency_stop_latched: AtomicBool::new(false),
+            approval_down: AtomicBool::new(false),
+            waiting_prompt_id: AtomicU64::new(0),
+            armed_prompt_id: AtomicU64::new(0),
+            consumed_prompt_id: AtomicU64::new(0),
+            swallow_f8: AtomicBool::new(false),
+            approval_seq: AtomicU64::new(0),
+            f8_approval_seq: AtomicU64::new(0),
+            f8_consumed_seq: AtomicU64::new(0),
+            esc_down: AtomicBool::new(false),
+            esc_press_seq: AtomicU64::new(0),
+            last_esc_ms: AtomicU64::new(0),
+            last_physical_mouse_pos: Mutex::new(None),
+            motion_ring: Mutex::new(MotionRing::new()),
+            input_ledger: Mutex::new(InputLedger::new()),
+            modifier_gens: Mutex::new(std::collections::HashMap::new()),
+            timeline: Mutex::new(ControlTimeline::with_capacity(128)),
+            timeline_origin: Instant::now(),
+            motion_base_ms: AtomicU64::new(0),
+            last_takeover_ns: AtomicU64::new(0),
+            held_modifiers: Mutex::new(BTreeSet::new()),
+            drag_origin: Mutex::new(None),
+        }
+    }
+}
+
+fn vk_to_held_input(vk: u16) -> HeldInput {
+    match vk {
+        0x10 | 0xA0 | 0xA1 => HeldInput::Modifier(Modifier::Shift),
+        0x11 | 0xA2 | 0xA3 => HeldInput::Modifier(Modifier::Control),
+        0x12 | 0xA4 | 0xA5 => HeldInput::Modifier(Modifier::Alt),
+        0x5B | 0x5C => HeldInput::Modifier(Modifier::Meta),
+        other => HeldInput::Key(format!("vk_{other:02x}")),
+    }
 }
 
 #[derive(Debug)]
@@ -403,6 +467,10 @@ impl SafetyHookState {
     /// Deterministic timestamped variant of [`Self::set_driving`] for Drive orchestration and tests.
     pub fn set_driving_at(&self, driving: bool, _now_ms: u64) {
         self.agent_driving.store(driving, Ordering::SeqCst);
+        self.motion_base_ms.store(0, Ordering::SeqCst);
+        if let Ok(mut ring) = self.motion_ring.lock() {
+            ring.reset();
+        }
         if driving {
             if let Ok(mut pos) = self.last_physical_mouse_pos.lock() {
                 *pos = current_cursor_pos();
@@ -412,13 +480,59 @@ impl SafetyHookState {
         }
     }
 
-    pub fn record_physical_input(&self) -> bool {
-        self.record_physical_input_at(now_epoch_ms())
+    /// Returns the active 250 ms rolling net physical mouse displacement from [`MotionRing`].
+    pub fn motion_net_distance_px(&self) -> f64 {
+        self.motion_ring
+            .lock()
+            .map(|r| r.net_distance_px())
+            .unwrap_or(0.0)
     }
 
-    pub fn record_physical_input_at(&self, _now_ms: u64) -> bool {
+    /// Summarizes recorded takeover relinquishment latencies against the `<100 ms` budget.
+    pub fn takeover_audit_summary(&self) -> TakeoverAuditSummary {
+        self.timeline
+            .lock()
+            .map(|t| t.takeover_summary())
+            .unwrap_or_default()
+    }
+
+    /// Number of synthetic modifiers/keys currently tracked in [`InputLedger`].
+    pub fn held_input_count(&self) -> usize {
+        self.input_ledger
+            .lock()
+            .map(|l| l.reverse_unwind_order().len())
+            .unwrap_or(0)
+    }
+
+    fn now_timeline_ns(&self) -> u64 {
+        self.timeline_origin.elapsed().as_nanos() as u64
+    }
+
+    pub fn record_physical_input(&self) -> bool {
+        self.record_physical_input_at_with_source(now_epoch_ms(), TakeoverSource::PhysicalKeyboard)
+    }
+
+    pub fn record_physical_input_at(&self, now_ms: u64) -> bool {
+        self.record_physical_input_at_with_source(now_ms, TakeoverSource::PhysicalKeyboard)
+    }
+
+    fn record_physical_input_at_with_source(&self, _now_ms: u64, source: TakeoverSource) -> bool {
         if !self.agent_driving.load(Ordering::SeqCst) {
             return false;
+        }
+        let at_ns = self.now_timeline_ns();
+        self.last_takeover_ns.store(at_ns, Ordering::SeqCst);
+        let held_before = self
+            .input_ledger
+            .lock()
+            .ok()
+            .map(|l| l.reverse_unwind_order().len());
+        if let Ok(mut tl) = self.timeline.lock() {
+            tl.push(ControlTimelineEvent::TakeoverDetected {
+                input_at_ns: at_ns,
+                source,
+                held_before,
+            });
         }
         self.takeover_generation.fetch_add(1, Ordering::SeqCst);
         self.user_takeover.store(true, Ordering::SeqCst);
@@ -448,6 +562,7 @@ impl SafetyHookState {
     }
 
     /// Deterministic testable variant of [`Self::record_physical_mouse_move`].
+    /// Uses [`MotionRing`] (10 ms-binned 250 ms rolling displacement deadband) when `threshold_px > 0`.
     pub fn record_physical_mouse_move_at(
         &self,
         origin: InputOrigin,
@@ -459,27 +574,83 @@ impl SafetyHookState {
         if origin != InputOrigin::Physical || !self.agent_driving.load(Ordering::SeqCst) {
             return false;
         }
-        if threshold_px <= 0 {
-            return self.record_physical_input_at(now_ms);
+        let mut base = self.motion_base_ms.load(Ordering::Acquire);
+        if base == 0 {
+            let anchor = now_ms.max(1);
+            match self.motion_base_ms.compare_exchange(
+                0,
+                anchor,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => base = anchor,
+                Err(existing) => base = existing,
+            }
         }
-        let threshold = i128::from(threshold_px);
-        if let Ok(mut pos) = self.last_physical_mouse_pos.lock() {
+        let rel_ms = now_ms.saturating_sub(base);
+        let sample_at = self
+            .timeline_origin
+            .checked_add(std::time::Duration::from_millis(rel_ms))
+            .unwrap_or_else(Instant::now);
+        if threshold_px <= 0 {
+            if let Ok(mut pos) = self.last_physical_mouse_pos.lock() {
+                if let Some((ox, oy)) = *pos
+                    && let Ok(mut ring) = self.motion_ring.lock()
+                {
+                    let _ = ring.record(
+                        MotionSample {
+                            at: sample_at,
+                            dx: f64::from(x.saturating_sub(ox)),
+                            dy: f64::from(y.saturating_sub(oy)),
+                            origin: MotionOrigin::Physical,
+                        },
+                        0.0,
+                    );
+                }
+                *pos = Some((x, y));
+            }
+            return self.record_physical_input_at_with_source(
+                now_ms,
+                TakeoverSource::PhysicalPointerMotion,
+            );
+        }
+        let delta = if let Ok(mut pos) = self.last_physical_mouse_pos.lock() {
             match *pos {
                 None => {
                     *pos = Some((x, y));
-                    false
+                    None
                 }
                 Some((ox, oy)) => {
-                    let dx = i128::from(x) - i128::from(ox);
-                    let dy = i128::from(y) - i128::from(oy);
-                    if dx * dx + dy * dy > threshold * threshold {
-                        *pos = Some((x, y));
-                        self.record_physical_input_at(now_ms)
-                    } else {
-                        false
-                    }
+                    *pos = Some((x, y));
+                    Some((
+                        f64::from(x.saturating_sub(ox)),
+                        f64::from(y.saturating_sub(oy)),
+                    ))
                 }
             }
+        } else {
+            None
+        };
+        let Some((dx, dy)) = delta else {
+            return false;
+        };
+        let exceeded = self
+            .motion_ring
+            .lock()
+            .map(|mut ring| {
+                ring.record(
+                    MotionSample {
+                        at: sample_at,
+                        dx,
+                        dy,
+                        origin: MotionOrigin::Physical,
+                    },
+                    f64::from(threshold_px),
+                )
+            })
+            .unwrap_or(false);
+        if exceeded {
+            self.record_physical_input_at_with_source(now_ms, TakeoverSource::PhysicalPointerMotion)
         } else {
             false
         }
@@ -489,11 +660,33 @@ impl SafetyHookState {
         if let Ok(mut g) = self.held_modifiers.lock() {
             g.insert(vk);
         }
+        if let Ok(mut ledger) = self.input_ledger.lock() {
+            let input = vk_to_held_input(vk);
+            if let Ok(gen_id) = ledger.begin_press(input) {
+                let _ = ledger.finish_press(gen_id, PressOutcome::Succeeded);
+                if let Ok(mut gens) = self.modifier_gens.lock() {
+                    gens.insert(vk, gen_id);
+                }
+            }
+        }
     }
 
     pub fn record_modifier_up(&self, vk: u16) {
         if let Ok(mut g) = self.held_modifiers.lock() {
             g.remove(&vk);
+        }
+        let gen_id = self
+            .modifier_gens
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&vk));
+        if let Some(gen_id) = gen_id
+            && let Ok(mut ledger) = self.input_ledger.lock()
+        {
+            let plan = ledger.begin_release(ReleaseScope::Compensate(gen_id));
+            let receipts: Vec<(u64, Result<(), String>)> =
+                plan.entries.iter().map(|(g, _)| (*g, Ok(()))).collect();
+            let _ = ledger.commit_release(&plan, &receipts);
         }
     }
 
@@ -537,6 +730,34 @@ impl SafetyHookState {
         });
     }
 
+    /// Records a synthetic held mouse button inside both the drag-origin emergency
+    /// release slot (without Escape cancellation) and the 4-phase `InputLedger`.
+    pub fn record_held_button_down(&self, button: skystrike_core::MouseButton, x: i32, y: i32) {
+        let mask: u8 = match button {
+            skystrike_core::MouseButton::Left => 1,
+            skystrike_core::MouseButton::Right => 2,
+            skystrike_core::MouseButton::Middle => 4,
+        };
+        let turn = self.turn_cancel_gen();
+        {
+            let mut slot = self.drag_origin.lock().unwrap_or_else(|e| e.into_inner());
+            let prev_mask = slot.as_ref().map_or(0, |d| d.button);
+            *slot = Some(DragOrigin {
+                button: prev_mask | mask,
+                x,
+                y,
+                turn_generation: turn,
+                clipped: false,
+                cancel_with_escape: false,
+            });
+        }
+        if let Ok(mut ledger) = self.input_ledger.lock()
+            && let Ok(gen_id) = ledger.begin_press(HeldInput::Button(button))
+        {
+            let _ = ledger.finish_press(gen_id, PressOutcome::Succeeded);
+        }
+    }
+
     // Only one of normal completion, task drop and emergency stop may own
     // the button release. Never hold this lock across SendInput (hook reentry).
     #[cfg(windows)]
@@ -573,7 +794,51 @@ impl SafetyHookState {
             .take();
 
         #[cfg(windows)]
-        Self::release_inputs(&mods, drag.as_ref(), send_inputs, release_cursor);
+        let release_ok = Self::release_inputs(&mods, drag.as_ref(), send_inputs, release_cursor);
+        #[cfg(not(windows))]
+        let release_ok = true;
+
+        if let Ok(mut gens) = self.modifier_gens.lock() {
+            gens.clear();
+        }
+        if let Ok(mut ledger) = self.input_ledger.lock() {
+            let plan = ledger.begin_release(ReleaseScope::All);
+            let receipts: Vec<(u64, Result<(), String>)> = plan
+                .entries
+                .iter()
+                .map(|(g, _)| {
+                    (
+                        *g,
+                        if release_ok {
+                            Ok(())
+                        } else {
+                            Err("Windows rejected emergency input release".into())
+                        },
+                    )
+                })
+                .collect();
+            let _ = ledger.commit_release(&plan, &receipts);
+            if release_ok {
+                let _ = ledger.clear_latch_after_verified_recovery();
+            }
+        }
+        let released_at_ns = self.now_timeline_ns();
+        let input_at_ns = self.last_takeover_ns.load(Ordering::SeqCst);
+        if input_at_ns != 0 && released_at_ns >= input_at_ns {
+            let cleanup = if release_ok {
+                CleanupStatus::Completed
+            } else {
+                CleanupStatus::Partial
+            };
+            if let Ok(mut tl) = self.timeline.lock() {
+                tl.push(ControlTimelineEvent::TakeoverReleased {
+                    input_at_ns,
+                    released_at_ns,
+                    held_after: Some(self.held_input_count()),
+                    cleanup,
+                });
+            }
+        }
         (mods, drag.map(|d| (d.button, d.x, d.y)))
     }
 
@@ -640,6 +905,78 @@ impl SafetyHookState {
             ok = false;
         }
         ok
+    }
+
+    /// Sends a single tagged synthetic virtual-key down/up edge for bounded `Hold`/`Release`.
+    pub fn send_hold_vk_edge(vk: u16, down: bool) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+            };
+            let flags = if down {
+                Default::default()
+            } else {
+                KEYEVENTF_KEYUP
+            };
+            let input = INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(vk),
+                        dwFlags: flags,
+                        dwExtraInfo: SKYSTRIKE_EXTRA_INFO,
+                        ..Default::default()
+                    },
+                },
+            };
+            if send_inputs(std::slice::from_ref(&input)) == 1 {
+                Ok(())
+            } else {
+                Err(format!("Windows SendInput rejected key edge vk=0x{vk:04X}"))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (vk, down);
+            Ok(())
+        }
+    }
+
+    /// Sends a single tagged synthetic mouse-button down/up edge for bounded `Hold`/`Release`.
+    pub fn send_hold_mouse_edge(
+        button: skystrike_core::MouseButton,
+        down: bool,
+    ) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            use crate::input::mouse_event;
+            use windows::Win32::UI::Input::KeyboardAndMouse::{
+                MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
+                MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP,
+            };
+            let flag = match (button, down) {
+                (skystrike_core::MouseButton::Left, true) => MOUSEEVENTF_LEFTDOWN,
+                (skystrike_core::MouseButton::Left, false) => MOUSEEVENTF_LEFTUP,
+                (skystrike_core::MouseButton::Right, true) => MOUSEEVENTF_RIGHTDOWN,
+                (skystrike_core::MouseButton::Right, false) => MOUSEEVENTF_RIGHTUP,
+                (skystrike_core::MouseButton::Middle, true) => MOUSEEVENTF_MIDDLEDOWN,
+                (skystrike_core::MouseButton::Middle, false) => MOUSEEVENTF_MIDDLEUP,
+            };
+            let ev = mouse_event(flag, 0);
+            if send_inputs(std::slice::from_ref(&ev)) == 1 {
+                Ok(())
+            } else {
+                Err(format!(
+                    "Windows SendInput rejected mouse edge button={button:?} down={down}"
+                ))
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (button, down);
+            Ok(())
+        }
     }
 
     pub fn reset(&self) {

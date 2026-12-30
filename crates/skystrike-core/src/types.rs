@@ -229,6 +229,35 @@ pub enum ActionCommand {
     RunPowershellSafe {
         script: String,
     },
+    /// Executes a command inside SkyStrike's persistent Win32 ConPTY shell (`OsConPtySession`),
+    /// supporting terminal builds, diagnostics, and headless Blender `bpy` scripts.
+    TerminalExec {
+        command: String,
+    },
+    /// Dispatches a same-origin multi-tab CDP browser operation via `BrowserSessionPool`.
+    BrowserAct {
+        op: String,
+        target: String,
+        value: Option<String>,
+    },
+    /// Resolves a semantic visual target through the 4-stage `Grounder` (SHM UIA -> ROI-gated
+    /// WinRT OCR -> `GroundingCache` -> 2-pass coarse-to-fine zoom) and clicks it.
+    GroundClick {
+        query: String,
+        button: MouseButton,
+        count: u8,
+    },
+    /// Sustained DirectInput XT scancode key/modifier hold supervised by `GameMotorScheduler`.
+    GameHold {
+        keys: Vec<String>,
+        duration_ms: u16,
+    },
+    /// Smooth relative RawInput mouse-delta camera turn (`GameMotorScheduler`).
+    GameLook {
+        dx: i32,
+        dy: i32,
+        steps: u16,
+    },
     Wait {
         ms: u64,
     },

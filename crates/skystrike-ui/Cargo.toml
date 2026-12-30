@@ -6,6 +6,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 
+[features]
+default = []
+portable-backend = []
+
 [dependencies]
 eframe.workspace = true
 egui.workspace = true
@@ -18,13 +22,13 @@ skyproto.workspace = true
 skystrike-core.workspace = true
 skystrike-providers.workspace = true
 skystrike-voice.workspace = true
-skystrike-win.workspace = true
 thiserror.workspace = true
 tiny-skia.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+skystrike-win.workspace = true
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",

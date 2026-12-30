@@ -10,49 +10,49 @@
 //! - [`input`]: Adaptive 32-UTF16 batched `SendInput` (`15 ms/char` fallback on `RichEditD2DPT`),
 //!   `ClipCursor` 1x1 dual-pointer coexistence, UIPI `TokenIntegrityLevel` check, and Background delivery.
 //! - [`hooks`]: `THREAD_PRIORITY_HIGHEST` LL hooks (`<=600 ms` `Esc×2`, `let_go_records`, physical `F8`).
+//! - [`preflight`]: `!Send` `PhysicalPixels` DPI guard, under-lock visual preflight, UAC/Winlogon gate,
+//!   3-checkpoint abort-in-place drag verifier, and topological caret-vs-glyph ROI detector.
+//! - [`frame_gate`]: Two-phase `FrameGate`, volatile `ZeroizingBuffer`, WDA pixel-proof exclusion,
+//!   and monotonic WGC QPC barrier.
+//! - [`contained_process`]: Win32 Job-Object process containment, `ProcessIdentity`, and `TrustedExe`.
+//! - [`private_fs`]: Born-private `SE_DACL_PROTECTED` FS ops, `safe_atomic_edit`, `PendingExport`,
+//!   and pure-Rust PNG CRC/IEND/DEFLATE-bomb validator.
+//! - [`conpty_terminal`]: Native Win32 ConPTY persistent shell session and async [`TerminalOpRegistry`].
+//! - [`browser_pool`]: Bounded LRU multi-tab isolated CDP [`BrowserSessionPool`], Registry browser
+//!   discovery, ephemeral `--user-data-dir` launcher, and SHA-256 verified download tracking.
+//! - [`ocr`]: Native zero-binary Windows WinRT `Windows.Media.Ocr.OcrEngine` with `< 4` named
+//!   UIA-node ROI gating and deterministic pure-Rust text-region fallback.
+//! - [`game_motor`]: Hardware DirectInput XT scancode synthesis, relative RawInput mouse-delta
+//!   bursts (`SubpixelDeltaAccumulator`), and sustained non-blocking `GameMotorScheduler` tied to
+//!   Wave A `InputLedger` and `< 100 ms` takeover relinquishment.
+//! - [`tray`]: Native Win32 `Shell_NotifyIconW` tray host on dedicated `"skystrike-tray"` thread
+//!   with `TaskbarCreated` recovery, per-DPI vector `HICON` sizing, and `OwnWindows` exclusion.
+//! - [`recording`]: Pure-Rust Windows Media Foundation H.264 + lazy AAC MP4 operator recorder with
+//!   `ProtectedPaused` pure-black `CleanPoint` IDR keyframes, PCM silence zeroing, sparse 128×128
+//!   `TileSnapshot` HUD exposure latching, and same-FS `RecordingFile` staging.
 
 pub mod app_index;
+pub mod browser_pool;
 pub mod capture;
+pub mod conpty_terminal;
+pub mod contained_process;
 pub mod ff_app_names;
-pub mod ff_capture_ring;
-pub mod ff_capturer;
-pub mod ff_event_poster;
-pub mod ff_kbd_layout;
-pub mod ff_own_windows;
-pub mod ff_secure_mask;
-pub mod ff_win_ax;
-pub mod ff_win_background;
-pub mod ff_win_brain;
-pub mod ff_win_capture;
 pub mod ff_win_displays;
-pub mod ff_win_frame;
 pub mod ff_win_hooks;
-pub mod ff_win_input;
-pub mod ff_win_interrupt;
-pub mod ff_win_keys;
 pub mod ff_win_monitor;
-pub mod ff_win_uia;
 pub mod ff_win_winlist;
-pub mod ff_winacl;
+pub mod frame_gate;
+pub mod game_motor;
 pub mod hdr;
 pub mod hooks;
 pub mod input;
+pub mod ocr;
 pub mod os_browser_cdp;
-pub mod os_ctrl_detail;
-pub mod os_ctrl_front;
-pub mod os_ctrl_windows;
-pub mod os_hotkey;
-pub mod os_idle;
-pub mod os_input_guard;
-pub mod os_native_win;
-pub mod os_paste;
-pub mod os_pointer;
-pub mod os_screen_sample;
-pub mod os_target_check;
-pub mod os_visibility;
 pub mod os_win_apps;
-pub mod os_win_capture;
-pub mod os_zoom;
+pub mod preflight;
+pub mod private_fs;
+pub mod recording;
+pub mod tray;
 pub mod uia_worker;
 pub mod wgc;
 

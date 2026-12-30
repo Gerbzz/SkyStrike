@@ -7,6 +7,7 @@ use earshot::{Detector, FRAME_SIZE as EARSHOT_FRAME_SAMPLES};
 use transcribe_rs::vad::{SileroVad, Vad};
 
 use crate::VoiceError;
+use crate::smart_turn::{SmartTurnDecision, SmartTurnDetector};
 use crate::vad::{AdaptiveEnergyVad, VadSignal, chunk_rms_dbfs};
 
 /// Pure-Rust `earshot` WebRTC neural VAD operating on `16 ms` (`256` samples @ `16 kHz`) frames.
@@ -95,6 +96,7 @@ pub struct HybridVoiceDetector {
     energy: AdaptiveEnergyVad,
     earshot: EarshotNeuralVad,
     silero: Option<SileroNeuralVad>,
+    smart_turn: Option<SmartTurnDetector>,
     speech_threshold: f32,
     silence_threshold: f32,
     earshot_pending: Vec<i16>,
@@ -113,6 +115,7 @@ impl HybridVoiceDetector {
             energy: AdaptiveEnergyVad::new(sample_rate_hz),
             earshot: EarshotNeuralVad::new(0.45),
             silero: None,
+            smart_turn: None,
             speech_threshold: 0.45,
             silence_threshold: 0.3,
             earshot_pending: Vec::with_capacity(PENDING_INITIAL_CAPACITY),
@@ -146,6 +149,29 @@ impl HybridVoiceDetector {
         self.speech_threshold = silero.inner.threshold().clamp(0.01, 1.0);
         self.silence_threshold = self.speech_threshold * (2.0 / 3.0);
         self.silero = Some(silero);
+    }
+
+    /// Attaches an in-process CPU [`SmartTurnDetector`] to evaluate turn completion over the
+    /// rolling 8-second `16 kHz` speech window without GPU contention.
+    pub fn attach_smart_turn(&mut self, detector: SmartTurnDetector) {
+        self.smart_turn = Some(detector);
+    }
+
+    /// Returns the attached [`SmartTurnDetector`], if any.
+    pub fn smart_turn(&self) -> Option<&SmartTurnDetector> {
+        self.smart_turn.as_ref()
+    }
+
+    /// Returns a mutable reference to the attached [`SmartTurnDetector`], if any.
+    pub fn smart_turn_mut(&mut self) -> Option<&mut SmartTurnDetector> {
+        self.smart_turn.as_mut()
+    }
+
+    /// Evaluates end-of-turn completion probability on the attached [`SmartTurnDetector`].
+    pub fn evaluate_smart_turn(&mut self) -> Option<SmartTurnDecision> {
+        self.smart_turn
+            .as_mut()
+            .map(SmartTurnDetector::predict_endpoint)
     }
 
     #[cfg(test)]
@@ -226,6 +252,9 @@ impl HybridVoiceDetector {
         let (_rms, db) = chunk_rms_dbfs(samples_16k);
         self.last_db = db;
         self.last_vu_level = ((db + 60.0) / 60.0).clamp(0.0, 1.0);
+        if let Some(smart_turn) = &mut self.smart_turn {
+            smart_turn.push_pcm16(samples_16k);
+        }
 
         if self.silero.is_some() {
             self.silero_pending.extend_from_slice(samples_16k);
@@ -288,6 +317,9 @@ impl HybridVoiceDetector {
         self.earshot.reset();
         if let Some(ref mut s) = self.silero {
             s.reset();
+        }
+        if let Some(ref mut st) = self.smart_turn {
+            st.reset();
         }
         self.earshot_pending.clear();
         self.earshot_pending_pos = 0;
@@ -584,5 +616,37 @@ mod tests {
         assert_eq!(detector.earshot_pending.capacity(), initial_cap);
         assert_eq!(detector.earshot_pending.as_ptr(), initial_ptr);
         assert!(detector.earshot_pending.len() < EARSHOT_FRAME_SAMPLES + PENDING_COMPACT_THRESHOLD);
+    }
+
+    #[test]
+    fn hybrid_detector_feeds_attached_smart_turn_and_classifies_completion() {
+        let mut detector = HybridVoiceDetector::new(16_000);
+        assert!(detector.evaluate_smart_turn().is_none());
+        detector.attach_smart_turn(SmartTurnDetector::default());
+
+        // Feed 600 ms of voiced speech followed by 900 ms of trailing silence.
+        let speech_chunk: Vec<i16> = (0..320)
+            .map(|i| {
+                let t = (i as f32) / 16_000.0;
+                ((2.0 * std::f32::consts::PI * 220.0 * t).sin() * 9_000.0) as i16
+            })
+            .collect();
+        let silence_chunk = vec![0i16; 320];
+        for _ in 0..30 {
+            let _ = detector.feed(&speech_chunk);
+        }
+        for _ in 0..45 {
+            let _ = detector.feed(&silence_chunk);
+        }
+
+        let decision = detector
+            .evaluate_smart_turn()
+            .expect("attached SmartTurnDetector should produce a decision");
+        assert!(decision.probability.is_finite());
+        assert!(decision.is_complete);
+        assert!(decision.features.trailing_silence_ms >= 800);
+
+        detector.reset();
+        assert!(detector.smart_turn().unwrap().window().is_empty());
     }
 }
