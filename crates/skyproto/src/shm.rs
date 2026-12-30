@@ -136,7 +136,9 @@ mod platform {
     struct SharedSlab {
         data: Box<[std::cell::UnsafeCell<AlignedBlock>]>,
         len: usize,
+        #[allow(dead_code)]
         notify: Mutex<()>,
+        #[allow(dead_code)]
         cv: Condvar,
     }
 

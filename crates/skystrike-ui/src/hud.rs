@@ -9349,6 +9349,7 @@ mod tests {
         apply_studio_visuals(&ctx);
         let mut frame = eframe::Frame::_new_kittest();
         let mut app = SkyStrikeApp::new(HudLaunchConfig::default());
+        app.reduced_motion_override = Some(false);
         let mut current_size = Vec2::new(760.0, COMPACT_VIEWPORT_HEIGHT);
 
         let mut step_frame = |app: &mut SkyStrikeApp, size: &mut Vec2, time: f64| {

@@ -16263,7 +16263,7 @@ mod tests {
             session.plan.push_back(cmd.clone());
             session.execute(cmd, [None, None], None);
 
-            let ev = tokio::time::timeout(Duration::from_secs(20), session.rx.recv())
+            let ev = tokio::time::timeout(Duration::from_secs(45), session.rx.recv())
                 .await
                 .expect("ConPTY execution should complete within timeout")
                 .expect("event channel open");

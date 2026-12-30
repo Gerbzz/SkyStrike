@@ -225,6 +225,7 @@ pub fn synthesize_text_to_pcm16(
     synthesize_windows_native_pcm16(trimmed, preferred_voice_id)
 }
 
+#[cfg_attr(not(windows), allow(unused_variables))]
 fn synthesize_windows_native_pcm16(
     trimmed: &str,
     preferred_voice_id: Option<&str>,

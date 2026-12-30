@@ -1327,6 +1327,18 @@ pub fn verify_loaded_ort_module(
     verify_module_path_and_sha256(&loaded, expected_path, expected_sha256)
 }
 
+/// Non-Windows fallback verifying a provided ONNX Runtime library path and SHA-256 digest.
+#[cfg(not(windows))]
+pub fn verify_loaded_ort_module(
+    expected_path: Option<&Path>,
+    expected_sha256: &str,
+) -> Result<LoadedModuleVerification, VoiceError> {
+    let path = expected_path.ok_or_else(|| {
+        VoiceError::Bridge("expected_path is required to verify loaded ORT library on Unix".into())
+    })?;
+    verify_module_path_and_sha256(path, Some(path), expected_sha256)
+}
+
 // ============================================================================
 // Deterministic Unit Tests
 // ============================================================================
