@@ -3,11 +3,11 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>SkyStrike — 100% Pure-Rust Voice Control for Windows 11</title>
-  <meta name="description" content="Built the hard way in 100% pure Rust — zero Electron, zero Python, zero runtime bloat. Speak or type a request to highlight buttons, scroll pages, or draw in Paint on Windows 11.">
+  <title>SkyStrike — 100% Pure-Rust Voice &amp; Agent Control for Windows, Linux &amp; macOS</title>
+  <meta name="description" content="Built the hard way in 100% pure Rust — zero Electron, zero Python, zero runtime bloat. Speak or type a request to drive desktop apps, browsers, terminals, and MCP tools natively on Windows, Linux, and macOS.">
   <link rel="canonical" href="https://gerbzz.github.io/SkyStrike/">
-  <meta property="og:title" content="SkyStrike — 100% Pure-Rust Voice Control for Windows 11">
-  <meta property="og:description" content="100% pure Rust, zero Electron, zero Python. See real Windows recordings, watch the 48-second launch film, and download SkyStrike.">
+  <meta property="og:title" content="SkyStrike — 100% Pure-Rust Voice &amp; Agent Control for Windows, Linux &amp; macOS">
+  <meta property="og:description" content="100% pure Rust, zero Electron, zero Python. CI-verified native builds for Windows x64, Linux x64, and macOS arm64.">
   <meta property="og:type" content="website">
   <meta property="og:url" content="https://gerbzz.github.io/SkyStrike/">
   <meta property="og:image" content="https://gerbzz.github.io/SkyStrike/assets/skystrike-hero-banner.png">
@@ -70,9 +70,9 @@
       <span class="nv-about-kicker">About SkyStrike</span>
       <button type="button" class="nv-icon-close" id="nv-about-close" aria-label="Close about panel">&times;</button>
     </div>
-    <h2 class="nv-about-title">Voice control for Windows 11</h2>
+    <h2 class="nv-about-title">Pure-Rust voice &amp; desktop control</h2>
     <p class="nv-about-copy">
-      Built the hard way in 100% pure Rust — zero Electron, zero Python, zero runtime bloat. Preview commands in Dry-Run, use Guide for on-screen help, or switch to Drive to send input.
+      Built the hard way in 100% pure Rust for Windows, Linux, and macOS — zero Electron, zero Python, zero runtime bloat. Preview commands in Dry-Run, use Guide for on-screen help, or switch to Drive for native UI, terminal, browser, and MCP control.
     </p>
     <nav class="nv-about-nav" aria-label="On this page">
       <ul>
@@ -84,7 +84,7 @@
       </ul>
     </nav>
     <div class="nv-about-actions">
-      <a class="nv-glass-btn nv-glass-btn-orange" id="drawer-download-btn" href="https://github.com/Gerbzz/SkyStrike/releases/latest" target="_blank" rel="noopener">Download for Windows 11</a>
+      <a class="nv-glass-btn nv-glass-btn-orange" id="drawer-download-btn" href="https://github.com/Gerbzz/SkyStrike/releases/latest" target="_blank" rel="noopener">Download SkyStrike</a>
       <button type="button" class="nv-glass-btn" id="nv-open-chapters-from-about">Chapters</button>
       <button type="button" class="nv-glass-btn" id="nv-open-index-btn">Project index</button>
     </div>
@@ -162,7 +162,7 @@
 
     <div class="nv-drawer-foot">
       <img src="assets/pwds-logo-orange.svg" alt="ProWebDevSolutions" class="nv-foot-logo" width="60" height="26" loading="eager">
-      <span class="nv-drawer-legal">SkyStrike &middot; Windows 11 &middot; MIT license</span>
+      <span class="nv-drawer-legal">SkyStrike &middot; Windows · Linux · macOS &middot; MIT license</span>
     </div>
   </div>
 
@@ -177,19 +177,19 @@
         <img src="assets/skystrike-logo.png" width="174" height="174" alt="">
       </div>
       <div class="nv-hero-inner">
-        <h1 class="nv-hero-title">Speak to your Windows apps.</h1>
-        <p class="nv-hero-sub">Built the hard way in <strong>100% pure Rust</strong> — zero Electron, zero Python, zero browser bloat. Ask SkyStrike to find a button, scroll a page, or draw in Paint, and preview every step before it takes control.</p>
+        <h1 class="nv-hero-title">Speak to your desktop.</h1>
+        <p class="nv-hero-sub">Built the hard way in <strong>100% pure Rust</strong> — zero Electron, zero Python, zero browser bloat. Point out controls, drive apps and games, run terminals or browser research, and connect via MCP natively on Windows, Linux, and macOS.</p>
         <div class="nv-hero-actions">
           <a class="nv-cta-primary" id="hero-download-btn" href="https://github.com/Gerbzz/SkyStrike/releases/latest">
             <svg width="18" height="18" viewBox="0 0 18 18" fill="currentColor" aria-hidden="true"><path d="M1 1h7v7H1zM10 1h7v7h-7zM1 10h7v7H1zM10 10h7v7h-7z"/></svg>
-            Download for Windows 11
+            Download SkyStrike
           </a>
           <a class="nv-scroll-pill" href="#ch-film">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M3 2.4Q3 .9 4.4 1.7L14 7.2Q15.3 8 14 8.8L4.4 14.3Q3 15.1 3 13.6Z"/></svg>
             Watch film <span>0:48</span>
           </a>
         </div>
-        <p class="nv-hero-meta"><strong>100% Pure Rust</strong> &nbsp;&middot;&nbsp; Zero Electron &nbsp;&middot;&nbsp; Free &amp; Open Source &nbsp;&middot;&nbsp; Windows x64<span id="nv-version"></span></p>
+        <p class="nv-hero-meta"><strong>100% Pure Rust</strong> &nbsp;&middot;&nbsp; Zero Electron &nbsp;&middot;&nbsp; Windows x64 · Linux x64 · macOS arm64 &nbsp;&middot;&nbsp; MIT License<span id="nv-version"></span></p>
       </div>
     </section>
 
@@ -294,37 +294,37 @@
           <div class="nv-rust-stat">
             <dt>Application codebase</dt>
             <dd class="nv-rust-stat-num">100% Rust</dd>
-            <dd class="nv-rust-stat-note">278 tracked .rs files &middot; 0 JS, Python, or C# in crates or apps</dd>
+            <dd class="nv-rust-stat-note">145 tracked .rs files &middot; 0 JS, Python, or C# in crates or apps</dd>
           </div>
           <div class="nv-rust-stat">
             <dt>Electron &amp; Chromium bloat</dt>
             <dd class="nv-rust-stat-num">0 MB</dd>
-            <dd class="nv-rust-stat-note">Single 22.2 MiB native executable with LTO &amp; symbol strip</dd>
+            <dd class="nv-rust-stat-note">22.2 MiB native Windows binary &middot; &lt;= 25 MiB CI budget on all 3 OSes</dd>
           </div>
           <div class="nv-rust-stat">
-            <dt>Workspace architecture</dt>
-            <dd class="nv-rust-stat-num">6 Crates</dd>
-            <dd class="nv-rust-stat-note">core &middot; ui &middot; win &middot; voice &middot; providers &middot; skyproto</dd>
+            <dt>CI-verified platforms</dt>
+            <dd class="nv-rust-stat-num">3 Native OSes</dd>
+            <dd class="nv-rust-stat-note">Windows x64 &middot; Linux x64 &middot; macOS arm64 green in GitHub Actions</dd>
           </div>
           <div class="nv-rust-stat">
-            <dt>OS &amp; GPU integration</dt>
-            <dd class="nv-rust-stat-num">Direct Win32</dd>
-            <dd class="nv-rust-stat-note">DXGI capture, UI Automation, DirectML ONNX, tiny-skia</dd>
+            <dt>OS, Agent &amp; GPU stack</dt>
+            <dd class="nv-rust-stat-num">Bare-Metal HAL</dd>
+            <dd class="nv-rust-stat-note">DXGI/UIA/WinRT, X11/AT-SPI2, ScreenCaptureKit, ConPTY, CDP &amp; MCP</dd>
           </div>
         </dl>
 
         <div class="nv-rust-pillars">
           <article class="nv-rust-pillar">
-            <h3>Bare-metal Windows 11 &amp; GPU overlay</h3>
-            <p>Talks directly to Windows 11 via <code>windows 0.62</code>: DXGI desktop duplication, an isolated UI Automation worker, and a click-through <code>tiny-skia</code> + <code>egui/wgpu</code> overlay that annotates your screen without stealing window focus.</p>
+            <h3>Native HAL for Windows, Linux &amp; macOS</h3>
+            <p>Talks straight to the OS with zero scripting wrapper: Windows DXGI + UIA + WinRT OCR + DirectInput GameMotor, Linux X11/Wayland + AT-SPI2, and macOS ScreenCaptureKit + CGEvent, paired with a click-through <code>tiny-skia</code> + <code>egui/wgpu</code> overlay.</p>
           </article>
           <article class="nv-rust-pillar">
-            <h3>On-device voice with zero Python</h3>
-            <p>Parakeet V3, Moonshine Base, Silero VAD, and KittenTTS execute natively inside Rust over ONNX and DirectML — no Python virtual environment, no background scripting daemon, and instant acoustic barge-in.</p>
+            <h3>MCP server, ConPTY terminal &amp; CDP browser</h3>
+            <p>Exposes dual-protocol stdio MCP tools to Claude Code, Codex, Cursor, Windsurf, VS Code, Gemini CLI, and Antigravity, alongside a native ConPTY shell, multi-tab CDP browser pool, and 4-stage 2-pass visual Grounder.</p>
           </article>
           <article class="nv-rust-pillar">
-            <h3>Memory-safe, LTO-compiled speed</h3>
-            <p>Compiled under Rust <code>edition = &quot;2024&quot;</code> with thin LTO into a standalone executable backed by Windows Credential Manager, shared-memory &amp; QUIC IPC (<code>skyproto</code>), and SignPath-signed Windows releases.</p>
+            <h3>On-device voice &amp; LTO-compiled speed</h3>
+            <p>Compiled under Rust <code>edition = &quot;2024&quot;</code> with thin LTO: Parakeet V3, Moonshine Base, Silero VAD, and KittenTTS run natively over ONNX/DirectML with acoustic barge-in, QUIC mTLS IPC (<code>skyproto</code>), and SignPath-signed Windows releases.</p>
           </article>
         </div>
       </div>
@@ -390,15 +390,15 @@
         <p>Extract the ZIP and open <strong>skystrike.exe</strong>. In Dry-Run, type “Scroll down” and press Run to preview the action.</p>
         <div class="nv-release-actions">
           <a class="nv-cta-primary nv-cta-lg" id="closing-download-btn" href="https://github.com/Gerbzz/SkyStrike/releases/latest" target="_blank" rel="noopener">
-            Download SkyStrike for Windows 11
+            Download SkyStrike
           </a>
-          <a class="nv-scroll-pill nv-cta-lg" href="https://github.com/Gerbzz/SkyStrike" target="_blank" rel="noopener">
-            Explore Repository
+          <a class="nv-scroll-pill nv-cta-lg" href="https://github.com/Gerbzz/SkyStrike/actions/workflows/ci-cross-platform.yml" target="_blank" rel="noopener">
+            Windows · Linux · macOS CI Builds
           </a>
         </div>
 
         <p class="nv-release-meta" id="release-meta">
-          100% Pure Rust &middot; Zero Electron &middot; Windows x64 ZIP from GitHub Releases &middot; MIT license
+          100% Pure Rust &middot; Zero Electron &middot; Windows x64, Linux x64 &amp; macOS arm64 &middot; MIT license
         </p>
 
         <details class="nv-verify-disclosure">
@@ -428,8 +428,8 @@
 
           <nav class="nv-footer-nav" aria-label="SkyStrike GitHub and release links">
             <a href="https://github.com/Gerbzz/SkyStrike" target="_blank" rel="noopener">GitHub Repository</a>
-            <a href="https://github.com/Gerbzz/SkyStrike/releases" target="_blank" rel="noopener">Windows Releases</a>
-            <a href="https://github.com/Gerbzz/SkyStrike/actions" target="_blank" rel="noopener">Windows CI Builds</a>
+            <a href="https://github.com/Gerbzz/SkyStrike/releases" target="_blank" rel="noopener">Releases</a>
+            <a href="https://github.com/Gerbzz/SkyStrike/actions/workflows/ci-cross-platform.yml" target="_blank" rel="noopener">3-OS CI Builds</a>
             <a href="https://github.com/Gerbzz/SkyStrike/blob/main/LICENSE" target="_blank" rel="noopener">MIT License</a>
           </nav>
 

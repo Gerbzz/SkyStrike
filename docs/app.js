@@ -42,11 +42,11 @@
       color: '#FF6A1A',
       useRealLogo: true,
       preview: 'assets/demo-sidebar-highlight.gif',
-      meta: 'Windows overlay · Rust and egui',
+      meta: 'Cross-platform Studio HUD · Rust and egui',
       summary: 'The floating bar, paged replies, and six cursor styles.',
       headline: 'Keep the window you’re working in active.',
       about: 'The click-through overlay draws highlights, arrows, and numbered targets over the desktop. Drag the bar to another display or double-click its handle to reset it.',
-      specs: { Workspace: 'egui', Overlay: 'tiny-skia and Win32', Platform: 'Windows 11 x64', License: 'MIT' },
+      specs: { Workspace: 'egui (Spotify dark + Strike Orange)', Overlay: 'tiny-skia & native HAL', Platforms: 'Windows x64 · Linux x64 · macOS arm64', License: 'MIT' },
       features: [
         { title: 'Paged replies', text: 'Use the page control to read longer answers.' },
       ],
@@ -1335,8 +1335,8 @@
       const capture = captures.find((item) => item.id === mod.id);
       imgEl.alt = isWide ? (capture?.alt || 'SkyStrike workspace for ' + mod.name) : 'SkyStrike badge';
       plateNoteEl.textContent = isWide
-        ? `Windows 11 · ${stills.has(mod.id) && playRecordings ? (mod.id === 'skystrike-win' ? 'Paint time-lapse' : 'Screen recording') : 'Screenshot'}`
-        : `SkyStrike Module ${mod.plateNum} · Pure Rust Windows 11 Companion`;
+        ? `Desktop Capture · ${stills.has(mod.id) && playRecordings ? (mod.id === 'skystrike-win' ? 'Paint time-lapse' : 'Screen recording') : 'Screenshot'}`
+        : `SkyStrike Module ${mod.plateNum} · 100% Pure Rust Companion (Windows, Linux, macOS)`;
 
       toggleWrap.querySelectorAll('.nv-media-tab').forEach((tab) => {
         tab.classList.toggle('is-active', tab.dataset.view === (isWide ? 'preview' : 'icon'));
@@ -1824,7 +1824,7 @@
       }
       byId('nv-version').textContent = '  ·  ' + release.tag_name;
       const size = zip.size ? ' · ' + (zip.size / 1048576).toFixed(1) + ' MiB' : '';
-      byId('release-meta').textContent = release.tag_name + ' · Windows x64 ZIP' + size + ' · MIT license';
+      byId('release-meta').textContent = release.tag_name + ' · Windows x64 ZIP' + size + ' · Linux x64 & macOS arm64 CI builds · MIT license';
     } catch {
       // A failed version lookup should never prevent a download.
     }
