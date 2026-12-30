@@ -2141,14 +2141,15 @@ impl SkyStrikeApp {
                 self.queue_clear_rect = Rect::NOTHING;
             }
 
-            let setup = s.setup_visible() || s.voice_setup.is_downloading();
-            if setup {
-                self.render_voice_setup_strip(ui, p, &glass, s);
-            }
-
             let has_answer_card = s.turn_log.front().is_some_and(|turn| {
                 !turn.action_summary.is_empty() && self.dismissed_answer_turn_id != Some(turn.id)
             });
+
+            let setup = (s.setup_visible() && !(compact_height && has_answer_card))
+                || s.voice_setup.is_downloading();
+            if setup {
+                self.render_voice_setup_strip(ui, p, &glass, s);
+            }
 
             egui::ScrollArea::vertical()
                 .id_salt("conversation")
@@ -2845,14 +2846,32 @@ impl SkyStrikeApp {
                 .corner_radius(CornerRadius::same(10))
                 .inner_margin(Margin::symmetric(12, 6))
                 .show(ui, |ui| {
+                    let strip_w = ui.available_width();
                     ui.horizontal(|ui| {
                         ui.spacing_mut().interact_size.y = 30.0;
-                        centered_label_h(
-                            ui,
-                            30.0,
-                            "Speak hands-free with on-device voice",
-                            font_body(12.5),
-                            p.text_secondary,
+                        let prompt_text = if strip_w < 540.0 {
+                            "Hands-free voice"
+                        } else {
+                            "Speak hands-free with on-device voice"
+                        };
+                        let right_reserve = (measure_text_width(ui, &label, font_semibold(12.0))
+                            + 86.0)
+                            .min((strip_w - 96.0).max(0.0));
+                        let label_max_w = (strip_w - right_reserve).max(80.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(label_max_w, 30.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                ui.set_max_width(label_max_w);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(prompt_text)
+                                            .font(font_body(12.5))
+                                            .color(p.text_secondary),
+                                    )
+                                    .truncate(),
+                                );
+                            },
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
@@ -2932,7 +2951,7 @@ impl SkyStrikeApp {
     ) {
         let now = ui.ctx().input(|i| i.time);
         let copied_active = self.copied_until.is_some_and(|until| now < until);
-        let v_pad: i8 = if compact_height { 7 } else { 11 };
+        let v_pad: i8 = if compact_height { 6 } else { 11 };
         egui::Frame::new()
             .fill(glass.card_bg)
             .stroke(Stroke::new(1.0, glass.border_strong))
@@ -2953,13 +2972,14 @@ impl SkyStrikeApp {
 
                 let header_w = ui.available_width();
                 let header_spacing = ui.spacing().item_spacing.x;
-                const ANSWER_ACTIONS_W: f32 = 120.0;
+                const ANSWER_ACTIONS_W: f32 = 128.0;
                 let left_w = (header_w - ANSWER_ACTIONS_W - header_spacing)
                     .max(120.0)
                     .min((header_w - ANSWER_ACTIONS_W).max(0.0));
+                let row_h = if compact_height { 26.0 } else { 28.0 };
                 ui.horizontal(|ui| {
                     ui.allocate_ui_with_layout(
-                        Vec2::new(left_w, 28.0),
+                        Vec2::new(left_w, row_h),
                         Layout::left_to_right(Align::Center),
                         |ui| {
                             ui.set_max_width(left_w);
@@ -3015,7 +3035,7 @@ impl SkyStrikeApp {
                             },
                         ))
                         .corner_radius(CornerRadius::same(12))
-                        .min_size(Vec2::new(56.0, 28.0));
+                        .min_size(Vec2::new(56.0, row_h));
                         if ui
                             .add(copy_btn)
                             .on_hover_text("Copy reply to clipboard")
