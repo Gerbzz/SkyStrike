@@ -1194,6 +1194,21 @@ fn is_symlink_or_reparse(meta: &fs::Metadata) -> bool {
     }
 }
 
+/// On macOS, `/var`, `/tmp`, and `/etc` are SIP-protected Apple OS symlinks into `/private/...`.
+#[cfg(target_os = "macos")]
+fn is_macos_sip_root_symlink(path: &Path) -> bool {
+    matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
+        && fs::read_link(path)
+            .ok()
+            .and_then(|t| t.to_str().map(|s| s.starts_with("private/")))
+            .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_sip_root_symlink(_path: &Path) -> bool {
+    false
+}
+
 /// Validates that `path` (if present) is a regular file with `nlink == 1` and zero symlinks
 /// or NTFS reparse points along its existing parent directory chain.
 pub fn ensure_safe_regular_file(path: &Path) -> Result<Option<fs::Permissions>, ConnectError> {
@@ -1204,6 +1219,9 @@ pub fn ensure_safe_regular_file(path: &Path) -> Result<Option<fs::Permissions>, 
         let mut cursor = PathBuf::new();
         for comp in parent.components() {
             cursor.push(comp.as_os_str());
+            if is_macos_sip_root_symlink(&cursor) {
+                continue;
+            }
             if cursor.exists() || fs::symlink_metadata(&cursor).is_ok() {
                 let _ = check_not_symlink_or_reparse(&cursor)?;
             }

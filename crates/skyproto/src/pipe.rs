@@ -434,15 +434,16 @@ mod unix_pipe {
         match std::fs::symlink_metadata(&base) {
             Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                std::fs::DirBuilder::new()
-                    .mode(0o700)
-                    .create(&base)
-                    .map_err(|err| {
-                        ProtoError::Ipc(format!(
+                match std::fs::DirBuilder::new().mode(0o700).create(&base) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                    Err(err) => {
+                        return Err(ProtoError::Ipc(format!(
                             "failed to create private runtime dir {}: {err}",
                             base.display()
-                        ))
-                    })?;
+                        )));
+                    }
+                }
             }
             Err(e) => {
                 return Err(ProtoError::Ipc(format!(

@@ -989,6 +989,20 @@ pub fn strip_windows_verbatim_prefix(path: &Path) -> PathBuf {
     path.to_path_buf()
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_sip_root_symlink(path: &Path) -> bool {
+    matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
+        && fs::read_link(path)
+            .ok()
+            .and_then(|t| t.to_str().map(|s| s.starts_with("private/")))
+            .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_sip_root_symlink(_path: &Path) -> bool {
+    false
+}
+
 fn remap_non_reparse_jail_alias(normalized: &Path, canon_jail: &Path) -> Option<PathBuf> {
     if !normalized.is_absolute() {
         return None;
@@ -1000,10 +1014,13 @@ fn remap_non_reparse_jail_alias(normalized: &Path, canon_jail: &Path) -> Option<
         if matches!(comp, Component::Prefix(_) | Component::RootDir) {
             continue;
         }
-        // Never follow a symlink or Windows NTFS junction/reparse point as a jail alias.
+        // Never follow a user symlink or Windows NTFS junction/reparse point as a jail alias
+        // (allow only Apple's immutable SIP-protected root symlinks `/var`, `/tmp`, `/etc` on macOS).
         match fs::symlink_metadata(&prefix) {
             Ok(meta) => {
-                if meta.file_type().is_symlink() || metadata_is_reparse_point(&meta) {
+                if (meta.file_type().is_symlink() || metadata_is_reparse_point(&meta))
+                    && !is_macos_sip_root_symlink(&prefix)
+                {
                     return None;
                 }
             }

@@ -2953,7 +2953,7 @@ impl SkyStrikeApp {
 
                 let header_w = ui.available_width();
                 let header_spacing = ui.spacing().item_spacing.x;
-                const ANSWER_ACTIONS_W: f32 = 104.0;
+                const ANSWER_ACTIONS_W: f32 = 120.0;
                 let left_w = (header_w - ANSWER_ACTIONS_W - header_spacing)
                     .max(120.0)
                     .min((header_w - ANSWER_ACTIONS_W).max(0.0));
@@ -3763,7 +3763,7 @@ impl SkyStrikeApp {
                 let transport = s.live_stream_transport_label.trim();
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("Live Voice+Vision WebSocket (Turbo)")
+                        RichText::new("Live Voice+Vision (Turbo)")
                             .font(font_semibold(12.5))
                             .color(p.text),
                     );
@@ -3813,7 +3813,7 @@ impl SkyStrikeApp {
             } else {
                 let mut job = egui::text::LayoutJob::default();
                 job.append(
-                    "Live Voice+Vision WebSocket (Turbo)",
+                    "Live Voice+Vision (Turbo)",
                     0.0,
                     egui::TextFormat::simple(font_semibold(12.0), p.text),
                 );
@@ -10183,7 +10183,7 @@ mod tests {
                         })
                     };
                     assert!(
-                        find_visible("Live Voice+Vision WebSocket (Turbo)"),
+                        find_visible("Live Voice+Vision (Turbo)"),
                         "theme={theme:?} size={size:?}: missing Live WebSocket title"
                     );
                     assert!(

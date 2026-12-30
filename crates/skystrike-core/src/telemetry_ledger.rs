@@ -975,6 +975,20 @@ impl TelemetrySink for JsonlLedger {
     }
 }
 
+#[cfg(target_os = "macos")]
+fn is_macos_sip_root_symlink(path: &Path) -> bool {
+    matches!(path.to_str(), Some("/var" | "/tmp" | "/etc"))
+        && fs::read_link(path)
+            .ok()
+            .and_then(|t| t.to_str().map(|s| s.starts_with("private/")))
+            .unwrap_or(false)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn is_macos_sip_root_symlink(_path: &Path) -> bool {
+    false
+}
+
 fn reject_symlink_ancestors(path: &Path) -> io::Result<()> {
     let mut cur = PathBuf::new();
     for component in path.components() {
@@ -982,7 +996,8 @@ fn reject_symlink_ancestors(path: &Path) -> io::Result<()> {
         if matches!(
             component,
             std::path::Component::Prefix(_) | std::path::Component::RootDir
-        ) {
+        ) || is_macos_sip_root_symlink(&cur)
+        {
             continue;
         }
         reject_symlink_io(&cur)?;

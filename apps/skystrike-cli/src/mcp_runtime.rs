@@ -1964,9 +1964,14 @@ mod tests {
         );
         assert_eq!(r4["result"]["isError"], false);
 
-        let r5 = send(
-            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"terminal_exec","arguments":{"op":"execute","command":"Write-Output 'skystrike-conpty-live-ok'"}}}"#,
-        );
+        let echo_cmd = if cfg!(windows) {
+            "Write-Output 'skystrike-conpty-live-ok'"
+        } else {
+            "echo skystrike-conpty-live-ok"
+        };
+        let r5 = send(&format!(
+            r#"{{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{{"name":"terminal_exec","arguments":{{"op":"execute","command":"{echo_cmd}"}}}}}}"#
+        ));
         assert_eq!(r5["result"]["isError"], false, "terminal_exec failed: {r5}");
         let s5: Value =
             serde_json::from_str(r5["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
@@ -2180,15 +2185,20 @@ mod tests {
         );
 
         // Caller-supplied cwd outside jail rejected!
+        let (outside_cwd, outside_file) = if cfg!(windows) {
+            (r"C:\Windows", "win.ini")
+        } else {
+            ("/etc", "hosts")
+        };
         let err_cwd = drive
             .terminal_op(&TerminalOpParams {
                 op: TerminalOpKind::ReadFile,
                 session_id: None,
                 command: None,
-                cwd: Some(r"C:\Windows".into()),
+                cwd: Some(outside_cwd.into()),
                 op_id: None,
                 timeout_ms: None,
-                path: Some("win.ini".into()),
+                path: Some(outside_file.into()),
                 content: None,
                 request_id: None,
             })
