@@ -635,6 +635,9 @@ pub fn uia_control_type_name(control_type_id: i32) -> &'static str {
     }
 }
 
+pub(crate) static SEMANTIC_SLOTS: skystrike_core::affine::SemanticCapacitySlots =
+    skystrike_core::affine::SemanticCapacitySlots::new();
+
 /// Sanitizes an individual UI element, redacting password names fail-closed.
 pub fn sanitize_ui_element(mut el: UiElement) -> UiElement {
     if el.is_password {
@@ -1786,6 +1789,9 @@ fn cache_request(
 
 /// Direct COM capture for dedicated callers. Live postconditions use a supervised process.
 pub fn capture_uia_elements_for_hwnd(hwnd: isize) -> Result<Vec<UiElement>, WinError> {
+    let _slot = SEMANTIC_SLOTS
+        .try_acquire(skystrike_core::affine::SemanticSlotKind::Traversal)
+        .ok_or_else(|| WinError::Os("UIA tree is busy".into()))?;
     if !is_window_handle_valid(hwnd) {
         return Err(WinError::Os(format!(
             "cannot inspect UIA elements: window {hwnd:#x} is invalid"
@@ -2272,6 +2278,11 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
                     ControlRequest::Health
                     | ControlRequest::InterruptTask { .. }
                     | ControlRequest::ReviewDraft { .. }
+                    | ControlRequest::RegisterMcp { .. }
+                    | ControlRequest::Readiness
+                    | ControlRequest::UnregisterMcp
+                    | ControlRequest::McpStep { .. }
+                    | ControlRequest::McpReceipt { .. }
                     | ControlRequest::Annotate { .. }
                     | ControlRequest::CheckAccess { .. } => {
                         break;

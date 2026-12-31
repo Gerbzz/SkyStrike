@@ -52,6 +52,15 @@ impl Journal {
             .open(path)
             .map_err(|_| ())?;
         lock.try_lock().map_err(|_| ())?;
+        let db_path = dir.join("action_ledger.redb");
+        if Win32SecurityOps::reject_reparse_point(&db_path)
+            .map_err(|_| ())?
+            .is_some()
+        {
+            Win32SecurityOps::open_private_upgrading(&db_path).map_err(|_| ())?;
+        } else {
+            Win32SecurityOps::create_private_file(&db_path).map_err(|_| ())?;
+        }
         let mut ledger = ActionLedger::open(dir).map_err(|_| ())?;
         let unknown = ledger.recover_in_flight(timestamp()).map_err(|_| ())?;
         if !unknown.is_empty() {
@@ -150,12 +159,14 @@ mod tests {
             skystrike_core::ledger::ActionState::Unknown
         );
         drop(two);
+        skystrike_win::private_fs::Win32SecurityOps::open_private_file(
+            &dir.join("action_ledger.redb"),
+        )
+        .unwrap();
+        let forbidden = b"redacted-fixture";
         for f in std::fs::read_dir(&dir).unwrap() {
-            assert!(
-                !std::fs::read_to_string(f.unwrap().path())
-                    .unwrap()
-                    .contains("redacted-fixture")
-            );
+            let raw = std::fs::read(f.unwrap().path()).unwrap();
+            assert!(!raw.windows(forbidden.len()).any(|part| part == forbidden));
         }
         std::fs::remove_dir_all(dir).unwrap();
     }

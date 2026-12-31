@@ -237,3 +237,63 @@ fn verifier_settings_are_local_only_and_fail_closed_without_disabling_local_rule
             .success()
     );
 }
+
+#[test]
+fn abrupt_child_exit_leaves_action_unknown_and_task_interrupted() {
+    use skystrike_core::{
+        authority::ExecutionEpoch,
+        ledger::{ActionLedger, ActionState, TaskProgressUpdate, TaskStatus, TaskStore},
+    };
+    const CHILD: &str = "SKYSTRIKE_ACID_CRASH_TEST";
+    if std::env::var_os(CHILD).is_some() {
+        let dir = std::env::current_dir().unwrap();
+        assert!(
+            dir.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("skystrike-crash-")
+        );
+        let mut a = ActionLedger::open(&dir).unwrap();
+        let action = a
+            .create("a", "t", None, "wait", "h", ExecutionEpoch(1), 100)
+            .unwrap();
+        let action = a.authorize("a", action.revision, 110).unwrap();
+        a.begin_dispatch("a", action.revision, "h", 120).unwrap();
+        let mut t = TaskStore::open(&dir).unwrap();
+        let task = t.create_task("t", "fixture", "sequential", 100).unwrap();
+        let task = t.claim_runner("t", task.revision, "owner", 110).unwrap();
+        t.save_progress(TaskProgressUpdate {
+            task_id: "t".into(),
+            owner_token: "owner".into(),
+            expected_revision: task.revision,
+            status: TaskStatus::Running,
+            reason: "running".into(),
+            model_requests_delta: 0,
+            plan_revision: None,
+            final_summary: None,
+            now_ms: 120,
+        })
+        .unwrap();
+        // Bypass both database destructors. No operation is actually performed.
+        std::process::exit(27);
+    }
+    let f = Fixture::new("crash");
+    let status = Command::new(std::env::current_exe().unwrap())
+        .current_dir(&f.0)
+        .env(CHILD, "1")
+        .args([
+            "--exact",
+            "abrupt_child_exit_leaves_action_unknown_and_task_interrupted",
+        ])
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(27));
+    for first in [true, false] {
+        let mut a = ActionLedger::open(&f.0).unwrap();
+        let mut t = TaskStore::open(&f.0).unwrap();
+        assert_eq!(a.recover_in_flight(140).unwrap().len(), usize::from(first));
+        assert_eq!(t.recover_in_flight(140).unwrap().len(), usize::from(first));
+        assert_eq!(a.get("a").unwrap().state, ActionState::Unknown);
+        assert_eq!(t.get_task("t").unwrap().status, TaskStatus::Interrupted);
+    }
+}

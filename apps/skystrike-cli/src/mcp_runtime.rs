@@ -170,6 +170,8 @@ struct MutableSessionState {
 /// Live SkyStrike desktop + ConPTY terminal + multi-tab CDP browser MCP backend.
 pub struct LiveMcpBackend {
     attachment: Option<(String, u32)>,
+    attached_seq: std::sync::atomic::AtomicU64,
+    registered: bool,
     session_id: String,
     mode: AgentMode,
     workspace_root: PathBuf,
@@ -229,6 +231,8 @@ impl LiveMcpBackend {
 
         Ok(Self {
             attachment: None,
+            attached_seq: Default::default(),
+            registered: false,
             session_id,
             mode,
             workspace_root,
@@ -269,6 +273,39 @@ impl LiveMcpBackend {
 
     // Re-check the same, owner-only host before each operation. A dead host, changed
     // process, private target, pause, or mode downgrade must stop the detached worker.
+    fn host_request(&self, q: ControlRequest) -> Result<String, StrikeError> {
+        let deny = || {
+            StrikeError::PolicyRefused{category:"host".into(),reason:"Attached host unavailable, expired or refused action. Check the outcome before retrying.".into()}
+        };
+        let (pipe, pid) = self.attachment.as_ref().ok_or_else(deny)?;
+        let mut client = crate::operators::connect_host(pipe).map_err(|_| deny())?;
+        if client.server_pid() != Some(*pid) {
+            return Err(deny());
+        }
+        match client.exchange(&q, 800) {
+            Ok(ControlResponse::StatusReport {
+                state,
+                paused: false,
+            }) => Ok(state),
+            _ => Err(deny()),
+        }
+    }
+    fn register(&mut self) -> Result<(), StrikeError> {
+        if let Some((_, host_pid)) = &self.attachment {
+            let state = self.host_request(ControlRequest::RegisterMcp {
+                host_pid: *host_pid,
+                drive: self.mode == AgentMode::Drive,
+            })?;
+            if state != "registered" {
+                return Err(StrikeError::PolicyRefused {
+                    category: "host".into(),
+                    reason: "Host registration failed".into(),
+                });
+            }
+            self.registered = true;
+        }
+        Ok(())
+    }
     fn check_host(&self) -> Result<(), StrikeError> {
         if let Some((pipe, host_pid)) = &self.attachment {
             let allowed = crate::operators::connect_host(pipe).and_then(|mut client| {
@@ -511,6 +548,15 @@ impl LiveMcpBackend {
             }
         }
 
+        let target = if self.attachment.is_some() && !matches!(cmd, ActionCommand::Wait { .. }) {
+            capture_foreground_window(std::process::id()).map(|w| skystrike_core::WindowIdentity {
+                hwnd: w.hwnd,
+                pid: w.pid,
+                creation_time_100ns: w.creation_time_100ns,
+            })
+        } else {
+            None
+        };
         let (elements, focused, process_name) = self.collect_live_uia_context();
         let decision = SafetyGate::default().evaluate_in_app(
             self.mode,
@@ -550,6 +596,27 @@ impl LiveMcpBackend {
             return Ok(());
         }
 
+        if self.attachment.is_some() {
+            let seq = self.attached_seq.fetch_add(1, Ordering::AcqRel) + 1;
+            let payload =
+                serde_json::to_vec(&(cmd, target)).map_err(|_| StrikeError::ValidationFailed {
+                    field: "action".into(),
+                    reason: "Could not encode action".into(),
+                })?;
+            let mut state = self.host_request(ControlRequest::McpStep { seq, payload })?;
+            let until = Instant::now() + Duration::from_secs(8);
+            while state == "pending" && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(30));
+                state = self.host_request(ControlRequest::McpReceipt { seq })?;
+            }
+            if state == "dispatched_unverified" {
+                return Ok(());
+            }
+            return Err(StrikeError::ServiceUnavailable {
+                service: "host".into(),
+                reason: "No dispatch receipt. Do not retry blindly.".into(),
+            });
+        }
         let turn_gen = self.safety.begin_input_turn(matches!(
             cmd,
             ActionCommand::Type { .. } | ActionCommand::Press { .. }
@@ -652,6 +719,12 @@ impl LiveMcpBackend {
         &self,
         spec: &skystrike_core::hold::HoldSpec,
     ) -> Result<&'static str, StrikeError> {
+        if self.attachment.is_some() {
+            return Err(StrikeError::PolicyRefused {
+                category: "hold".into(),
+                reason: "Persistent holds require direct control of the input lease.".into(),
+            });
+        }
         if !spec.is_authorized(MAX_RENEWABLE_HOLD_MS) {
             return Err(StrikeError::ValidationFailed {
                 field: "hold".into(),
@@ -776,6 +849,9 @@ impl LiveMcpBackend {
 
 impl Drop for LiveMcpBackend {
     fn drop(&mut self) {
+        if self.registered {
+            let _ = self.host_request(ControlRequest::UnregisterMcp);
+        }
         self.hold_gen.fetch_add(1, Ordering::AcqRel);
         let _ = self.safety.let_go_records();
         if let Some(mut mon) = self
@@ -1920,7 +1996,7 @@ pub fn run_mcp_command(opts: McpCommandOptions) -> ExitStatusCode {
     let backend = match LiveMcpBackend::new(opts.mode, cwd) {
         Ok(mut b) => {
             b.attachment = attachment;
-            if let Err(e) = b.check_host() {
+            if let Err(e) = b.check_host().and_then(|_| b.register()) {
                 sink.diag(&e.to_string());
                 return ExitStatusCode::Blocked;
             }

@@ -627,6 +627,7 @@ fn capture_state(s: &mut LiveSessionSnapshot, demo: DemoState) {
     s.target_window_summary = Some("Notepad".into());
     s.last_transcribe_ms = Some(64);
     s.turn_log.push_back(SessionTurnRecord {
+        started_ms: crate::session::current_epoch_ms(),
         id: 1,
         transcript: "Do you see the plus button?".into(),
         action_summary: "You mean this?".into(),
@@ -832,7 +833,7 @@ pub struct SkyStrikeApp {
     last_prompt_scene_flags: Option<(bool, Option<u64>, Option<String>)>,
 
     // Overlay session
-    overlay: OverlaySession,
+    overlay: Arc<OverlaySession>,
     overlay_visible: bool,
     banner: ConfirmationBanner,
     reported_prompt: Option<u64>,
@@ -880,6 +881,7 @@ pub struct SkyStrikeApp {
     pwds_tex: Option<TextureHandle>,
     about_open: bool,
     inspector: crate::inspector::Inspector,
+    announce_status: bool,
     command_palette: CommandPalette,
     user_aliases: UserAliasTable,
     alias_review: Option<crate::palette::ConfirmModal>,
@@ -945,7 +947,7 @@ impl SkyStrikeApp {
                 });
             }
         }
-        let overlay = OverlaySession::start_virtual(overlay_enabled);
+        let overlay = Arc::new(OverlaySession::start_virtual(overlay_enabled));
         let initial_cursor_style = state.cursor_style;
         if overlay_enabled {
             overlay.set_cursor_style(initial_cursor_style);
@@ -978,6 +980,9 @@ impl SkyStrikeApp {
         };
         let session =
             LiveSessionHandle::start(safety_hooks.clone(), state, live, config.auto_setup_voice);
+        if overlay_enabled {
+            session.attach_overlay(Arc::clone(&overlay));
+        }
         let runtime_sub = session.subscribe_runtime_snapshots();
         let latest_runtime_snapshot = runtime_sub.latest();
 
@@ -1082,6 +1087,7 @@ impl SkyStrikeApp {
             pwds_tex: None,
             about_open: false,
             inspector: Default::default(),
+            announce_status: std::env::var("SKYSTRIKE_LIVE_REGION").as_deref() == Ok("1"),
             command_palette: build_hud_command_palette(),
             user_aliases,
             alias_review: None,
@@ -1609,7 +1615,10 @@ impl SkyStrikeApp {
             hooks.signal_shutdown();
         }
         self.session.wait_until(deadline);
-        self.overlay.wait_until(deadline);
+        self.session.detach_overlay();
+        if let Some(overlay) = Arc::get_mut(&mut self.overlay) {
+            overlay.wait_until(deadline);
+        }
         if let Some(tray) = self.tray_host.take() {
             let _ = tray.shutdown();
         }
@@ -2039,30 +2048,48 @@ impl SkyStrikeApp {
                             .font(font_semibold(16.))
                             .color(p.text),
                     );
-                    let (label, color) = if s.pending_confirmation.is_some() {
-                        ("Confirm", p.warn_text)
+                    use skystrike_core::i18n::{UiMsgKey as K, translate};
+                    let locale = crate::text_measure::locale();
+                    let (label, color) = if self.latest_runtime_snapshot.protected_paused {
+                        (translate(locale, K::PillProtectedPaused), p.warn_text)
+                    } else if s.pending_confirmation.is_some() {
+                        (translate(locale, K::PillConfirmF8), p.warn_text)
                     } else if self.safety_hooks.is_aborted() {
                         ("Stopped", p.error_text)
                     } else if s.busy {
-                        ("Thinking", p.sky_accent)
+                        (
+                            self.latest_runtime_snapshot
+                                .action_phase
+                                .map_or(translate(locale, K::PhaseThinking), |phase| {
+                                    phase.label(locale)
+                                }),
+                            p.sky_accent,
+                        )
                     } else if s.speaking {
                         ("Speaking", p.sky_accent)
                     } else if s.mic_error.is_some() {
                         ("Mic unavailable", p.error_text)
                     } else if s.listening && s.voice_setup.is_ready() {
-                        ("Listening", p.accent)
+                        (translate(locale, K::PillListening), p.accent)
                     } else {
-                        ("Ready", p.ok_dot)
+                        (translate(locale, K::PillReady), p.ok_dot)
                     };
                     ui.add_space(4.);
                     let (dot, _) = ui.allocate_exact_size(Vec2::splat(8.), Sense::hover());
                     ui.painter().circle_filled(dot.center(), 3.5, color);
-                    ui.label(
-                        RichText::new(label)
-                            .font(font_body(13.))
-                            .color(p.text_secondary),
-                    )
-                    .on_hover_text(&s.status_message);
+                    let status = ui
+                        .label(
+                            RichText::new(label)
+                                .font(font_body(13.))
+                                .color(p.text_secondary),
+                        )
+                        .on_hover_text(&s.status_message);
+                    if self.announce_status {
+                        ui.ctx().accesskit_node_builder(status.id, |node| {
+                            node.set_live(egui::accesskit::Live::Polite);
+                            node.set_label(label);
+                        });
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 0.0;
                         let settings = self.view.is_settings();
@@ -5800,6 +5827,10 @@ impl SkyStrikeApp {
                                 self.render_mcp_view(ui, p, snap);
                                 ui.add_space(12.0);
                                 self.render_profile_memory(ui, p, snap);
+                                let mut grounded=snap.settings.grounded_targets;
+                                if ui.add_enabled(!snap.busy,egui::Checkbox::new(&mut grounded,"Require visible control names for model clicks")).on_hover_text("Resolve targets through accessibility, text recognition or the configured local motor. Raw model coordinates are refused.").changed(){
+                                    self.session.send(LiveSessionCommand::GroundedTargets(grounded));
+                                }
                                 let mut checks=snap.settings.parallel_checks;
                                 if ui.checkbox(&mut checks,"Allow independent terminal and browser read checks in parallel").changed(){
                                     self.session.send(LiveSessionCommand::ParallelChecks(checks));
@@ -6556,6 +6587,10 @@ impl SkyStrikeApp {
         });
 
         ui.add_space(12.0);
+        ui.checkbox(
+            &mut self.announce_status,
+            "Announce action phases to screen readers for this session",
+        );
         studio_card(ui, p, "Model activity · last 64 seconds", |ui| {
             let runtime = self.runtime_snapshot();
             let chart = crate::snapshot::CompositeTelemetryChart::from_snapshot(
@@ -9751,6 +9786,7 @@ mod tests {
 
         let make_turn =
             |id: u64, transcript: &str, summary: &str, spoken: Option<&str>| SessionTurnRecord {
+                started_ms: crate::session::current_epoch_ms(),
                 id,
                 transcript: transcript.into(),
                 action_summary: summary.into(),
@@ -10494,6 +10530,7 @@ mod tests {
                          fast_path: bool,
                          wire_ms: f64,
                          e2e_ms: f64| SessionTurnRecord {
+            started_ms: crate::session::current_epoch_ms(),
             id,
             transcript: transcript.into(),
             action_summary: summary.into(),

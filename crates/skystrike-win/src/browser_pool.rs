@@ -46,8 +46,12 @@ use crate::os_browser_cdp::{
     WebPreferencesPolicy, same_origin, url_origin,
 };
 use skystrike_core::file_ops::SafePath;
+#[cfg(test)]
 use skystrike_core::ledger::json_codec::sha256_hex;
+#[path = "verified_download.rs"]
+mod verified_download;
 use skystrike_core::os_browser_cmds::{browser_url, clean_name};
+pub use verified_download::download_verified;
 
 /// Default maximum concurrent browser sessions retained in [`BrowserSessionPool`].
 pub const DEFAULT_MAX_SESSIONS: usize = 8;
@@ -1061,11 +1065,14 @@ impl DownloadTracker {
                         ),
                     });
                 }
-                let bytes = fs::read(&path)?;
-                let digest = sha256_hex(&bytes);
+                let (len, digest) = skystrike_core::transfer::hash_copy(
+                    &path,
+                    self.max_download_bytes,
+                    std::io::sink(),
+                )?;
                 rec.state = DownloadState::Completed;
-                rec.received_bytes = bytes.len() as u64;
-                rec.total_bytes = bytes.len() as u64;
+                rec.received_bytes = len;
+                rec.total_bytes = len;
                 rec.file_path = Some(path);
                 rec.sha256 = Some(digest);
                 rec.error = None;
@@ -2347,6 +2354,7 @@ struct WsCdpInner {
 
 /// Live RFC 6455 loopback WebSocket [`CdpClient`] driving launched Chromium/Edge instances.
 pub struct WsCdpClient {
+    downloads: tokio::sync::broadcast::Sender<Value>,
     inner: Arc<WsCdpInner>,
 }
 
@@ -2421,13 +2429,28 @@ impl WsCdpClient {
         let (sink, mut stream) = ws_stream.split();
         let pending: PendingCdpMap = Arc::new(StdMutex::new(HashMap::new()));
         let pending_reader = Arc::clone(&pending);
+        let (downloads, _) = tokio::sync::broadcast::channel(64);
+        let events = downloads.clone();
 
         let reader = tokio::spawn(async move {
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(Message::Text(txt)) => {
-                        if let Ok(val) = serde_json::from_str::<Value>(&txt)
-                            && let Some(id) = val.get("id").and_then(Value::as_u64)
+                        let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                            continue;
+                        };
+                        if val.get("id").is_none()
+                            && matches!(
+                                val["method"].as_str(),
+                                Some("Browser.downloadWillBegin" | "Browser.downloadProgress")
+                            )
+                        {
+                            if txt.len() <= 16384 {
+                                let _ = events.send(val);
+                            }
+                            continue;
+                        }
+                        if let Some(id) = val.get("id").and_then(Value::as_u64)
                             && let Some(tx) = pending_reader
                                 .lock()
                                 .unwrap_or_else(|e| e.into_inner())
@@ -2452,6 +2475,7 @@ impl WsCdpClient {
         });
 
         Ok(Arc::new(Self {
+            downloads,
             inner: Arc::new(WsCdpInner {
                 attached: AtomicBool::new(true),
                 next_id: AtomicU64::new(1),

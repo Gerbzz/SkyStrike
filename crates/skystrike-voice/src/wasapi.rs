@@ -1671,6 +1671,7 @@ unsafe fn write_mono_slices_to_render_buffer(
 /// Shared playback queue & barge-in flush state for [`WasapiRenderStream`].
 #[derive(Debug, Default)]
 struct RenderQueueState {
+    ducker: crate::barge_in::PlaybackDucker,
     /// Resampled mono PCM16 samples ready at the Windows render mix sample rate.
     samples: VecDeque<i16>,
     generation: u64,
@@ -1681,6 +1682,17 @@ struct RenderQueueState {
 }
 
 impl RenderQueueState {
+    #[cfg(any(windows, test))]
+    fn attenuate_pending(&mut self, now: u64, count: usize) {
+        if !self.ducker.is_ducked(now) {
+            return;
+        }
+        let (a, b) = self.samples.as_mut_slices();
+        let n = a.len().min(count);
+        crate::barge_in::duck_playback_samples(&mut a[..n]);
+        crate::barge_in::duck_playback_samples(&mut b[..count - n]);
+    }
+
     fn track_reply(&mut self) -> std::sync::mpsc::Receiver<()> {
         let (tx, rx) = std::sync::mpsc::channel();
         self.completions
@@ -1705,6 +1717,7 @@ impl RenderQueueState {
     }
 
     fn cancel(&mut self) {
+        self.ducker.clear();
         self.samples.clear();
         self.completions.clear();
         self.submitted = 0;
@@ -1842,6 +1855,7 @@ impl WasapiRenderStream {
                                     let Ok(dst_ptr) = render.GetBuffer(nframes) else {
                                         break;
                                     };
+                                    q.attenuate_pending(epoch.elapsed().as_nanos() as u64, count);
                                     let (raw_first, raw_second) = q.samples.as_slices();
                                     let n1 = raw_first.len().min(count);
                                     let n2 = count - n1;
@@ -2187,6 +2201,13 @@ impl WasapiRenderStream {
         }
     }
 
+    pub fn duck_playback(&self) {
+        if let Ok(queue) = self.queue.try_lock() {
+            queue
+                .ducker
+                .duck_playback(self.epoch.elapsed().as_nanos() as u64);
+        }
+    }
     pub fn generation(&self) -> u64 {
         self.queued_generation.load(Ordering::Acquire)
     }
@@ -2286,6 +2307,17 @@ mod tests {
         assert!(Instant::now() < deadline);
     }
 
+    #[test]
+    fn provisional_vad_only_ducks_pending_audio_and_flush_clears_it() {
+        let mut q = RenderQueueState::default();
+        q.samples.extend([10000; 4]);
+        q.ducker.duck_playback(0);
+        q.attenuate_pending(10, 2);
+        assert!(q.samples[0] < 2600 && q.samples[0] > 2400);
+        assert_eq!(q.samples[2], 10000);
+        q.cancel();
+        assert!(!q.ducker.is_ducked(100));
+    }
     #[test]
     fn playback_receipts_wait_for_hardware_drain_and_cancel_on_stop() {
         let mut q = RenderQueueState::default();

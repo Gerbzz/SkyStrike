@@ -48,11 +48,19 @@ fn runs(s: &LiveSessionSnapshot) -> RunCatalog {
         for (seq, message) in rows.into_iter().enumerate() {
             catalog.push(RunLogEntry {
                 run_id: id.clone(),
-                timestamp_ms: 0,
+                timestamp_ms: turn.started_ms.saturating_add(turn.latency.e2e_ms as u64),
                 seq: turn.id.saturating_mul(3).saturating_add(seq as u64),
                 level: RunLogLevel::Info,
                 message,
             });
+        }
+    }
+    for event in &s.run_events {
+        if s.turn_log
+            .iter()
+            .any(|t| event.run_id == format!("Turn {}", t.id))
+        {
+            catalog.push(event.clone());
         }
     }
     catalog
@@ -204,7 +212,11 @@ impl Inspector {
                             .map(|(idx, step)| BannerStep {
                                 id: format!("s{}", idx + 1),
                                 label: step.label.clone(),
-                                phase: None,
+                                phase: if Some(idx) == next {
+                                    r.action_phase
+                                } else {
+                                    None
+                                },
                                 elapsed_ms: None,
                                 status: if step.completed {
                                     BannerStepStatus::Completed
@@ -256,7 +268,18 @@ impl Inspector {
                         .merged_timeline(select.as_ref(), RunLogLevel::Info, &self.filter)
                         .entries
                     {
-                        cols[1].label(RichText::new(event.run_id).small().weak());
+                        let t = event.timestamp_ms / 1000;
+                        cols[1].label(
+                            RichText::new(format!(
+                                "{} · {:02}:{:02}:{:02} UTC",
+                                event.run_id,
+                                t / 3600 % 24,
+                                t / 60 % 60,
+                                t % 60
+                            ))
+                            .small()
+                            .weak(),
+                        );
                         cols[1].label(event.message);
                         cols[1].separator();
                     }

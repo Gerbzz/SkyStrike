@@ -13,7 +13,8 @@ struct Prior {
     base: Option<String>,
     model: String,
     dialect: Dialect,
-    messages: Vec<Value>,
+    exchanges: std::collections::VecDeque<Vec<Value>>,
+    consumed: bool,
     count: u32,
 }
 
@@ -26,7 +27,7 @@ impl DesktopReplay {
             .ok()
             .and_then(|s| {
                 s.as_ref()
-                    .and_then(|p| serde_json::to_vec(&p.messages).ok())
+                    .and_then(|p| serde_json::to_vec(&p.exchanges).ok())
             })
             .map_or(0, |v| v.len() + 160)
     }
@@ -46,17 +47,36 @@ impl DesktopReplay {
         // An accepted tool call is not proof that dispatch or verification succeeded.
         let results=turn.calls.iter().map(|c|(c.clone(),json!({"status":"unverified","instruction":"Use the new observation and controller ledger to check the result."}))).collect::<Vec<_>>();
         messages.extend(NativeToolCodec::encode_tool_results(dialect, &results));
-        if serde_json::to_vec(&messages).is_ok_and(|v| v.len() <= 24 * 1024)
-            && let Ok(mut slot) = self.0.lock()
-        {
-            *slot = Some(Prior {
-                route,
-                base: base.map(String::from),
-                model: model.into(),
-                dialect,
-                messages,
-                count,
-            });
+        if let Ok(mut slot) = self.0.lock() {
+            let mut exchanges = slot
+                .take()
+                .filter(|p| {
+                    p.consumed
+                        && count >= p.count
+                        && (p.route, p.base.as_deref(), p.model.as_str(), p.dialect)
+                            == (route, base, model, dialect)
+                })
+                .map(|p| p.exchanges)
+                .unwrap_or_default();
+            exchanges.push_back(messages);
+            while exchanges.len() > 8
+                || serde_json::to_vec(&exchanges).map_or(true, |v| v.len() > 24 * 1024)
+            {
+                if exchanges.pop_front().is_none() {
+                    return Ok(());
+                }
+            }
+            if !exchanges.is_empty() {
+                *slot = Some(Prior {
+                    route,
+                    base: base.map(String::from),
+                    model: model.into(),
+                    dialect,
+                    exchanges,
+                    consumed: false,
+                    count,
+                });
+            }
         }
         Ok(())
     }
@@ -70,17 +90,25 @@ impl DesktopReplay {
         body: &mut Value,
         count: u32,
     ) -> usize {
-        let Some(mut prior) = self.0.lock().ok().and_then(|mut slot| slot.take()) else {
+        let Ok(mut slot) = self.0.lock() else {
             return 0;
         };
-        if (route, base, model, dialect)
-            != (
-                prior.route,
-                prior.base.as_deref(),
-                prior.model.as_str(),
-                prior.dialect,
-            )
+        let Some(prior) = slot.as_mut() else {
+            return 0;
+        };
+        if prior.consumed {
+            return 0;
+        }
+        if count < prior.count
+            || (route, base, model, dialect)
+                != (
+                    prior.route,
+                    prior.base.as_deref(),
+                    prior.model.as_str(),
+                    prior.dialect,
+                )
         {
+            *slot = None;
             return 0;
         }
         let key = match dialect {
@@ -98,7 +126,13 @@ impl DesktopReplay {
             "Previous desktop step for this same request. Controller action count since that observation: {}. Check the fresh observation for outcomes.",
             count.saturating_sub(prior.count)
         );
-        let size = serde_json::to_vec(&prior.messages)
+        let mut previous = prior
+            .exchanges
+            .iter()
+            .flatten()
+            .cloned()
+            .collect::<Vec<_>>();
+        let size = serde_json::to_vec(&previous)
             .map(|v| v.len())
             .unwrap_or_default()
             + intro.len();
@@ -110,7 +144,7 @@ impl DesktopReplay {
             } else {
                 "content"
             };
-            if let Some(mut results) = prior.messages.pop() {
+            if let Some(mut results) = previous.pop() {
                 if let (Some(dst), Some(src)) =
                     (results[field].as_array_mut(), current[field].as_array_mut())
                 {
@@ -127,7 +161,8 @@ impl DesktopReplay {
         } else {
             json!({"role":"user","content":intro})
         });
-        messages.append(&mut prior.messages);
+        messages.append(&mut previous);
+        prior.consumed = true;
         messages.push(current);
         size
     }
@@ -183,5 +218,19 @@ fn replay_preserves_native_signatures_and_is_consumed_once_on_exact_route() {
             replay.apply(route, None, "fixture", dialect, &mut body, 1),
             0
         );
+        replay
+            .remember(route, None, "fixture", dialect, &turn, 1)
+            .unwrap();
+        let mut next = json!({"input":[{"role":"user","content":"fresh"}],"messages":[{"role":"user","content":[]}],"contents":[{"role":"user","parts":[]}]});
+        assert!(replay.apply(route, None, "fixture", dialect, &mut next, 2) > 0);
+        assert!(next.to_string().matches(token).count() >= 2);
+        replay
+            .remember(route, None, "fixture", dialect, &turn, 2)
+            .unwrap();
+        assert_eq!(
+            replay.apply(route, None, "switched", dialect, &mut next, 2),
+            0
+        );
+        assert_eq!(replay.request_bytes(), 0);
     }
 }

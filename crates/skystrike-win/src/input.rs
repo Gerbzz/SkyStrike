@@ -1314,12 +1314,16 @@ impl WinInputInjector {
         x: i32,
         y: i32,
     ) -> Result<Vec<PointControl>, String> {
-        self.uia_task(hwnd, move |guard| {
-            guard()?;
-            with_uia_root(hwnd, |uia, root| {
-                coordinate_hit_path(uia, root, x, y, guard)
-            })
-        })
+        self.uia_task(
+            hwnd,
+            skystrike_core::affine::SemanticSlotKind::Entry,
+            move |guard| {
+                guard()?;
+                with_uia_root(hwnd, |uia, root| {
+                    coordinate_hit_path(uia, root, x, y, guard)
+                })
+            },
+        )
         .await
     }
 
@@ -1898,10 +1902,24 @@ impl WinInputInjector {
         #[cfg(windows)]
         {
             let approved = approved.clone();
-            self.uia_task(hwnd, move |guard| {
-                dispatch_exact_control(hwnd, &approved, operation, guard)
-            })
-            .await
+            use skystrike_core::affine::SemanticSlotKind::{Action, Entry};
+            let lane = if matches!(
+                operation,
+                ControlOperation::SetValue(_) | ControlOperation::Invoke
+            ) {
+                Action
+            } else {
+                Entry
+            };
+            let fence = press_fence::PressFence::new()?;
+            let permit = fence.permit();
+            let result = self
+                .uia_task(hwnd, lane, move |guard| {
+                    dispatch_fenced(hwnd, &approved, operation, guard, &permit)
+                })
+                .await;
+            drop(fence);
+            result
         }
         #[cfg(not(windows))]
         {
@@ -1916,20 +1934,20 @@ impl WinInputInjector {
     async fn uia_task<T: Send + 'static>(
         &self,
         hwnd: isize,
+        lane: skystrike_core::affine::SemanticSlotKind,
         task: impl FnOnce(&dyn Fn() -> Result<(), String>) -> Result<T, String> + Send + 'static,
     ) -> Result<T, String> {
         let injector = self.clone();
-        static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(4);
-        let permit = SLOTS
-            .try_acquire()
-            .map_err(|_| "UIA providers are busy or unresponsive")?;
         let (tx, rx) = tokio::sync::oneshot::channel();
         let timeout = Duration::from_millis(crate::uia_worker::UIA_WATCHDOG_TIMEOUT_MS);
         let deadline = Instant::now() + timeout;
         std::thread::Builder::new()
             .name("skystrike-uia-dispatch".into())
             .spawn(move || {
-                let _permit = permit;
+                let Some(_permit) = crate::uia_worker::SEMANTIC_SLOTS.try_acquire(lane) else {
+                    let _ = tx.send(Err("UIA lane busy".into()));
+                    return;
+                };
                 let guard = || {
                     if tx.is_closed() || Instant::now() >= deadline {
                         return Err("UIA dispatch expired".into());
@@ -1961,7 +1979,7 @@ impl WinInputInjector {
                     return Ok(value);
                 }
                 _ = tokio::time::sleep_until(deadline.into()) => return Err("UIA timed out, outcome unknown".into()),
-                _ = tokio::time::sleep(Duration::from_millis(15)) => self.ensure_safe()?,
+                _ = tokio::time::sleep(Duration::from_millis(2)) => self.ensure_safe()?,
             }
         }
     }
@@ -2475,12 +2493,15 @@ struct PointControl {
 
 #[cfg(windows)]
 impl PointControl {
-    fn read(el: &IUIAutomationElement) -> Result<Self, String> {
+    fn read(
+        uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+        el: &IUIAutomationElement,
+    ) -> Result<Self, String> {
         use windows::Win32::UI::Accessibility::*;
         unsafe {
-            if el.CurrentIsPassword().map_err(uia_error)?.as_bool()
-                || el.CurrentIsOffscreen().map_err(uia_error)?.as_bool()
-                || !el.CurrentIsEnabled().map_err(uia_error)?.as_bool()
+            if strict_ui_bool(uia, el, UIA_IsPasswordPropertyId)?
+                || strict_ui_bool(uia, el, UIA_IsOffscreenPropertyId)?
+                || !strict_ui_bool(uia, el, UIA_IsEnabledPropertyId)?
             {
                 return Err("The pointer hit a protected, hidden or disabled control".into());
             }
@@ -2488,28 +2509,33 @@ impl PointControl {
             let rect = el.CurrentBoundingRectangle().map_err(uia_error)?;
             // A provider may expose a clickable image, group or text node.
             // Unknown pattern availability is not proof of passive content.
-            let patterns = |properties: &[UIA_PROPERTY_ID]| -> Result<u8, String> {
+            // Some Win32 providers return NotSupported for availability flags
+            // (e.g. Toggle on a push button). Ask for the actual pattern. Only
+            // a successful null result proves absence. A provider error, stale
+            // control or timeout is never evidence that a child is passive.
+            let patterns = |ids: &[UIA_PATTERN_ID]| -> Result<u8, String> {
                 let mut bits = 0;
-                for (index, &property) in properties.iter().enumerate() {
-                    let value = el.GetCurrentPropertyValue(property).map_err(uia_error)?;
-                    if bool::try_from(&value).map_err(uia_error)? {
-                        bits |= 1 << index;
+                for (index, &pattern) in ids.iter().enumerate() {
+                    match el.GetCurrentPattern(pattern) {
+                        Ok(_) => bits |= 1 << index,
+                        Err(e) if e.code().is_ok() => {}
+                        Err(e) => return Err(uia_error(e)),
                     }
                 }
                 Ok(bits)
             };
             let action_patterns = patterns(&[
-                UIA_IsInvokePatternAvailablePropertyId,
-                UIA_IsTogglePatternAvailablePropertyId,
-                UIA_IsSelectionItemPatternAvailablePropertyId,
-                UIA_IsValuePatternAvailablePropertyId,
-                UIA_IsExpandCollapsePatternAvailablePropertyId,
-                UIA_IsRangeValuePatternAvailablePropertyId,
+                UIA_InvokePatternId,
+                UIA_TogglePatternId,
+                UIA_SelectionItemPatternId,
+                UIA_ValuePatternId,
+                UIA_ExpandCollapsePatternId,
+                UIA_RangeValuePatternId,
             ])?;
             let container_patterns = patterns(&[
-                UIA_IsScrollPatternAvailablePropertyId,
-                UIA_IsDragPatternAvailablePropertyId,
-                UIA_IsSelectionPatternAvailablePropertyId,
+                UIA_ScrollPatternId,
+                UIA_DragPatternId,
+                UIA_SelectionPatternId,
             ])?;
             Ok(Self {
                 runtime_id: crate::uia_worker::runtime_id(el).unwrap_or_default(),
@@ -2607,7 +2633,7 @@ fn coordinate_hit_path(
         for _ in 0..=crate::uia_worker::MAX_UIA_DEPTH {
             guard()?;
             if !found_action {
-                let control = PointControl::read(&hit)?;
+                let control = PointControl::read(uia, &hit)?;
                 found_action = !control.presentation() && !control.surface();
                 path.push(control);
             }
@@ -2886,16 +2912,49 @@ fn with_uia_root<T>(
 }
 
 #[cfg(windows)]
+#[path = "press_fence.rs"]
+mod press_fence;
+#[cfg(windows)]
+fn strict_ui_bool(
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+    el: &IUIAutomationElement,
+    property: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
+) -> Result<bool, String> {
+    let value = unsafe { el.GetCurrentPropertyValueEx(property, true) }.map_err(uia_error)?;
+    if unsafe { uia.CheckNotSupported(&value) }
+        .map_err(uia_error)?
+        .as_bool()
+        || value.vt() != windows::Win32::System::Variant::VT_BOOL
+    {
+        return Err(format!("UIA property {} unavailable", property.0));
+    }
+    bool::try_from(&value).map_err(uia_error)
+}
+#[cfg(all(windows, test))]
 fn dispatch_exact_control(
     hwnd: isize,
     approved: &UiElement,
     operation: ControlOperation,
     guard: impl Fn() -> Result<(), String>,
 ) -> Result<(), String> {
+    let fence = press_fence::PressFence::new()?;
+    dispatch_fenced(hwnd, approved, operation, guard, &fence.permit())
+}
+#[cfg(windows)]
+fn dispatch_fenced(
+    hwnd: isize,
+    approved: &UiElement,
+    operation: ControlOperation,
+    guard: impl Fn() -> Result<(), String>,
+    permit: &press_fence::InvokePermit,
+) -> Result<(), String> {
     use windows::Win32::System::Variant::VARIANT;
     use windows::Win32::UI::Accessibility::{
         IUIAutomationInvokePattern, IUIAutomationValuePattern, TreeScope_Subtree,
         UIA_InvokePatternId, UIA_NamePropertyId, UIA_ValuePatternId,
+    };
+    use windows::Win32::UI::Accessibility::{
+        UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId,
     };
     use windows::core::BSTR;
     let error = uia_error;
@@ -2919,9 +2978,9 @@ fn dispatch_exact_control(
                 &name,
                 role,
                 [rect.left, rect.top, rect.right, rect.bottom],
-            ) && el.CurrentIsEnabled().map_err(error)?.as_bool()
-                && !el.CurrentIsOffscreen().map_err(error)?.as_bool()
-                && !el.CurrentIsPassword().map_err(error)?.as_bool()
+            ) && strict_ui_bool(uia, el, UIA_IsEnabledPropertyId)?
+                && !strict_ui_bool(uia, el, UIA_IsOffscreenPropertyId)?
+                && !strict_ui_bool(uia, el, UIA_IsPasswordPropertyId)?
                 && crate::uia_worker::matches_live_state(el, approved))
         };
         let mut selected = None;
@@ -2945,12 +3004,14 @@ fn dispatch_exact_control(
                     el.GetCurrentPatternAs(UIA_ValuePatternId).map_err(error)?;
                 let value = BSTR::from(value.as_str());
                 recheck()?;
+                permit.claim()?;
                 pattern.SetValue(&value).map_err(error)
             }
             ControlOperation::Invoke => {
                 let pattern: IUIAutomationInvokePattern =
                     el.GetCurrentPatternAs(UIA_InvokePatternId).map_err(error)?;
                 recheck()?;
+                permit.claim()?;
                 pattern.Invoke().map_err(error)
             }
             ControlOperation::VerifyFocus => {
@@ -2984,7 +3045,7 @@ fn dispatch_exact_control(
                         break;
                     }
                     guard()?;
-                    PointControl::read(&hit)?.check_descendant(approved)?;
+                    PointControl::read(uia, &hit)?.check_descendant(approved)?;
                     hit = walker.GetParentElement(&hit).map_err(error)?;
                 }
                 Err("Approved control is obscured or changed".into())

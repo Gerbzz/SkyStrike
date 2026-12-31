@@ -97,6 +97,17 @@ pub enum Registry {
         name: String,
         query: String,
     },
+    /// Review a validated call. Repeat with its exact --approve digest to dispatch once.
+    Call {
+        name: String,
+        tool: String,
+        #[arg(long)]
+        id: String,
+        #[arg(long)]
+        arguments: PathBuf,
+        #[arg(long)]
+        approve: Option<String>,
+    },
     /// Initiate OAuth in a loopback listener using a public client and S256.
     Login {
         name: String,
@@ -180,15 +191,56 @@ async fn login(
 
 use skystrike_providers::mcp_broker::Connections;
 
+struct ReviewedCall<'a> {
+    id: &'a str,
+    arguments: &'a Path,
+    approve: Option<&'a str>,
+    receipts: PathBuf,
+}
 async fn search(
     registry: &McpRegistry,
     refs: &std::collections::BTreeMap<String, CredentialRef>,
     name: &str,
     query: &str,
+    call: Option<ReviewedCall<'_>>,
 ) -> Output {
     use skystrike_providers::mcp_broker::{
         AuthoritativeCallRegistry, LocalMcpCatalog, McpBrokerRuntime, OAuthTokenSet,
     };
+    use skystrike_providers::mcp_broker::{CallApprovalState, JsonlReceiptWriter};
+    let mut previous = None;
+    let mut writer = None;
+    if let Some(c) = &call {
+        if c.id.is_empty()
+            || c.id.len() > 80
+            || !c
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            return Err("Invalid call id".into());
+        }
+        if skystrike_core::connect::ensure_safe_regular_file(&c.receipts)
+            .map_err(err)?
+            .is_some()
+        {
+            for row in JsonlReceiptWriter::verify_chain(&c.receipts)
+                .map_err(err)?
+                .into_iter()
+                .filter(|r| r.call_id == c.id)
+            {
+                if row.state != CallApprovalState::Pending
+                    || previous
+                        .as_ref()
+                        .is_some_and(|p| p != &row.canonical_digest)
+                {
+                    return Err("Consumed or conflicting call ID. Check the receipt before any further action.".into());
+                }
+                previous = Some(row.canonical_digest);
+            }
+        }
+        writer = Some(JsonlReceiptWriter::open(&c.receipts).map_err(err)?);
+    }
     let mut selected = McpRegistry::new();
     let spec = registry.get(name).ok_or("Unknown server")?.clone();
     let fingerprint = registry.server_fingerprint(name).map_err(err)?;
@@ -214,7 +266,7 @@ async fn search(
     let mut broker = McpBrokerRuntime::new(
         selected,
         LocalMcpCatalog::default(),
-        AuthoritativeCallRegistry::default(),
+        AuthoritativeCallRegistry::new(writer),
     )
     .map_err(err)?;
     let failures = broker
@@ -223,6 +275,49 @@ async fn search(
         .map_err(|_| "Catalog validation failed")?;
     if !failures.is_empty() {
         return Err("Server discovery failed. No tools invoked.".into());
+    }
+    if let Some(c) = call {
+        let read = || -> Result<Value, String> {
+            let mut bytes = Vec::new();
+            skystrike_core::transfer::hash_copy(c.arguments, 1024 * 1024, &mut bytes)
+                .map_err(err)?;
+            let value = skystrike_providers::json_repair::parse_json_strict(
+                std::str::from_utf8(&bytes).map_err(err)?,
+            )
+            .map_err(err)?;
+            if !value.is_object() {
+                return Err("Arguments must be a JSON object".into());
+            }
+            Ok(value)
+        };
+        let args = read()?;
+        let prepared = broker
+            .call_registry_mut()
+            .prepare_call(c.id, name, query, &args, false)
+            .map_err(|_| "Call failed schema or identity validation")?;
+        let digest = prepared.canonical_digest;
+        if previous.as_ref().is_some_and(|p| p != &digest) {
+            return Err(
+                "Server, arguments or schema changed. Review again with a fresh ID.".into(),
+            );
+        }
+        let Some(approval) = c.approve else {
+            return Ok(
+                json!({"call_id":c.id,"server":name,"tool":query,"fingerprint":fingerprint,"arguments_digest":prepared.arguments_digest,"approval_digest":digest,"destructive":prepared.destructive_overwrite,"state":"needs_review"}),
+            );
+        };
+        if previous.as_deref() != Some(approval) || approval != digest {
+            return Err("Run a preview and review the exact call before approval".into());
+        }
+        broker
+            .call_registry_mut()
+            .decide(c.id, true, &read()?)
+            .map_err(|_| "Call changed during review")?;
+        let result = broker
+            .dispatch_authorized_call(c.id, name, query, args)
+            .await
+            .map_err(|_| "Outcome unknown. Check the receipt. No automatic retry.")?;
+        return Ok(json!({"call_id":c.id,"state":"completed","untrusted_result":result}));
     }
     let hits = broker.catalog().search(&[query], Some(name), 20);
     Ok(
@@ -242,12 +337,31 @@ pub fn registry(action: Registry) -> Output {
     let refs = &mut connections.oauth_tokens;
     registry.validate_all().map_err(err)?;
     match action {
+        Registry::Call {
+            name,
+            tool,
+            id,
+            arguments,
+            approve,
+        } => {
+            let call = ReviewedCall {
+                id: &id,
+                arguments: &arguments,
+                approve: approve.as_deref(),
+                receipts: dir.join("receipts.jsonl"),
+            };
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(err)?
+                .block_on(search(registry, refs, &name, &tool, Some(call)));
+        }
         Registry::Search { name, query } => {
             return tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
                 .map_err(err)?
-                .block_on(search(registry, refs, &name, &query));
+                .block_on(search(registry, refs, &name, &query, None));
         }
         Registry::List => return Ok(json!(registry.public_projection())),
         Registry::Check { name } => {
@@ -385,6 +499,17 @@ pub enum Command {
 pub enum Service {
     /// Preview the native per-user install and removal steps without changing autostart.
     Plan,
+    /// Register this binary as a per-user login service after reviewing services plan.
+    Install {
+        #[arg(long)]
+        confirm_plan: String,
+    },
+    /// Remove only the managed login service after reviewing services plan.
+    Uninstall {
+        #[arg(long)]
+        confirm_plan: String,
+    },
+    NativeStatus,
     Status,
     Start,
     Stop,
@@ -542,17 +667,92 @@ fn service_status(pipe: &str) -> Output {
     }
 }
 fn service(action: Service) -> Output {
-    if matches!(action, Service::Plan) {
+    if matches!(
+        action,
+        Service::Plan | Service::Install { .. } | Service::Uninstall { .. } | Service::NativeStatus
+    ) {
         use skystrike_core::os_service::{
             NativeServiceBackend, ServiceBackend, ServiceSpec, UninstallMode,
         };
         let backend = NativeServiceBackend::current();
         let mut spec = ServiceSpec::new("skystrike", std::env::current_exe().map_err(err)?);
         spec.args = vec!["daemon".into(), "run".into()];
-        return Ok(
-            json!({"executed":false,"install":backend.plan_install(&spec).map_err(err)?,
-            "remove":backend.plan_uninstall("skystrike",UninstallMode::SelfRemovalSafe).map_err(err)?}),
-        );
+        let install = backend.plan_install(&spec).map_err(err)?;
+        let remove = backend
+            .plan_uninstall("skystrike", UninstallMode::SelfRemovalSafe)
+            .map_err(err)?;
+        let key = |plan: &skystrike_core::os_service::ServicePlan| {
+            skystrike_core::ledger::json_codec::sha256_hex(
+                &serde_json::to_vec(plan).expect("validated service plan"),
+            )
+        };
+        let (add, del) = (key(&install), key(&remove));
+        if matches!(action, Service::Plan) {
+            return Ok(
+                json!({"executed":false,"install":install,"remove":remove,"install_digest":add,"remove_digest":del}),
+            );
+        }
+        if matches!(action, Service::NativeStatus) {
+            return serde_json::to_value(backend.status("skystrike").map_err(err)?).map_err(err);
+        }
+        let (dir, _guard) = storage("managed-service")?;
+        let receipt = dir.join("ownership.sha256");
+        let exists = skystrike_core::connect::ensure_safe_regular_file(&receipt)
+            .map_err(err)?
+            .is_some();
+        match action {
+            Service::Install { confirm_plan } if confirm_plan == add && !exists => {
+                for step in &install.steps {
+                    if let skystrike_core::os_service::ServiceStep::WriteFile { path, .. } = step
+                        && skystrike_core::connect::ensure_safe_regular_file(path)
+                            .map_err(err)?
+                            .is_some()
+                    {
+                        return Err("Existing service file found. No change made.".into());
+                    }
+                }
+                if backend.status("skystrike").is_ok_and(|s| {
+                    !matches!(
+                        s.state,
+                        skystrike_core::os_service::ServiceState::NotInstalled
+                    )
+                }) {
+                    return Err("Service may already exist".into());
+                }
+                let status = backend.install(&spec).map_err(err)?;
+                let mut f = File::create_new(receipt).map_err(err)?;
+                f.write_all(add.as_bytes()).map_err(err)?;
+                f.sync_all().map_err(err)?;
+                return Ok(json!({"installed":true,"status":status}));
+            }
+            Service::Uninstall { confirm_plan }
+                if confirm_plan == del
+                    && exists
+                    && std::fs::read_to_string(&receipt).map_err(err)? == add =>
+            {
+                if ipc(ControlRequest::Ping).is_ok() {
+                    return Err("Stop the managed host before removal".into());
+                }
+                for step in &install.steps {
+                    if let skystrike_core::os_service::ServiceStep::WriteFile {
+                        path, contents, ..
+                    } = step
+                        && (skystrike_core::connect::ensure_safe_regular_file(path)
+                            .map_err(err)?
+                            .is_none()
+                            || std::fs::read_to_string(path).map_err(err)? != *contents)
+                    {
+                        return Err("Service definition changed since installation".into());
+                    }
+                }
+                backend
+                    .uninstall("skystrike", UninstallMode::SelfRemovalSafe)
+                    .map_err(err)?;
+                std::fs::remove_file(receipt).map_err(err)?;
+                return Ok(json!({"removed":true}));
+            }
+            _ => return Err("Missing ownership or plan mismatch. Review services plan.".into()),
+        }
     }
     if matches!(action, Service::Logs) {
         let (dir, _g) = storage("host-events")?;

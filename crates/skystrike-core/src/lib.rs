@@ -12,8 +12,15 @@
 pub mod affine;
 pub mod assessor;
 pub mod authority;
+/// Common machine-readable diagnostics for all controller frontends.
+pub mod errors {
+    pub use crate::authority::{Retryability, StrikeError, StrikeErrorCode};
+}
 pub mod bench_suite;
+#[path = "os_browser_cmds.rs"]
+pub mod browser_commands;
 pub mod compaction;
+pub mod conformance;
 pub mod connect;
 pub mod context_privacy;
 pub mod desktop_backend;
@@ -29,7 +36,7 @@ pub mod mcp_server;
 pub mod memory_store;
 pub mod numbers;
 pub mod op_journal;
-pub mod os_browser_cmds;
+pub use browser_commands as os_browser_cmds;
 pub mod os_service;
 pub mod parser;
 pub mod patch;
@@ -42,6 +49,7 @@ pub mod signing;
 pub mod task_dag;
 pub mod telemetry_ledger;
 pub mod terminal_output;
+pub mod transfer;
 pub mod tray;
 pub mod types;
 pub mod uia_diff;

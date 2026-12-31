@@ -46,6 +46,19 @@ pub enum ControlRequest {
         host_pid: u32,
         batch: Vec<u8>,
     },
+    RegisterMcp {
+        host_pid: u32,
+        drive: bool,
+    },
+    UnregisterMcp,
+    Readiness,
+    McpStep {
+        seq: u64,
+        payload: Vec<u8>,
+    },
+    McpReceipt {
+        seq: u64,
+    },
 }
 
 /// Control responses returned by the `--uia-worker`, host controller, or sidecar.
@@ -77,6 +90,12 @@ pub enum ControlResponse {
         actions: u64,
         turns: u64,
         latency_ms: u64,
+    },
+    Readiness {
+        pid: u32,
+        overlay: Option<bool>,
+        hooks: bool,
+        available: bool,
     },
 }
 
@@ -202,6 +221,15 @@ mod win_pipe {
     unsafe impl Send for OverlappedPipeServer {}
 
     impl OverlappedPipeServer {
+        pub fn client_pid(&self) -> Option<u32> {
+            let mut pid = 0;
+            unsafe {
+                windows::Win32::System::Pipes::GetNamedPipeClientProcessId(self.handle, &mut pid)
+            }
+            .ok()?;
+            (pid > 0).then_some(pid)
+        }
+
         pub fn create(pipe_name: &str) -> Result<Self, ProtoError> {
             let owned = crate::security::create_secure_pipe_handle(pipe_name, true, 1, 65536)
                 .map_err(|e| ProtoError::Ipc(e.to_string()))?;
@@ -251,6 +279,15 @@ mod win_pipe {
     unsafe impl Send for OverlappedPipeClient {}
 
     impl OverlappedPipeClient {
+        pub fn server_pid(&self) -> Option<u32> {
+            let mut pid = 0;
+            unsafe {
+                windows::Win32::System::Pipes::GetNamedPipeServerProcessId(self.handle, &mut pid)
+            }
+            .ok()?;
+            (pid > 0).then_some(pid)
+        }
+
         pub fn connect(pipe_name: &str) -> Result<Self, ProtoError> {
             crate::security::validate_pipe_endpoint(pipe_name)
                 .map_err(|e| ProtoError::Ipc(e.to_string()))?;
@@ -611,6 +648,10 @@ mod unix_pipe {
     }
 
     impl OverlappedPipeServer {
+        pub fn client_pid(&self) -> Option<u32> {
+            None
+        }
+
         pub fn create(pipe_name: &str) -> Result<Self, ProtoError> {
             let euid = current_euid();
             let path = socket_path_for_pipe(pipe_name, euid)?;
@@ -746,6 +787,10 @@ mod unix_pipe {
     }
 
     impl OverlappedPipeClient {
+        pub fn server_pid(&self) -> Option<u32> {
+            None
+        }
+
         pub fn connect(pipe_name: &str) -> Result<Self, ProtoError> {
             let euid = current_euid();
             let path = socket_path_for_pipe(pipe_name, euid)?;

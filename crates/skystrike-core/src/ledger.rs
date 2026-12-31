@@ -9,16 +9,18 @@
 //!   image-first eviction and monotonic privacy watermark.
 //! - [`ActionLedger`]: Crash-safe CAS action authorization & dispatch ledger
 //!   (`Pending -> Authorized -> Dispatching -> Completed | Unknown | Denied`) backed by
-//!   checksummed JSON WAL + atomic snapshot persistence and startup `recover_in_flight()`.
+//!   transactional redb journal and checksummed snapshot persistence and startup `recover_in_flight()`.
 //! - [`TaskStore`]: Crash-safe CAS task lifecycle & monotonic event store backed by
-//!   checksummed JSON WAL + atomic snapshot persistence and `recover_in_flight()`.
+//!   transactional redb journal and checksummed snapshot persistence and `recover_in_flight()`.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::hash::Hash;
-use std::io::{BufRead, BufReader, Write};
+#[cfg(test)]
+use std::io::Write;
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,8 +49,6 @@ pub mod json_codec {
     };
 
     const MAX_JSON_DEPTH: usize = 64;
-
-    static TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
     /// Dynamically typed JSON value supporting strict RFC 8259 parsing and RFC 8785 canonical emission.
     #[derive(Debug, Clone, PartialEq)]
@@ -1298,52 +1298,10 @@ pub mod json_codec {
             }),
         }
     }
-
-    /// Writes `bytes` to a sibling temp file, fsyncs, closes, and atomically replaces `path`.
-    pub(crate) fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), StrikeError> {
-        reject_symlink(path)?;
-        let parent = path.parent().ok_or_else(|| StrikeError::InvalidRequest {
-            reason: format!("path '{}' has no parent directory", path.display()),
-        })?;
-        fs::create_dir_all(parent).map_err(|e| StrikeError::StorageIo {
-            operation: "create_dir_all".into(),
-            detail: e.to_string(),
-        })?;
-        reject_symlink(parent)?;
-
-        let seq = TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let file_name = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("ledger");
-        let tmp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
-
-        let write_result = (|| -> std::io::Result<()> {
-            let mut tmp = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&tmp_path)?;
-            tmp.write_all(bytes)?;
-            tmp.sync_all()?;
-            drop(tmp);
-            fs::rename(&tmp_path, path)?;
-            Ok(())
-        })();
-
-        if let Err(err) = write_result {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(StrikeError::StorageIo {
-                operation: "atomic_write".into(),
-                detail: err.to_string(),
-            });
-        }
-        Ok(())
-    }
 }
 
 use json_codec::{
-    JsonValue, atomic_write_bytes, canonical_request_hash, from_json_str, reject_symlink,
-    to_canonical_json_string,
+    JsonValue, canonical_request_hash, from_json_str, reject_symlink, to_canonical_json_string,
 };
 
 // ============================================================================
@@ -2186,11 +2144,10 @@ struct SnapshotEnvelope<State> {
 }
 
 #[derive(Debug)]
-struct JsonWalFiles {
-    wal_path: PathBuf,
-    snapshot_path: PathBuf,
-    wal_file: File,
-}
+struct JsonWalFiles;
+#[path = "acid_store.rs"]
+mod acid_store;
+use acid_store::DiskJournal;
 
 impl JsonWalFiles {
     fn open_dir(dir: &Path, stem: &str) -> Result<(PathBuf, PathBuf), StrikeError> {
@@ -2326,79 +2283,6 @@ impl JsonWalFiles {
         }
         Ok(last_seq)
     }
-
-    fn open_append(wal_path: PathBuf, snapshot_path: PathBuf) -> Result<Self, StrikeError> {
-        let wal_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&wal_path)
-            .map_err(|e| StrikeError::StorageIo {
-                operation: "open_wal_append".into(),
-                detail: e.to_string(),
-            })?;
-        Ok(Self {
-            wal_path,
-            snapshot_path,
-            wal_file,
-        })
-    }
-
-    fn append_op<Op: Serialize>(&mut self, seq: u64, op: &Op) -> Result<(), StrikeError> {
-        let checksum = canonical_request_hash(op)?;
-        let frame = WalFrame { seq, checksum, op };
-        let mut line = to_canonical_json_string(&frame)?;
-        line.push('\n');
-        self.wal_file
-            .write_all(line.as_bytes())
-            .map_err(|e| StrikeError::StorageIo {
-                operation: "wal_write".into(),
-                detail: e.to_string(),
-            })?;
-        self.wal_file
-            .sync_data()
-            .map_err(|e| StrikeError::StorageIo {
-                operation: "wal_sync".into(),
-                detail: e.to_string(),
-            })?;
-        Ok(())
-    }
-
-    fn compact<S: Serialize>(&mut self, wal_seq: u64, state: &S) -> Result<(), StrikeError> {
-        let checksum = canonical_request_hash(state)?;
-        let env = SnapshotEnvelope {
-            schema_version: 1,
-            wal_seq,
-            checksum,
-            state,
-        };
-        let encoded = to_canonical_json_string(&env)?;
-        atomic_write_bytes(&self.snapshot_path, encoded.as_bytes())?;
-
-        // Truncate WAL now that snapshot is durably committed on disk.
-        let truncated = OpenOptions::new()
-            .write(true)
-            .truncate(true)
-            .create(true)
-            .open(&self.wal_path)
-            .map_err(|e| StrikeError::StorageIo {
-                operation: "wal_truncate".into(),
-                detail: e.to_string(),
-            })?;
-        truncated.sync_all().map_err(|e| StrikeError::StorageIo {
-            operation: "wal_truncate_sync".into(),
-            detail: e.to_string(),
-        })?;
-        drop(truncated);
-        self.wal_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.wal_path)
-            .map_err(|e| StrikeError::StorageIo {
-                operation: "reopen_wal".into(),
-                detail: e.to_string(),
-            })?;
-        Ok(())
-    }
 }
 
 // ============================================================================
@@ -2478,12 +2362,12 @@ struct ActionLedgerSnapshot {
 
 /// Crash-safe optimistic-CAS ledger tracking action lifecycle
 /// (`Pending -> Authorized -> Dispatching -> Completed | Unknown | Denied`)
-/// with checksummed JSON WAL + atomic snapshot persistence and startup recovery.
+/// with transactional redb journal and checksummed snapshot persistence and startup recovery.
 #[derive(Debug)]
 pub struct ActionLedger {
     records: BTreeMap<String, ActionRecord>,
     wal_seq: u64,
-    storage: Option<JsonWalFiles>,
+    storage: Option<DiskJournal>,
 }
 
 impl ActionLedger {
@@ -2496,32 +2380,30 @@ impl ActionLedger {
         }
     }
 
-    /// Opens or creates a crash-safe JSON WAL [`ActionLedger`] in `dir`.
+    /// Opens or creates a crash-safe redb [`ActionLedger`] in `dir`.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StrikeError> {
-        let (wal_path, snapshot_path) = JsonWalFiles::open_dir(dir.as_ref(), "action_ledger")?;
-        let (mut wal_seq, mut records) =
-            match JsonWalFiles::load_snapshot::<ActionLedgerSnapshot>(&snapshot_path)? {
-                Some((seq, snap)) => (seq, snap.records),
-                None => (0, BTreeMap::new()),
-            };
-        wal_seq = JsonWalFiles::replay_wal::<ActionWalOp>(&wal_path, wal_seq, |op| match op {
-            ActionWalOp::Upsert(rec) => {
-                records.insert(rec.action_id.clone(), rec);
-            }
-        })?;
-        let storage = JsonWalFiles::open_append(wal_path, snapshot_path)?;
+        let (storage, wal_seq, snap) = DiskJournal::open::<ActionLedgerSnapshot, ActionWalOp>(
+            dir.as_ref(),
+            "action_ledger",
+            |state, op| match op {
+                ActionWalOp::Upsert(rec) => {
+                    state.records.insert(rec.action_id.clone(), rec);
+                }
+            },
+        )?;
         Ok(Self {
-            records,
+            records: snap.records,
             wal_seq,
             storage: Some(storage),
         })
     }
 
     fn persist(&mut self, record: &ActionRecord) -> Result<(), StrikeError> {
-        self.wal_seq = self.wal_seq.saturating_add(1);
-        if let Some(storage) = &mut self.storage {
-            storage.append_op(self.wal_seq, &ActionWalOp::Upsert(record.clone()))?;
-        }
+        self.wal_seq = if let Some(storage) = &self.storage {
+            storage.append_op(self.wal_seq, &ActionWalOp::Upsert(record.clone()))?
+        } else {
+            self.wal_seq.saturating_add(1)
+        };
         self.records
             .insert(record.action_id.clone(), record.clone());
         Ok(())
@@ -2768,7 +2650,7 @@ impl ActionLedger {
             let snap = ActionLedgerSnapshot {
                 records: self.records.clone(),
             };
-            storage.compact(self.wal_seq, &snap)?;
+            self.wal_seq = storage.compact(self.wal_seq, &snap)?;
         }
         Ok(())
     }
@@ -2961,14 +2843,14 @@ struct TaskStoreSnapshot {
     events: Vec<TaskEvent>,
 }
 
-/// Crash-safe optimistic-CAS task store backed by checksummed JSON WAL + atomic snapshots.
+/// Crash-safe optimistic-CAS task store backed by transactional redb journal and checksummed snapshot.
 #[derive(Debug)]
 pub struct TaskStore {
     tasks: BTreeMap<String, TaskRecord>,
     events: Vec<TaskEvent>,
     next_event_seq: u64,
     wal_seq: u64,
-    storage: Option<JsonWalFiles>,
+    storage: Option<DiskJournal>,
 }
 
 impl TaskStore {
@@ -2983,27 +2865,17 @@ impl TaskStore {
         }
     }
 
-    /// Opens or creates a crash-safe JSON WAL [`TaskStore`] in `dir`.
+    /// Opens or creates a crash-safe redb [`TaskStore`] in `dir`.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, StrikeError> {
-        let (wal_path, snapshot_path) = JsonWalFiles::open_dir(dir.as_ref(), "task_store")?;
-        let (mut wal_seq, mut state) =
-            match JsonWalFiles::load_snapshot::<TaskStoreSnapshot>(&snapshot_path)? {
-                Some((seq, snap)) => (seq, snap),
-                None => (
-                    0,
-                    TaskStoreSnapshot {
-                        next_event_seq: 1,
-                        tasks: BTreeMap::new(),
-                        events: Vec::new(),
-                    },
-                ),
-            };
-        wal_seq = JsonWalFiles::replay_wal::<TaskWalMutation>(&wal_path, wal_seq, |m| {
-            state.next_event_seq = state.next_event_seq.max(m.event.seq.saturating_add(1));
-            state.tasks.insert(m.task.task_id.clone(), m.task);
-            state.events.push(m.event);
-        })?;
-        let storage = JsonWalFiles::open_append(wal_path, snapshot_path)?;
+        let (storage, wal_seq, state) = DiskJournal::open::<TaskStoreSnapshot, TaskWalMutation>(
+            dir.as_ref(),
+            "task_store",
+            |state, m| {
+                state.next_event_seq = state.next_event_seq.max(m.event.seq.saturating_add(1));
+                state.tasks.insert(m.task.task_id.clone(), m.task);
+                state.events.push(m.event);
+            },
+        )?;
         Ok(Self {
             tasks: state.tasks,
             events: state.events,
@@ -3035,7 +2907,7 @@ impl TaskStore {
             event: event.clone(),
         };
         if let Some(storage) = &mut self.storage {
-            storage.append_op(next_wal_seq, &mutation)?;
+            storage.append_op(self.wal_seq, &mutation)?;
         }
         self.wal_seq = next_wal_seq;
         self.next_event_seq = seq.saturating_add(1);
@@ -3293,7 +3165,7 @@ impl TaskStore {
                 tasks: self.tasks.clone(),
                 events: self.events.clone(),
             };
-            storage.compact(self.wal_seq, &snap)?;
+            self.wal_seq = storage.compact(self.wal_seq, &snap)?;
         }
         Ok(())
     }
@@ -3357,9 +3229,19 @@ impl TaskStore {
                 reason: "Stop the task first".into(),
             });
         }
-        self.tasks.remove(id);
-        self.events.retain(|event| event.task_id != id);
-        self.compact()
+        let mut snap = TaskStoreSnapshot {
+            next_event_seq: self.next_event_seq,
+            tasks: self.tasks.clone(),
+            events: self.events.clone(),
+        };
+        snap.tasks.remove(id);
+        snap.events.retain(|event| event.task_id != id);
+        if let Some(storage) = &self.storage {
+            self.wal_seq = storage.compact(self.wal_seq, &snap)?;
+        }
+        self.tasks = snap.tasks;
+        self.events = snap.events;
+        Ok(())
     }
 
     pub fn get_task(&self, task_id: &str) -> Option<&TaskRecord> {
@@ -3383,6 +3265,81 @@ mod tests {
     use super::*;
     use crate::authority::StrikeErrorCode;
     use std::thread;
+
+    fn write_legacy(dir: &Path, ledger: &ActionLedger) {
+        let mut f = File::create(dir.join("action_ledger.wal.jsonl")).unwrap();
+        for (i, row) in ledger.list().into_iter().enumerate() {
+            let op = ActionWalOp::Upsert(row.clone());
+            let frame = WalFrame {
+                seq: i as u64 + 1,
+                checksum: canonical_request_hash(&op).unwrap(),
+                op,
+            };
+            writeln!(f, "{}", to_canonical_json_string(&frame).unwrap()).unwrap();
+        }
+        f.sync_all().unwrap();
+    }
+
+    #[test]
+    fn durable_compare_and_swap_refuses_stale_writers_and_recovers_after_reopen() {
+        let dir = temp_test_dir("acid");
+        let mut a = ActionLedger::open(&dir).unwrap();
+        let mut b = ActionLedger::open(&dir).unwrap();
+        let row = a
+            .create("one", "t", None, "click", "h", ExecutionEpoch(1), 10)
+            .unwrap();
+        assert_eq!(
+            b.create("two", "t", None, "click", "h", ExecutionEpoch(1), 11)
+                .unwrap_err()
+                .code(),
+            StrikeErrorCode::RevisionConflict
+        );
+        let row = a.authorize("one", row.revision, 20).unwrap();
+        a.begin_dispatch("one", row.revision, "h", 21).unwrap();
+        drop((a, b));
+        let mut a = ActionLedger::open(&dir).unwrap();
+        assert_eq!(
+            a.recover_in_flight(30).unwrap()[0].state,
+            ActionState::Unknown
+        );
+        drop(a);
+        let a = ActionLedger::open(&dir).unwrap();
+        assert_eq!(a.get("one").unwrap().state, ActionState::Unknown);
+        assert!(a.get("two").is_none());
+        let mut t = TaskStore::open(&dir).unwrap();
+        let row = t.create_task("one", "initial", "sequential", 10).unwrap();
+        let mut stale = TaskStore::open(&dir).unwrap();
+        t.edit_draft(
+            "one",
+            row.revision,
+            Some("new".into()),
+            TaskStatus::AwaitingInput,
+            "review",
+            11,
+        )
+        .unwrap();
+        assert_eq!(
+            stale
+                .edit_draft(
+                    "one",
+                    row.revision,
+                    None,
+                    TaskStatus::AwaitingInput,
+                    "conflict",
+                    12
+                )
+                .unwrap_err()
+                .code(),
+            StrikeErrorCode::RevisionConflict
+        );
+        assert_eq!(stale.get_task("one").unwrap().query, "initial");
+        drop((a, t, stale));
+        let t = TaskStore::open(&dir).unwrap();
+        assert_eq!(t.get_task("one").unwrap().query, "new");
+        assert_eq!(t.events_after("one", 0).len(), 2);
+        drop(t);
+        fs::remove_dir_all(dir).unwrap();
+    }
 
     fn temp_test_dir(tag: &str) -> PathBuf {
         let seq = std::time::SystemTime::now()
@@ -3582,7 +3539,7 @@ mod tests {
             canonical_request_hash(&JsonValue::object([("k", JsonValue::UInt(1))])).unwrap();
 
         {
-            let mut ledger = ActionLedger::open(&dir).unwrap();
+            let mut ledger = ActionLedger::in_memory();
             let a1 = ledger
                 .create(
                     "act-1",
@@ -3638,6 +3595,7 @@ mod tests {
                 .unwrap();
             assert_eq!(a2.state, ActionState::Completed);
 
+            write_legacy(&dir, &ledger);
             // Simulate a crash mid-write leaving a torn partial line in the WAL.
             let wal_path = dir.join("action_ledger.wal.jsonl");
             let mut f = OpenOptions::new().append(true).open(&wal_path).unwrap();
@@ -3823,7 +3781,7 @@ mod tests {
         let dir = temp_test_dir("actions_tamper");
         let args_hash = "abc123";
         {
-            let mut ledger = ActionLedger::open(&dir).unwrap();
+            let mut ledger = ActionLedger::in_memory();
             let a = ledger
                 .create("a1", "t1", None, "click", args_hash, ExecutionEpoch(1), 10)
                 .unwrap();
@@ -3844,6 +3802,7 @@ mod tests {
                     .code(),
                 StrikeErrorCode::InvalidTransition
             );
+            write_legacy(&dir, &ledger);
         }
         // Corrupt a committed newline-terminated WAL line -> must fail closed with StorageCorrupt.
         let wal_path = dir.join("action_ledger.wal.jsonl");

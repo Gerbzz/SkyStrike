@@ -27,6 +27,16 @@ use crate::draw_layer::{
     scale_alpha,
 };
 use crate::overlay_guard::PriorStop;
+use skystrike_core::i18n::{UiMsgKey as Pill, translate};
+fn localized(key: Pill) -> &'static str {
+    translate(crate::text_measure::locale(), key)
+}
+fn stop_label() -> String {
+    format!("{} Esc×2", localized(Pill::PillStop))
+}
+fn fit_label(text: &str, space: f32, size: f32) -> f32 {
+    (size * space / measure_vector_text(text, size).max(1.)).clamp(7., size)
+}
 use crate::spotify_theme::overlay_tokens;
 use crate::theme::companion;
 
@@ -756,15 +766,15 @@ fn resolve_top_bar_phase_label(
     }
     let upper = status_label.trim().to_ascii_uppercase();
     match upper.as_str() {
-        "VERIFYING" | "VERIFY" => String::from("Verifying"),
-        "THINKING" | "PLANNING" => String::from("Thinking"),
+        "VERIFYING" | "VERIFY" => localized(Pill::PhaseChecking).into(),
+        "THINKING" | "PLANNING" => localized(Pill::PhaseThinking).into(),
         "WORKING" | "RUN" | "RUNNING" | "ACTING" => String::from("Working"),
-        "LISTENING" => String::from("Listening"),
+        "LISTENING" => localized(Pill::PillListening).into(),
         "SPEAKING" => String::from("Speaking"),
         "CONFIRM" => String::from("Confirm"),
-        _ if listening => String::from("Listening"),
+        _ if listening => localized(Pill::PillListening).into(),
         _ if active => String::from("Working"),
-        _ => String::from("Ready"),
+        _ => localized(Pill::PillReady).into(),
     }
 }
 
@@ -2219,11 +2229,15 @@ fn draw_control_pill(
             Transform::identity(),
             None,
         );
-        draw_bitmap_text(
+        let text = stop_label();
+        let width = (pill.stop_button.right - pill.stop_button.left) as f32;
+        let size = fit_label(&text, width - 8., 11.);
+        draw_vector_text(
             pixmap,
-            "STOP ESCx2",
-            pill.stop_button.left + 12,
-            pill.stop_button.top + 9,
+            &text,
+            pill.stop_button.left as f32 + (width - measure_vector_text(&text, size)) * 0.5,
+            pill.stop_button.top as f32 + (stop_h - size) * 0.5,
+            size,
             [0xff, 0xff, 0xff, 0xff],
         );
     }
@@ -2651,9 +2665,21 @@ fn draw_unified_top_bar(
         let bh = (layout.talk_button.bottom - layout.talk_button.top) as f32;
         let br = bh * 0.5;
         let (glow_col, fill_col, label) = if listening {
-            ([0xF5, 0x9E, 0x0B, 0x44], [0xF5, 0x9E, 0x0B, 0xF8], "PAUSE")
+            (
+                [0xF5, 0x9E, 0x0B, 0x44],
+                [0xF5, 0x9E, 0x0B, 0xF8],
+                localized(Pill::PillPause),
+            )
         } else {
-            ([0xF9, 0x73, 0x16, 0x46], [0xF9, 0x73, 0x16, 0xF8], "TALK")
+            (
+                [0xF9, 0x73, 0x16, 0x46],
+                [0xF9, 0x73, 0x16, 0xF8],
+                if crate::text_measure::locale() == skystrike_core::i18n::Locale::En {
+                    "TALK"
+                } else {
+                    localized(Pill::PillResume)
+                },
+            )
         };
         if let Some(glow) = rounded_rect_path(bx - 1.5, by - 1.0, bw + 3.0, bh + 2.0, br + 1.0) {
             let gp = paint_rgba(glow_col);
@@ -2671,7 +2697,7 @@ fn draw_unified_top_bar(
         let ink = overlay_tokens::STRIKE_ORANGE_INK;
         let ink_paint = paint_rgba(ink);
         let cy = by + bh * 0.5;
-        let label_fs = 11.6_f32;
+        let label_fs = fit_label(label, bw - 23., 11.6);
         let label_w = measure_vector_text(label, label_fs);
         let icon_w = 9.0_f32;
         let icon_gap = 6.0_f32;
@@ -2746,8 +2772,8 @@ fn draw_unified_top_bar(
             };
             pixmap.stroke_path(&spath, &sb, &stroke, Transform::identity(), None);
         }
-        let stop_label = "STOP ESCx2";
-        let stop_fs = 11.2_f32;
+        let stop_label = &stop_label();
+        let stop_fs = fit_label(stop_label, sw - 10., 11.2);
         let stop_tw = measure_vector_text(stop_label, stop_fs);
         draw_vector_text(
             pixmap,

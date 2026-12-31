@@ -32,23 +32,37 @@
 //!   `TileSnapshot` HUD exposure latching, and same-FS `RecordingFile` staging.
 
 pub mod app_index;
+#[path = "ff_app_names.rs"]
+pub mod app_names;
 pub mod browser_pool;
 pub mod capture;
 pub mod conpty_terminal;
 pub mod contained_process;
-pub mod ff_app_names;
-pub mod ff_win_displays;
-pub mod ff_win_hooks;
-pub mod ff_win_monitor;
-pub mod ff_win_winlist;
+pub use app_names as ff_app_names;
+#[path = "ff_win_displays.rs"]
+pub mod displays;
+pub use displays as ff_win_displays;
+#[path = "ff_win_hooks.rs"]
+pub mod physical_hooks;
+pub use physical_hooks as ff_win_hooks;
+#[path = "ff_win_monitor.rs"]
+pub mod monitor;
+pub use monitor as ff_win_monitor;
+#[path = "ff_win_winlist.rs"]
+pub mod window_list;
+pub use window_list as ff_win_winlist;
+#[path = "os_browser_cdp.rs"]
+pub mod browser_cdp;
 pub mod frame_gate;
 pub mod game_motor;
 pub mod hdr;
 pub mod hooks;
 pub mod input;
 pub mod ocr;
-pub mod os_browser_cdp;
-pub mod os_win_apps;
+pub use browser_cdp as os_browser_cdp;
+#[path = "os_win_apps.rs"]
+pub mod installed_apps;
+pub use installed_apps as os_win_apps;
 pub mod preflight;
 pub mod private_fs;
 pub mod recording;

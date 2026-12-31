@@ -1336,8 +1336,8 @@ impl SessionWaveCEngine {
         )
     }
 
-    /// Phase 1 & 2: Arms a live [`VerifierJob`] before action dispatch by capturing a baseline
-    /// [`VerificationSnapshot`] and arming `DeferredCapture` (`begin_watching`).
+    /// Phase 1: Arms a live [`VerifierJob`] before action dispatch by capturing a baseline
+    /// [`VerificationSnapshot`]. The completion edge is stamped separately.
     pub fn arm_post_action_verifier(
         &mut self,
         before_elements: &[UiElement],
@@ -1369,48 +1369,45 @@ impl SessionWaveCEngine {
             uia_elements: before_elements.to_vec(),
             ..VerificationSnapshot::default()
         };
-        if job.record_baseline(baseline_snap).is_ok() && job.begin_watching(now_ms).is_ok() {
+        self.verifier_job = None;
+        if job.record_baseline(baseline_snap).is_ok() {
             self.verifier_job = Some(job);
         }
     }
 
-    /// Phase 3: Observes a post-action snapshot against any armed [`VerifierJob`] (producing an
-    /// honest [`VerificationReceipt::VerifiedExpectation`] or [`VerificationReceipt::AppliedUnverified`])
-    /// alongside the computed UIA [`SemanticDiff`].
+    pub fn mark_action_complete(&mut self) {
+        if let Some(job) = &mut self.verifier_job
+            && job.begin_watching(now_unix_ms()).is_err()
+        {
+            self.verifier_job = None;
+        }
+    }
+    /// Observe the OS immediately. A cached UIA snapshot cannot be stamped
+    /// with the current time and submitted as if acquired after dispatch.
     pub fn observe_post_action_verifier(
         &mut self,
-        before_elements: &[UiElement],
-        after_elements: &[UiElement],
-        before_window: Option<&WindowInfo>,
         after_window: Option<&WindowInfo>,
-    ) -> (SemanticDiff, Option<VerificationReceipt>) {
-        let diff =
-            SemanticDiff::between(before_elements, after_elements, before_window, after_window);
-        let obs_id = self.next_obs_id();
-        let now_ms = now_unix_ms();
-        let receipt = if let Some(mut job) = self.verifier_job.take() {
-            let min_ts = job
-                .deferred_capture()
-                .map_or(now_ms, |g| now_ms.max(g.completed_at_ms));
-            let post_snap = VerificationSnapshot {
-                observation_id: obs_id,
-                captured_at_ms: min_ts,
-                active_window: after_window.cloned(),
-                uia_elements: after_elements.to_vec(),
-                semantic_diff: Some(diff.clone()),
-                ..VerificationSnapshot::default()
-            };
-            match job.observe(&post_snap) {
-                Ok(ObserveDecision::Settled(r)) => Some(r),
-                _ => {
-                    self.verifier_job = Some(job);
-                    None
-                }
-            }
-        } else {
-            None
+        fresh: Option<(&[UiElement], u64)>,
+    ) -> (Option<SemanticDiff>, Option<VerificationReceipt>) {
+        let Some(mut job) = self.verifier_job.take() else {
+            return (None, None);
         };
-        (diff, receipt)
+        let mut post_snap = VerificationSnapshot {
+            observation_id: self.next_obs_id(),
+            captured_at_ms: fresh.map_or_else(now_unix_ms, |(_, stamp)| stamp),
+            active_window: after_window.cloned(),
+            uia_elements: fresh.map_or_else(Vec::new, |(elements, _)| elements.to_vec()),
+            ..VerificationSnapshot::default()
+        };
+        post_snap.semantic_diff = job.semantic_observation(&post_snap);
+        let receipt = match job.observe(&post_snap) {
+            Ok(ObserveDecision::Settled(r)) => Some(r),
+            _ => {
+                self.verifier_job = Some(job);
+                None
+            }
+        };
+        (post_snap.semantic_diff, receipt)
     }
 
     /// Advances the non-blocking `GameMotorScheduler` (DirectInput key holds + relative camera
@@ -1488,6 +1485,17 @@ impl SessionWaveCEngine {
     /// Attempts to decode a native JSON tool-call response (using `RoleCompatibilityTable`,
     /// `decode_json_strings_for_tool`, and `validate_tool_batch`) into SkyStrike `ActionCommand`s
     /// when a model emits structured JSON tool calls instead of `<actions>` DSL.
+    pub fn configure_targets(&mut self, grounded: bool) {
+        self.role_router.motor_mode = if grounded {
+            MotorMode::Grounded
+        } else {
+            MotorMode::Direct
+        };
+        self.role_router.set_route(
+            RoleId::Motor,
+            RoleRoute::Named(if grounded { "grounded" } else { "direct" }.into()),
+        );
+    }
     pub fn native_motor_mode(&self) -> MotorTargetMode {
         match self.role_router.motor_mode {
             MotorMode::Grounded => MotorTargetMode::Grounded,
@@ -1576,6 +1584,81 @@ impl SessionWaveCEngine {
         for call in validated {
             let before = out.len();
             match call.canonical_name.as_str() {
+                "annotate" if motor_target_mode != MotorTargetMode::Grounded => {
+                    let space = skystrike_core::CoordinateSpace::Pixels;
+                    for shape in call.arguments["shapes"].as_array()? {
+                        let (name, v) = shape.as_object()?.iter().next()?;
+                        out.push(match name.as_str() {
+                            "label" => {
+                                let (x, y) = point(&v["at"])?;
+                                let label = v["text"].as_str()?;
+                                if label.chars().count() > 96 || label.chars().any(char::is_control)
+                                {
+                                    return None;
+                                }
+                                ActionCommand::PointAt {
+                                    x,
+                                    y,
+                                    space,
+                                    label: Some(label.to_owned()),
+                                }
+                            }
+                            "arrow" => {
+                                let (x, y) = point(&v["to"])?;
+                                let (a, b) = point(&v["from"])?;
+                                ActionCommand::DrawArrow {
+                                    x,
+                                    y,
+                                    from_x: Some(a),
+                                    from_y: Some(b),
+                                    label: None,
+                                    space,
+                                }
+                            }
+                            "circle" => {
+                                let (cx, cy) = point(&v["center"])?;
+                                let radius = v["radius_px"].as_f64()?.round();
+                                if !(1.0..=2048.0).contains(&radius) {
+                                    return None;
+                                }
+                                let r = radius as i32;
+                                ActionCommand::DrawCircle {
+                                    x: cx.checked_sub(r)?,
+                                    y: cy.checked_sub(r)?,
+                                    width: 2 * r as u32,
+                                    height: 2 * r as u32,
+                                    space,
+                                    label: None,
+                                }
+                            }
+                            "box" => {
+                                let b = &v["bounds"];
+                                let (x, y, w, h) = (
+                                    b["x"].as_u64()?,
+                                    b["y"].as_u64()?,
+                                    b["width"].as_u64()?,
+                                    b["height"].as_u64()?,
+                                );
+                                if w == 0
+                                    || h == 0
+                                    || x.checked_add(w)? > mw as u64
+                                    || y.checked_add(h)? > mh as u64
+                                {
+                                    return None;
+                                }
+                                ActionCommand::DrawBox {
+                                    x: monitor_rect[0] + x as i32,
+                                    y: monitor_rect[1] + y as i32,
+                                    width: w as u32,
+                                    height: h as u32,
+                                    space,
+                                    label: None,
+                                }
+                            }
+                            _ => return None,
+                        });
+                    }
+                }
                 "scroll" => {
                     let (x, y) = point(&call.arguments["target"])?;
                     let d = call.arguments["delta"].as_i64()?;
@@ -2456,8 +2539,8 @@ mod tests {
             is_foreground: true,
         };
         engine.arm_post_action_verifier(&[], Some(&before_win), Some("Blender"));
-        let (_diff, receipt) =
-            engine.observe_post_action_verifier(&[], &[], Some(&before_win), Some(&after_win));
+        engine.mark_action_complete();
+        let (_diff, receipt) = engine.observe_post_action_verifier(Some(&after_win), None);
         assert!(
             matches!(
                 receipt,

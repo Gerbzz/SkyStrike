@@ -544,7 +544,6 @@ impl ServiceBackend for WindowsTaskScheduler {
                         task_name,
                         "/XML".into(),
                         xml_path.to_string_lossy().into_owned(),
-                        "/F".into(),
                     ],
                     ignore_failure: false,
                     description: "Register Windows Task Scheduler definition".into(),
@@ -567,7 +566,7 @@ impl ServiceBackend for WindowsTaskScheduler {
         let delete_step = ServiceStep::RunCommand {
             program: prog,
             args: vec!["/Delete".into(), "/TN".into(), task_name, "/F".into()],
-            ignore_failure: true,
+            ignore_failure: false,
             description: "Delete Windows Task Scheduler registration".into(),
         };
         let rm_xml_step = ServiceStep::RemoveFileIfExists { path: xml_path };
@@ -1498,13 +1497,15 @@ fn execute_plan(plan: &ServicePlan) -> Result<String, ServiceError> {
                 ignore_failure,
                 ..
             } => {
-                let output = Command::new(program).args(args).output().map_err(|e| {
-                    ServiceError::CommandFailed {
+                let output = Command::new(program)
+                    .args(args)
+                    .stdin(std::process::Stdio::null())
+                    .output()
+                    .map_err(|e| ServiceError::CommandFailed {
                         program: program.clone(),
                         exit_code: None,
                         stderr: e.to_string(),
-                    }
-                })?;
+                    })?;
                 last_stdout = String::from_utf8_lossy(&output.stdout).into_owned();
                 if !output.status.success() && !ignore_failure {
                     return Err(ServiceError::CommandFailed {
@@ -1524,6 +1525,10 @@ fn write_unit_file_atomic(
     contents: &str,
     mode_octal: u32,
 ) -> Result<(), ServiceError> {
+    crate::connect::ensure_safe_regular_file(path).map_err(|e| ServiceError::Io {
+        path: path.display().to_string(),
+        detail: e.to_string(),
+    })?;
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| ServiceError::Io {
             path: parent.display().to_string(),
@@ -1539,10 +1544,16 @@ fn write_unit_file_atomic(
         });
     }
     let tmp = path.with_extension("skystrike.tmp");
-    fs::write(&tmp, contents.as_bytes()).map_err(|e| ServiceError::Io {
-        path: tmp.display().to_string(),
-        detail: e.to_string(),
-    })?;
+    use std::io::Write;
+    fs::File::create_new(&tmp)
+        .and_then(|mut f| {
+            f.write_all(contents.as_bytes())?;
+            f.sync_all()
+        })
+        .map_err(|e| ServiceError::Io {
+            path: tmp.display().to_string(),
+            detail: e.to_string(),
+        })?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

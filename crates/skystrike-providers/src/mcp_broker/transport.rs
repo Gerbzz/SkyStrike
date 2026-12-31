@@ -1011,7 +1011,11 @@ impl McpClientSession {
                     vault,
                     oauth_bearer_header,
                 )?;
-                let client = build_no_redirect_http_client(req_timeout)?;
+                let client = pinned_http(&endpoint, req_timeout)
+                    .await?
+                    .timeout(req_timeout)
+                    .build()
+                    .map_err(|e| McpTransportError::Configuration(e.to_string()))?;
                 SessionTransport::StreamableHttp {
                     client,
                     endpoint,
@@ -1035,7 +1039,10 @@ impl McpClientSession {
                     vault,
                     oauth_bearer_header,
                 )?;
-                let client = build_no_redirect_http_client(req_timeout)?;
+                let builder = pinned_http(&sse_url, req_timeout).await?;
+                let client = builder
+                    .build()
+                    .map_err(|e| McpTransportError::Configuration(e.to_string()))?;
                 connect_legacy_sse(
                     client,
                     sse_url,
@@ -1499,12 +1506,55 @@ fn extract_jsonrpc_result(val: &Value) -> Result<Value, McpTransportError> {
     Ok(val.get("result").cloned().unwrap_or(Value::Null))
 }
 
-fn build_no_redirect_http_client(req_timeout: Duration) -> Result<Client, McpTransportError> {
-    Client::builder()
-        .timeout(req_timeout)
-        .redirect(redirect::Policy::none())
-        .build()
-        .map_err(|e| McpTransportError::Configuration(format!("build HTTP client: {e}")))
+/// Resolve once per discovery session. Both SSE directions share the pinned client.
+/// A non-loopback hostname must never silently resolve to local infrastructure.
+async fn pinned_http(
+    url: &Url,
+    timeout: Duration,
+) -> Result<reqwest::ClientBuilder, McpTransportError> {
+    let denied =
+        || McpTransportError::PolicyRejected("Invalid MCP destination or DNS result".into());
+    let host = url.host_str().ok_or_else(denied)?;
+    let port = url.port_or_known_default().ok_or_else(denied)?;
+    let mut builder = Client::builder()
+        .no_proxy()
+        .connect_timeout(timeout)
+        .redirect(redirect::Policy::none());
+    if host
+        .trim_matches(['[', ']'])
+        .parse::<std::net::IpAddr>()
+        .is_err()
+    {
+        let domain = host;
+        let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((domain, port)))
+            .await
+            .map_err(|_| denied())?
+            .map_err(|_| denied())?
+            .collect::<Vec<_>>();
+        if addrs.is_empty()
+            || addrs.iter().any(|a| {
+                let ip = a.ip().to_canonical();
+                if domain == "localhost" {
+                    return !ip.is_loopback();
+                }
+                ip.is_loopback()
+                    || ip.is_unspecified()
+                    || ip.is_multicast()
+                    || match ip {
+                        std::net::IpAddr::V4(v) => {
+                            v.is_private()
+                                || v.is_link_local()
+                                || matches!(v.octets(), [0 | 224..=255, ..] | [100, 64..=127, ..])
+                        }
+                        std::net::IpAddr::V6(v) => v.is_unique_local() || v.is_unicast_link_local(),
+                    }
+            })
+        {
+            return Err(denied());
+        }
+        builder = builder.resolve_to_addrs(host, &addrs);
+    }
+    Ok(builder)
 }
 
 fn resolve_http_headers<B: SecretBackend>(
@@ -1752,15 +1802,12 @@ async fn connect_legacy_sse(
     let mut sse_headers = headers.clone();
     sse_headers.insert(ACCEPT, HeaderValue::from_static("text/event-stream"));
 
-    // Separate stream client without overall request timeout so the SSE stream stays alive.
-    let stream_client = Client::builder()
-        .connect_timeout(connect_timeout)
-        .redirect(redirect::Policy::none())
-        .build()
-        .map_err(|e| McpTransportError::Configuration(format!("build SSE stream client: {e}")))?;
-
-    let resp =
-        send_http_same_origin(&stream_client, Method::GET, &sse_url, &sse_headers, None).await?;
+    let resp = tokio::time::timeout(
+        connect_timeout,
+        send_http_same_origin(&client, Method::GET, &sse_url, &sse_headers, None),
+    )
+    .await
+    .map_err(|_| McpTransportError::Configuration("SSE connection timed out".into()))??;
     let status = resp.status().as_u16();
     if status >= 400 {
         return Err(McpTransportError::from_http_status(status));

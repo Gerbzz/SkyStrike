@@ -20,6 +20,7 @@ pub mod shm;
 pub mod tiles;
 pub mod transport;
 pub mod uia_codec;
+pub mod visual_receiver;
 pub mod webrtc;
 
 pub use mtls::{

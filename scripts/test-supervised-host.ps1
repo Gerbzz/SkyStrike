@@ -4,11 +4,11 @@
 # Capture CLI output through the pipeline. An inherited write handle in the
 # desktop process would cause the caller to wait for the host to close.
 [CmdletBinding()]
-param()
+param([string]$BinDir = "$PSScriptRoot\..\target\release")
 
 $ErrorActionPreference = 'Stop'
 if (!$IsWindows) { throw 'The GUI lifecycle test requires Windows' }
-$loc = (Resolve-Path -LiteralPath "$PSScriptRoot\..\target\release").Path
+$loc = (Resolve-Path -LiteralPath $BinDir).Path
 $binary = Join-Path $loc 'skystrike.exe'
 $tool = Join-Path $loc 'skystrike-cli.exe'
 foreach ($file in @($binary, $tool)) {
@@ -20,10 +20,11 @@ if (Get-Process -Name 'skystrike*' -ErrorAction SilentlyContinue) {
     throw 'SkyStrike is already running. No test started.'
 }
 $work = [IO.Path]::GetTempPath()
-$keys = @('APPDATA', 'LOCALAPPDATA', 'SKYSTRIKE_NO_AUTO_SETUP', 'SKYSTRIKE_IPC_ENDPOINT', 'SKYSTRIKE_IPC_INSTANCE')
+$keys = @('SKYSTRIKE_LIVE_REGION','APPDATA', 'LOCALAPPDATA', 'SKYSTRIKE_NO_AUTO_SETUP', 'SKYSTRIKE_IPC_ENDPOINT', 'SKYSTRIKE_IPC_INSTANCE')
 $original = @{}
 foreach ($key in $keys) { $original[$key] = [Environment]::GetEnvironmentVariable($key) }
 try {
+    $env:SKYSTRIKE_LIVE_REGION='1'
     $env:SKYSTRIKE_NO_AUTO_SETUP = '1'
     $env:APPDATA = Join-Path $work ("skystrike-guide-" + [guid]::NewGuid().ToString('N'))
     $env:LOCALAPPDATA = Join-Path $env:APPDATA 'Local'
@@ -70,6 +71,16 @@ try {
                 throw 'Restart did not rotate the host'
             }
             "Verified $verb, Guide host PID $($owned.Id)"
+            for ($attempt = 0; $attempt -lt 5; $attempt++) {
+                $diagnostics = & $tool doctor --auth --json | ConvertFrom-Json
+                $checks = $diagnostics.supervised_actions
+                if ($checks.hud_exclusion_readback -is [bool]) { break }
+                Start-Sleep -Milliseconds 150
+            }
+            if ($diagnostics.host.pid -ne $owned.Id -or $checks.ready -ne $false -or $checks.safety_hooks -isnot [bool] -or $checks.hud_exclusion_readback -isnot [bool]) {
+                throw 'Missing host readiness or unsafe Guide readiness'
+            }
+            "Guide remains gated. Hooks $($checks.safety_hooks), exclusion $($checks.hud_exclusion_readback)"
             $hello = @(@($init, $ready, $clear) | & $tool mcp --attach-only --mode guide 2>&1 | ForEach-Object { "$_" })
             if ($LASTEXITCODE -ne 0 -or !($hello -match "pid=$($owned.Id) ") -or
                 !($hello -match 'cleared') -or ($hello -match '"isError":true')) {

@@ -1,6 +1,8 @@
 //! Session actor. Only this loop can commit a model choice, authorize input or finish a turn.
 //! Workers return tagged results so cancellation also invalidates already queued replies.
 
+#[path = "attached_dispatch.rs"]
+mod attached_dispatch;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -188,6 +190,8 @@ pub struct UserSettings {
     pub local_endpoints: HashMap<ProviderRoute, String>,
     pub saved_workflows: Vec<SavedWorkflow>,
     pub mcp_servers: Vec<McpServerConfig>,
+    #[serde(default)]
+    pub grounded_targets: bool,
     pub parallel_checks: bool,
     pub palette_aliases: std::collections::BTreeMap<String, String>,
     #[serde(default)]
@@ -228,6 +232,7 @@ impl Default for UserSettings {
             local_endpoints: HashMap::new(),
             saved_workflows: Vec::new(),
             mcp_servers: Vec::new(),
+            grounded_targets: false,
             parallel_checks: false,
             palette_aliases: Default::default(),
             boundaries: BoundariesConfig::default(),
@@ -587,6 +592,7 @@ pub enum SpeechState {
 /// Completed turn summary rendered in the conversation feed.
 #[derive(Debug, Clone)]
 pub struct SessionTurnRecord {
+    pub started_ms: u64,
     pub transcript: String,
     pub action_summary: String,
     pub path_summary: String,
@@ -621,6 +627,7 @@ pub enum LiveSessionCommand {
     FeedTestAudioChunk(Vec<i16>),
     SubmitTextTurn(String),
     ReviewDraft(Option<(String, String)>),
+    AttachedStep(attached_dispatch::Step),
     AttachedOverlay(Vec<OverlayAnnotation>, std::time::Instant),
     InterruptTask(String, bool),
     RunReviewed(String, String, AgentMode, PermissionMode),
@@ -706,6 +713,7 @@ pub enum LiveSessionCommand {
     RemoveMcpServer(String),
     InspectMcpServer(String),
     SaveMemoryNote(String),
+    GroundedTargets(bool),
     ParallelChecks(bool),
     SetTopBarPos(Option<[i32; 2]>),
     Shutdown,
@@ -883,6 +891,7 @@ pub struct LiveSessionSnapshot {
     pub displayed_badge_generation: Option<u64>,
     pub last_transcript: String,
     pub turn_log: VecDeque<SessionTurnRecord>,
+    pub(crate) run_events: VecDeque<crate::palette::RunLogEntry>,
     pub latency: TurnLatencyMetrics,
     pub pending_annotations: Vec<OverlayAnnotation>,
     pub(crate) overlay_enabled: bool,
@@ -1054,6 +1063,7 @@ impl LiveSessionSnapshot {
             codex_available: false,
             last_transcript: String::new(),
             turn_log: VecDeque::new(),
+            run_events: Default::default(),
             latency: TurnLatencyMetrics::default(),
             pending_annotations: vec![],
             overlay_enabled: false,
@@ -1200,7 +1210,7 @@ impl SessionRx {
                 Some(cmd)=self.urgent.recv()=>return Some(cmd),
                 Some((epoch,cmd))=self.ordered.recv()=>{
                     if epoch!=self.fence.load(Ordering::Acquire) && matches!(cmd,
-                        AttachedOverlay(..) | RunReviewed(..) | SubmitTextTurn(_)|ClickBadge(_)|RunWorkflow{..}|ApprovePendingConfirmation|
+                        AttachedStep(..) | AttachedOverlay(..) | RunReviewed(..) | SubmitTextTurn(_)|ClickBadge(_)|RunWorkflow{..}|ApprovePendingConfirmation|
                         SetListening(true)|SetPttPressed(true)|FeedTestAudioChunk(_)|PreviewVoice(_)|SpeakTest(_)
                     ) {continue;}
                     return Some(cmd)
@@ -1389,7 +1399,7 @@ pub struct LiveSessionHandle {
     worker: Option<std::thread::JoinHandle<()>>,
 }
 
-fn current_epoch_ms() -> u64 {
+pub(crate) fn current_epoch_ms() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -1426,6 +1436,7 @@ fn spawn_attach_control_listener(
     tx: SessionTx,
     safety_hooks: Arc<SafetyHookState>,
     snapshot: SharedSnapshot,
+    overlay: SharedOverlay,
     shutdown: Arc<parking_lot::Mutex<Shutdown>>,
 ) -> Option<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
@@ -1438,6 +1449,7 @@ fn spawn_attach_control_listener(
             let Ok(mut server) = OverlappedPipeServer::create(&pipe_name) else {
                 return;
             };
+            let mut registrations = attached_dispatch::Registrations::default();
             let mut paused = false;
             let mut stopped = false;
 
@@ -1536,6 +1548,31 @@ fn spawn_attach_control_listener(
                                 )
                             }
                         }
+                        ControlRequest::Readiness => {
+                            let s = snapshot.borrow().clone();
+                            let hooks = s.hook_error.is_none()
+                                && !safety_hooks.is_aborted()
+                                && !safety_hooks.emergency_stop_latched()
+                                && !safety_hooks.physical_takeover_detected();
+                            let excluded = overlay
+                                .lock()
+                                .as_ref()
+                                .filter(|_| s.overlay_enabled)
+                                .map(|o| o.is_capture_excluded());
+                            (
+                                ControlResponse::Readiness {
+                                    pid: std::process::id(),
+                                    overlay: excluded,
+                                    hooks,
+                                    available: !paused
+                                        && !stopped
+                                        && hooks
+                                        && attached_dispatch::ready(&s, &safety_hooks, true),
+                                },
+                                false,
+                                false,
+                            )
+                        }
                         ControlRequest::Health => {
                             let s = snapshot.borrow().clone();
                             let protected = s.private_target.is_some()
@@ -1588,6 +1625,21 @@ fn spawn_attach_control_listener(
                                 false,
                             )
                         }
+                        q @ (ControlRequest::RegisterMcp { .. }
+                        | ControlRequest::McpStep { .. }
+                        | ControlRequest::McpReceipt { .. }
+                        | ControlRequest::UnregisterMcp) => (
+                            registrations.handle(
+                                server.client_pid(),
+                                q,
+                                &snapshot.borrow(),
+                                &safety_hooks,
+                                &tx,
+                                paused || stopped,
+                            ),
+                            false,
+                            false,
+                        ),
                         ControlRequest::CheckAccess { host_pid, drive } => {
                             let s = snapshot.borrow().clone();
                             let available = host_pid == std::process::id()
@@ -1791,6 +1843,7 @@ impl LiveSessionHandle {
                 tx.clone(),
                 Arc::clone(&safety_hooks),
                 Arc::clone(&snapshot),
+                overlay.clone(),
                 Arc::clone(&shutdown),
             );
         }
@@ -1894,6 +1947,7 @@ impl LiveSessionHandle {
     /// Attaches a shared [`OverlaySession`] so the session actor directly animates the living
     /// Drop companion and timed screen-drawing arrows/circles/boxes in real time.
     pub fn attach_overlay(&self, overlay: Arc<OverlaySession>) {
+        let mut slot = self.overlay.lock();
         let (style, top_bar_pos) = {
             let snap = self.snapshot.borrow().clone();
             (
@@ -1911,7 +1965,10 @@ impl LiveSessionHandle {
                 effect.apply(&overlay);
             }
         }
-        *self.overlay.lock() = Some(overlay);
+        *slot = Some(overlay);
+    }
+    pub(crate) fn detach_overlay(&self) {
+        self.overlay.lock().take();
     }
     /// Drains queued companion cursor and timed annotation updates onto an owned [`OverlaySession`].
     pub fn apply_overlay_effects(&self, overlay: &OverlaySession) {
@@ -2352,6 +2409,12 @@ struct Loaded {
     silero: Option<SileroNeuralVad>,
 }
 enum Event {
+    DesktopAttempt(
+        u64,
+        ProviderRoute,
+        String,
+        skystrike_providers::streaming::DesktopAttempt,
+    ),
     Catalog(u64, bool, Vec<ModelCatalogEntry>, bool),
     Installed(u64, ProviderRoute, Vec<DiscoveredModel>),
     Discovered(u64, Discovery),
@@ -2592,7 +2655,13 @@ struct SnapshotRequest {
     requested_ms: u64,
     since: Instant,
 }
+struct PendingObservation {
+    turn: u64,
+    target: WindowIdentity,
+    request: SnapshotRequest,
+}
 struct Desktop {
+    pending_observation: Option<PendingObservation>,
     supervisor: Option<UiaPrefetchSupervisor>,
     tracker: ForegroundWindowTracker,
     target: Option<ForegroundTarget>,
@@ -2722,6 +2791,7 @@ impl Desktop {
             .flatten();
         Self {
             supervisor,
+            pending_observation: None,
             tracker: ForegroundWindowTracker::for_current_process(),
             target: None,
             generation: 0,
@@ -3022,6 +3092,8 @@ struct Session {
     no_change_streak: u8,
     turn_max_diff_pct: f32,
     round_steps: Vec<String>,
+    attached: Option<attached_dispatch::Step>,
+    native_metered: Option<u64>,
     desktop_replay: skystrike_providers::desktop_replay::DesktopReplay,
     last_vision: Option<VisionGeometry>,
     stream_parser: Option<IncrementalActionParser>,
@@ -3065,7 +3137,8 @@ impl Session {
         instance_bytes[..4].copy_from_slice(&std::process::id().to_le_bytes());
         let session_events =
             LocalSessionEvents::new(true, InstanceId(instance_bytes), "skystrike-live");
-        let wave_c = SessionWaveCEngine::new(live, s.mode, Arc::clone(&hooks));
+        let mut wave_c = SessionWaveCEngine::new(live, s.mode, Arc::clone(&hooks));
+        wave_c.configure_targets(s.settings.grounded_targets);
         let mut audio = Audio::new(&s, render_stop);
         if live
             && let Some(path) = std::env::var_os("SKYSTRIKE_SMART_TURN_ONNX").map(PathBuf::from)
@@ -3133,6 +3206,8 @@ impl Session {
             no_change_streak: 0,
             turn_max_diff_pct: 0.0,
             round_steps: Vec::new(),
+            attached: None,
+            native_metered: None,
             desktop_replay: Default::default(),
             last_vision: None,
             stream_parser: None,
@@ -3488,6 +3563,7 @@ impl Session {
                     let attr = attribution(&transport, &path, latency.wire_ms, voice);
                     self.s.latency = latency.clone();
                     self.s.turn_log.push_front(SessionTurnRecord {
+                        started_ms: crate::session::current_epoch_ms(),
                         id: self.turn,
                         transcript: if transcript.is_empty() {
                             "Live voice turn".into()
@@ -3567,7 +3643,17 @@ impl Session {
         let next = if self.foreground_protection_state().1 {
             None
         } else {
-            desired_caption_banner(&self.s, self.hooks.is_aborted())
+            let mut banner = desired_caption_banner(&self.s, self.hooks.is_aborted());
+            if self.s.busy
+                && self.s.pending_confirmation.is_none()
+                && let Some(cmd) = self.plan.front()
+                && let Some(b) = banner.as_mut()
+            {
+                b.header = skystrike_core::i18n::ActionPhase::from_action_command(cmd)
+                    .label(crate::text_measure::locale())
+                    .to_owned();
+            }
+            banner
         };
         if next != self.last_caption_banner {
             self.last_caption_banner = next.clone();
@@ -4099,6 +4185,7 @@ impl Session {
         use LiveSessionCommand::*;
         match cmd {
             Shutdown | StopAll => self.stop("Stopped. Input and playback cancelled."),
+            AttachedStep(r) => self.begin_attached(r),
             AttachedOverlay(shapes, expires) => {
                 if Instant::now() <= expires
                     && self.s.overlay_enabled
@@ -4907,6 +4994,12 @@ impl Session {
                     let _ = tx.send(Event::McpInspected(server_name, res));
                 });
             }
+            GroundedTargets(enabled) => {
+                if !self.s.busy && self.s.pending_confirmation.is_none() {
+                    self.s.settings.grounded_targets = enabled;
+                    self.wave_c.configure_targets(enabled);
+                }
+            }
             ParallelChecks(enabled) => self.s.settings.parallel_checks = enabled,
             SaveMemoryNote(note) => match self.wave_c.save_memory_note(&note) {
                 Ok(saved) => {
@@ -4923,6 +5016,64 @@ impl Session {
         }
     }
 
+    fn run_evidence(&mut self, id: u64, message: String, failed: bool) {
+        use crate::palette::{RunLogEntry, RunLogLevel};
+        if self.s.private_target.is_some() || self.foreground_protection_state().1 {
+            return;
+        }
+        let seq = self
+            .s
+            .run_events
+            .back()
+            .map_or(1, |e| e.seq.saturating_add(1));
+        self.s.run_events.push_back(RunLogEntry {
+            run_id: format!("Turn {id}"),
+            timestamp_ms: current_epoch_ms(),
+            seq,
+            level: if failed {
+                RunLogLevel::Warn
+            } else {
+                RunLogLevel::Info
+            },
+            message,
+        });
+        if self.s.run_events.len() > 128 {
+            self.s.run_events.pop_front();
+        }
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn record_action_history(
+        &mut self,
+        id: u64,
+        cmd: &ActionCommand,
+        rect: Option<[i32; 4]>,
+        elapsed: u64,
+        disposition: HistoryDisposition,
+        confirmed: bool,
+        dry: bool,
+    ) {
+        self.wave_c
+            .record_action_history(id, cmd, rect, elapsed, disposition, confirmed, dry);
+        let phase = skystrike_core::i18n::ActionPhase::from_action_command(cmd)
+            .label(crate::text_measure::locale());
+        let label = match disposition {
+            HistoryDisposition::AppliedUnverified => "Input dispatched, result unverified",
+            HistoryDisposition::Executed => "Dispatched",
+            HistoryDisposition::Verified => "Expectation verified",
+            HistoryDisposition::Failed => "Failed",
+            HistoryDisposition::Cancelled => "Cancelled",
+            HistoryDisposition::Blocked => "Blocked",
+            HistoryDisposition::Planned => "Planned",
+        };
+        self.run_evidence(
+            id,
+            format!("{phase} · {label} · +{elapsed} ms"),
+            matches!(
+                disposition,
+                HistoryDisposition::Failed | HistoryDisposition::Blocked
+            ),
+        );
+    }
     fn event(&mut self, event: Event) {
         match event {
             Event::Catalog(epoch, auto, catalog, runtime) if epoch == self.catalog_seq => {
@@ -5163,6 +5314,28 @@ impl Session {
                     }
                 }
             }
+            Event::DesktopAttempt(id, route, name, r) => {
+                self.native_metered = Some(id);
+                self.run_evidence(
+                    id,
+                    format!(
+                        "Provider · {} · {} ms · {} input / {} output tokens",
+                        r.status, r.latency_ms, r.usage.input_tokens, r.usage.output_tokens
+                    ),
+                    r.status != 200,
+                );
+                self.wave_c.record_provider_telemetry(
+                    route,
+                    &name,
+                    MeterRole::Brain,
+                    r.latency_ms,
+                    r.status,
+                    r.usage.input_tokens,
+                    r.usage.output_tokens,
+                    r.cost,
+                );
+                self.s.session_cost_display = self.wave_c.formatted_spend();
+            }
             Event::Planned(id, result) if id == self.turn && self.s.thinking_summary.is_some() => {
                 self.s.thinking_summary = None;
                 self.s.stream_preview.clear();
@@ -5232,35 +5405,37 @@ impl Session {
                             .unwrap_or("unknown")
                             .to_owned();
                         self.wave_c.sync_active_brain_route(route, &telemetry_model);
-                        let in_tokens = (self.turn_request.len() / 4) as u64;
-                        let out_tokens = (reply.text.len() / 4) as u64;
-                        let settled_micro_usd =
-                            self.wave_c.take_settled_cost(id).unwrap_or_else(|| {
-                                let mr = SessionWaveCEngine::metered_route_for(
-                                    route,
-                                    &telemetry_model,
-                                    self.s.active_model.effective_locality(),
-                                    MeterRole::Brain,
-                                );
-                                mr.tariff.map(|t| {
-                                    t.quote_micro_usd(&MeterUsage {
-                                        input_tokens: in_tokens,
-                                        output_tokens: out_tokens,
-                                        ..MeterUsage::default()
+                        if self.native_metered != Some(id) {
+                            let in_tokens = (self.turn_request.len() / 4) as u64;
+                            let out_tokens = (reply.text.len() / 4) as u64;
+                            let settled_micro_usd =
+                                self.wave_c.take_settled_cost(id).unwrap_or_else(|| {
+                                    let mr = SessionWaveCEngine::metered_route_for(
+                                        route,
+                                        &telemetry_model,
+                                        self.s.active_model.effective_locality(),
+                                        MeterRole::Brain,
+                                    );
+                                    mr.tariff.map(|t| {
+                                        t.quote_micro_usd(&MeterUsage {
+                                            input_tokens: in_tokens,
+                                            output_tokens: out_tokens,
+                                            ..MeterUsage::default()
+                                        })
                                     })
-                                })
-                            });
-                        self.wave_c.record_provider_telemetry(
-                            route,
-                            &telemetry_model,
-                            MeterRole::Brain,
-                            u64::from(reply.latency_ms),
-                            200,
-                            in_tokens,
-                            out_tokens,
-                            settled_micro_usd,
-                        );
-                        self.s.session_cost_display = self.wave_c.formatted_spend();
+                                });
+                            self.wave_c.record_provider_telemetry(
+                                route,
+                                &telemetry_model,
+                                MeterRole::Brain,
+                                u64::from(reply.latency_ms),
+                                200,
+                                in_tokens,
+                                out_tokens,
+                                settled_micro_usd,
+                            );
+                            self.s.session_cost_display = self.wave_c.formatted_spend();
+                        }
                         // Native JSON must be handled before the general prose fallback.
                         let raw = reply.text.trim_start();
                         if raw.starts_with('{') || raw.starts_with('[') {
@@ -5311,6 +5486,19 @@ impl Session {
                         };
                         match parsed {
                             Ok(PlannerResponse::Actions(mut commands)) => {
+                                if self.s.settings.grounded_targets
+                                    && commands.iter().any(|c| {
+                                        safety::is_coordinate_gesture(c)
+                                            || matches!(
+                                                c,
+                                                ActionCommand::Scroll { x: Some(_), .. }
+                                                    | ActionCommand::Scroll { y: Some(_), .. }
+                                            )
+                                    })
+                                {
+                                    self.finish("Label targeting needs a visible control name. No pointer action sent.".into(),false);
+                                    return;
+                                }
                                 if already_streamed > 0 {
                                     let skip = already_streamed.min(commands.len());
                                     let safe_skip = commands
@@ -5410,6 +5598,10 @@ impl Session {
                         self.desktop.release_active_dispatch(Err(&msg));
                     }
                 }
+                if result.is_err() {
+                    self.run_evidence(id, "Dispatch failed or interrupted".into(), true);
+                }
+                self.settle_attached(result.is_ok());
                 let clicks_sent = self
                     .desktop
                     .click_progress
@@ -5533,15 +5725,71 @@ impl Session {
                             _ => format!("Input dispatched · {}", plain_action(&cmd)),
                         };
                         self.wave_c.on_unverified_desktop_actuation();
-                        let after_window = self.desktop.target.as_ref().map(target_window_info);
-                        let (_sem_diff, receipt) = self.wave_c.observe_post_action_verifier(
-                            &self.original_elements,
-                            &self.s.latest_ui_elements,
-                            None,
-                            after_window.as_ref(),
-                        );
+                        self.wave_c.mark_action_complete();
+                        let after_window = if self.live && self.s.mode == AgentMode::Drive {
+                            capture_foreground_window(std::process::id())
+                                .as_ref()
+                                .map(target_window_info)
+                        } else {
+                            self.desktop.target.as_ref().map(target_window_info)
+                        };
+                        let defer_uia = self.live
+                            && self.s.mode == AgentMode::Drive
+                            && self.desktop.generation != 0
+                            && !self.foreground_protection_state().1
+                            && matches!(
+                                cmd,
+                                ActionCommand::Type { .. }
+                                    | ActionCommand::TypeElement { .. }
+                                    | ActionCommand::Press { .. }
+                                    | ActionCommand::Click { .. }
+                                    | ActionCommand::DoubleClick { .. }
+                                    | ActionCommand::RightClick { .. }
+                                    | ActionCommand::Scroll { .. }
+                            );
+                        self.desktop.pending_observation = if defer_uia {
+                            self.desktop
+                                .target
+                                .as_ref()
+                                .map(target_id)
+                                .filter(|t| Some(*t) == self.origin)
+                                .and_then(|target| {
+                                    self.desktop.request(target.hwnd).map(|request| {
+                                        PendingObservation {
+                                            target,
+                                            request,
+                                            turn: self.turn,
+                                        }
+                                    })
+                                })
+                        } else {
+                            None
+                        };
+                        let receipt = if self.desktop.pending_observation.is_some() {
+                            None
+                        } else {
+                            self.wave_c
+                                .observe_post_action_verifier(after_window.as_ref(), None)
+                                .1
+                        };
+                        if let Some(status) = observed {
+                            self.run_evidence(
+                                self.turn,
+                                match status {
+                                    2 => "Target area changed and settled. Result unverified.",
+                                    1 => "No stable target change. Remaining steps stopped.",
+                                    _ => "No target image available. Remaining steps stopped.",
+                                }
+                                .into(),
+                                status != 2,
+                            );
+                        }
                         let hist_disp = match receipt {
-                            _ if observed.is_some() => HistoryDisposition::AppliedUnverified,
+                            _ if observed.is_some()
+                                || self.desktop.pending_observation.is_some() =>
+                            {
+                                HistoryDisposition::AppliedUnverified
+                            }
                             Some(VerificationReceipt::VerifiedExpectation { .. }) => {
                                 HistoryDisposition::Verified
                             }
@@ -5550,7 +5798,7 @@ impl Session {
                             }
                             _ => HistoryDisposition::Executed,
                         };
-                        self.wave_c.record_action_history(
+                        self.record_action_history(
                             self.turn,
                             &cmd,
                             self.last_vision.map(|v| v.monitor_rect),
@@ -5666,7 +5914,7 @@ impl Session {
                             .as_ref()
                             .is_none_or(|op| op.exit_code == Some(0))
                     });
-                    self.wave_c.record_action_history(
+                    self.record_action_history(
                         self.turn,
                         &cmd,
                         None,
@@ -5736,7 +5984,7 @@ impl Session {
                             op.status == skystrike_core::assessor::AsyncOperationStatus::Failed
                                 || op.exit_code.is_some_and(|c| c != 0)
                         });
-                        self.wave_c.record_action_history(
+                        self.record_action_history(
                             self.turn,
                             &cmd,
                             self.last_vision.map(|v| v.monitor_rect),
@@ -5770,7 +6018,7 @@ impl Session {
                         self.advance();
                     }
                     Err(err) => {
-                        self.wave_c.record_action_history(
+                        self.record_action_history(
                             self.turn,
                             &cmd,
                             self.last_vision.map(|v| v.monitor_rect),
@@ -6572,6 +6820,7 @@ impl Session {
             ..Default::default()
         };
         self.s.turn_log.push_front(SessionTurnRecord {
+            started_ms: crate::session::current_epoch_ms(),
             id: self.turn,
             transcript: label,
             action_summary: String::new(),
@@ -6750,6 +6999,9 @@ impl Session {
                 },
                 None,
             );
+        }
+        if chunk_voiced && self.s.speaking && !self.s.safe_check && !vad_active {
+            self.audio.render.duck_playback();
         }
         if self.s.ptt_pressed {
             if self.audio.held_pcm.len() < 16000 * 60 {
@@ -7278,6 +7530,37 @@ impl Session {
             }
             changed |= self.desktop.poll(&mut self.s);
         }
+        if let Some(p) = self.desktop.pending_observation.take() {
+            if self.turn != p.turn
+                || self.s.mode != AgentMode::Drive
+                || self.desktop.target.as_ref().map(target_id) != Some(p.target)
+                || p.request.since.elapsed() > Duration::from_secs(2)
+                || self.foreground_protection_state().1
+                || self.hooks.is_aborted()
+                || self.hooks.turn_cancel_gen() != self.turn_cancel_gen
+            {
+                self.wave_c.verifier_job = None;
+            } else if self.desktop.ready(p.request) {
+                let window = self.desktop.target.as_ref().map(target_window_info);
+                let (diff, receipt) = self.wave_c.observe_post_action_verifier(
+                    window.as_ref(),
+                    Some((&self.s.latest_ui_elements, self.desktop.capture_ms)),
+                );
+                if let (Some(diff), Some(_)) = (diff, receipt) {
+                    self.run_evidence(
+                        self.turn,
+                        format!(
+                            "Fresh accessibility snapshot · {} control changes · result unverified",
+                            diff.changes.len()
+                        ),
+                        false,
+                    );
+                    changed = true;
+                }
+            } else {
+                self.desktop.pending_observation = Some(p)
+            }
+        }
         if self.desktop.transition.is_some() {
             self.poll_transition();
             changed = true;
@@ -7491,6 +7774,14 @@ impl Session {
         }
     }
     fn cancel_turn(&mut self, message: &str) {
+        if self.s.busy {
+            self.run_evidence(
+                self.turn,
+                "Stopped · review for partial effects".into(),
+                true,
+            );
+        }
+        self.settle_attached(false);
         self.settle_operator(
             skystrike_core::ledger::TaskStatus::Interrupted,
             "Turn interrupted. Check for partial effects.",
@@ -7639,6 +7930,7 @@ impl Session {
             ..Default::default()
         };
         self.s.turn_log.push_front(SessionTurnRecord {
+            started_ms: crate::session::current_epoch_ms(),
             id: self.turn,
             transcript: format!("Workflow: {clean_name}"),
             action_summary: String::new(),
@@ -7733,6 +8025,7 @@ impl Session {
             self.turn += 1;
             self.s.last_transcript = text.into();
             self.s.turn_log.push_front(SessionTurnRecord {
+                started_ms: crate::session::current_epoch_ms(),
                 id: self.turn,
                 transcript: text.into(),
                 action_summary: notice.clone(),
@@ -7859,6 +8152,7 @@ impl Session {
             ..Default::default()
         };
         self.s.turn_log.push_front(SessionTurnRecord {
+            started_ms: crate::session::current_epoch_ms(),
             id: self.turn,
             transcript: text.into(),
             action_summary: String::new(),
@@ -8343,6 +8637,7 @@ impl Session {
             });
         }
         let record = SessionTurnRecord {
+            started_ms: crate::session::current_epoch_ms(),
             id: self.turn.saturating_add(100_000),
             transcript: text.to_owned(),
             action_summary: summary.clone(),
@@ -8803,6 +9098,13 @@ impl Session {
                     prompt.push_str(&format!("\nForeground app: {app}"));
                 }
                 prompt.push_str(&ui_controls);
+                if !route.is_subscription() && let Some(frame)=vision.as_ref(){
+                    let emit=tx.clone();let label=name.clone();
+                    let sink=SessionWaveCEngine::metered_route_for(route,&name,locality,MeterRole::Brain);
+                    let result=client.expect("HTTP client").with_desktop_meter(session_meter,sink,move|r|{let _=emit.send(Event::DesktopAttempt(id,route,label.clone(),r));})
+                    .desktop_completion(route,model.base_url.as_deref(),key.as_deref(),&name,system_prompt,&history,&prompt,frame,native_motor).await.map_err(|e|redact_provider_text(&e.to_string()));
+                    let _=tx.send(Event::Planned(id,result));return;
+                }
                 let replay_bytes=replay.request_bytes();
                 let mut meter_guard = match SessionWaveCEngine::begin_metered_attempt(
                     &session_meter,
@@ -8918,8 +9220,6 @@ impl Session {
                     } else {
                         Err(format!("{} CLI was not found.", provider_name(route)))
                     }
-                } else if let Some(frame)=vision.as_ref() {
-                    client.as_ref().expect("HTTP client").desktop_completion(route,model.base_url.as_deref(),key.as_deref(),&name,system_prompt,&history,&prompt,frame,native_motor).await.map_err(|e|redact_provider_text(&e.to_string()))
                 } else {
                     client
                         .as_ref()
@@ -9165,6 +9465,7 @@ impl Session {
         self.sync_caption_banner();
     }
     fn finish(&mut self, message: String, speak: bool) {
+        self.settle_attached(false);
         self.desktop_replay = Default::default();
         if self.operator_run.is_some() {
             use skystrike_core::ledger::TaskStatus;
@@ -9853,6 +10154,13 @@ impl Session {
                 self.s.pending_annotations.extend(annotation);
             }
             if let SafetyDecision::RequireConfirm { reason, .. } = decision {
+                if self.attached.is_some() {
+                    self.finish(
+                        "Attached action requires manual review. No input sent.".into(),
+                        false,
+                    );
+                    return;
+                }
                 let f8 = self.hooks.f8_approval_seq();
                 let application = if needs_target {
                     self.s.target_window_summary.clone()
@@ -10178,6 +10486,10 @@ impl Session {
         if !self.check_binding() {
             return;
         }
+        if !self.attached_valid() {
+            self.cancel_turn("Attached action expired or target changed");
+            return;
+        }
         let Some(lease) = self.active_grant.as_ref() else {
             self.cancel_turn("No execution authority. No input sent.");
             return;
@@ -10324,6 +10636,7 @@ impl Session {
             _ => None,
         };
         let baseline_window = self.desktop.target.as_ref().map(target_window_info);
+        self.desktop.pending_observation = None;
         self.wave_c.arm_post_action_verifier(
             &self.s.latest_ui_elements,
             baseline_window.as_ref(),
@@ -15574,6 +15887,7 @@ mod tests {
         session.s.busy = true;
         session.s.ptt_mode = false;
         session.s.turn_log.push_front(SessionTurnRecord {
+            started_ms: crate::session::current_epoch_ms(),
             id: 1,
             transcript: "highlight my left sidebar".into(),
             action_summary: String::new(),
@@ -17018,6 +17332,7 @@ mod tests {
         ];
 
         session.s.turn_log.push_front(SessionTurnRecord {
+            started_ms: crate::session::current_epoch_ms(),
             id: 1,
             transcript: "hey you see that search bar?".into(),
             action_summary: String::new(),
@@ -17125,6 +17440,7 @@ mod tests {
         session.s.mode = AgentMode::Drive;
         session.s.busy = true;
         session.s.turn_log.push_front(SessionTurnRecord {
+            started_ms: crate::session::current_epoch_ms(),
             id: 1,
             transcript: "draw a dog".into(),
             action_summary: "Drawing".into(),
@@ -17285,6 +17601,7 @@ mod tests {
         session.s.busy = true;
         session.turn = 77;
         session.s.turn_log.push_front(SessionTurnRecord {
+            started_ms: crate::session::current_epoch_ms(),
             id: 77,
             transcript: "wait".into(),
             action_summary: String::new(),
@@ -17366,6 +17683,85 @@ mod tests {
         if let Some(p) = crate::session_wave_c::memory_profile_path(&session.wave_c) {
             let _ = std::fs::remove_file(p);
         }
+    }
+
+    #[test]
+    fn operator_grounded_mode_rejects_pixels_and_preserves_instant_commands() {
+        let mut a = actor();
+        a.command(LiveSessionCommand::GroundedTargets(true));
+        assert_eq!(
+            a.wave_c.native_motor_mode(),
+            skystrike_providers::native_tools::MotorTargetMode::Grounded
+        );
+        let decode = |t| {
+            a.wave_c.try_decode_native_tool_json(
+                ProviderRoute::OpenAi,
+                "fixture",
+                t,
+                [0, 0, 200, 200],
+            )
+        };
+        assert!(
+            decode(
+                r#"{"tool_calls":[{"name":"click","arguments":{"target":{"point":[0.1,0.2]}}}]}"#
+            )
+            .is_none()
+        );
+        a.s.mode = AgentMode::DryRun;
+        a.command(LiveSessionCommand::SubmitTextTurn("scroll down".into()));
+        assert_eq!(a.s.turn_log[0].commands_executed, 0);
+    }
+    #[tokio::test]
+    async fn attached_peer_registration_only_admits_one_supervised_wait_and_revokes_on_mode_change()
+    {
+        use skyproto::pipe::{ControlRequest as Q, ControlResponse as R};
+        let mut a = actor();
+        a.s.mode = AgentMode::Drive;
+        a.s.permission = PermissionMode::Auto;
+        let (tx, mut rx) = session_channel();
+        let mut regs = attached_dispatch::Registrations::default();
+        let req = |seq| Q::McpStep {
+            seq,
+            payload: serde_json::to_vec(&(ActionCommand::Wait { ms: 1 }, None::<WindowIdentity>))
+                .unwrap(),
+        };
+        let send = |regs: &mut attached_dispatch::Registrations, a: &Session, pid, q| {
+            regs.handle(Some(pid), q, &a.s, &a.hooks, &tx, false)
+        };
+        let ok = |r| matches!(r, R::StatusReport { .. });
+        assert!(!ok(send(&mut regs, &a, 1, req(1))));
+        assert!(ok(send(
+            &mut regs,
+            &a,
+            1,
+            Q::RegisterMcp {
+                host_pid: std::process::id(),
+                drive: true
+            }
+        )));
+        assert!(!ok(send(&mut regs, &a, 2, req(1))));
+        assert!(ok(send(&mut regs, &a, 1, req(1))));
+        assert!(!ok(send(&mut regs, &a, 1, req(1))));
+        a.command(rx.recv().await.unwrap());
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while a.s.busy {
+                let e = a.rx.recv().await.unwrap();
+                a.event(e);
+            }
+        })
+        .await
+        .unwrap();
+        assert!(
+            matches!(send(&mut regs,&a,1,Q::McpReceipt{seq:1}),R::StatusReport{state,..} if state=="dispatched_unverified"),
+            "{:?}",
+            a.s.status_message
+        );
+        assert_eq!(a.s.turn_log.len(), 1);
+        assert!(ok(send(&mut regs, &a, 1, req(2))));
+        a.s.mode = AgentMode::Guide;
+        a.command(rx.recv().await.unwrap());
+        assert!(!ok(send(&mut regs, &a, 1, Q::McpReceipt { seq: 2 })));
+        assert_eq!(a.s.turn_log.len(), 1);
     }
 
     #[tokio::test]
@@ -17455,6 +17851,7 @@ mod tests {
             session.turn = 88;
             session.begin_turn_authority(GrantOwner::Tui);
             session.s.turn_log.push_front(SessionTurnRecord {
+                started_ms: crate::session::current_epoch_ms(),
                 id: 88,
                 transcript: "terminal echo".into(),
                 action_summary: String::new(),
@@ -17535,6 +17932,7 @@ mod tests {
             session.turn = 88;
             session.begin_turn_authority(GrantOwner::Tui);
             session.s.turn_log.push_front(SessionTurnRecord {
+                started_ms: crate::session::current_epoch_ms(),
                 id: 88,
                 transcript: "terminal echo".into(),
                 action_summary: String::new(),
@@ -17587,6 +17985,7 @@ mod tests {
             session.turn = 89;
             session.begin_turn_authority(GrantOwner::Tui);
             session.s.turn_log.push_front(SessionTurnRecord {
+                started_ms: crate::session::current_epoch_ms(),
                 id: 89,
                 transcript: "ground click render".into(),
                 action_summary: String::new(),
@@ -17807,6 +18206,7 @@ mod tests {
         session.round = MAX_AGENT_ROUNDS; // at max rounds -> must fail honestly, NEVER mark verified!
         session.s.verifying_summary = Some("Checking...".into());
         session.s.turn_log.push_front(SessionTurnRecord {
+            started_ms: crate::session::current_epoch_ms(),
             id: 95,
             transcript: "Run build and verify".into(),
             action_summary: String::new(),
@@ -18103,6 +18503,7 @@ mod tests {
             tx,
             Arc::clone(&hooks),
             Arc::clone(&snap),
+            SharedOverlay::default(),
             Arc::clone(&shutdown),
         )
         .expect("spawn attach control listener");

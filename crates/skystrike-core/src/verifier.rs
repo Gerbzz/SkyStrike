@@ -634,6 +634,26 @@ pub struct VerifierJob {
 }
 
 impl VerifierJob {
+    /// Compute changes only against this action's own baseline and after the
+    /// acquisition gate has opened. Missing UIA data is not a removed tree.
+    pub fn semantic_observation(&self, snapshot: &VerificationSnapshot) -> Option<SemanticDiff> {
+        let before = self.baseline_snapshot.as_ref()?;
+        if !self
+            .deferred_capture?
+            .accepts(snapshot.observation_id, snapshot.captured_at_ms)
+            || before.uia_elements.is_empty()
+            || snapshot.uia_elements.is_empty()
+        {
+            return None;
+        }
+        Some(SemanticDiff::between(
+            &before.uia_elements,
+            &snapshot.uia_elements,
+            before.active_window.as_ref(),
+            snapshot.active_window.as_ref(),
+        ))
+    }
+
     /// Creates a job with an explicit [`Expectation`].
     pub fn with_expectation(
         job_id: impl Into<String>,
@@ -1342,6 +1362,26 @@ mod tests {
             is_checked: checked,
             is_expanded: None,
         }
+    }
+
+    #[test]
+    fn semantic_observation_requires_real_post_dispatch_acquisition() {
+        let mut job = VerifierJob::inferred_action("test");
+        let mut snap = VerificationSnapshot {
+            observation_id: 10,
+            captured_at_ms: 1000,
+            uia_elements: vec![button("Fixture", Some(false))],
+            ..Default::default()
+        };
+        job.record_baseline(snap.clone()).unwrap();
+        job.begin_watching(1100).unwrap();
+        snap.observation_id += 1;
+        snap.uia_elements[0].is_checked = Some(true);
+        assert!(job.semantic_observation(&snap).is_none());
+        snap.captured_at_ms = 1101;
+        assert_eq!(job.semantic_observation(&snap).unwrap().changes.len(), 1);
+        snap.uia_elements.clear();
+        assert!(job.semantic_observation(&snap).is_none());
     }
 
     #[test]

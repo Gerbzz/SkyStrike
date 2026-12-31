@@ -7,7 +7,9 @@ mod mcp_runtime;
 mod operators;
 #[cfg(any(not(windows), feature = "portable-backend"))]
 mod portable_backend;
+mod relay;
 mod supply;
+mod terminal_feedback;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -137,10 +139,38 @@ impl From<PermArg> for PermissionMode {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    /// Run one isolated coding-agent turn via a request-capped loopback model, reading stdin.
+    Relay(relay::Options),
     #[command(flatten)]
     Supply(supply::Command),
     #[command(flatten)]
     Operator(operators::Command),
+    /// Verify a manifest, or publish a new directory after confirming the manifest digest.
+    Transfer {
+        #[arg(long)]
+        source: PathBuf,
+        #[arg(long)]
+        manifest: PathBuf,
+        #[arg(long)]
+        destination: PathBuf,
+        #[arg(long)]
+        approve_manifest: Option<String>,
+    },
+    /// Inspect a transfer claim before retrying an interrupted publication.
+    TransferStatus {
+        #[arg(long)]
+        destination: PathBuf,
+    },
+    /// Use an isolated browser to download a pinned HTTPS attachment into a new directory.
+    #[cfg(all(windows, not(feature = "portable-backend")))]
+    DownloadVerified {
+        #[arg(long)]
+        url: String,
+        #[arg(long)]
+        destination: PathBuf,
+        #[arg(long)]
+        sha256: String,
+    },
     /// Inspect runtime audio endpoints, DXGI GPUs, UIPI status, and BYOK provider routes.
     Inspect,
     /// Run in-process microbenchmarks for SkyProto framing, instant match, 64x64 dirty tiles, and Postcard UIA delta.
@@ -1342,21 +1372,28 @@ fn run_e2e_verify(
         .map_err(|e| format!("Tokio init failed: {e}"))?;
 
     if need_ort || need_silero || need_parakeet {
+        let progress = terminal_feedback::TerminalProgressBar::new();
         rt.block_on(async {
             if need_ort {
-                download_onnxruntime_to(&models_root, |_| {})
-                    .await
-                    .map_err(|e| format!("ONNX Runtime download failed: {e}"))?;
+                download_onnxruntime_to(&models_root, |p| {
+                    progress.update("ONNX Runtime", p.downloaded_bytes, p.total_bytes)
+                })
+                .await
+                .map_err(|e| format!("ONNX Runtime download failed: {e}"))?;
             }
             if need_silero {
-                download_model_to(&models_root, VoiceModelId::SileroVadV4, |_| {})
-                    .await
-                    .map_err(|e| format!("Silero VAD download failed: {e}"))?;
+                download_model_to(&models_root, VoiceModelId::SileroVadV4, |p| {
+                    progress.update("Silero", p.downloaded_bytes, p.total_bytes)
+                })
+                .await
+                .map_err(|e| format!("Silero VAD download failed: {e}"))?;
             }
             if need_parakeet {
-                download_model_to(&models_root, VoiceModelId::ParakeetV3Int8, |_| {})
-                    .await
-                    .map_err(|e| format!("Parakeet V3 download failed: {e}"))?;
+                download_model_to(&models_root, VoiceModelId::ParakeetV3Int8, |p| {
+                    progress.update("Parakeet", p.downloaded_bytes, p.total_bytes)
+                })
+                .await
+                .map_err(|e| format!("Parakeet V3 download failed: {e}"))?;
             }
             Ok::<(), String>(())
         })?;
@@ -1565,9 +1602,73 @@ fn print_result(result: Result<serde_json::Value, String>) {
     }
 }
 
+fn transfer(
+    src: &std::path::Path,
+    path: &std::path::Path,
+    dst: &std::path::Path,
+    approve: Option<&str>,
+) -> Result<serde_json::Value, String> {
+    use skystrike_core::{
+        file_ops::{SafePath, TransferEntry},
+        transfer::{TransferBroker, hash_copy},
+    };
+    let mut data = vec![];
+    let (_, digest) = hash_copy(path, 4 * 1024 * 1024, &mut data).map_err(|e| e.to_string())?;
+    let entries: Vec<TransferEntry> = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+    SafePath::validate_manifest(&entries).map_err(|e| e.to_string())?;
+    let broker = TransferBroker::new(dst).map_err(|e| e.to_string())?;
+    if approve.is_none() {
+        return Ok(
+            json!({"state":broker.status().map_err(|e|e.to_string())?,"manifest_sha256":digest,"entries":entries.len(),"preview":true}),
+        );
+    }
+    broker
+        .publish(src, &entries, || {
+            approve == Some(&digest)
+                && hash_copy(path, 4 * 1024 * 1024, std::io::sink()).is_ok_and(|(_, v)| v == digest)
+        })
+        .map_err(|e| e.to_string())?;
+    Ok(json!({"state":"completed","manifest_sha256":digest}))
+}
+
 fn main() {
     let cli = Cli::parse();
     match cli.command {
+        Command::Relay(opts) => print_result(relay::run(opts)),
+        Command::Transfer {
+            source,
+            manifest,
+            destination,
+            approve_manifest,
+        } => print_result(transfer(
+            &source,
+            &manifest,
+            &destination,
+            approve_manifest.as_deref(),
+        )),
+        Command::TransferStatus { destination } => print_result(
+            skystrike_core::transfer::TransferBroker::new(&destination)
+                .and_then(|b| b.status())
+                .map(|state| json!({"state":state}))
+                .map_err(|e| e.to_string()),
+        ),
+        #[cfg(all(windows, not(feature = "portable-backend")))]
+        Command::DownloadVerified {
+            url,
+            destination,
+            sha256,
+        } => print_result(
+            tokio::runtime::Runtime::new()
+                .map_err(|e| e.to_string())
+                .and_then(|rt| {
+                    rt.block_on(skystrike_win::browser_pool::download_verified(
+                        &url,
+                        &destination,
+                        &sha256,
+                    ))
+                })
+                .map(|bytes| json!({"state":"completed","bytes":bytes,"sha256":sha256})),
+        ),
         Command::Supply(action) => print_result(supply::run(action)),
         Command::Operator(action) => {
             let result = operators::run(action, cli.json);
@@ -2225,6 +2326,23 @@ fn main() {
                 #[cfg(all(windows, not(feature = "portable-backend")))]
                 {
                     report["app_container"] = json!(skystrike_win::input::current_app_container());
+                }
+                if let Ok(skyproto::pipe::ControlResponse::Readiness {
+                    pid,
+                    overlay,
+                    hooks,
+                    available,
+                }) = operators::ipc(skyproto::pipe::ControlRequest::Readiness)
+                    && report["host"]["pid"] == pid
+                {
+                    let ready = available
+                        && overlay == Some(true)
+                        && report["os_and_safety"]["uipi"]["allowed"] == true
+                        && report["app_container"] == false;
+                    report["supervised_actions"] = json!({"hud_exclusion_readback":overlay,"safety_hooks":hooks,"available":available,"ready":ready,"approval_still_required":true});
+                } else {
+                    report["supervised_actions"] =
+                        json!({"ready":false,"reason":"Live HUD unavailable"})
                 }
                 println!("{report}");
                 if status != ExitStatusCode::Ok {

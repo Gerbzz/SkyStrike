@@ -308,6 +308,7 @@ pub fn run(c: Command) -> Result<Value, String> {
             &output.with_extension("coverage.json"),
             coverage.to_string().as_bytes(),
         )?;
+        crate::terminal_feedback::inventory_link(&output);
     }
     Ok(coverage)
 }

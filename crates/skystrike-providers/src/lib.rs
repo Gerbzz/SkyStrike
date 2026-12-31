@@ -13,8 +13,12 @@ pub mod codex;
 pub mod desktop_replay;
 pub mod dexter;
 pub mod diagnostics;
-pub mod ff_live_gemini;
-pub mod ff_live_openai;
+#[path = "ff_live_gemini.rs"]
+pub mod live_gemini;
+pub use live_gemini as ff_live_gemini;
+#[path = "ff_live_openai.rs"]
+pub mod live_openai;
+pub use live_openai as ff_live_openai;
 pub mod grounder;
 pub mod input_rail;
 pub mod json_repair;

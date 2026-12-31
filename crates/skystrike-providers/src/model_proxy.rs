@@ -2781,6 +2781,7 @@ impl CliModelProxy {
             ));
         }
         let client = reqwest::Client::builder()
+            .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .timeout(upstream.request_timeout)
             .build()

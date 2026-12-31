@@ -242,7 +242,7 @@ impl AttachSession {
                         .exchange(&req, *timeout_ms)
                         .map_err(|e| format!("IPC control exchange on '{endpoint}' failed: {e}"))?;
                     let (state, paused, detail) = match resp {
-                        ControlResponse::Health { .. } => {
+                        ControlResponse::Readiness { .. } | ControlResponse::Health { .. } => {
                             return Err("Unexpected host health reply".into());
                         }
                         ControlResponse::StatusReport { state, paused } => (
@@ -365,6 +365,7 @@ pub fn run_attach_with_reader<R: BufRead>(
         return Ok(history);
     }
 
+    let transcript = crate::terminal_feedback::TranscriptSink::new();
     for line_res in reader.lines() {
         let line =
             line_res.map_err(|e| (format!("stdin read failed: {e}"), ExitStatusCode::Runtime))?;
@@ -375,6 +376,7 @@ pub fn run_attach_with_reader<R: BufRead>(
         let res = session
             .execute(cmd)
             .map_err(|e| (e, ExitStatusCode::Runtime))?;
+        transcript.push(&format!("{}  {}", res.state, res.detail));
         let should_quit = res.quit;
         history.push(res);
         if should_quit {

@@ -118,7 +118,7 @@ impl UiElement {
 }
 
 /// An HWND and PID alone can both be reused after the process exits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WindowIdentity {
     pub hwnd: isize,
     pub pid: u32,

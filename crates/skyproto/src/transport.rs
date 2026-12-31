@@ -196,12 +196,22 @@ impl SkyProtoQuicSession {
     pub async fn recv_uni_frame(
         mut recv: RecvStream,
     ) -> Result<(SkyProtoFrameHeader, Vec<u8>), ProtoError> {
-        let raw = recv
-            .read_to_end(16 * 1024 * 1024)
+        let mut buf = crate::tiles::CompactRecvBuf::default();
+        let mut packet = None;
+        while let Some(chunk) = recv
+            .read_chunk(65536, true)
             .await
-            .map_err(|e| ProtoError::Transport(format!("read_to_end failed: {e}")))?;
-        let (hdr, body) = decode_frame(&raw)?;
-        Ok((hdr, body.to_vec()))
+            .map_err(|e| ProtoError::Transport(e.to_string()))?
+        {
+            if packet.is_some() {
+                return Err(ProtoError::Transport("Extra data after QUIC frame".into()));
+            }
+            buf.push_slice(&chunk.bytes)?;
+            packet = crate::visual_receiver::next_packet(&mut buf)?;
+        }
+        packet
+            .filter(|_| buf.is_empty())
+            .ok_or_else(|| ProtoError::Transport("Truncated or concatenated QUIC frame".into()))
     }
 }
 
@@ -513,10 +523,28 @@ mod tests {
             let incoming = server_ep.accept().await.unwrap();
             let conn = incoming.await.unwrap();
             let mut received = Vec::new();
+            let mut receiver = crate::visual_receiver::VisualReceiver::default();
+            let mut replies = 0;
             for _ in 0..4 {
                 let uni = conn.accept_uni().await.unwrap();
-                received.push(SkyProtoQuicSession::recv_uni_frame(uni).await.unwrap());
+                let (hdr, raw) = SkyProtoQuicSession::recv_uni_frame(uni).await.unwrap();
+                if hdr.lane().unwrap() == Lane::Visual {
+                    receiver
+                        .receive(
+                            hdr,
+                            &raw,
+                            |_| Ok(()),
+                            |reply| {
+                                assert!(!reply.is_request());
+                                replies += 1;
+                                Ok(())
+                            },
+                        )
+                        .unwrap();
+                }
+                received.push((hdr, raw));
             }
+            assert_eq!(replies, 1);
             received.into_iter()
         });
 

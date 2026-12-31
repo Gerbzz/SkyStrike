@@ -136,9 +136,47 @@ pub fn gemini_live_audio_chunk(pcm16_le: &[u8]) -> Value {
     })
 }
 
+#[derive(Clone, Debug)]
+pub struct DesktopAttempt {
+    pub status: u16,
+    pub latency_ms: u64,
+    pub usage: crate::metering::MeterUsage,
+    pub cost: Option<u64>,
+}
+#[derive(Clone)]
+struct DesktopMeter {
+    meter: Arc<crate::metering::SessionMeter>,
+    route: crate::metering::MeteredRoute,
+    emit: Arc<dyn Fn(DesktopAttempt) + Send + Sync>,
+}
+struct NativeAttempt<'a> {
+    sink: &'a DesktopMeter,
+    guard: Option<crate::metering::AttemptGuard>,
+    started: Instant,
+    usage: crate::metering::MeterUsage,
+    status: u16,
+}
+impl Drop for NativeAttempt<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.guard.take().unwrap();
+        if self.usage.input_tokens > 0
+            || self.usage.output_tokens > 0
+            || (400..500).contains(&self.status)
+        {
+            guard.observe_usage(self.usage);
+        }
+        (self.sink.emit)(DesktopAttempt {
+            status: self.status,
+            latency_ms: self.started.elapsed().as_millis() as u64,
+            usage: self.usage,
+            cost: guard.settle_now(),
+        });
+    }
+}
 /// Shared keep-alive clients. Never redirect a prompt, screenshot or API key.
 #[derive(Clone)]
 pub struct StreamingProviderClient {
+    meter: Option<DesktopMeter>,
     replay: Option<(crate::desktop_replay::DesktopReplay, u32)>,
     effort: Option<crate::ReasoningEffort>,
     // Local connections bypass system proxies.
@@ -155,11 +193,26 @@ impl Default for StreamingProviderClient {
 impl StreamingProviderClient {
     pub fn new() -> Self {
         Self {
+            meter: None,
             replay: None,
             effort: None,
             direct_remote: Arc::default(),
             direct_local: Arc::default(),
         }
+    }
+
+    pub fn with_desktop_meter(
+        mut self,
+        meter: Arc<crate::metering::SessionMeter>,
+        route: crate::metering::MeteredRoute,
+        emit: impl Fn(DesktopAttempt) + Send + Sync + 'static,
+    ) -> Self {
+        self.meter = Some(DesktopMeter {
+            meter,
+            route,
+            emit: Arc::new(emit),
+        });
+        self
     }
 
     pub fn with_desktop_replay(
@@ -574,14 +627,26 @@ impl StreamingProviderClient {
                         | "wait"
                         | "finish"
                         | "inspect"
+                        | "annotate"
                         | "move"
                         | "drag"
                         | "scroll"
                 )
             )
         });
+        let target_hint = if motor == crate::native_tools::MotorTargetMode::Grounded {
+            declarations.retain(|d| {
+                !matches!(
+                    d["name"].as_str(),
+                    Some("move" | "drag" | "scroll" | "annotate")
+                )
+            });
+            "Use visible labels in target.query. Never provide pointer coordinates."
+        } else {
+            "Function coordinates are fractions in [0,1]."
+        };
         let system = format!(
-            "{system}\nPrefer the supplied native functions for matching desktop actions. Function coordinates are fractions in [0,1]. Use a standalone finish call for completion. Never mix functions and markup."
+            "{system}\nUse only supplied native functions for desktop actions. {target_hint} Use a standalone finish call for completion. Never mix functions and markup."
         );
         let google = route == ProviderRoute::Google;
         let mut body = if dialect == ProviderWireDialect::OpenAiResponses {
@@ -628,18 +693,74 @@ impl StreamingProviderClient {
         if let Some((replay, count)) = &self.replay {
             replay.apply(route, base_url, model, dialect, &mut body, *count);
         }
-        let mut corrected = false;
+        use crate::native_tools::{
+            EffortLevel, ModelRetryPolicy, TruncationEffortLadder, UpstreamFailure,
+        };
+        let mut ladder = TruncationEffortLadder::for_configured(
+            self.effort.map(EffortLevel::from_router_effort),
+        );
+        let mut corrected = 0;
+        let mut attempts = 0;
         loop {
+            attempts += 1;
             body["tools"] = NativeToolCodec::encode_tools(dialect, &declarations, &compat, false);
             let request = if google {
                 self.google_generate_request(base_url, api_key, model, &body)?
             } else {
                 self.request(route, base_url, api_key, Some(&body))?
             };
+            let mut metered = if let Some(sink) = &self.meter {
+                let guard = sink
+                    .meter
+                    .begin_attempt(
+                        sink.route.clone(),
+                        crate::metering::UsageOrigin::NativeBrain,
+                    )
+                    .await
+                    .map_err(|e| ProviderError::Config(format!("Session budget: {e}")))?;
+                Some(NativeAttempt {
+                    sink,
+                    guard: Some(guard),
+                    started: Instant::now(),
+                    status: 599,
+                    usage: crate::metering::MeterUsage {
+                        images_sent: 1,
+                        retries: u64::from(attempts > 1),
+                        ..Default::default()
+                    },
+                })
+            } else {
+                None
+            };
             let response = request.send().await.map_err(transport_error)?;
             let status = response.status();
+            if let Some(m) = metered.as_mut() {
+                m.status = status.as_u16();
+            }
             if !status.is_success() {
-                if !corrected && matches!(status.as_u16(), 400 | 422) {
+                if self.meter.is_some() && attempts < 3 {
+                    let failure = UpstreamFailure::Http {
+                        status_code: status.as_u16(),
+                        retry_after_secs: response
+                            .headers()
+                            .get("retry-after")
+                            .and_then(|s| s.to_str().ok()?.parse().ok()),
+                        router_error_header: response
+                            .headers()
+                            .get("x-router-error")
+                            .and_then(|s| s.to_str().ok())
+                            .map(String::from),
+                    };
+                    if let Some(wait) = ModelRetryPolicy::default()
+                        .retry_delay_secs(&failure, attempts, started.elapsed().as_secs_f64(), 0.5)
+                        .filter(|s| *s <= 10.0)
+                    {
+                        drop(metered);
+                        tokio::time::sleep(std::time::Duration::from_secs_f64(wait)).await;
+                        continue;
+                    }
+                }
+                if corrected < 2 && attempts < 3 && matches!(status.as_u16(), 400 | 422) {
                     let error = read_json(response).await?;
                     if let Some(fallback) =
                         SchemaCompat::classify_schema_rejection(status.as_u16(), &error, &compat)
@@ -651,7 +772,7 @@ impl StreamingProviderClient {
                                 compat.strip_additional_properties = true
                             }
                         }
-                        corrected = true;
+                        corrected += 1;
                         continue;
                     }
                 }
@@ -669,6 +790,39 @@ impl StreamingProviderClient {
                 ));
             }
             let turn = NativeToolCodec::decode_response(dialect, &payload)?;
+            if let Some(m) = metered.as_mut() {
+                m.usage.input_tokens = turn.usage.input_tokens;
+                m.usage.output_tokens = turn.usage.output_tokens;
+                m.usage.cached_input_tokens = turn.usage.cached_input_tokens;
+                match turn.finish_kind {
+                    Some(FinishKind::Length) => {
+                        m.status = 206;
+                        if attempts < 3
+                            && let Some((effort, note)) = ladder.next_retry()
+                        {
+                            if let Some(level) = effort {
+                                NativeToolCodec::configure_replay_request(
+                                    dialect,
+                                    &mut body,
+                                    Some(level),
+                                );
+                            }
+                            // Never feed back partial arguments. Keep complete tool/result pairs intact.
+                            if google {
+                                body["contents"].as_array_mut().unwrap().last_mut().unwrap()["parts"].as_array_mut().unwrap().push(json!({"text":note}));
+                            } else if dialect == ProviderWireDialect::OpenAiResponses {
+                                body["instructions"] = json!(format!("{system}\n{note}"));
+                            } else {
+                                body["messages"].as_array_mut().unwrap().last_mut().unwrap()["content"].as_array_mut().ok_or_else(||ProviderError::Config("Expected multipart input".into()))?.push(json!({"type":"text","text":note}));
+                            }
+                            continue;
+                        }
+                    }
+                    Some(FinishKind::Filtered) => m.status = 403,
+                    Some(FinishKind::Complete | FinishKind::ToolCalls) => {}
+                    _ => m.status = 502,
+                }
+            }
             let clean = matches!(
                 turn.finish_kind,
                 Some(FinishKind::Complete | FinishKind::ToolCalls)
@@ -2292,6 +2446,50 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn native_truncation_discards_partial_tool_and_accounts_both_requests() {
+        use crate::metering::{MeterRole, MeteredRoute, SessionMeter};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}/v1", listener.local_addr().unwrap());
+        let worker = tokio::spawn(async move {
+            for finish in ["length", "stop"] {
+                let wire = json!({"model":"fixture","usage":{"prompt_tokens":13,"completion_tokens":7},"choices":[{"finish_reason":finish,"message":{"role":"assistant","content":if finish=="length"{"partial_bad_call"}else{"done"}}}]});
+                let req = respond(&listener, 200, "application/json", &wire.to_string()).await;
+                assert!(!req.contains("partial_bad_call"));
+            }
+        });
+        let meter = Arc::new(SessionMeter::new(None));
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reply = StreamingProviderClient::new()
+            .with_desktop_meter(
+                meter.clone(),
+                MeteredRoute::free_local("fixture", "fixture", MeterRole::Brain),
+                move |r| tx.send(r).unwrap(),
+            )
+            .desktop_completion(
+                ProviderRoute::LmStudio,
+                Some(&base),
+                None,
+                "fixture",
+                "system",
+                &[],
+                "synthetic",
+                &VisionAttachment::new(vec![255, 216, 255, 217], 1, 1),
+                crate::native_tools::MotorTargetMode::Unspecified,
+            )
+            .await
+            .unwrap();
+        worker.await.unwrap();
+        assert_eq!(reply.text, "done");
+        assert_eq!(meter.settled_attempts(), 2);
+        let reports = rx.try_iter().collect::<Vec<_>>();
+        assert_eq!(reports[0].status, 206);
+        assert_eq!(reports[1].usage.retries, 1);
+        assert_eq!(
+            reports.iter().map(|r| r.usage.output_tokens).sum::<u64>(),
+            14
+        );
+    }
     #[tokio::test]
     async fn verification_retry_changes_only_the_token_cap_name() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
