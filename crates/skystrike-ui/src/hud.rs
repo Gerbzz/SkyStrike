@@ -2928,6 +2928,32 @@ impl SkyStrikeApp {
                     });
                 });
 
+                if !s.draft_paths.is_empty() && s.busy && s.thinking_summary.is_some() {
+                    // Preview only. Render into the HUD, never over the real target.
+                    let (w, h) = s.draft_size;
+                    let scale =
+                        (ui.available_width() / w.max(1) as f32).min(96.0 / h.max(1) as f32);
+                    let (rect, _) = ui.allocate_exact_size(
+                        egui::vec2(w as f32 * scale, h as f32 * scale),
+                        egui::Sense::hover(),
+                    );
+                    let painter = ui.painter_at(rect);
+                    painter.rect_filled(rect, 4.0, p.accent_soft);
+                    for path in s.draft_paths.iter() {
+                        let points = path
+                            .iter()
+                            .map(|&(x, y)| {
+                                rect.min + egui::vec2(x as f32 * scale, y as f32 * scale)
+                            })
+                            .collect::<Vec<_>>();
+                        if points.len() > 1 {
+                            painter.add(egui::Shape::line(
+                                points,
+                                egui::Stroke::new(1.25, p.text_secondary),
+                            ));
+                        }
+                    }
+                }
                 if !s.stream_preview.is_empty() {
                     let preview = s.stream_preview.trim_start();
                     if !preview.starts_with('<') {

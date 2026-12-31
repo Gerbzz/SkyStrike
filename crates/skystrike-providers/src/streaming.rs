@@ -2230,6 +2230,55 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    #[tokio::test]
+    async fn planner_and_reviewer_share_one_loopback_connection_but_not_headers() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/v1/fixture", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            for expected in ["planner", "reviewer"] {
+                let mut data = Vec::new();
+                while !data.ends_with(b"\r\n\r\n") {
+                    let b = socket.read_u8().await.unwrap();
+                    data.push(b);
+                    assert!(data.len() < 8192);
+                }
+                let req = String::from_utf8(data).unwrap().to_lowercase();
+                assert!(req.contains(&format!("x-test-role: {expected}\r\n")));
+                assert_eq!(req.matches("x-test-role:").count(), 1);
+                socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let base = StreamingProviderClient::new();
+        tokio::time::timeout(Duration::from_secs(4), async {
+            for role in ["planner", "reviewer"] {
+                let client = base
+                    .clone()
+                    .with_reasoning_effort(crate::ReasoningEffort::Medium);
+                let body = client
+                    .client_for(&url)
+                    .unwrap()
+                    .get(&url)
+                    .header("x-test-role", role)
+                    .send()
+                    .await
+                    .unwrap()
+                    .text()
+                    .await
+                    .unwrap();
+                assert_eq!(body, "ok");
+            }
+            server.await.unwrap()
+        })
+        .await
+        .unwrap();
+    }
+
     // Real loopback HTTP including request paths, headers and framing. Never
     // contacts a configured provider or reads any API keys.
     #[tokio::test]

@@ -622,6 +622,12 @@ struct TempImageGuard {
 
 impl TempImageGuard {
     fn write_jpeg(jpeg_bytes: &[u8]) -> Result<Self, ProviderError> {
+        let guard = Self::reserve()?;
+        guard.fill(jpeg_bytes)?;
+        Ok(guard)
+    }
+
+    fn reserve() -> Result<Self, ProviderError> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let dir = std::env::temp_dir().join(format!(
             "skystrike-codex-img-{}-{}-{}",
@@ -635,13 +641,17 @@ impl TempImageGuard {
         std::fs::create_dir(&dir)
             .map_err(|e| ProviderError::Transport(format!("Cannot create temp image dir: {e}")))?;
         let file_path = dir.join("frame.jpg");
-        if let Err(e) = std::fs::write(&file_path, jpeg_bytes) {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(ProviderError::Transport(format!(
-                "Cannot write temp screenshot: {e}"
-            )));
-        }
         Ok(Self { dir, file_path })
+    }
+
+    fn fill(&self, jpeg_bytes: &[u8]) -> Result<(), ProviderError> {
+        use std::io::Write;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&self.file_path)
+            .and_then(|mut f| f.write_all(jpeg_bytes))
+            .map_err(|e| ProviderError::Transport(format!("Cannot write temp screenshot: {e}")))
     }
 }
 
@@ -677,6 +687,198 @@ pub async fn run_hardened_codex_turn_with_effort(
 
 /// Runs one hardened `codex exec` turn with an optional real JPEG screenshot passed via `--image`.
 /// The temporary screenshot file is stored in a private per-turn directory and deleted on drop.
+/// A single-use worker waiting for stdin. No conversation, image, or instruction is
+/// sent during staging. Only a matching, authorized request can claim the worker.
+/// Dropping the ticket, cancelling a turn or reaching the deadline kills the child.
+pub struct CodexStandby {
+    claim: tokio::sync::oneshot::Sender<tokio::sync::oneshot::Sender<PreparedExec>>,
+}
+struct PreparedExec {
+    child: tokio::process::Child,
+    image: Option<TempImageGuard>,
+    binary: PathBuf,
+    model: String,
+    effort: Option<crate::ReasoningEffort>,
+}
+
+impl PreparedExec {
+    fn new(
+        binary: PathBuf,
+        model: &str,
+        effort: Option<crate::ReasoningEffort>,
+        image: Option<TempImageGuard>,
+    ) -> Result<Self, ProviderError> {
+        let mut cmd = tokio::process::Command::new(&binary);
+        let mut args = exec_args_with_image(model, image.as_ref().map(|g| g.file_path.as_path()))?;
+        if let Some(effort) = effort {
+            args.splice(
+                1..1,
+                [
+                    "-c".into(),
+                    format!("model_reasoning_effort=\"{}\"", effort.as_str()),
+                ],
+            );
+        }
+        cmd.args(args)
+            .env_clear()
+            .env(
+                "RUST_LOG",
+                "tungstenite::protocol=trace,tungstenite::protocol::frame=off",
+            )
+            .current_dir(std::env::temp_dir())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        for key in [
+            "SystemRoot",
+            "WINDIR",
+            "USERPROFILE",
+            "HOME",
+            "LOCALAPPDATA",
+            "APPDATA",
+            "TEMP",
+            "TMP",
+            "CODEX_HOME",
+            "LANG",
+        ] {
+            if let Some(value) = std::env::var_os(key) {
+                cmd.env(key, value);
+            }
+        }
+        #[cfg(windows)]
+        cmd.creation_flags(0x08000000);
+        let child = cmd
+            .spawn()
+            .map_err(|e| ProviderError::Transport(format!("Cannot launch Codex: {e}")))?;
+        Ok(Self {
+            child,
+            image,
+            binary,
+            model: model.into(),
+            effort,
+        })
+    }
+
+    fn matches(
+        &mut self,
+        binary: &Path,
+        model: &str,
+        effort: Option<crate::ReasoningEffort>,
+        vision: bool,
+    ) -> bool {
+        self.binary == binary
+            && self.model == model
+            && self.effort == effort
+            && self.image.is_some() == vision
+            && matches!(self.child.try_wait(), Ok(None))
+    }
+}
+
+impl CodexStandby {
+    pub fn prepare(
+        binary: PathBuf,
+        model: String,
+        effort: Option<crate::ReasoningEffort>,
+        vision: bool,
+    ) -> Self {
+        let (claim, rx) =
+            tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<PreparedExec>>();
+        tokio::spawn(async move {
+            let ready = tokio::task::spawn_blocking(move || {
+                let path = native_executable(&binary)?;
+                let guard = vision.then(TempImageGuard::reserve).transpose()?;
+                PreparedExec::new(path, &model, effort, guard)
+            });
+            if let Ok(Ok(child)) = ready.await
+                && let Ok(Ok(reply)) = tokio::time::timeout(Duration::from_secs(5), rx).await
+            {
+                let _ = reply.send(child);
+            }
+        });
+        Self { claim }
+    }
+
+    async fn take(self) -> Option<PreparedExec> {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        self.claim.send(tx).ok()?;
+        tokio::time::timeout(Duration::from_millis(250), rx)
+            .await
+            .ok()?
+            .ok()
+    }
+}
+
+/// Read the same capped, private diagnostic stream used for identity checks.
+/// Surface only assistant output text deltas for speculative parsing. Never emit
+/// reasoning, diagnostics, transport logs or a terminal success from this path.
+async fn read_codex_trace(
+    mut pipe: impl tokio::io::AsyncRead + Unpin,
+    mut preview: impl FnMut(&str),
+) -> std::io::Result<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    const LIMIT: usize = 2 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    let mut buf = [0u8; 8192];
+    let mut start = 0;
+    let mut left = 64 * 1024usize;
+    let mut part = None;
+    loop {
+        let n = pipe.read(&mut buf).await?;
+        if n == 0 {
+            break;
+        }
+        if bytes.len() + n > LIMIT {
+            return Err(std::io::Error::other("CLI response too large"));
+        }
+        let offset = bytes.len();
+        bytes.extend_from_slice(&buf[..n]);
+        for end in (offset..bytes.len()).filter(|&i| bytes[i] == b'\n') {
+            let line = &bytes[start..end];
+            start = end + 1;
+            if left == 0 {
+                continue;
+            }
+            let Some((stamp, trace)) = std::str::from_utf8(line)
+                .ok()
+                .and_then(|l| l.split_once(' '))
+            else {
+                continue;
+            };
+            let Some(payload) =
+                trace.strip_prefix("TRACE tungstenite::protocol: Received message ")
+            else {
+                continue;
+            };
+            if !stamp.ends_with('Z')
+                || !payload.starts_with('{')
+                || !payload.contains("response.output_text.delta")
+            {
+                continue;
+            }
+            let Ok(evt) = serde_json::from_str::<Value>(payload) else {
+                continue;
+            };
+            if evt["type"] != "response.output_text.delta" {
+                continue;
+            }
+            let (Some(id), Some(delta)) = (evt["item_id"].as_str(), evt["delta"].as_str()) else {
+                continue;
+            };
+            if id.is_empty() || id.len() > 256 || delta.is_empty() {
+                continue;
+            }
+            if part.get_or_insert_with(|| id.to_owned()) != id || delta.len() > left {
+                left = 0;
+                continue;
+            }
+            left -= delta.len();
+            preview(delta);
+        }
+    }
+    Ok(bytes)
+}
+
 pub async fn run_hardened_codex_turn_with_vision(
     binary_path: &Path,
     model: &str,
@@ -684,66 +886,46 @@ pub async fn run_hardened_codex_turn_with_vision(
     effort: Option<crate::ReasoningEffort>,
     image: Option<&crate::VisionAttachment>,
 ) -> Result<identified::StreamCompletionResult, ProviderError> {
+    run_codex_pipelined(binary_path, model, prompt, effort, image, None, |_| {}).await
+}
+
+/// Staging is optional. There is no automatic retry after any request bytes
+/// reach stdin. Model identity, terminal success and clean process exit remain mandatory.
+pub async fn run_codex_pipelined(
+    binary_path: &Path,
+    model: &str,
+    prompt: &str,
+    effort: Option<crate::ReasoningEffort>,
+    image: Option<&crate::VisionAttachment>,
+    standby: Option<CodexStandby>,
+    preview: impl FnMut(&str),
+) -> Result<identified::StreamCompletionResult, ProviderError> {
     let start = Instant::now();
     let binary = native_executable(binary_path)?;
-    let image_guard = match image {
-        Some(frame) => {
-            if !frame.is_valid() {
-                return Err(ProviderError::Config(
-                    "Empty or invalid screenshot attachment".into(),
-                ));
-            }
-            Some(TempImageGuard::write_jpeg(&frame.jpeg_bytes)?)
-        }
-        None => None,
-    };
-    let mut cmd = tokio::process::Command::new(binary);
-    let mut args =
-        exec_args_with_image(model, image_guard.as_ref().map(|g| g.file_path.as_path()))?;
-    if let Some(effort) = effort {
-        args.splice(
-            1..1,
-            [
-                "-c".into(),
-                format!("model_reasoning_effort=\"{}\"", effort.as_str()),
-            ],
-        );
+    if image.is_some_and(|frame| !frame.is_valid()) {
+        return Err(ProviderError::Config(
+            "Empty or invalid screenshot attachment".into(),
+        ));
     }
-    cmd.args(args)
-        .env_clear()
-        // Receive messages on a private capped pipe. Never forward or store
-        // the trace, which can contain the full answer. Disable frame dumps.
-        .env(
-            "RUST_LOG",
-            "tungstenite::protocol=trace,tungstenite::protocol::frame=off",
-        )
-        .current_dir(std::env::temp_dir())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-    for key in [
-        "SystemRoot",
-        "WINDIR",
-        "USERPROFILE",
-        "HOME",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "TEMP",
-        "TMP",
-        "CODEX_HOME",
-        "LANG",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            cmd.env(key, value);
-        }
-    }
-    #[cfg(windows)]
-    cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     let run = async {
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| ProviderError::Transport(format!("Cannot launch Codex: {e}")))?;
+        let mut staged = match standby {
+            Some(ticket) => ticket.take().await,
+            None => None,
+        };
+        let mut worker = if let Some(mut warm) = staged.take()
+            && warm.matches(&binary, model, effort, image.is_some())
+        {
+            if let (Some(guard), Some(frame)) = (&warm.image, image) {
+                guard.fill(&frame.jpeg_bytes)?;
+            }
+            warm
+        } else {
+            let guard = image
+                .map(|frame| TempImageGuard::write_jpeg(&frame.jpeg_bytes))
+                .transpose()?;
+            PreparedExec::new(binary, model, effort, guard)?
+        };
+        let child = &mut worker.child;
         let mut stdin = child
             .stdin
             .take()
@@ -763,7 +945,7 @@ pub async fn run_hardened_codex_turn_with_vision(
         let (_, stdout, stderr, status) = tokio::try_join!(
             write,
             read_capped(out, 2 * 1024 * 1024),
-            read_capped(err, 2 * 1024 * 1024),
+            read_codex_trace(err, preview),
             child.wait()
         )
         .map_err(|_| ProviderError::Transport("Codex process I/O failed".into()))?;
@@ -779,11 +961,9 @@ pub async fn run_hardened_codex_turn_with_vision(
             served_model,
         })
     };
-    let result = tokio::time::timeout(Duration::from_secs(60), run)
+    tokio::time::timeout(Duration::from_secs(60), run)
         .await
-        .map_err(|_| ProviderError::Transport("Codex turn timed out".into()))?;
-    drop(image_guard);
-    result
+        .map_err(|_| ProviderError::Transport("Codex turn timed out".into()))?
 }
 
 /// Presence of a binary or auth file alone can never mark a model verified.
@@ -819,6 +999,112 @@ pub async fn verify_codex_identity(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn standby_reserves_no_pixels_and_writes_exactly_once() {
+        let slot = TempImageGuard::reserve().unwrap();
+        let p = slot.file_path.clone();
+        assert!(!p.exists());
+        slot.fill(b"one").unwrap();
+        assert!(slot.fill(b"two").is_err());
+        assert_eq!(std::fs::read(&p).unwrap(), b"one");
+        drop(slot);
+        assert!(!p.exists());
+    }
+
+    #[tokio::test]
+    async fn capped_draft_reader_never_previews_diagnostics_or_a_second_item() {
+        let prefix = "2026-01-01T00:00:00Z TRACE tungstenite::protocol: Received message ";
+        let row = |kind: &str, id: &str| {
+            format!(
+                "{prefix}{}\n",
+                json!({"type":kind,"item_id":id,"delta":"visible"})
+            )
+        };
+        let raw = format!(
+            "{}ignored\n{}{}{}{}",
+            "x".repeat(8168),
+            row("response.reasoning_text.delta", "a"),
+            row("response.output_text.delta", "a"),
+            row("response.output_text.delta", "b"),
+            row("response.output_text.delta", "a")
+        );
+        let mut observed = String::new();
+        let out = read_codex_trace(raw.as_bytes(), |s| observed.push_str(s))
+            .await
+            .unwrap();
+        assert_eq!(out, raw.as_bytes());
+        assert_eq!(observed, "visible");
+        let too_large = vec![0u8; 2 * 1024 * 1024 + 1];
+        assert!(
+            read_codex_trace(&too_large[..], |_| panic!())
+                .await
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_planner_streams_before_exit_and_fails_closed_on_bad_terminal() {
+        // Compile our own inert fixture. Never discover or invoke an installed provider.
+        let dir = TempImageGuard::reserve().unwrap();
+        let bin = dir
+            .dir
+            .join(format!("standin{}", std::env::consts::EXE_SUFFIX));
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/isolated_planner.rs");
+        let status = std::process::Command::new("rustc")
+            .arg("--edition=2024")
+            .arg(src)
+            .arg("-o")
+            .arg(&bin)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let frame = crate::VisionAttachment::new(b"synthetic".to_vec(), 1, 1);
+        let stage = || CodexStandby::prepare(bin.clone(), "test-gpt".into(), None, true);
+        for (request, warm) in [
+            ("approved", false),
+            ("approved", true),
+            ("mismatch", true),
+            ("cut", false),
+        ] {
+            let ticket = warm.then(stage);
+            if warm {
+                tokio::time::sleep(Duration::from_millis(350)).await;
+            }
+            let start = Instant::now();
+            let mut text = String::new();
+            let mut first = None;
+            let r =
+                run_codex_pipelined(&bin, "test-gpt", request, None, Some(&frame), ticket, |s| {
+                    first.get_or_insert(start.elapsed());
+                    text.push_str(s);
+                })
+                .await;
+            let elapsed = start.elapsed();
+            eprintln!(
+                "offline fixture request={request} staged={warm} first={}ms terminal={}ms",
+                first.unwrap().as_millis(),
+                elapsed.as_millis()
+            );
+            assert!(text.starts_with("<actions>") && text.ends_with("</actions>"));
+            if request == "approved" {
+                let r = r.unwrap();
+                assert_eq!(r.served_model.as_deref(), Some("test-gpt"));
+                assert_eq!(r.text, text);
+            } else {
+                assert!(r.is_err())
+            }
+        }
+        let mut claimed = stage().take().await.unwrap();
+        assert!(!claimed.matches(&bin, "other", None, true));
+        assert!(!claimed.matches(&bin, "test-gpt", None, false));
+        assert!(!claimed.matches(&bin, "test-gpt", Some(crate::ReasoningEffort::Low), true));
+        let name = claimed.image.as_ref().unwrap().file_path.clone();
+        assert!(!name.exists());
+        claimed.child.kill().await.unwrap();
+        drop(claimed);
+        assert!(!name.parent().unwrap().exists());
+    }
 
     #[test]
     fn codex_sign_in_needs_an_auth_diagnostic_or_contextual_status() {

@@ -532,6 +532,91 @@ pub enum PlannerResponse {
     Actions(Vec<ActionCommand>),
 }
 
+/// Compress repeated geometry without adding a new class of desktop input.
+/// The bounds live only inside this one response. An ellipse is reduced to a
+/// fitted stroke, with the same point checks as its explicit representation.
+#[derive(Default, Debug)]
+struct SketchBounds(Option<[i32; 4]>);
+impl SketchBounds {
+    fn expand<'a>(&mut self, line: &'a str) -> Result<std::borrow::Cow<'a, str>, DslError> {
+        let mut words = line.split_ascii_whitespace();
+        let verb = words.next().unwrap_or_default();
+        let form = words.next().unwrap_or_default();
+        if !matches!(verb, "loop" | "curve" | "stroke" | "oval") || !matches!(form, "same" | "fit")
+        {
+            return Ok(line.into());
+        }
+        let invalid = || {
+            DslError::InvalidArgs(
+                verb.into(),
+                "expected local sketch coordinates within one fitted canvas".into(),
+            )
+        };
+        let bounds = if form == "fit" {
+            let mut b = [0; 4];
+            for v in &mut b {
+                let Some(s) = words.next() else {
+                    return Err(invalid());
+                };
+                // Older fit plans can also use comma-separated point pairs.
+                if s.contains([',', ';']) && verb != "oval" {
+                    self.0 = None;
+                    return Ok(line.into());
+                }
+                *v = s.parse::<i32>().map_err(|_| invalid())?;
+            }
+            if b[0] < 0 || b[1] < 0 || b[2] > 1000 || b[3] > 1000 || b[0] >= b[2] || b[1] >= b[3] {
+                return Err(invalid());
+            }
+            self.0 = Some(b);
+            b
+        } else {
+            self.0.ok_or_else(invalid)?
+        };
+        let [l, t, r, b] = bounds;
+        if verb != "oval" {
+            if form == "fit" {
+                return Ok(line.into());
+            }
+            return Ok(format!(
+                "{verb} fit {l} {t} {r} {b} {}",
+                words.collect::<Vec<_>>().join(" ")
+            )
+            .into());
+        }
+        let mut a = [0i32; 4];
+        for v in &mut a {
+            *v = words
+                .next()
+                .ok_or_else(invalid)?
+                .parse()
+                .map_err(|_| invalid())?;
+            if !(0..=1000).contains(v) {
+                return Err(invalid());
+            }
+        }
+        let [x, y, rx, ry] = a;
+        if words.next().is_some()
+            || rx == 0
+            || ry == 0
+            || x < rx
+            || y < ry
+            || x + rx > 1000
+            || y + ry > 1000
+        {
+            return Err(invalid());
+        }
+        let mut shape = format!("loop fit {l} {t} {r} {b}");
+        for i in 0..12 {
+            let theta = std::f64::consts::TAU * (i as f64 / 12.0);
+            let px = x + (theta.cos() * rx as f64).round() as i32;
+            let py = y + (theta.sin() * ry as f64).round() as i32;
+            shape.push_str(&format!(" {px} {py}"));
+        }
+        Ok(shape.into())
+    }
+}
+
 /// A model may quote the DSL in advice. Only an entire, explicitly tagged
 /// response can be a plan. The caller still authorizes each action separately.
 pub fn parse_planner_response(text: &str) -> Result<PlannerResponse, DslError> {
@@ -596,7 +681,9 @@ pub fn parse_planner_response_in_space(
     }
     let mut parser = LineParser::new(coords, frame_w, frame_h);
     let mut lines = Vec::new();
+    let mut sketch = SketchBounds::default();
     for line in plan.lines().filter(|s| !s.trim().is_empty()) {
+        let line = sketch.expand(line)?;
         let commands = parser.feed_chunk(&format!("{line}\n"));
         if commands.len() != 1 {
             return Err(invalid());
@@ -639,6 +726,7 @@ pub struct IncrementalActionParser {
     fence_opened: bool,
     fence_closed: bool,
     saw_action_line: bool,
+    sketch: SketchBounds,
 }
 
 impl IncrementalActionParser {
@@ -656,6 +744,7 @@ impl IncrementalActionParser {
             fence_opened: false,
             fence_closed: false,
             saw_action_line: false,
+            sketch: SketchBounds::default(),
         }
     }
 
@@ -827,7 +916,8 @@ impl IncrementalActionParser {
             return None;
         }
 
-        match parse_action_line_in_space(cleaned, self.space, self.width, self.height) {
+        let expanded = self.sketch.expand(cleaned).ok()?;
+        match parse_action_line_in_space(&expanded, self.space, self.width, self.height) {
             Ok(cmd) => {
                 self.emitted_count += 1;
                 Some(cmd)
@@ -2270,6 +2360,47 @@ mod tests {
                 summary: "Completed".into()
             })]
         );
+    }
+
+    #[test]
+    fn compact_curve_bounds_are_response_local_and_equivalent_across_every_split() {
+        let full = "<actions>\nloop fit 100 200 800 900 500 100 900 500 500 900 100 500\ncurve fit 100 200 800 900 300 600 500 750 700 600\n</actions>";
+        let compact = full.replace("curve fit 100 200 800 900", "curve same");
+        let parse =
+            |s: &str| parse_planner_response_in_space(s, CoordinateSpace::Norm1000, 1280, 720);
+        let original = parse(full).unwrap();
+        assert_eq!(parse(&compact).unwrap(), original);
+        for split in 0..=compact.len() {
+            let mut p = IncrementalActionParser::new(CoordinateSpace::Norm1000, 1280, 720);
+            let mut a = p.push_delta(&compact[..split]);
+            a.extend(p.push_delta(&compact[split..]));
+            assert_eq!(PlannerResponse::Actions(a), original);
+        }
+        let circle =
+            "<actions>oval fit 100 100 900 900 500 500 100 110\noval same 300 200 50 50</actions>";
+        let PlannerResponse::Actions(cmds) = parse(circle).unwrap() else {
+            panic!()
+        };
+        assert_eq!(cmds.len(), 2);
+        for cmd in cmds {
+            let ActionCommand::Stroke { points } = cmd else {
+                panic!()
+            };
+            assert_eq!(points.first(), points.last());
+            assert!(points.len() > 20 && points.len() <= MAX_STROKE_POINTS);
+        }
+        for bad in [
+            "oval same 500 500 100 100",
+            "curve same 300 400 500 100 600 500",
+            "oval fit 0 0 1000 1000 950 300 120 120",
+            "oval fit 1 1 999 999 400 400 10 10 click 1 2",
+            "oval fit 0 0 1000 1000 1 1 2147483647 1",
+        ] {
+            assert!(
+                parse(&format!("<actions>{bad}</actions>")).is_err(),
+                "{bad}"
+            );
+        }
     }
 
     #[test]

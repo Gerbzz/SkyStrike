@@ -39,6 +39,36 @@ async fn drawing_receiver() {
     else {
         panic!()
     };
+    let actions = if let Some((head, tail)) = fixture.split_once(" fit 0 0 1000 1000 ") {
+        // Reuse the canvas in the streamed reply. Require point-for-point equality
+        // with the long form before counting actual messages at the receiver.
+        let short = format!(
+            "{head} fit 0 0 1000 1000 {}",
+            tail.replace(" fit 0 0 1000 1000 ", " same ")
+        );
+        let mut stream = skystrike_core::parser::IncrementalActionParser::new(
+            CoordinateSpace::Norm1000,
+            1000,
+            680,
+        );
+        let streamed: Vec<_> = short
+            .as_bytes()
+            .chunks(7)
+            .flat_map(|part| stream.push_delta(std::str::from_utf8(part).unwrap()))
+            .collect();
+        assert_eq!(streamed, actions);
+        let validated =
+            parse_planner_response_in_space(&short, CoordinateSpace::Norm1000, 1000, 680).unwrap();
+        assert_eq!(validated, PlannerResponse::Actions(streamed.clone()));
+        println!(
+            "drawing fixture bytes={} compact={} terminal_geometry_match=true",
+            fixture.len(),
+            short.len()
+        );
+        streamed
+    } else {
+        actions
+    };
     let hwnd = unsafe {
         CreateWindowExW(
             WS_EX_NOACTIVATE,
