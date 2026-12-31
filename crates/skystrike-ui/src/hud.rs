@@ -357,7 +357,7 @@ fn mode_short_label(mode: AgentMode) -> &'static str {
 
 fn mode_plain_description(mode: AgentMode) -> &'static str {
     match mode {
-        AgentMode::Guide => "Points and explains without clicking",
+        AgentMode::Guide => "View only. Select Drive to open apps, scroll or click.",
         AgentMode::Drive => "Acts directly on your desktop",
         AgentMode::DryRun => "Previews steps without clicking",
         AgentMode::Background => "Acts only inside your selected app",
@@ -848,6 +848,7 @@ pub struct SkyStrikeApp {
     echo_suppressed_result: Option<bool>,
 
     // Workflows
+    memory_note: String,
     workflow_name: String,
     workflow_source: String,
     workflow_fields: String,
@@ -1037,6 +1038,7 @@ impl SkyStrikeApp {
             echo_test_tts: "Click Submit to deploy release".into(),
             echo_test_heard: "click submit to deploy".into(),
             echo_suppressed_result: None,
+            memory_note: String::new(),
             workflow_name: "find-and-jump".into(),
             workflow_source: "press Ctrl+F\nwait\ntype {{query}}\npress Enter".into(),
             workflow_fields: "query=Release checklist".into(),
@@ -1624,6 +1626,35 @@ impl eframe::App for SkyStrikeApp {
         self.latest_runtime_snapshot = self.runtime_sub.latest_and_mark_seen();
         let snap = self.session.snapshot();
         self.poll_tray(&ctx, &snap);
+        if let Some((id, text)) = &snap.operator_draft
+            && !snap.busy
+            && !snap.listening
+            && snap.private_target.is_none()
+        {
+            egui::Window::new("Review local task")
+                .collapsible(false)
+                .resizable(true)
+                .show(&ctx, |ui| {
+                    ui.label(format!("Draft {id}"));
+                    ui.label(text);
+                    ui.label("Load this draft, then review the current mode before sending.");
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add_enabled(
+                                self.composer_input.is_empty(),
+                                egui::Button::new("Load draft"),
+                            )
+                            .clicked()
+                        {
+                            self.composer_input = text.clone();
+                            self.session.send(LiveSessionCommand::ReviewDraft(None));
+                        }
+                        if ui.button("Dismiss").clicked() {
+                            self.session.send(LiveSessionCommand::ReviewDraft(None));
+                        }
+                    });
+                });
+        }
         if let Some((prompt, ready_at)) = self.pending_initial_prompt.clone() {
             if std::time::Instant::now() >= ready_at {
                 self.pending_initial_prompt = None;
@@ -3380,13 +3411,8 @@ impl SkyStrikeApp {
                 }
             });
         }
-        let turn_error = s
-            .turn_log
-            .front()
-            .is_some_and(|turn| s.provider_notice.as_ref() == Some(&turn.action_summary));
-        if !turn_error {
-            self.connection_notice(ui, p, s);
-        }
+        // Keep recovery controls available even when the notice is already in the answer.
+        self.connection_notice(ui, p, s);
         if let Some(e) = &s.download_error {
             ui.horizontal_wrapped(|ui| {
                 ui.colored_label(p.warn_text, e);
@@ -3405,6 +3431,7 @@ impl SkyStrikeApp {
         }
         if [
             "Could not",
+            "Reconnecting microphone",
             "I didn't hear",
             "Didn't catch",
             "Recording limit",
@@ -5702,6 +5729,8 @@ impl SkyStrikeApp {
                                 self.render_workflows_view(ui, p, snap);
                                 ui.add_space(12.0);
                                 self.render_mcp_view(ui, p, snap);
+                                ui.add_space(12.0);
+                                self.render_profile_memory(ui, p, snap);
                             }
                             StudioView::SkyProto | StudioView::UiaPrefetch => {
                                 self.render_skyproto_view(ui, p, snap);
@@ -6143,6 +6172,31 @@ impl SkyStrikeApp {
         });
     }
 
+    fn render_profile_memory(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
+        studio_card(ui, p, "Profile memory", |ui| {
+            ui.label(RichText::new("Save a preference for future tasks. Notes can be included in model requests. Keep secrets out.").font(font_body(12.)).color(p.text_secondary));
+            ui.horizontal_wrapped(|ui| {
+                singleline_input_30(ui, &mut self.memory_note, "Preference to remember", 240.);
+                let enabled = !s.busy
+                    && s.private_target.is_none()
+                    && !self.memory_note.trim().is_empty()
+                    && self.memory_note.chars().count() <= 1500;
+                if quiet_pill_button_enabled(ui, p, "Save note", false, enabled).clicked() {
+                    self.session
+                        .send(LiveSessionCommand::SaveMemoryNote(std::mem::take(
+                            &mut self.memory_note,
+                        )));
+                }
+            });
+            if s.status_message.starts_with("Saved profile memory")
+                || s.status_message.starts_with("Memory note rejected")
+            {
+                ui.label(&s.status_message);
+            }
+        });
+        ui.add_space(8.);
+    }
+
     fn render_mcp_view(&mut self, ui: &mut egui::Ui, p: &Palette, s: &LiveSessionSnapshot) {
         let policy = McpApprovalPolicy::from_permission(self.permission);
         studio_card(ui, p, "MCP tool servers", |ui| {
@@ -6389,6 +6443,16 @@ impl SkyStrikeApp {
             });
         });
 
+        ui.add_space(12.0);
+        studio_card(ui, p, "Model activity · last 64 seconds", |ui| {
+            let runtime = self.runtime_snapshot();
+            let chart = crate::snapshot::CompositeTelemetryChart::from_snapshot(
+                &runtime.telemetry,
+                runtime.published_at_ms / 1000,
+            );
+            ui.label(format!("Session cost {}   ·   Median and 95th percentile latency   ·   Requests per second",runtime.session_cost_display));
+            chart.render(ui, egui::vec2(ui.available_width(), 68.0));
+        });
         ui.add_space(12.0);
         studio_card(ui, p, "Real-time media loopback", |ui| {
             ui.horizontal_wrapped(|ui| {

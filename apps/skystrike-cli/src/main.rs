@@ -3,8 +3,10 @@ mod commands_wave_c;
 mod commands_wave_d;
 mod exit_code;
 mod mcp_runtime;
+mod operators;
 #[cfg(any(not(windows), feature = "portable-backend"))]
 mod portable_backend;
+mod supply;
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -134,6 +136,10 @@ impl From<PermArg> for PermissionMode {
 
 #[derive(Debug, Subcommand)]
 enum Command {
+    #[command(flatten)]
+    Supply(supply::Command),
+    #[command(flatten)]
+    Operator(operators::Command),
     /// Inspect runtime audio endpoints, DXGI GPUs, UIPI status, and BYOK provider routes.
     Inspect,
     /// Run in-process microbenchmarks for SkyProto framing, instant match, 64x64 dirty tiles, and Postcard UIA delta.
@@ -150,6 +156,9 @@ enum Command {
         /// Preview an instant natural-language command instead of a DSL script.
         #[arg(long, conflicts_with_all=["line","script"])]
         natural: Option<String>,
+        /// Natural language, quoted or split into words. Never executes input.
+        #[arg(value_name = "COMMAND", num_args = 1.., conflicts_with_all = ["line","script","natural"])]
+        phrase: Vec<String>,
         /// Force a specific policy. Keyboard previews otherwise use Dry-Run since the CLI has no live focus.
         #[arg(long, value_enum)]
         mode: Option<ModeArg>,
@@ -203,6 +212,8 @@ enum Command {
     },
     /// Serve SkyStrike's dual-protocol inbound MCP server (DXGI + SHM UIA + ConPTY + CDP) over stdio.
     Mcp {
+        #[command(subcommand)]
+        registry: Option<operators::Registry>,
         /// Require a live SkyStrike host IPC binding (SKYSTRIKE_IPC_ENDPOINT + SKYSTRIKE_IPC_INSTANCE).
         #[arg(long, conflicts_with_all = ["headless", "print_config"])]
         attach_only: bool,
@@ -212,8 +223,8 @@ enum Command {
         /// Print a copy/paste MCP configuration snippet for one host (or all 7 hosts if omitted).
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         print_config: Option<String>,
-        /// Execution mode for desktop actuation (default: drive).
-        #[arg(long, value_enum, default_value_t = ModeArg::Drive)]
+        /// Execution mode for desktop actuation. Drive requires explicit selection.
+        #[arg(long, value_enum, default_value_t = ModeArg::Guide)]
         mode: ModeArg,
         /// Working directory for the persistent ConPTY terminal and shell-free FileOps.
         #[arg(long)]
@@ -254,6 +265,13 @@ enum Command {
         #[command(subcommand)]
         action: CredentialsCommand,
     },
+    /// Explicit text-only identity probe. No screenshot, agent action, or provider fallback.
+    Provider {
+        #[command(subcommand)]
+        action: ProviderCommand,
+    },
+    /// Print SkyStrike's MCP and native tool schemas, without starting a server.
+    Tools,
     /// Run live Wave A/B/C diagnostics across OS/DXGI/UIPI/MCP/ConPTY/CDP/Vault/ModelProxy/Grounder/Guardrail with typed exit codes.
     Doctor {
         /// Override vault directory for live DPAPI probe.
@@ -308,6 +326,16 @@ enum Command {
 }
 
 #[derive(Debug, Subcommand)]
+enum ProviderCommand {
+    /// Send only a fixed, short verification prompt to the named provider.
+    Test {
+        route: String,
+        #[arg(long)]
+        model: String,
+    },
+}
+
+#[derive(Debug, clap::Subcommand)]
 enum RecordCommand {
     /// Probe native H.264 + AAC Media Foundation / OS recording backend availability.
     Probe,
@@ -345,6 +373,19 @@ impl From<GroundingModeArg> for GroundingBenchMode {
 
 #[derive(Debug, Subcommand)]
 enum GuardrailCommand {
+    /// Save a loopback verifier for the desktop. Use enable separately.
+    Configure {
+        #[arg(long)]
+        remote_url: String,
+        #[arg(long)]
+        model: Option<String>,
+        #[arg(long)]
+        config_id: Option<String>,
+    },
+    /// Require the configured verifier before planning. Failure blocks requests.
+    Enable,
+    /// Disable the optional verifier. Built-in screening stays active.
+    Disable,
     /// Inspect active local/remote input guardrail policy and run zero-network local self-tests.
     Status {
         /// Optional JSON file containing an `InputRailConfig`.
@@ -388,6 +429,8 @@ enum GuardrailCommand {
 
 #[derive(Debug, Subcommand)]
 enum BenchCommand {
+    /// Round-trip a synthetic scroll through SkyProto lane 1 with lossless move rectangles.
+    Scroll,
     /// Run inscribed-circle GroundingBench comparing single-pass vs RefineMode::Auto 2-pass 1:1 zoom + WinRT OCR probe.
     Grounding {
         /// Number of dense <=20px toolbar/ribbon targets to score (3..=120).
@@ -453,6 +496,15 @@ enum SkillCommand {
 
 #[derive(Debug, Subcommand)]
 enum CredentialsCommand {
+    /// Inspect version states without revealing secrets.
+    Generations,
+    /// Write the stored bytes to a pipe only when explicitly requested.
+    Read {
+        #[arg(long, alias = "ref")]
+        reference: String,
+        #[arg(long, required = true)]
+        raw: bool,
+    },
     /// Run a live RAII DPAPI vault self-test probe and inspect generation journal health.
     Doctor,
     /// Store a secret read from stdin into the versioned DPAPI vault and print its `sky1:...` reference.
@@ -516,6 +568,77 @@ enum ReleaseCommand {
         #[arg(long)]
         journal_dir: Option<PathBuf>,
     },
+}
+
+fn bench_scroll() -> Result<serde_json::Value, skyproto::ProtoError> {
+    use skyproto::tiles::*;
+    let (w, h, d) = (512u32, 384u32, 32u32);
+    let raster = |offset: u32| {
+        (0..(w * h))
+            .flat_map(|i| {
+                let row = i / w + offset;
+                if row % 16 < 8 && ((i % w) / 12 + row / 16) % 5 < 3 {
+                    [206u8, 192, 144, 255]
+                } else {
+                    [36, 26, 20, 255]
+                }
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut old = raster(0);
+    let new = raster(d);
+    let raw = encode_tile_packet(&packetize_dirty_tiles(
+        &new,
+        w,
+        h,
+        &[DirtyRect {
+            x: 0,
+            y: 0,
+            w: w as i32,
+            h: h as i32,
+        }],
+        1.,
+    )?)?;
+    let sparse = packetize_compressed_tiles(
+        &new,
+        w,
+        h,
+        &[DirtyRect {
+            x: 0,
+            y: (h - d) as i32,
+            w: w as i32,
+            h: d as i32,
+        }],
+        &[CopyRectOp {
+            src_x: 0,
+            src_y: d as i32,
+            dst_x: 0,
+            dst_y: 0,
+            width: w,
+            height: h - d,
+        }],
+        1.,
+    )?;
+    let mut frame = Vec::new();
+    encode_frame_into(
+        Lane::Visual,
+        FrameFlags::DELTA,
+        1,
+        0,
+        sparse.dirty_tiles.len() as u32,
+        &encode_tile_packet(&sparse)?,
+        &mut frame,
+    )?;
+    let (_, payload) = skyproto::frame::decode_frame(&frame)?;
+    apply_tile_packet(&mut old, w, h, &decode_tile_packet(payload)?)?;
+    if old != new {
+        return Err(skyproto::ProtoError::Codec(
+            "Scroll round-trip failed".into(),
+        ));
+    }
+    Ok(
+        json!({"lossless":true,"raw_bytes":raw.len()+SKYPROTO_HEADER_LEN,"wire_bytes":frame.len(),"ratio":(raw.len()+SKYPROTO_HEADER_LEN) as f64/frame.len() as f64}),
+    )
 }
 
 fn run_bench_ipc(iterations: usize) -> serde_json::Value {
@@ -626,7 +749,7 @@ fn evaluate_commands(
                     }
                 };
                 items.push(json!({
-                    "command": format!("{cmd:?}"),
+                    "command": format!("{cmd:?}"), "policy_mode": policy, "executed": false,
                     "decision": label,
                     "detail": verdict,
                 }));
@@ -1286,6 +1409,35 @@ fn run_e2e_verify(
         ));
     }
 
+    // Send another synthesized utterance through the same recognizer. No microphone or ShellExecute.
+    let (hz, samples) =
+        synthesize_text_to_pcm16("Open Discord.", None).map_err(|e| e.to_string())?;
+    let mut spoken = vec![0; 4000];
+    spoken.extend(resample_mono_i16(&samples, hz, 16_000));
+    spoken.extend(vec![0; 4000]);
+    let app_stt = recognizer
+        .transcribe_16k_pcm16(&spoken)
+        .map_err(|e| e.to_string())?;
+    let app_cmd = match_instant(&app_stt.text, &InstantContext::default());
+    if !matches!(&app_cmd,Some(skystrike_core::ActionCommand::LaunchApp {target}) if target=="discord:")
+    {
+        return Err(format!(
+            "Expected a Discord launch preview. Heard {:?}",
+            app_stt.text
+        ));
+    }
+    for cmd in [&matched_cmd, app_cmd.as_ref().unwrap()] {
+        if !matches!(
+            SafetyGate.evaluate_with_permission(AgentMode::Guide, PermissionMode::Auto, cmd),
+            SafetyDecision::Block { .. }
+        ) || !matches!(
+            SafetyGate.evaluate_with_permission(AgentMode::Drive, PermissionMode::Auto, cmd),
+            SafetyDecision::Allow
+        ) {
+            return Err("Unexpected Guide or Drive decision in non-executing policy check".into());
+        }
+    }
+
     // Verify SkyProto SHM ring + str0m WebRTC loopback.
     let proto_report = run_proto_selftest()?;
 
@@ -1361,7 +1513,7 @@ fn run_e2e_verify(
             "input_tts_hz": tts_hz,
             "input_pcm_16k_samples": pcm_16k.len(),
             "stt_engine": stt_out.engine_used.id(),
-            "stt_transcript": transcript_clean,
+            "stt_transcript": transcript_clean, "launch_transcript": app_stt.text, "launch_preview": format!("{app_cmd:?}"), "guide_prevented_input": true,
             "stt_ms": stt_out.stt_ms,
             "actual_accelerator": recognizer.actual_accelerator_label(),
             "instant_command": format!("{matched_cmd:?}"),
@@ -1380,9 +1532,57 @@ fn save_report(path: &std::path::Path, json: &str) -> std::io::Result<()> {
     std::fs::write(path, json)
 }
 
+fn print_result(result: Result<serde_json::Value, String>) {
+    match result {
+        Ok(value) => println!("{value}"),
+        Err(error) => {
+            println!("{}", json!({"ok":false,"error":error}));
+            ExitStatusCode::Runtime.exit()
+        }
+    }
+}
+
 fn main() {
     let cli = Cli::parse();
     match cli.command {
+        Command::Supply(action) => print_result(supply::run(action)),
+        Command::Operator(action) => print_result(operators::run(action)),
+        Command::Provider {
+            action: ProviderCommand::Test { route, model },
+        } => {
+            let Some(route) = ProviderRoute::ALL.iter().copied().find(|r| r.id() == route) else {
+                eprintln!("Unknown provider ID");
+                ExitStatusCode::Usage.exit()
+            };
+            if model.trim().is_empty() || route == ProviderRoute::AntigravityCli {
+                eprintln!("This route requires a model identity check from the app.");
+                ExitStatusCode::Config.exit()
+            }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            match rt.block_on(live_probe(route, Some(model.trim()))) {
+                Ok(value) => println!("{value}"),
+                Err(e) => {
+                    let err = skystrike_providers::router::redact_provider_text(&e);
+                    println!(
+                        "{}",
+                        json!({"route":route.id(),"verified":false,"error":err})
+                    );
+                    ExitStatusCode::Unavailable.exit()
+                }
+            }
+        }
+        Command::Tools => {
+            use skystrike_providers::native_tools::{
+                MotorTargetMode, ToolSchemaProfile, desktop_tool_declarations,
+            };
+            println!(
+                "{}",
+                json!({"mcp":skystrike_core::mcp_server::all_tool_schemas(false),"desktop":desktop_tool_declarations(MotorTargetMode::Grounded,ToolSchemaProfile::Compact,true)})
+            );
+        }
         Command::Inspect => {
             let endpoints = enumerate_wasapi_endpoints().unwrap_or_default();
             let mix = probe_default_wasapi_mix_format().ok();
@@ -1443,6 +1643,7 @@ fn main() {
             script,
             line,
             natural,
+            phrase,
             mode,
             permission,
         } => {
@@ -1459,6 +1660,7 @@ fn main() {
             } else {
                 "scroll 0 -360\nclick 500 400\nwait 100".to_string()
             };
+            let natural = natural.or_else(|| (!phrase.is_empty()).then(|| phrase.join(" ")));
             let (results, has_block) = if let Some(phrase) = natural {
                 let ctx = InstantContext {
                     cursor_pos: current_cursor_pos(),
@@ -1799,12 +2001,17 @@ fn main() {
             },
         },
         Command::Mcp {
+            registry,
             attach_only,
             headless,
             print_config,
             mode,
             cwd,
         } => {
+            if let Some(action) = registry {
+                print_result(operators::registry(action));
+                return;
+            }
             let print_cfg = print_config.map(|raw| {
                 let trimmed = raw.trim();
                 if trimmed.is_empty() {
@@ -1898,6 +2105,20 @@ fn main() {
         }
         Command::Credentials { vault_dir, action } => {
             let code = match action {
+                CredentialsCommand::Generations => {
+                    print_result(operators::credentials(vault_dir.as_deref(), None));
+                    return;
+                }
+                CredentialsCommand::Read { reference, raw } => {
+                    if !raw || cli.json {
+                        ExitStatusCode::Usage.exit()
+                    }
+                    if let Err(e) = operators::credentials(vault_dir.as_deref(), Some(reference)) {
+                        eprintln!("{e}");
+                        ExitStatusCode::Unavailable.exit()
+                    }
+                    return;
+                }
                 CredentialsCommand::Doctor => match open_live_vault(vault_dir.as_deref()) {
                     Ok(vault) => run_credentials_doctor(&vault, cli.json).1,
                     Err(e) => {
@@ -1945,6 +2166,12 @@ fn main() {
         }
         Command::Guardrail { action } => {
             let code = match action {
+                change @ (GuardrailCommand::Configure { .. }
+                | GuardrailCommand::Enable
+                | GuardrailCommand::Disable) => {
+                    print_result(operators::save_guardrail(change));
+                    ExitStatusCode::Ok
+                }
                 GuardrailCommand::Status {
                     config,
                     remote_url,
@@ -1987,6 +2214,10 @@ fn main() {
         }
         Command::Bench { action } => {
             let code = match action {
+                BenchCommand::Scroll => {
+                    print_result(bench_scroll().map_err(|e| e.to_string()));
+                    return;
+                }
                 BenchCommand::Grounding {
                     cases,
                     width,
@@ -2178,6 +2409,21 @@ mod tests {
 
     #[test]
     fn natural_and_script_modes_are_explicit() {
+        for words in [vec!["open discord"], vec!["scroll", "down"]] {
+            let parsed = Cli::try_parse_from(
+                ["skystrike-cli", "dry-run"]
+                    .into_iter()
+                    .chain(words.clone()),
+            )
+            .unwrap();
+            assert!(matches!(parsed.command,Command::DryRun{phrase,..} if phrase == words));
+        }
+        for flag in ["--natural", "--line", "--script"] {
+            assert!(
+                Cli::try_parse_from(["skystrike-cli", "dry-run", flag, "stop", "scroll down"])
+                    .is_err()
+            );
+        }
         let parsed =
             Cli::try_parse_from(["skystrike-cli", "dry-run", "--natural", "scroll down"]).unwrap();
         assert!(

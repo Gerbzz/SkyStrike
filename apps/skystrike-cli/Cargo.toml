@@ -15,6 +15,9 @@ default = []
 portable-backend = []
 
 [dependencies]
+time = {version="0.3",features=["formatting"]}
+toml_edit="0.25"
+zeroize="1"
 clap.workspace = true
 futures-util.workspace = true
 serde.workspace = true

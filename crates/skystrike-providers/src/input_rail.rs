@@ -213,6 +213,89 @@ pub struct InputRailConfig {
     pub remote: Option<RemoteRailConfig>,
 }
 
+/// The resident desktop will never send a user instruction to a remote host
+/// based on a saved file. Explicit one-off CLI probes use a separate config.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LocalRailProfile {
+    pub enabled: bool,
+    pub base_url: String,
+    pub model: String,
+    pub config_id: String,
+}
+
+impl LocalRailProfile {
+    pub fn config(&self) -> Result<RemoteRailConfig, InputRailError> {
+        let remote = RemoteRailConfig {
+            enabled: self.enabled,
+            base_url: self.base_url.clone(),
+            model: self.model.clone(),
+            config_id: self.config_id.clone(),
+            timeout_secs: 3,
+            ..Default::default()
+        };
+        remote.validate()?;
+        if !Url::parse(&remote.base_url)
+            .is_ok_and(|u| matches!(u.host_str(), Some("127.0.0.1" | "[::1]")))
+            || [&self.model, &self.config_id]
+                .into_iter()
+                .any(|s| s.len() > 256 || s.chars().any(char::is_control))
+        {
+            return Err(InputRailError::Config(
+                "Use a numeric loopback verifier and short, single-line identifiers".into(),
+            ));
+        }
+        Ok(remote)
+    }
+
+    pub fn read(path: &std::path::Path) -> Result<Option<Self>, InputRailError> {
+        use std::io::Read;
+        let invalid = || {
+            InputRailError::Config("Cannot read the saved desktop verifier configuration".into())
+        };
+        let file = match std::fs::File::open(path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(invalid()),
+        };
+        if !file.metadata().map_err(|_| invalid())?.is_file() {
+            return Err(invalid());
+        }
+        let mut bytes = Vec::new();
+        file.take(8193)
+            .read_to_end(&mut bytes)
+            .map_err(|_| invalid())?;
+        if bytes.len() > 8192 {
+            return Err(invalid());
+        }
+        let saved = serde_json::from_slice::<Self>(&bytes).map_err(|_| invalid())?;
+        saved.config()?;
+        Ok(Some(saved))
+    }
+
+    pub fn effective(path: &std::path::Path) -> Result<Option<RemoteRailConfig>, InputRailError> {
+        match std::env::var("SKYSTRIKE_LOCAL_GUARDRAIL_URL") {
+            Ok(url) => {
+                let remote = RemoteRailConfig::default();
+                Self {
+                    enabled: true,
+                    base_url: url,
+                    model: remote.model,
+                    config_id: remote.config_id,
+                }
+                .config()
+                .map(Some)
+            }
+            Err(std::env::VarError::NotPresent) => Self::read(path)?
+                .map(|profile| profile.config())
+                .transpose(),
+            Err(_) => Err(InputRailError::Config(
+                "Invalid local verifier address".into(),
+            )),
+        }
+    }
+}
+
 impl InputRailConfig {
     /// Validates both local and (when present & enabled) remote guardrail settings.
     pub fn validate(&self) -> Result<(), InputRailError> {
@@ -1134,7 +1217,15 @@ impl InputRailGuard {
                 })?;
                 headers.insert(AUTHORIZATION, val);
             }
-            let client = Client::builder()
+            let builder = Client::builder();
+            let builder = if Url::parse(&remote.base_url)
+                .is_ok_and(|u| matches!(u.host_str(), Some("127.0.0.1" | "[::1]" | "localhost")))
+            {
+                builder.no_proxy()
+            } else {
+                builder
+            };
+            let client = builder
                 .redirect(redirect::Policy::none())
                 .timeout(Duration::from_secs(remote.timeout_secs))
                 .default_headers(headers)

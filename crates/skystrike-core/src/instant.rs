@@ -56,7 +56,7 @@ fn patterns() -> &'static InstantPatterns {
         let rx = |pat: &str| Regex::new(pat).expect("valid static instant regex-automata pattern");
         InstantPatterns {
             polite_prefix: rx(
-                r"(?i)^(?:hey\s+skystrike[,\s]+|skystrike[,\s]+|hey[,\s]+|hi[,\s]+|yo[,\s]+|okay[,\s]+|ok[,\s]+|alright[,\s]+|please[,\s]+|can\s+you\s+|could\s+you\s+|would\s+you\s+|will\s+you\s+|go\s+ahead\s+and\s+|just\s+)+",
+                r"(?i)^(?:hey\s+sky[\s-]?strike[,\s]+|sky[\s-]?strike[,\s]+|hey[,\s]+|hi[,\s]+|yo[,\s]+|okay[,\s]+|ok[,\s]+|alright[,\s]+|please[,\s]+|can\s+you\s+|could\s+you\s+|would\s+you\s+|will\s+you\s+|go\s+ahead\s+and\s+|just\s+)+",
             ),
             polite_suffix: rx(
                 r"(?i)(?:[,\s]+(?:please|for\s+me|right\s+now|now|real\s+quick|quickly|thanks|thank\s+you|buddy))+[.!?]*$",
@@ -167,7 +167,7 @@ fn canonical_launch_target(lower: &str) -> Option<&'static str> {
         }
         "microsoft edge" | "ms edge" | "msedge" | "edge" => Some("msedge"),
         "mozilla firefox" | "firefox" => Some("firefox"),
-        "discord" => Some("discord:"),
+        "discord" | "dis cord" => Some("discord:"),
         "windows notepad" => Some("notepad"),
         "spotify" => Some("spotify:"),
         "file explorer" | "windows explorer" | "explorer" => Some("explorer"),
@@ -337,7 +337,7 @@ fn canonical_close_window_title(raw_target: &str) -> Option<String> {
         "edge" | "microsoft edge" | "msedge" => "Edge",
         "firefox" | "mozilla firefox" => "Firefox",
         "blender" => "Blender",
-        "discord" => "Discord",
+        "discord" | "dis cord" => "Discord",
         "notepad" | "windows notepad" => "Notepad",
         "spotify" => "Spotify",
         "steam" => "Steam",
@@ -1039,8 +1039,11 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
 
     if let Some(caps) = try_captures(&pats.open_cmd, &clean) {
         let raw_target = clean[caps.get_group(1)?.range()].trim();
-        let target =
-            strip_suffix_ascii_ci(strip_suffix_ascii_ci(raw_target, " app"), " folder").trim();
+        let target = strip_suffix_ascii_ci(
+            strip_suffix_ascii_ci(strip_suffix_ascii_ci(raw_target, " application"), " app"),
+            " folder",
+        )
+        .trim();
         let lower = target
             .split_whitespace()
             .map(str::to_ascii_lowercase)
@@ -2291,6 +2294,10 @@ mod tests {
             ("open up chrome", "chrome"),
             ("open discord", "discord:"),
             ("open Discord App", "discord:"),
+            (
+                "Hey Sky Strike, can you open up the Dis Cord application for me?",
+                "discord:",
+            ),
             ("open notepad", "notepad"),
             ("open Notepad", "Notepad"),
             ("open spotify", "spotify:"),

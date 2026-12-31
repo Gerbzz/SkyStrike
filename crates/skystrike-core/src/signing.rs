@@ -414,7 +414,10 @@ pub fn ed25519_verify_parts(
     let lhs_encoded = sb.compress();
     let rhs_encoded = rhs.compress();
     if constant_time_eq(&lhs_encoded, &rhs_encoded) {
-        Ok(())
+        // Keep strict input checks and require the established verifier as well.
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, public_key)
+            .verify(&message_parts.concat(), signature)
+            .map_err(|_| SigningError::SignatureVerificationFailed)
     } else {
         Err(SigningError::SignatureVerificationFailed)
     }

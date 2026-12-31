@@ -1,0 +1,679 @@
+use super::{Win32SecurityOps, commands_wave_b::default_vault_dir, open_live_vault};
+use clap::Subcommand;
+use serde_json::{Value, json};
+use skyproto::pipe::{
+    ControlRequest, ControlResponse, DEFAULT_ATTACH_PIPE_NAME, OverlappedPipeClient,
+};
+use skystrike_core::{
+    AgentMode,
+    instant::{InstantContext, match_instant},
+    ledger::{TaskStatus, TaskStore},
+    memory_store::contains_sensitive_memory,
+    safety::PermissionMode,
+};
+use skystrike_providers::mcp_broker::{
+    CredentialRef, McpRegistry, McpServerSpec, McpTransport, SecretAuditor,
+};
+use std::{
+    fs::File,
+    io::{IsTerminal, Write},
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+type Output = Result<Value, String>;
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+fn now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+fn storage(name: &str) -> Result<(PathBuf, File), String> {
+    let dir = default_vault_dir().with_file_name(name);
+    #[cfg(all(windows, not(feature = "portable-backend")))]
+    Win32SecurityOps::create_private_dir(&dir).map_err(err)?;
+    #[cfg(any(not(windows), feature = "portable-backend"))]
+    {
+        Win32SecurityOps::reject_reparse_point(&dir).map_err(err)?;
+        std::fs::create_dir_all(&dir).map_err(err)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).map_err(err)?;
+        }
+    }
+    let path = dir.join("operator.lock");
+    Win32SecurityOps::reject_reparse_point(&path).map_err(err)?;
+    let lock = File::options()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(path)
+        .map_err(err)?;
+    lock.try_lock()
+        .map_err(|_| "Another operator has a pending edit")?;
+    Ok((dir, lock))
+}
+
+pub fn credentials(root: Option<&Path>, reference: Option<String>) -> Output {
+    let vault = open_live_vault(root).map_err(err)?;
+    if let Some(value) = reference {
+        if std::io::stdout().is_terminal() {
+            return Err("Redirect --raw to a trusted consumer".into());
+        }
+        let reference = CredentialRef::parse(&value).map_err(err)?;
+        let secret = vault.read(&reference).map_err(err)?;
+        std::io::stdout()
+            .lock()
+            .write_all(secret.as_bytes())
+            .map_err(err)?;
+        return Ok(Value::Null);
+    }
+    Ok(json!(vault.journal().list().map_err(err)?.into_iter().map(|r|json!({"reference":r.reference.as_str(),"state":r.state,"updated":r.updated_at_epoch_ms})).collect::<Vec<_>>()))
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Registry {
+    /// Add a validated server spec. Secrets must be references.
+    Add {
+        name: String,
+        #[arg(long)]
+        spec: PathBuf,
+    },
+    List,
+    Remove {
+        name: String,
+    },
+    Check {
+        name: String,
+    },
+    Audit,
+    /// Connect only to the explicitly named server, paginate and rank its tools locally.
+    Search {
+        name: String,
+        query: String,
+    },
+    /// Initiate OAuth in a loopback listener using a public client and S256.
+    Login {
+        name: String,
+        #[arg(long)]
+        authorize_url: String,
+        #[arg(long)]
+        token_url: String,
+    },
+    /// Disconnect the active credential reference. No remote revocation is implied.
+    Logout {
+        name: String,
+    },
+}
+async fn login(
+    spec: &McpServerSpec,
+    name: &str,
+    authorize: &str,
+    token: &str,
+) -> Result<CredentialRef, String> {
+    use skystrike_providers::mcp_broker::oauth::*;
+    let (resource, cfg) = match &spec.transport {
+        McpTransport::StreamableHttp {
+            url,
+            oauth: Some(c),
+            authorization_ref: None,
+            ..
+        }
+        | McpTransport::LegacySse {
+            url,
+            oauth: Some(c),
+            authorization_ref: None,
+            ..
+        } => (url, c),
+        _ => return Err("Configure OAuth and detach any previous authorization first".into()),
+    };
+    let a = validate_oauth_authorize_url(authorize).map_err(err)?;
+    let t = validate_oauth_authorize_url(token).map_err(err)?;
+    if !same_origin(&a, &t) || a.query().is_some() || t.query().is_some() {
+        return Err("Use same-origin authorization and token endpoints without parameters".into());
+    }
+    let client = cfg.client_id.as_deref().ok_or("Set the public client ID")?;
+    let listener = OAuthLoopbackListener::bind_for_config(cfg)
+        .await
+        .map_err(err)?;
+    let redirect = listener.redirect_uri();
+    let pkce = PkceChallenge::generate().map_err(err)?;
+    let state = OAuthState::generate().map_err(err)?;
+    let link = build_authorization_url(
+        authorize,
+        client,
+        &redirect,
+        resource,
+        &cfg.scopes,
+        &pkce,
+        &state,
+    )
+    .map_err(err)?;
+    eprintln!("Open this authorization link locally\n{link}");
+    let OAuthCallbackOutcome::Authorized(response) = listener
+        .wait_for_callback(state.as_str(), Duration::from_secs(120))
+        .await
+        .map_err(|_| "OAuth callback failed")?
+    else {
+        return Err("Authorization declined".into());
+    };
+    if let Some(issuer) = response.iss
+        && !same_origin(&a, &validate_oauth_authorize_url(&issuer).map_err(err)?)
+    {
+        return Err("Unexpected issuer".into());
+    }
+    let result = OAuthHttpClient::new(Duration::from_secs(15))
+        .map_err(err)?
+        .with_max_redirects(0)
+        .exchange_authorization_code(token, client, &response.code, &redirect, &pkce, resource)
+        .await
+        .map_err(|_| "OAuth code exchange failed")?;
+    result
+        .save_to_vault(&open_live_vault(None).map_err(err)?, name, resource)
+        .map_err(err)
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct Connections {
+    #[serde(flatten)]
+    registry: McpRegistry,
+    #[serde(default)]
+    oauth_tokens: std::collections::BTreeMap<String, CredentialRef>,
+}
+
+async fn search(
+    registry: &McpRegistry,
+    refs: &std::collections::BTreeMap<String, CredentialRef>,
+    name: &str,
+    query: &str,
+) -> Output {
+    use skystrike_providers::mcp_broker::{
+        AuthoritativeCallRegistry, LocalMcpCatalog, McpBrokerRuntime, OAuthTokenSet,
+    };
+    let mut selected = McpRegistry::new();
+    let spec = registry.get(name).ok_or("Unknown server")?.clone();
+    let fingerprint = registry.server_fingerprint(name).map_err(err)?;
+    let vault = open_live_vault(None).map_err(err)?;
+    let mut headers = std::collections::BTreeMap::new();
+    if spec.transport.has_oauth() {
+        let key = refs
+            .get(&fingerprint)
+            .ok_or("Use mcp login for this server first")?;
+        let token = OAuthTokenSet::load_from_vault(&vault, key)
+            .map_err(|_| "Could not load OAuth credential")?;
+        if token.is_expired(now() / 1000, 10) {
+            return Err("Login expired".into());
+        }
+        headers.insert(
+            name.to_owned(),
+            token
+                .authorization_header_value()
+                .map_err(|_| "Invalid OAuth credential")?,
+        );
+    }
+    selected.insert_validated(name, spec).map_err(err)?;
+    let mut broker = McpBrokerRuntime::new(
+        selected,
+        LocalMcpCatalog::default(),
+        AuthoritativeCallRegistry::default(),
+    )
+    .map_err(err)?;
+    let failures = broker
+        .discover_all(Some(&vault), &headers)
+        .await
+        .map_err(|_| "Catalog validation failed")?;
+    if !failures.is_empty() {
+        return Err("Server discovery failed. No tools invoked.".into());
+    }
+    let hits = broker.catalog().search(&[query], Some(name), 20);
+    Ok(
+        json!({"server":name,"tools":hits.into_iter().map(|h|json!({"name":h.tool_name,"score":h.score,"read_only_hint":h.read_only_hint})).collect::<Vec<_>>()}),
+    )
+}
+pub fn registry(action: Registry) -> Output {
+    let (dir, _guard) = storage("connections")?;
+    let path = dir.join("mcp.json");
+    let mut connections = if path.exists() {
+        serde_json::from_slice::<Connections>(&super::read_verified_release_bytes(&path)?)
+            .map_err(err)?
+    } else {
+        Connections::default()
+    };
+    let registry = &mut connections.registry;
+    let refs = &mut connections.oauth_tokens;
+    registry.validate_all().map_err(err)?;
+    match action {
+        Registry::Search { name, query } => {
+            return tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(err)?
+                .block_on(search(registry, refs, &name, &query));
+        }
+        Registry::List => return Ok(json!(registry.public_projection())),
+        Registry::Check { name } => {
+            return Ok(
+                json!({"valid":true,"fingerprint":registry.server_fingerprint(&name).map_err(err)?,"network_tested":false}),
+            );
+        }
+        Registry::Audit => {
+            return Ok(
+                json!({"network":registry.network_endpoints().map_err(err)?,"inline_findings":SecretAuditor::audit_file(&path).inline_literals.len()}),
+            );
+        }
+        Registry::Add { name, spec } => {
+            if registry.get(&name).is_some() {
+                return Err("Server name already registered".into());
+            }
+            if !SecretAuditor::audit_file(&spec).inline_literals.is_empty() {
+                return Err("Inline secrets are not accepted".into());
+            }
+            let server: McpServerSpec =
+                serde_json::from_slice(&super::read_verified_release_bytes(&spec)?)
+                    .map_err(|_| "Invalid server spec")?;
+            registry.insert_validated(name, server).map_err(err)?;
+        }
+        Registry::Remove { name } => {
+            refs.remove(&registry.server_fingerprint(&name).map_err(err)?);
+            registry.remove(&name).ok_or("Unknown server")?;
+        }
+        Registry::Login {
+            name,
+            authorize_url,
+            token_url,
+        } => {
+            let spec = registry.servers.get_mut(&name).ok_or("Unknown server")?;
+            let reference = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(err)?
+                .block_on(login(spec, &name, &authorize_url, &token_url))?;
+            refs.insert(registry.server_fingerprint(&name).map_err(err)?, reference);
+        }
+        Registry::Logout { name } => {
+            refs.remove(&registry.server_fingerprint(&name).map_err(err)?)
+                .ok_or("No active OAuth reference")?;
+        }
+    }
+    registry.validate_all().map_err(err)?;
+    let public = registry.public_projection();
+    let bytes = serde_json::to_vec_pretty(&connections).map_err(err)?;
+    write_json(&path, &bytes)?;
+    Ok(json!({"saved":true,"servers":public}))
+}
+
+fn write_json(path: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(all(windows, not(feature = "portable-backend")))]
+    skystrike_win::private_fs::safe_atomic_write(path, bytes).map_err(err)?;
+    #[cfg(any(not(windows), feature = "portable-backend"))]
+    {
+        let tmp = path.with_extension(format!("{}.part", now()));
+        let mut out = File::create_new(&tmp).map_err(err)?;
+        out.write_all(bytes)
+            .and_then(|_| out.sync_all())
+            .map_err(err)?;
+        drop(out);
+        std::fs::rename(tmp, path).map_err(err)?;
+    }
+    Ok(())
+}
+pub fn save_guardrail(action: super::GuardrailCommand) -> Output {
+    use super::GuardrailCommand::*;
+    use skystrike_providers::input_rail::{LocalRailProfile, RemoteRailConfig};
+    let (dir, _lock) = storage("guardrail")?;
+    let path = dir.join("local.json");
+    Win32SecurityOps::reject_reparse_point(&path).map_err(err)?;
+    let current = LocalRailProfile::read(&path).map_err(err)?;
+    let saved = match action {
+        Configure {
+            remote_url,
+            model,
+            config_id,
+        } => {
+            let defaults = RemoteRailConfig::default();
+            LocalRailProfile {
+                enabled: current.is_some_and(|p| p.enabled),
+                base_url: remote_url,
+                model: model.unwrap_or(defaults.model),
+                config_id: config_id.unwrap_or(defaults.config_id),
+            }
+        }
+        Enable | Disable => {
+            let mut saved = current.ok_or("Run guardrail configure first")?;
+            saved.enabled = matches!(action, Enable);
+            saved
+        }
+        _ => return Err("Unexpected configuration command".into()),
+    };
+    saved.config().map_err(err)?;
+    let bytes = serde_json::to_vec_pretty(&saved).map_err(err)?;
+    if bytes.len() > 8192 {
+        return Err("Configuration too large".into());
+    }
+    write_json(&path, &bytes)?;
+    Ok(
+        json!({"saved":true,"enabled":saved.enabled,"environment_override":std::env::var_os("SKYSTRIKE_LOCAL_GUARDRAIL_URL").is_some(),"local_screening":true}),
+    )
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Plan local tasks. Starting or updating one never injects keystrokes.
+    Task {
+        #[command(subcommand)]
+        action: Task,
+    },
+    /// Open the interactive operator console attached to the live host.
+    Tui,
+    /// Query or operate the current local SkyStrike host.
+    Services {
+        #[command(subcommand)]
+        action: Service,
+    },
+    /// Manage the local SkyStrike desktop host and inspect lifecycle events.
+    Daemon {
+        #[command(subcommand)]
+        action: Service,
+    },
+}
+#[derive(Debug, Subcommand)]
+pub enum Service {
+    Status,
+    Start,
+    Stop,
+    Restart,
+    Logs,
+    Run,
+}
+#[derive(Debug, Subcommand)]
+pub enum Task {
+    List,
+    Start {
+        query: String,
+    },
+    Status {
+        id: String,
+    },
+    Result {
+        id: String,
+    },
+    Plan {
+        id: String,
+    },
+    Events {
+        id: String,
+        #[arg(long, default_value_t = 0)]
+        after: u64,
+    },
+    Pause {
+        id: String,
+    },
+    Resume {
+        id: String,
+    },
+    Stop {
+        id: String,
+    },
+    Inject {
+        id: String,
+        text: String,
+    },
+    Feedback {
+        id: String,
+        text: String,
+    },
+    Respond {
+        id: String,
+        text: String,
+    },
+    Destroy {
+        id: String,
+    },
+    Review {
+        id: String,
+    },
+}
+fn ipc(request: ControlRequest) -> Result<ControlResponse, String> {
+    OverlappedPipeClient::connect(DEFAULT_ATTACH_PIPE_NAME)
+        .map_err(err)?
+        .exchange(&request, 2000)
+        .map_err(err)
+}
+fn service(action: Service) -> Output {
+    if matches!(action, Service::Logs) {
+        let (dir, _g) = storage("host-events")?;
+        return Ok(
+            json!({"events":std::fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default().lines().rev().take(100).filter_map(|l|serde_json::from_str::<Value>(l).ok()).collect::<Vec<_>>()}),
+        );
+    }
+    let status = ipc(ControlRequest::Status);
+    if matches!(action, Service::Status) {
+        return match status {
+            Ok(ControlResponse::StatusReport { state, paused }) => {
+                Ok(json!({"state":state,"paused":paused}))
+            }
+            Err(_) => Ok(json!({"state":"unavailable"})),
+            _ => Err("Unexpected response".into()),
+        };
+    }
+    let (dir, _g) = storage("host-events")?;
+    let log = dir.join("events.jsonl");
+    Win32SecurityOps::reject_reparse_point(&log).map_err(err)?;
+    let mut out = File::options()
+        .create(true)
+        .append(true)
+        .open(log)
+        .map_err(err)?;
+    if matches!(action, Service::Stop | Service::Restart) {
+        if !matches!(status,Ok(ControlResponse::StatusReport{ref state,..}) if state!="working") {
+            return Err("Host busy or unreachable".into());
+        }
+        let mut channel = OverlappedPipeClient::connect(DEFAULT_ATTACH_PIPE_NAME).map_err(err)?;
+        #[cfg(all(windows, not(feature = "portable-backend")))]
+        let process = {
+            let ControlResponse::Pong { pid } =
+                channel.exchange(&ControlRequest::Ping, 2000).map_err(err)?
+            else {
+                return Err("Unable to identify desktop host".into());
+            };
+            skystrike_win::contained_process::ProcessIdentity::query_pid(pid).map_err(err)?
+        };
+        if !matches!(channel.exchange(&ControlRequest::Status,2000).map_err(err)?,ControlResponse::StatusReport{ref state,..} if state!="working")
+        {
+            return Err("Host became busy".into());
+        }
+        if !matches!(
+            channel
+                .exchange(&ControlRequest::Shutdown, 2000)
+                .map_err(err)?,
+            ControlResponse::AckShutdown
+        ) {
+            return Err("Host did not acknowledge shutdown".into());
+        }
+        writeln!(
+            out,
+            "{}",
+            json!({"time":now(),"event":"shutdown_acknowledged"})
+        )
+        .map_err(err)?;
+        drop(channel);
+        #[cfg(all(windows, not(feature = "portable-backend")))]
+        {
+            let deadline = std::time::Instant::now() + Duration::from_secs(6);
+            while process.matches_live() {
+                if std::time::Instant::now() >= deadline {
+                    return Err("Host acknowledged shutdown but is still running".into());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        #[cfg(any(not(windows), feature = "portable-backend"))]
+        std::thread::sleep(Duration::from_millis(600));
+        if matches!(action, Service::Stop) {
+            return Ok(json!({"shutdown_acknowledged":true}));
+        }
+    } else if status.is_ok() {
+        return Err("SkyStrike is already running".into());
+    }
+    let binary = std::env::current_exe()
+        .map_err(err)?
+        .with_file_name(if cfg!(windows) {
+            "skystrike.exe"
+        } else {
+            "skystrike"
+        });
+    Win32SecurityOps::reject_reparse_point(&binary).map_err(err)?;
+    let mut child = std::process::Command::new(binary)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(err)?;
+    let pid = child.id();
+    for _ in 0..60 {
+        if child.try_wait().map_err(err)?.is_some() {
+            return Err("Host exited during startup".into());
+        }
+        if matches!(ipc(ControlRequest::Ping),Ok(ControlResponse::Pong{pid:actual}) if actual==pid)
+        {
+            writeln!(out, "{}", json!({"time":now(),"event":"started","pid":pid})).map_err(err)?;
+            if matches!(action, Service::Run) {
+                return Ok(json!({"exit":child.wait().map_err(err)?.code()}));
+            }
+            return Ok(json!({"running":true,"pid":pid}));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    Err("Could not verify the new host. Check SkyStrike before retrying.".into())
+}
+pub fn run(command: Command) -> Output {
+    match command {
+        Command::Daemon { action } | Command::Services { action } => service(action),
+        Command::Task { action } => task(action),
+        Command::Tui => {
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                return Err("Interactive terminal required. Try attach --once /status".into());
+            }
+            let result = super::run_attach(
+                &super::AttachCliOptions {
+                    endpoint: Some(DEFAULT_ATTACH_PIPE_NAME.into()),
+                    ..Default::default()
+                },
+                false,
+            );
+            if result != super::ExitStatusCode::Ok {
+                return Err("Host unavailable".into());
+            }
+            Ok(json!({"detached":true}))
+        }
+    }
+}
+
+fn task(action: Task) -> Output {
+    let (dir, _guard) = storage("operator-tasks")?;
+    let mut store = TaskStore::open(&dir).map_err(err)?;
+    let id = match &action {
+        Task::List => {
+            return Ok(json!(
+                store
+                    .list_tasks()
+                    .into_iter()
+                    .map(|r| json!({"id":r.task_id,"revision":r.revision,"status":r.status}))
+                    .collect::<Vec<_>>()
+            ));
+        }
+        Task::Start { query } => {
+            if query.len() > 4096
+                || query.chars().any(char::is_control)
+                || contains_sensitive_memory(query)
+            {
+                return Err("Sensitive, multiline or oversized request rejected".into());
+            }
+            let id = format!("draft-{}-{}", now(), std::process::id());
+            let row = store
+                .create_task(&id, query, "sequential", now())
+                .map_err(err)?;
+            let row = store
+                .edit_draft(
+                    &id,
+                    row.revision,
+                    None,
+                    TaskStatus::AwaitingInput,
+                    "draft created",
+                    now(),
+                )
+                .map_err(err)?;
+            return Ok(
+                json!({"id":id,"status":row.status,"executed":false,"next":format!("task review {id}")}),
+            );
+        }
+        Task::Plan { id }
+        | Task::Result { id }
+        | Task::Status { id }
+        | Task::Events { id, .. }
+        | Task::Pause { id }
+        | Task::Resume { id }
+        | Task::Stop { id }
+        | Task::Inject { id, .. }
+        | Task::Feedback { id, .. }
+        | Task::Respond { id, .. }
+        | Task::Destroy { id }
+        | Task::Review { id } => id.clone(),
+    };
+    let row = store.get_task(&id).cloned().ok_or("Unknown task")?;
+    let (status, query, reason) = match action {
+        Task::Events { after, .. } => return Ok(json!(store.events_after(&id, after))),
+        Task::Status { .. } | Task::Result { .. } => {
+            return Ok(
+                json!({"id":id,"status":row.status,"revision":row.revision,"summary":row.final_summary,"executed_by_cli":false}),
+            );
+        }
+        Task::Plan { .. } => {
+            let cmd = match_instant(&row.query, &InstantContext::default())
+                .ok_or("Needs interactive planning in SkyStrike")?;
+            return Ok(json!(
+                super::evaluate_commands([Ok(cmd)], Some(AgentMode::DryRun), PermissionMode::Auto)
+                    .0
+            ));
+        }
+        Task::Review { .. } => {
+            if row.status != TaskStatus::AwaitingInput {
+                return Err("Only active drafts can be offered".into());
+            }
+            if !matches!(ipc(ControlRequest::ReviewDraft{id:id.clone(),text:row.query})?,ControlResponse::StatusReport{state,..} if state=="draft_offered")
+            {
+                return Err("SkyStrike declined the draft".into());
+            }
+            (row.status, None, "draft offered to HUD")
+        }
+        Task::Destroy { .. } => {
+            store.destroy_closed(&id).map_err(err)?;
+            return Ok(json!({"destroyed":true}));
+        }
+        Task::Pause { .. } => (TaskStatus::Paused, None, "pause"),
+        Task::Resume { .. } => (TaskStatus::AwaitingInput, None, "resume"),
+        Task::Stop { .. } => (TaskStatus::Stopped, None, "stop"),
+        Task::Inject { text, .. } => (row.status, Some(text), "replace draft"),
+        Task::Respond { text, .. } | Task::Feedback { text, .. } => (
+            row.status,
+            Some(format!("{} {text}", row.query)),
+            "append response",
+        ),
+        Task::List | Task::Start { .. } => unreachable!(),
+    };
+    if query
+        .as_ref()
+        .is_some_and(|q| q.chars().any(char::is_control))
+    {
+        return Err("Invalid characters".into());
+    }
+    let updated = store
+        .edit_draft(&id, row.revision, query, status, reason, now())
+        .map_err(err)?;
+    Ok(json!({"id":id,"status":updated.status,"revision":updated.revision,"executed":false}))
+}

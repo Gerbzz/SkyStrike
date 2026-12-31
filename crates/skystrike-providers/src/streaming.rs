@@ -514,6 +514,128 @@ impl StreamingProviderClient {
         })
     }
 
+    /// Desktop planning is atomic. No partial streamed action can escape before
+    /// model identity, completion, and the entire tool batch have been checked.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn desktop_completion(
+        &self,
+        route: ProviderRoute,
+        base_url: Option<&str>,
+        api_key: Option<&str>,
+        model: &str,
+        system: &str,
+        history: &[ChatMessage],
+        user: &str,
+        image: &VisionAttachment,
+        motor: crate::native_tools::MotorTargetMode,
+    ) -> Result<identified::StreamCompletionResult, ProviderError> {
+        use crate::native_tools::{
+            FinishKind, ModelCompatibility, NativeToolCodec, ProviderWireDialect, SchemaCompat,
+            SchemaFallbackMode, ToolSchemaProfile, desktop_tool_declarations,
+        };
+        if !image.is_valid() || route.is_subscription() {
+            return Err(ProviderError::Config(
+                "Desktop tools require a valid frame and an HTTP model".into(),
+            ));
+        }
+        let started = Instant::now();
+        // Ollama's /v1 endpoint speaks OpenAI chat, not its native /api/chat format.
+        let dialect = if route == ProviderRoute::Ollama {
+            ProviderWireDialect::OpenAiChat
+        } else {
+            ProviderWireDialect::from_route(route, false)
+        };
+        let mut compat = ModelCompatibility::detect(dialect, model);
+        let mut declarations = desktop_tool_declarations(motor, ToolSchemaProfile::Compact, false);
+        declarations.retain(|d| {
+            matches!(
+                d["name"].as_str(),
+                Some(
+                    "click"
+                        | "text"
+                        | "key"
+                        | "wait"
+                        | "finish"
+                        | "inspect"
+                        | "move"
+                        | "drag"
+                        | "scroll"
+                )
+            )
+        });
+        let system = format!(
+            "{system}\nPrefer the supplied native functions for matching desktop actions. Function coordinates are fractions in [0,1]. Use a standalone finish call for completion. Never mix functions and markup."
+        );
+        let google = route == ProviderRoute::Google;
+        let mut body = if google {
+            google_generate_content_body(model, &system, history, user, image, self.effort)?
+        } else {
+            let mut b =
+                chat_body_with_vision(route, model, &system, history, user, Some(image), false)?;
+            self.apply_effort(&mut b, route, model);
+            b
+        };
+        let mut corrected = false;
+        loop {
+            body["tools"] = NativeToolCodec::encode_tools(dialect, &declarations, &compat, false);
+            let request = if google {
+                self.google_generate_request(base_url, api_key, model, &body)?
+            } else {
+                self.request(route, base_url, api_key, Some(&body))?
+            };
+            let response = request.send().await.map_err(transport_error)?;
+            let status = response.status();
+            if !status.is_success() {
+                if !corrected && matches!(status.as_u16(), 400 | 422) {
+                    let error = read_json(response).await?;
+                    if let Some(fallback) =
+                        SchemaCompat::classify_schema_rejection(status.as_u16(), &error, &compat)
+                    {
+                        match fallback {
+                            SchemaFallbackMode::FlatActions => compat.flat_actions = true,
+                            SchemaFallbackMode::OmitPatterns => compat.omit_tool_patterns = true,
+                            SchemaFallbackMode::StripAdditionalProperties => {
+                                compat.strip_additional_properties = true
+                            }
+                        }
+                        corrected = true;
+                        continue;
+                    }
+                }
+                return Err(http_error(status));
+            }
+            let payload = read_json(response).await?;
+            let served = if google {
+                payload["modelVersion"].as_str()
+            } else {
+                response_model(&payload, route == ProviderRoute::Anthropic)?
+            };
+            if served.is_none_or(|id| !probe_model_matches(route, model, id)) {
+                return Err(ProviderError::Transport(
+                    "Missing or unexpected serving model identity".into(),
+                ));
+            }
+            let turn = NativeToolCodec::decode_response(dialect, &payload)?;
+            let clean = matches!(
+                turn.finish_kind,
+                Some(FinishKind::Complete | FinishKind::ToolCalls)
+            ) && payload.get("error").is_none();
+            let text = if !clean {
+                String::new()
+            } else if !turn.calls.is_empty() {
+                json!({"tool_calls":turn.calls}).to_string()
+            } else {
+                turn.text
+            };
+            return Ok(identified::StreamCompletionResult {
+                served_model: served.map(str::to_owned),
+                completed_cleanly: clean && !text.trim().is_empty(),
+                text,
+                latency_ms: started.elapsed().as_millis().min(u32::MAX as u128) as u32,
+            });
+        }
+    }
+
     fn google_generate_request(
         &self,
         base_url: Option<&str>,
@@ -531,7 +653,12 @@ impl StreamingProviderClient {
         {
             return Err(ProviderError::Config("Invalid Google model ID".into()));
         }
-        let url = format!("{native_base}/models/{bare_model}:streamGenerateContent?alt=sse");
+        let method = if body.get("tools").is_some() {
+            "generateContent"
+        } else {
+            "streamGenerateContent?alt=sse"
+        };
+        let url = format!("{native_base}/models/{bare_model}:{method}");
         let client = self.client_for(&url)?;
         let mut req = client.post(&url).json(body);
         if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
@@ -1895,6 +2022,44 @@ mod tests {
 
     // Real loopback HTTP including request paths, headers and framing. Never
     // contacts a configured provider or reads any API keys.
+    #[tokio::test]
+    async fn desktop_tool_request_receives_atomic_calls_and_rejects_wrong_model() {
+        for (served, finish) in [
+            ("fixture", "tool_calls"),
+            ("other", "tool_calls"),
+            ("fixture", "length"),
+        ] {
+            let wire = json!({"model":served,"choices":[{"finish_reason":finish,"message":{"role":"assistant","tool_calls":[{"id":"local","type":"function","function":{"name":"wait","arguments":"{\"ms\":100}"}}]}}]});
+            let (base, request) = server(200, "application/json", &wire.to_string()).await;
+            let r = StreamingProviderClient::new()
+                .desktop_completion(
+                    ProviderRoute::LmStudio,
+                    Some(&base),
+                    None,
+                    "fixture",
+                    "system",
+                    &[],
+                    "synthetic",
+                    &VisionAttachment::new(vec![255, 216, 255, 217], 1, 1),
+                    crate::native_tools::MotorTargetMode::Unspecified,
+                )
+                .await;
+            let http = request.await.unwrap();
+            assert!(
+                http.contains("\"tools\":")
+                    && http.contains("\"click\"")
+                    && http.contains("\"stream\":false")
+            );
+            if served == "other" {
+                assert!(r.is_err());
+                continue;
+            }
+            let reply = r.unwrap();
+            assert_eq!(reply.completed_cleanly, finish == "tool_calls");
+            assert_eq!(reply.text.contains("wait"), reply.completed_cleanly);
+        }
+    }
+
     async fn server(
         code: u16,
         mime: &str,

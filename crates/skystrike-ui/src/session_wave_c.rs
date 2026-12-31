@@ -189,6 +189,20 @@ impl VlmGrounder for LocalZoomVlmGrounder {
                 )
                 .map_err(|e| ProviderError::Transport(e.to_string()))?;
             let Some(best) = res.match_query(&req.query).into_iter().next() else {
+                if let Ok(url) = std::env::var("SKYSTRIKE_DEXTER_URL") {
+                    let motor = skystrike_providers::dexter::DexterClient::new(&url)
+                        .map_err(|e| ProviderError::Config(e.into()))?;
+                    if let Some(point) = motor
+                        .locate(&req)
+                        .await
+                        .map_err(|e| ProviderError::Transport(e.into()))?
+                    {
+                        return Ok(VlmLocateResponse::Target {
+                            point,
+                            bounds: None,
+                        });
+                    }
+                }
                 return Ok(VlmLocateResponse::NotFound);
             };
             let (lx, ly) = best.center();
@@ -1204,6 +1218,12 @@ impl SessionWaveCEngine {
     /// Evaluates completion through the independent evidence-cited [`Assessor`] gate, composing
     /// with SkyStrike's existing Visual Quality Critic verdict and blocking completion while any
     /// async ConPTY operation lacks a settled integer exit code.
+    pub fn has_settled_evidence(&self, id: &str) -> bool {
+        self.step_records.get(id).is_some_and(|r| {
+            r.is_eligible_step() && r.observations.iter().any(|o| o.is_eligible_observation())
+        })
+    }
+
     pub fn assess_completion(
         &mut self,
         claimed_summary: &str,
@@ -1233,12 +1253,7 @@ impl SessionWaveCEngine {
             (ids, r)
         };
 
-        // Ensure at least one eligible observation exists ONLY when an ad-hoc turn (no active
-        // plan DAG) settled cleanly without an explicit step record.
-        if !has_active_plan && self.step_records.is_empty() && self.async_ops.is_empty() {
-            self.record_step_evidence("turn", "desktop_observe", claimed_summary, None);
-        }
-
+        // A model's own completion claim is never an observation.
         let all_citations: Vec<EvidenceCitation> = self
             .step_records
             .values()
@@ -1465,6 +1480,13 @@ impl SessionWaveCEngine {
     /// Attempts to decode a native JSON tool-call response (using `RoleCompatibilityTable`,
     /// `decode_json_strings_for_tool`, and `validate_tool_batch`) into SkyStrike `ActionCommand`s
     /// when a model emits structured JSON tool calls instead of `<actions>` DSL.
+    pub fn native_motor_mode(&self) -> MotorTargetMode {
+        match self.role_router.motor_mode {
+            MotorMode::Grounded => MotorTargetMode::Grounded,
+            MotorMode::Direct => MotorTargetMode::Unspecified,
+        }
+    }
+
     pub fn try_decode_native_tool_json(
         &self,
         route: ProviderRoute,
@@ -1485,13 +1507,13 @@ impl SessionWaveCEngine {
         let raw_calls: Vec<NativeToolCall> = if let Some(arr) = parsed.as_array() {
             arr.iter()
                 .enumerate()
-                .filter_map(|(i, v)| extract_tool_call_from_json(i, v))
-                .collect()
+                .map(|(i, v)| extract_tool_call_from_json(i, v))
+                .collect::<Option<Vec<_>>>()?
         } else if let Some(arr) = parsed.get("tool_calls").and_then(Value::as_array) {
             arr.iter()
                 .enumerate()
-                .filter_map(|(i, v)| extract_tool_call_from_json(i, v))
-                .collect()
+                .map(|(i, v)| extract_tool_call_from_json(i, v))
+                .collect::<Option<Vec<_>>>()?
         } else {
             let single = extract_tool_call_from_json(0, &parsed)?;
             vec![single]
@@ -1534,8 +1556,43 @@ impl SessionWaveCEngine {
         let mw = (monitor_rect[2] - monitor_rect[0]).max(1) as f64;
         let mh = (monitor_rect[3] - monitor_rect[1]).max(1) as f64;
         let mut out = Vec::new();
+        let point = |v: &Value| {
+            let (x, y) = extract_json_norm_point(v)?;
+            ((0.0..=1.0).contains(&x) && (0.0..=1.0).contains(&y)).then(|| {
+                (
+                    monitor_rect[0] + (x * (mw - 1.)).round() as i32,
+                    monitor_rect[1] + (y * (mh - 1.)).round() as i32,
+                )
+            })
+        };
         for call in validated {
+            let before = out.len();
             match call.canonical_name.as_str() {
+                "scroll" => {
+                    let (x, y) = point(&call.arguments["target"])?;
+                    let d = call.arguments["delta"].as_i64()?;
+                    if d == 0 || !(-20..=20).contains(&d) {
+                        return None;
+                    }
+                    out.push(ActionCommand::Scroll {
+                        x: Some(x),
+                        y: Some(y),
+                        dx: 0,
+                        dy: d as i32 * 120,
+                    });
+                }
+                "move" => {
+                    let (x, y) = point(&call.arguments["target"])?;
+                    out.push(ActionCommand::Move { x, y });
+                }
+                "drag" => {
+                    let (x1, y1) = point(&call.arguments["from"])?;
+                    let (x2, y2) = point(&call.arguments["to"])?;
+                    out.push(ActionCommand::Drag { x1, y1, x2, y2 });
+                }
+                "inspect" => out.push(ActionCommand::Look {
+                    reason: "Inspect desktop".into(),
+                }),
                 "click" => {
                     if self
                         .role_router
@@ -1561,11 +1618,7 @@ impl SessionWaveCEngine {
                             button,
                             count,
                         });
-                    } else if let Some((nx, ny)) =
-                        extract_json_norm_point(&call.arguments["target"])
-                    {
-                        let x = monitor_rect[0] + (nx * (mw - 1.0)).round() as i32;
-                        let y = monitor_rect[1] + (ny * (mh - 1.0)).round() as i32;
+                    } else if let Some((x, y)) = point(&call.arguments["target"]) {
                         let button = parse_json_button(call.arguments.get("button"));
                         let count = call
                             .arguments
@@ -1605,12 +1658,21 @@ impl SessionWaveCEngine {
                 }
                 "finish" => {
                     if let Some(s) = call.arguments.get("summary").and_then(Value::as_str) {
-                        out.push(ActionCommand::Done {
-                            summary: s.to_owned(),
+                        out.push(match call.arguments["status"].as_str()? {
+                            "completed" => ActionCommand::Done {
+                                summary: s.to_owned(),
+                            },
+                            "blocked" => ActionCommand::AskUser {
+                                question: s.to_owned(),
+                            },
+                            _ => return None,
                         });
                     }
                 }
-                _ => {}
+                _ => return None,
+            }
+            if out.len() == before {
+                return None;
             }
         }
         (!out.is_empty()).then_some(out)

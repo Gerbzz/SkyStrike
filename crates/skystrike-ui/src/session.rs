@@ -616,6 +616,7 @@ pub enum LiveSessionCommand {
     SetPttPressed(bool),
     FeedTestAudioChunk(Vec<i16>),
     SubmitTextTurn(String),
+    ReviewDraft(Option<(String, String)>),
     BadgesDisplayed(Option<u64>),
     ClickBadge(BadgeTarget),
     SetTheme(ThemeChoice),
@@ -854,6 +855,7 @@ pub struct LiveSessionSnapshot {
     pub discovered_models: Vec<DiscoveredModel>,
     pub configured_routes: Vec<ProviderRoute>,
     pub provider_notice: Option<String>,
+    pub operator_draft: Option<(String, String)>,
     pub auto_detecting_provider: bool,
     pub codex_available: bool,
     pub show_numbers: bool,
@@ -1022,6 +1024,7 @@ impl LiveSessionSnapshot {
             discovered_models: vec![],
             configured_routes: vec![],
             provider_notice: None,
+            operator_draft: None,
             auto_detecting_provider: live,
             codex_available: false,
             last_transcript: String::new(),
@@ -1231,6 +1234,8 @@ impl VisionGeometry {
 
 #[derive(Default)]
 struct Shutdown {
+    close_requested: bool,
+    host_ctx: Option<egui::Context>,
     signal: Option<Arc<dyn Fn() + Send + Sync>>,
     render_stop: Arc<AudioStop>,
     deadline: Option<Instant>,
@@ -1270,7 +1275,7 @@ fn project_runtime_snapshot(
         live,
         revision,
         current_epoch_ms(),
-        skystrike_core::i18n::Locale::En,
+        crate::text_measure::locale(),
         phase,
         crate::snapshot::empty_telemetry_snapshot(),
     )
@@ -1370,6 +1375,62 @@ fn spawn_attach_control_listener(
                                 false,
                             )
                         }
+
+                        ControlRequest::CheckAccess { host_pid, drive } => {
+                            let s = snapshot.lock();
+                            let available = host_pid == std::process::id()
+                                && !paused
+                                && !stopped
+                                && !s.busy
+                                && !s.listening
+                                && !s.safe_check
+                                && !safety_hooks.is_aborted()
+                                && !safety_hooks.physical_takeover_detected()
+                                && s.private_target.is_none()
+                                && s.mode != AgentMode::Background
+                                && s.settings.boundaries == BoundariesConfig::default()
+                                && (!drive
+                                    || (s.mode == AgentMode::Drive
+                                        && s.permission != PermissionMode::RequestReview));
+                            (
+                                if available {
+                                    ControlResponse::Pong { pid: host_pid }
+                                } else {
+                                    ControlResponse::Error(
+                                        "Host busy, paused or restricted by privacy or mode".into(),
+                                    )
+                                },
+                                false,
+                                false,
+                            )
+                        }
+                        ControlRequest::ReviewDraft { id, text } => {
+                            let accepted = !paused
+                                && !stopped
+                                && !snapshot.lock().busy
+                                && !id.is_empty()
+                                && id.len() <= 64
+                                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                                && !text.trim().is_empty()
+                                && text.len() <= 4096
+                                && !text.chars().any(char::is_control)
+                                && !skystrike_core::memory_store::contains_sensitive_memory(&text)
+                                && tx
+                                    .send(LiveSessionCommand::ReviewDraft(Some((id, text))))
+                                    .is_ok();
+                            (
+                                if accepted {
+                                    ControlResponse::StatusReport {
+                                        state: "draft_offered".into(),
+                                        paused: false,
+                                    }
+                                } else {
+                                    ControlResponse::Error("Draft rejected".into())
+                                },
+                                false,
+                                false,
+                            )
+                        }
                         ControlRequest::Status => {
                             let state_str = if stopped {
                                 "stopped"
@@ -1406,6 +1467,17 @@ fn spawn_attach_control_listener(
                         let _ = server.write_message(&encoded, 1_000);
                     }
                     if should_exit {
+                        // Close the native host as well as its actor. The launcher must
+                        // be able to reacquire the single-instance guard on restart.
+                        let context = {
+                            let mut state = shutdown.lock();
+                            state.close_requested = true;
+                            state.host_ctx.clone()
+                        };
+                        if let Some(ctx) = context {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            ctx.request_repaint();
+                        }
                         server.disconnect();
                         return;
                     }
@@ -1540,6 +1612,14 @@ impl LiveSessionHandle {
     }
     pub fn attach_egui_ctx(&self, ctx: egui::Context) {
         *self.repaint.lock() = Some(ctx.clone());
+        let closing = {
+            let mut state = self.shutdown.lock();
+            state.host_ctx = Some(ctx.clone());
+            state.close_requested
+        };
+        if closing {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
         ctx.request_repaint();
     }
     /// Attaches a shared [`OverlaySession`] so the session actor directly animates the living
@@ -2046,6 +2126,11 @@ struct Audio {
     stop_tx: mpsc::UnboundedSender<String>,
     stop_rx: mpsc::UnboundedReceiver<String>,
     mic_epoch: u64,
+    mic_retry: Option<Instant>,
+    mic_attempt: usize,
+    mic_last_packet: Option<Instant>,
+    endpoint: skystrike_voice::smart_turn::SmartTurnDetector,
+    endpoint_checked: bool,
     transcription: u64,
     utterance_gen: u64,
     early_stt_id: u64,
@@ -2127,6 +2212,11 @@ impl Audio {
             stop_tx,
             stop_rx,
             mic_epoch: 0,
+            mic_retry: None,
+            mic_attempt: 0,
+            mic_last_packet: None,
+            endpoint: skystrike_voice::smart_turn::SmartTurnDetector::new(Default::default()),
+            endpoint_checked: false,
             transcription: 0,
             utterance_gen: 0,
             early_stt_id: 0,
@@ -2152,6 +2242,8 @@ impl Audio {
     }
 
     fn reset_early_stt(&mut self) {
+        self.endpoint.reset();
+        self.endpoint_checked = false;
         self.utterance_gen = self.utterance_gen.wrapping_add(1);
         self.early_stt_gen = self.early_stt_gen.wrapping_add(1);
         self.early_stt_in_flight = false;
@@ -2165,6 +2257,7 @@ impl Audio {
     }
 
     fn invalidate_early_stt_on_resume(&mut self) {
+        self.endpoint_checked = false;
         self.early_stt_gen = self.early_stt_gen.wrapping_add(1);
         self.early_stt_in_flight = false;
         self.early_stt_result = None;
@@ -2246,6 +2339,9 @@ struct Desktop {
     policy_state: Mutex<PolicyState>,
     policy_regions: Mutex<RegionMap>,
     policy_step_seq: std::sync::atomic::AtomicU64,
+    policy_bound: Mutex<Option<skystrike_core::region_guard::BoundDecision>>,
+    scroll_target: Option<WindowIdentity>,
+    journal: crate::action_journal::Journal,
     scheduler: ResourceScheduler,
     active_resource_lease: Option<(SchedulerLease, Vec<ResourceKey>)>,
     idempotency: IdempotencyLedger<String>,
@@ -2253,6 +2349,7 @@ struct Desktop {
     dispatch_action_seq: u32,
     pending: Option<Pending>,
     click_progress: Option<Arc<AtomicU8>>,
+    click_observation: Option<Arc<AtomicU8>>,
     cancelled_clicks: Vec<CancelledClick>,
     // Require a new snapshot after activating the target, including for low-risk clicks.
     refreshing: Option<SnapshotRequest>,
@@ -2314,7 +2411,7 @@ fn independent(cmd: &ActionCommand) -> bool {
 fn matches_transition(cmd: &ActionCommand, target: &ForegroundTarget) -> bool {
     match cmd {
         ActionCommand::LaunchApp { target: app } => {
-            let stem = Path::new(app.trim().trim_matches('"'))
+            let stem = Path::new(app.trim().trim_matches('"').trim_end_matches(':'))
                 .file_stem()
                 .and_then(|s| s.to_str())
                 .unwrap_or_default();
@@ -2370,6 +2467,9 @@ impl Desktop {
             policy_state: Mutex::new(PolicyState::for_platform(EntryPlatform::Windows)),
             policy_regions: Mutex::new(RegionMap::new(&[])),
             policy_step_seq: std::sync::atomic::AtomicU64::new(1),
+            policy_bound: Mutex::new(None),
+            scroll_target: None,
+            journal: crate::action_journal::Journal::new(live),
             scheduler: ResourceScheduler::new(SchedulerConfig::default()),
             active_resource_lease: None,
             idempotency: IdempotencyLedger::new(IdempotencyConfig::default()),
@@ -2377,6 +2477,7 @@ impl Desktop {
             dispatch_action_seq: 0,
             pending: None,
             click_progress: None,
+            click_observation: None,
             cancelled_clicks: Vec::new(),
             refreshing: None,
             transition: None,
@@ -2405,6 +2506,7 @@ impl Desktop {
     }
 
     fn release_active_dispatch(&mut self, outcome: Result<&str, &str>) {
+        self.journal.settle(outcome.is_ok());
         if let Some((lease, keys)) = self.active_resource_lease.take() {
             if outcome.is_ok() && !keys.is_empty() {
                 let _ = self.scheduler.ensure_epoch_advance_many(
@@ -2632,7 +2734,6 @@ struct Session {
     round_saw_ask_user: bool,
     turn_ever_mutated: bool,
     turn_task_tier: TaskTier,
-    turn_requested_model: Option<String>,
     last_cmd_was_type: bool,
     auto_scroll_task: Option<AbortHandle>,
     pending_deictic_target: Option<(Instant, UiElement, Option<WindowIdentity>)>,
@@ -2662,6 +2763,8 @@ struct Session {
     live_bridge_last_transcript: String,
     replies: Vec<String>,
     spoken_reply_override: Option<String>,
+    spoken_history: Option<(u64, u64, String)>,
+    heard_cursor: Arc<Mutex<skystrike_voice::barge_in::SentenceCursor>>,
     history: VecDeque<ChatMessage>,
     instant: InstantContext,
     task_queue: VecDeque<QueuedTask>,
@@ -2688,8 +2791,18 @@ impl Session {
         let session_events =
             LocalSessionEvents::new(true, InstanceId(instance_bytes), "skystrike-live");
         let wave_c = SessionWaveCEngine::new(live, s.mode, Arc::clone(&hooks));
+        let mut audio = Audio::new(&s, render_stop);
+        if live
+            && let Some(path) = std::env::var_os("SKYSTRIKE_SMART_TURN_ONNX").map(PathBuf::from)
+            && (!path.is_absolute()
+                || !path.is_file()
+                || path.is_symlink()
+                || audio.endpoint.load_onnx_model(&path, 2).is_err())
+        {
+            tracing::warn!("SmartTurn model unavailable. Using the local prosody detector.");
+        }
         Self {
-            audio: Audio::new(&s, render_stop),
+            audio,
             desktop,
             live,
             _antigravity_guard: WarmAntigravityGuard(live),
@@ -2730,7 +2843,6 @@ impl Session {
             round_saw_ask_user: false,
             turn_ever_mutated: false,
             turn_task_tier: TaskTier::FastUi,
-            turn_requested_model: None,
             last_cmd_was_type: false,
             auto_scroll_task: None,
             pending_deictic_target: None,
@@ -2760,6 +2872,8 @@ impl Session {
             live_bridge_last_transcript: String::new(),
             replies: Vec::new(),
             spoken_reply_override: None,
+            spoken_history: None,
+            heard_cursor: Arc::default(),
             history: VecDeque::new(),
             instant: InstantContext::default(),
             task_queue: VecDeque::new(),
@@ -2820,6 +2934,9 @@ impl Session {
     }
 
     fn refresh_instant_context(&mut self) {
+        if self.desktop.scroll_target != self.desktop.target.as_ref().map(target_id) {
+            self.instant.last_scroll = None;
+        }
         self.instant.cursor_pos = current_cursor_pos();
         self.instant.now_secs = self.epoch.elapsed().as_secs_f64();
         self.instant.active_app = self.desktop.target.as_ref().map(|t| t.process_name.clone());
@@ -3170,7 +3287,11 @@ impl Session {
     }
 
     fn sync_caption_banner(&mut self) {
-        let next = desired_caption_banner(&self.s, self.hooks.is_aborted());
+        let next = if self.foreground_protection_state().1 {
+            None
+        } else {
+            desired_caption_banner(&self.s, self.hooks.is_aborted())
+        };
         if next != self.last_caption_banner {
             self.last_caption_banner = next.clone();
             self.emit_overlay(OverlayEffect::SetCaptionBanner(next));
@@ -3290,10 +3411,10 @@ impl Session {
             self.refresh_catalog(auto);
         }
         self.refresh_live_stream_availability();
-        self.maybe_prewarm_antigravity();
         if auto {
             self.discover(false);
-            if self.s.active_model.route.is_some() {
+            // A local desktop command must not consume subscription quota at startup.
+            if self.s.active_model.route.is_some_and(|r| r.is_local()) {
                 self.test_model();
             }
         } else {
@@ -3326,7 +3447,16 @@ impl Session {
                 }
                 self.sync_caption_banner();
                 if let Some(publisher) = &runtime_out {
-                    publisher.publish(project_runtime_snapshot(&self.s, 0));
+                    let mut runtime = project_runtime_snapshot(&self.s, 0);
+                    runtime.telemetry = self.wave_c.telemetry_snapshot();
+                    if self.s.busy
+                        && self.s.pending_confirmation.is_none()
+                        && let Some(cmd) = self.plan.front()
+                    {
+                        runtime.action_phase =
+                            Some(skystrike_core::i18n::ActionPhase::from_action_command(cmd));
+                    }
+                    publisher.publish(runtime);
                 }
                 *out.lock() = self.s.clone();
                 if let Some(c) = ctx.lock().as_ref() {
@@ -3349,8 +3479,12 @@ impl Session {
                 _ = tick.tick() => dirty = self.tick(),
                 Some(event) = self.rx.recv() => self.event(event),
                 pcm = self.audio.pcm.recv(), if self.audio.mic.is_some() => match pcm {
-                    Some(pcm) => self.audio_chunk(pcm),
-                    None => self.mic_error("The audio device disconnected.".into()),
+                    Some(pcm) => {
+                        self.audio.mic_last_packet=Some(Instant::now());
+                        self.audio.mic_attempt=0;
+                        self.audio_chunk(pcm);
+                    },
+                    None => self.retry_mic("The audio device disconnected.".into()),
                 }
             }
         }
@@ -3508,6 +3642,7 @@ impl Session {
             if self.s.busy {
                 self.cancel_turn("Model changed");
             }
+            self.spoken_history = None;
             self.history.clear();
             if self.s.active_model.is_verified() {
                 self.last_verified_model = Some(self.s.active_model.clone());
@@ -3628,6 +3763,7 @@ impl Session {
         }
         let Some(route) = candidate.route else { return };
         if candidate.remote_origin != origin || candidate.effective_locality() != locality {
+            self.spoken_history = None;
             self.history.clear();
         }
         candidate.locality = locality;
@@ -3674,6 +3810,9 @@ impl Session {
         use LiveSessionCommand::*;
         match cmd {
             Shutdown | StopAll => self.stop("Stopped. Input and playback cancelled."),
+            ReviewDraft(value) => {
+                self.s.operator_draft = value;
+            }
             SubmitTextTurn(text) => self.submit(&text, "Typed", 0.),
             BadgesDisplayed(generation) => self.s.badges_displayed(generation),
             ClickBadge(target) => self.submit_with_badge(
@@ -3720,6 +3859,7 @@ impl Session {
                 });
             }
             ClearPrivateTarget => {
+                self.spoken_history = None;
                 self.history.clear();
                 self.cancel_turn("Private target cleared. Choose Drive to control the foreground.");
                 self.s.private_target = None;
@@ -3751,10 +3891,29 @@ impl Session {
                     self.cancel_turn("Safety settings changed. Run the command again.");
                 }
                 if private_target != self.s.private_target {
+                    self.spoken_history = None;
                     self.history.clear();
                 }
                 let rebind = private_target != self.s.private_target
                     || (mode == AgentMode::Background && self.desktop.bound.is_none());
+                if mode != self.s.mode
+                    || private_target != self.s.private_target
+                    || permission != self.s.permission
+                {
+                    self.stop_auto_scroll();
+                    self.instant.last_scroll = None;
+                    self.s.status_message = match mode {
+                        AgentMode::Guide => "Guide · View only. Desktop actions need Drive.",
+                        AgentMode::Drive => {
+                            "Drive · Desktop control enabled. Press Esc twice to stop."
+                        }
+                        AgentMode::DryRun => "Dry-Run · Preview only. No input will be sent.",
+                        AgentMode::Background => {
+                            "Background · Only the selected private window can receive input."
+                        }
+                    }
+                    .into();
+                }
                 self.s.mode = mode;
                 self.s.permission = permission;
                 self.s.private_target = private_target;
@@ -3891,6 +4050,7 @@ impl Session {
                     if self.s.busy {
                         self.cancel_turn("Credentials changed");
                     }
+                    self.spoken_history = None;
                     self.history.clear();
                     self.s.settings.active_model.reset_verification();
                 }
@@ -3933,6 +4093,7 @@ impl Session {
                     if self.s.busy {
                         self.cancel_turn("Credentials changed");
                     }
+                    self.spoken_history = None;
                     self.history.clear();
                     self.s.settings.active_model.reset_verification();
                 }
@@ -3984,6 +4145,7 @@ impl Session {
                         self.cancel_turn("Cloud sharing disabled.");
                     }
                     self.s.settings.active_model.reset_verification();
+                    self.spoken_history = None;
                     self.history.clear();
                 }
                 self.sync_live_bridge();
@@ -4465,7 +4627,10 @@ impl Session {
                 let preferred = if !self.s.brain_chosen && self.s.active_model.route.is_none() {
                     d.preferred(&self.s.settings)
                 } else if unauthenticated_active {
-                    d.preferred_signed_in_cli(&self.s.settings)
+                    if d.preferred_signed_in_cli(&self.s.settings).is_some() {
+                        self.s.provider_notice=Some("Selected provider unavailable. Use the model picker to choose a signed-in alternative. Local commands still work.".into());
+                    }
+                    None
                 } else {
                     None
                 };
@@ -4485,8 +4650,9 @@ impl Session {
                     }
                     self.s.settings.active_model = model;
                     self.s.settings.brain_chosen = true;
-                    self.maybe_prewarm_antigravity();
-                    self.test_model();
+                    if pin.route.is_local() {
+                        self.test_model();
+                    }
                 }
                 self.sync_live_bridge();
             }
@@ -4508,6 +4674,7 @@ impl Session {
                 if id == self.turn && self.s.thinking_summary.is_some() =>
             {
                 self.task = None;
+                self.spoken_history = None;
                 self.history.clear();
                 self.s.settings.active_model.reset_verification();
                 self.s.settings.active_model.locality = locality;
@@ -4625,22 +4792,7 @@ impl Session {
                             self.finish("Model selection changed. No actions ran.".into(), false);
                             return;
                         };
-                        // When FastUi intentionally routes a turn to the lower-effort variant of
-                        // the user's selected Antigravity model (e.g. helium-medium -> helium-low),
-                        // verify against `self.turn_requested_model` while keeping the strict
-                        // serving-model guard intact against any unexpected substitution.
-                        let verification_served = match (
-                            reply.served_model.as_deref(),
-                            self.turn_requested_model.as_deref(),
-                            self.s.active_model.model_id.as_deref(),
-                        ) {
-                            (Some(served), Some(requested), Some(active))
-                                if served == requested && requested != active =>
-                            {
-                                Some(active.to_owned())
-                            }
-                            _ => reply.served_model.clone(),
-                        };
+                        let verification_served = reply.served_model.clone();
                         self.s
                             .settings
                             .active_model
@@ -4714,6 +4866,28 @@ impl Session {
                             settled_micro_usd,
                         );
                         self.s.session_cost_display = self.wave_c.formatted_spend();
+                        // Native JSON must be handled before the general prose fallback.
+                        let raw = reply.text.trim_start();
+                        if raw.starts_with('{') || raw.starts_with('[') {
+                            let rect = self
+                                .last_vision
+                                .map(|v| v.monitor_rect)
+                                .unwrap_or_else(primary_or_cursor_monitor_rect);
+                            if let Some(commands) = self.wave_c.try_decode_native_tool_json(
+                                route,
+                                &telemetry_model,
+                                raw,
+                                rect,
+                            ) {
+                                self.plan = commands.into();
+                                self.advance();
+                                return;
+                            }
+                            if raw.contains("\"tool_calls\"") || raw.contains("\"arguments\"") {
+                                self.finish("Invalid tool batch. No input sent.".into(), false);
+                                return;
+                            }
+                        }
                         let parsed = if let Some(cap) = self.last_vision {
                             parse_planner_response_in_space(
                                 &reply.text,
@@ -4926,10 +5100,17 @@ impl Session {
                             .target_window_summary
                             .as_deref()
                             .unwrap_or("the target");
+                        let observed = self
+                            .desktop
+                            .click_observation
+                            .take()
+                            .map(|o| o.load(Ordering::Acquire));
                         let message = match &cmd {
-                            ActionCommand::LaunchApp { .. } | ActionCommand::OpenUrl { .. } => {
-                                humanize_command(&cmd)
-                            }
+                            _ if observed == Some(2) => "Click dispatched · target area changed".into(),
+                            _ if observed == Some(1) => "Click dispatched · no stable change near the target. Check the window before continuing.".into(),
+                            _ if observed.is_some() => "Click dispatched · could not verify the target area. Check the window before continuing.".into(),
+                            ActionCommand::LaunchApp { target } => format!("Asked Windows to open {}", target.trim_end_matches(':')),
+                            ActionCommand::OpenUrl { .. } => "Asked Windows to open the link".to_owned(),
                             ActionCommand::Wait { .. } => humanize_command(&cmd),
                             ActionCommand::ExpectWindow { title, .. } => {
                                 format!("Verified window “{title}”")
@@ -4946,7 +5127,11 @@ impl Session {
                             ActionCommand::CloseWindow { title } => {
                                 format!("Verified “{title}” closed")
                             }
-                            ActionCommand::Scroll { .. } => format!("Sent scroll to {app}"),
+                            ActionCommand::Scroll { dx, dy, .. } => {
+                                self.desktop.scroll_target = self.desktop.target.as_ref().map(target_id);
+                self.instant.last_scroll = Some((self.epoch.elapsed().as_secs_f64(), *dx, *dy));
+                                format!("Sent scroll to {app}")
+                            },
                             ActionCommand::Type { .. } | ActionCommand::TypeElement { .. } => {
                                 format!("Sent text to {app}")
                             }
@@ -4961,6 +5146,7 @@ impl Session {
                             after_window.as_ref(),
                         );
                         let hist_disp = match receipt {
+                            _ if observed.is_some() => HistoryDisposition::AppliedUnverified,
                             Some(VerificationReceipt::VerifiedExpectation { .. }) => {
                                 HistoryDisposition::Verified
                             }
@@ -4986,6 +5172,12 @@ impl Session {
                                 .position(|s| !s.completed)
                                 .map_or(1, |idx| idx + 1)
                         );
+                        if observed.is_some_and(|status| status != 2) {
+                            self.plan.clear();
+                            self.spoken_reply_override = Some(message.clone());
+                            self.finish(message, true);
+                            return;
+                        }
                         self.wave_c.record_step_evidence(
                             &active_step_id,
                             "desktop_act",
@@ -5099,12 +5291,14 @@ impl Session {
                             false,
                             false,
                         );
-                        self.wave_c.record_step_evidence(
-                            &outcome.evidence.step_id,
-                            &outcome.evidence.tool_name,
-                            &outcome.summary,
-                            outcome.async_op.clone(),
-                        );
+                        if outcome.resolved_click.is_none() {
+                            self.wave_c.record_step_evidence(
+                                &outcome.evidence.step_id,
+                                &outcome.evidence.tool_name,
+                                &outcome.summary,
+                                outcome.async_op.clone(),
+                            );
+                        }
                         self.round_steps.push(outcome.planner_note.clone());
                         self.append(outcome.summary);
                         if let Some((x, y, button, count)) = outcome.resolved_click {
@@ -5217,7 +5411,6 @@ impl Session {
                                 let request = self.turn_request.clone();
                                 self.plan_with_model(&request);
                             } else {
-                                self.work_verified_ok = true;
                                 let honest = format!("Incomplete after verification: {critique}");
                                 self.spoken_reply_override = Some(honest.clone());
                                 self.finish(honest, true);
@@ -5245,25 +5438,13 @@ impl Session {
                                 let request = self.turn_request.clone();
                                 self.plan_with_model(&request);
                             } else {
-                                self.work_verified_ok = true;
-                                let fallback = self
-                                    .pending_done_summary
-                                    .take()
-                                    .unwrap_or_else(|| "Finished.".into());
-                                self.spoken_reply_override = Some(fallback);
-                                self.finish(String::new(), true);
+                                self.finish_unverified();
                             }
                         }
                     },
                     Err(_) => {
                         // Never hang the session if the verifier encounters a transient error.
-                        self.work_verified_ok = true;
-                        let fallback = self
-                            .pending_done_summary
-                            .take()
-                            .unwrap_or_else(|| "Finished (verification unavailable).".into());
-                        self.spoken_reply_override = Some(fallback);
-                        self.finish(String::new(), true);
+                        self.finish_unverified();
                     }
                 }
             }
@@ -5290,6 +5471,7 @@ impl Session {
                 match result {
                     Ok(mic) => {
                         self.audio.mic = Some(mic);
+                        self.audio.mic_last_packet = Some(Instant::now());
                         self.s.listening = true;
                         self.s.mic_error = None;
                         if std::mem::take(&mut self.audio.released_while_opening) {
@@ -5307,7 +5489,20 @@ impl Session {
                         }
                         self.sync_live_bridge();
                     }
-                    Err(e) => self.mic_error(e),
+                    Err(e) => {
+                        let code = e
+                            .split_once("0x")
+                            .and_then(|(_, tail)| tail.get(..8))
+                            .and_then(|s| u32::from_str_radix(s, 16).ok());
+                        if code.is_some_and(|hr| {
+                            skystrike_voice::supervise::WasapiFailureKind::from_hresult(hr as i32)
+                                .is_recoverable()
+                        }) {
+                            self.retry_mic(e);
+                        } else {
+                            self.mic_error(e);
+                        }
+                    }
                 }
             }
             Event::Heard(_, Ok(output)) if is_stop_command(&output.text) => {
@@ -5381,6 +5576,7 @@ impl Session {
             }
             Event::Playback(id, turn, sample, result) if id == self.audio.playback => {
                 self.audio.speech_task = None;
+                self.settle_spoken_history();
                 let voice = self.s.voice_label().to_owned();
                 self.s.speaking = false;
                 self.s.active_spoken_reply = None;
@@ -5616,7 +5812,34 @@ impl Session {
         });
     }
 
+    // A disconnected endpoint discards incomplete speech. Never reopen a practice
+    // capture, a push-to-talk gesture, or a microphone after the user stopped it.
+    fn retry_mic(&mut self, reason: String) {
+        let attempt = self.audio.mic_attempt;
+        let policy = skystrike_voice::supervise::WasapiSupervisePolicy::default();
+        if self.s.safe_check || self.s.ptt_mode || self.s.ptt_pressed || self.hooks.is_aborted() {
+            self.mic_error(reason);
+            return;
+        }
+        let Some(delay) = policy.backoff_for_attempt(attempt) else {
+            self.mic_error(reason);
+            return;
+        };
+        self.close_mic();
+        self.audio.mic_attempt = attempt + 1;
+        self.audio.mic_retry = Some(Instant::now() + delay);
+        self.s.listening = true;
+        self.s.status_message = format!(
+            "Reconnecting microphone ({}/{})",
+            attempt + 1,
+            policy.max_retries()
+        );
+    }
+
     fn close_mic(&mut self) {
+        self.audio.mic_retry = None;
+        self.audio.mic_last_packet = None;
+        self.audio.mic_attempt = 0;
         self.stop_live_bridge();
         self.audio.mic_epoch += 1;
         self.audio.transcription += 1;
@@ -5836,8 +6059,9 @@ impl Session {
             self.desktop.driving = false;
             return;
         }
-        let label = humanize_command(&cmd);
+        let label = plain_action(&cmd);
         self.turn += 1;
+        self.begin_turn_authority(GrantOwner::Voice);
         self.wave_c.sync_game_motor_turn();
         self.model_turn = false;
         self.turn_request = label.clone();
@@ -5917,6 +6141,15 @@ impl Session {
         };
         if *early_gen != self.audio.early_stt_gen || !is_complete_spoken_sentence(&out.text) {
             return false;
+        }
+        if self.live {
+            if self.audio.endpoint_checked {
+                return false;
+            }
+            self.audio.endpoint_checked = true;
+            if !self.audio.endpoint.predict_endpoint().is_complete {
+                return false;
+            }
         }
         let (_, out) = self
             .audio
@@ -6074,6 +6307,7 @@ impl Session {
             let _ = bridge.send_mic_pcm16(&pcm);
             return;
         }
+        self.audio.endpoint.push_pcm16(&pcm);
         let chunk_ms = (((pcm.len() as u64) * 1000) / 16_000).max(1) as u32;
         if vad_active {
             if chunk_voiced {
@@ -6316,7 +6550,56 @@ impl Session {
         }
     }
 
+    fn commit_exchange(&mut self, turn: u64, transcript_for_projection: String, reply: String) {
+        for (role, content) in [
+            ("user", transcript_for_projection.as_str()),
+            ("assistant", reply.as_str()),
+        ] {
+            self.history.push_back(ChatMessage {
+                role: role.into(),
+                content: truncate_preview(content, 4096),
+            });
+        }
+        while self.history.len() > 12 {
+            self.history.pop_front();
+        }
+        let _ = self.wave_c.record_settled_exchange(
+            turn,
+            &transcript_for_projection,
+            &reply,
+            0,
+            transcript_for_projection.len() / 4,
+            reply.len() / 4,
+        );
+        self.s.session_cost_display = self.wave_c.formatted_spend();
+    }
+    fn settle_spoken_history(&mut self) {
+        use skystrike_voice::barge_in::{PlaybackKey, PlaybackPosition};
+        let Some((turn, output, user)) = self.spoken_history.take() else {
+            return;
+        };
+        if output != self.audio.playback || self.foreground_protection_state().1 {
+            return;
+        }
+        let key = PlaybackKey::new(turn, output);
+        let prefix = self
+            .heard_cursor
+            .lock()
+            .ok()
+            .map(|cursor| {
+                let drained = PlaybackPosition::confirmed(key, cursor.submitted_samples());
+                cursor.settle(key, Some(drained)).text
+            })
+            .unwrap_or_default();
+        if !prefix.is_empty() {
+            if let Some(row) = self.s.turn_log.iter_mut().find(|r| r.id == turn) {
+                row.spoken_reply = Some(prefix.clone());
+            }
+            self.commit_exchange(turn, user, prefix);
+        }
+    }
     fn interrupt_speech(&mut self) {
+        self.settle_spoken_history();
         self.audio.silence();
         self.s.active_spoken_reply = None;
         for row in &mut self.s.turn_log {
@@ -6358,7 +6641,8 @@ impl Session {
         } else {
             speaker
         };
-        let playback = speaker.speak_and_wait(text);
+        self.heard_cursor = Arc::default();
+        let playback = speaker.speak_tracked(text, self.heard_cursor.clone());
         self.audio.speech_task = Some(
             tokio::spawn(async move {
                 let result = playback.await.map_err(|e| e.to_string());
@@ -6486,6 +6770,24 @@ impl Session {
             return true;
         }
         let mut changed = self.reconcile_cancelled_clicks();
+        if self.audio.mic.is_some()
+            && self
+                .audio
+                .mic_last_packet
+                .is_some_and(|t| t.elapsed() >= skystrike_voice::supervise::PACKET_TIMEOUT)
+        {
+            self.retry_mic("Microphone stopped delivering audio.".into());
+            changed = true;
+        }
+        if self.audio.mic_retry.is_some_and(|t| Instant::now() >= t) {
+            self.audio.mic_retry = None;
+            if self.s.listening && !self.hooks.is_aborted() {
+                self.listen();
+            } else {
+                self.close_mic();
+            }
+            changed = true;
+        }
         if self.wave_c.tick_game_motor(Instant::now()).is_some() {
             changed = true;
         }
@@ -6537,6 +6839,21 @@ impl Session {
                     self.desktop.launch = None;
                     self.s.turn_log[0].commands_executed += 1;
                     let app = self.s.target_window_summary.as_deref().unwrap_or("window");
+                    let step = self
+                        .s
+                        .active_plan_steps
+                        .iter()
+                        .position(|s| !s.completed)
+                        .unwrap_or(0)
+                        + 1;
+                    self.wave_c.record_step_evidence(
+                        &format!("s{step}"),
+                        "verified_window",
+                        app,
+                        None,
+                    );
+                    self.turn_ever_mutated = true;
+                    self.round_mutated = true;
                     self.append(if matches!(cmd, ActionCommand::LaunchApp { .. }) {
                         format!("Verified {app} opened")
                     } else {
@@ -6585,6 +6902,9 @@ impl Session {
     }
 
     fn stop(&mut self, message: &str) {
+        if self.audio.mic_retry.is_some() || self.audio.mic_attempt > 0 {
+            self.close_mic();
+        }
         self.wave_c.emergency_relinquish();
         self.stop_auto_scroll();
         self.clear_task_queue();
@@ -6704,6 +7024,7 @@ impl Session {
     }
 
     fn cancel_turn(&mut self, message: &str) {
+        self.instant.last_scroll = None;
         self.wave_c.emergency_relinquish();
         self.clear_task_queue();
         self.reset_stream_state();
@@ -7009,7 +7330,7 @@ impl Session {
             return;
         }
         self.turn += 1;
-        self.begin_turn_authority(if source.eq_ignore_ascii_case("voice") {
+        self.begin_turn_authority(if source != "Typed" {
             GrantOwner::Voice
         } else {
             GrantOwner::Tui
@@ -7215,6 +7536,32 @@ impl Session {
     }
 
     fn evaluate_boundary_policy(&self, cmd: &ActionCommand) -> BoundaryDecision {
+        self.boundary_check(cmd, false)
+    }
+
+    fn scroll_point(&self) -> Option<(i32, i32)> {
+        let window = self.desktop.target.as_ref().map(target_id)?;
+        if let Some(pos) =
+            current_cursor_pos().filter(|&(x, y)| point_on_target(x, y, Some(window)))
+        {
+            return Some(pos);
+        }
+        #[cfg(all(windows, not(feature = "portable-backend")))]
+        {
+            skystrike_win::input::window_center_point(window.hwnd)
+                .filter(|&(x, y)| point_on_target(x, y, Some(window)))
+        }
+        #[cfg(any(not(windows), feature = "portable-backend"))]
+        {
+            None
+        }
+    }
+
+    fn boundary_check(&self, cmd: &ActionCommand, recheck: bool) -> BoundaryDecision {
+        let Ok(mut slot) = self.desktop.policy_bound.lock() else {
+            return BoundaryDecision::Deny(PolicyReason::BoundaryUnresolved);
+        };
+        let previous = slot.take();
         let policy_action = match cmd {
             ActionCommand::Click { x, y, .. }
             | ActionCommand::DoubleClick { x, y }
@@ -7228,9 +7575,28 @@ impl Session {
                 (Some(&from), Some(&to)) => PolicyAction::Drag { from, to },
                 _ => PolicyAction::ReadOnly,
             },
-            ActionCommand::Scroll { x, y, .. } => PolicyAction::Scroll {
-                at: (x.unwrap_or(0), y.unwrap_or(0)),
-            },
+            ActionCommand::ClickElement { .. } | ActionCommand::InvokeElement { .. } => {
+                match target_element(cmd, &self.s.latest_ui_elements) {
+                    Some(el) => PolicyAction::Click { at: el.center() },
+                    None => return BoundaryDecision::Deny(PolicyReason::BoundaryUnresolved),
+                }
+            }
+            ActionCommand::Scroll { .. } | ActionCommand::AutoScroll { .. } => {
+                let at = match cmd {
+                    ActionCommand::Scroll {
+                        x: Some(x),
+                        y: Some(y),
+                        ..
+                    } => Some((*x, *y)),
+                    _ => self.scroll_point(),
+                };
+                if !self.desktop.policy_gate.settings.blocked_regions.is_empty() && at.is_none() {
+                    return BoundaryDecision::Deny(PolicyReason::BoundaryUnresolved);
+                }
+                PolicyAction::Scroll {
+                    at: at.unwrap_or_default(),
+                }
+            }
             ActionCommand::Type { .. } | ActionCommand::TypeElement { .. } => PolicyAction::Text,
             ActionCommand::Press { combo } => PolicyAction::Key {
                 combo: combo.clone(),
@@ -7294,7 +7660,7 @@ impl Session {
             degraded_reason: None,
         });
         let step_id = self.desktop.policy_step_seq.fetch_add(1, Ordering::Relaxed);
-        let request = PolicyRequest {
+        let mut request = PolicyRequest {
             step_id,
             action: policy_action,
             target: PolicyTarget {
@@ -7321,23 +7687,33 @@ impl Session {
             },
             primary: true,
         }];
-        let pointer_start = current_cursor_pos().or(Some((vx, vy)));
-        let bound = if !self.desktop.policy_gate.settings.blocked_regions.is_empty() {
-            let Ok(regions) = self.desktop.policy_regions.lock() else {
-                return BoundaryDecision::Deny(PolicyReason::BoundaryUnresolved);
-            };
-            let ctx = RegionCheckContext {
+        let regions = match self.desktop.policy_regions.lock() {
+            Ok(r) => r,
+            Err(_) => return BoundaryDecision::Deny(PolicyReason::BoundaryUnresolved),
+        };
+        let ctx = (!self.desktop.policy_gate.settings.blocked_regions.is_empty()).then(|| {
+            RegionCheckContext {
                 regions: &regions,
                 monitors: &monitors,
-                pointer_start,
+                pointer_start: current_cursor_pos(),
+            }
+        });
+        if recheck {
+            let Some(bound) = previous else {
+                return BoundaryDecision::Deny(PolicyReason::BoundaryUnresolved);
             };
-            self.desktop
+            request.step_id = bound.request().step_id;
+            request.expires_at = bound.expires_at();
+            return self
+                .desktop
                 .policy_gate
-                .admit(&mut state, request, Some(ctx))
-        } else {
-            self.desktop.policy_gate.admit(&mut state, request, None)
-        };
-        bound.decision()
+                .recheck_on(&mut state, &bound, &request, ctx, Instant::now())
+                .unwrap_or(BoundaryDecision::Deny(PolicyReason::BoundaryUnresolved));
+        }
+        let bound = self.desktop.policy_gate.admit(&mut state, request, ctx);
+        let result = bound.decision();
+        *slot = Some(bound);
+        result
     }
 
     fn action_policy(&self, cmd: &ActionCommand) -> SafetyDecision {
@@ -7530,6 +7906,10 @@ impl Session {
             self.last_vision,
         ));
         let operation = plain_action(cmd);
+        if let ActionCommand::Scroll { dx, dy, .. } = cmd {
+            self.desktop.scroll_target = self.desktop.target.as_ref().map(target_id);
+            self.instant.last_scroll = Some((self.epoch.elapsed().as_secs_f64(), *dx, *dy));
+        }
         self.append(match decision {
             SafetyDecision::RequireConfirm {
                 tier: safety::RiskTier::Tier3Critical,
@@ -7602,7 +7982,19 @@ impl Session {
             | ProbeResult::Offline(e) => e.as_str(),
             _ => "No answer received.",
         };
-        let message = format!("Model request failed: {reason}");
+        let detail = if ["quota", "429", "rate limit", "resource_exhausted"]
+            .iter()
+            .any(|s| reason.to_ascii_lowercase().contains(s))
+        {
+            "Provider limit reached. Choose another connected model or wait for the limit to reset."
+                .to_owned()
+        } else {
+            format!(
+                "Model request failed: {}",
+                truncate_preview(&redact_provider_text(reason), 220)
+            )
+        };
+        let message = format!("{detail} Local commands still work.");
         self.s.settings.active_model.apply_verification(failure);
         self.s.provider_notice = Some(message.clone());
         self.finish(message, false);
@@ -7644,18 +8036,8 @@ impl Session {
         }
         let round = self.round;
         let task_tier = self.turn_task_tier;
-        let base_name = model.model_id.clone().unwrap_or_default();
-        let name =
-            if self.live && route == ProviderRoute::AntigravityCli && task_tier == TaskTier::FastUi
-            {
-                antigravity_fast_model_for_tier(&base_name, task_tier)
-            } else {
-                base_name
-            };
-        self.turn_requested_model = Some(name.clone());
-        if self.live && task_tier == TaskTier::FastUi {
-            model.reasoning_effort = ReasoningEffort::Low;
-        }
+        // Fast UI prompts may be shorter, but the selected model and effort are authoritative.
+        let name = model.model_id.clone().unwrap_or_default();
         let system_prompt = system_prompt_for_tier(task_tier);
         let path = format!("{} / {name}", provider_name(route));
         self.model_turn = true;
@@ -7707,12 +8089,18 @@ impl Session {
         let prev_fp = self.prev_round_fp.clone();
         let no_change_streak = self.no_change_streak;
         self.wave_c.sync_active_brain_route(route, &name);
+        let native_motor = self.wave_c.native_motor_mode();
         let plan_summary = format_plan_steps_summary(&self.s.active_plan_steps);
         let verifier_feedback = self.last_verifier_feedback.clone();
         let brain_memory_snippet = self.wave_c.brain_memory_snippet(self.s.mode);
         let projected_context = self.wave_c.projected_context_summary(self.s.mode);
         let step_ledger_summary = self.wave_c.compact_step_ledger_summary();
         let session_meter = Arc::clone(&self.wave_c.session_meter);
+        let rail_config = skystrike_providers::input_rail::LocalRailProfile::effective(
+            &default_settings_path()
+                .with_file_name("guardrail")
+                .join("local.json"),
+        );
         let settled_costs = Arc::clone(&self.wave_c.settled_turn_costs);
         let pre_captured = if round <= 1
             && capture_live_vision
@@ -7734,6 +8122,20 @@ impl Session {
                 let client = (!route.is_subscription()).then(|| {
                     StreamingProviderClient::new().with_reasoning_effort(model.reasoning_effort)
                 });
+                use skystrike_providers::input_rail::{InputRailConfig,InputRailGuard};
+                let permitted=match rail_config {
+                    Ok(Some(remote)) if remote.enabled => {
+                        let config=InputRailConfig{remote:Some(remote),..Default::default()};
+                        match InputRailGuard::new(config) {
+                            Ok(guard) => guard.verify_benign_probe().await.is_ok() &&
+                                guard.check_text(&request_text).await.is_ok_and(|decision|decision.is_allowed()),
+                            Err(_)=>false
+                        }
+                    },
+                    Ok(_)=>true,
+                    Err(_)=>false,
+                };
+                if !permitted{let _=tx.send(Event::Planned(id,Err("Configured local input verifier unavailable or rejected the request. No model call made.".into())));return;}
                 let previous_origin = model.remote_origin.clone();
                 let previous_locality = model.effective_locality();
                 if let Some(client) = &client {
@@ -8035,6 +8437,8 @@ impl Session {
                     } else {
                         Err(format!("{} CLI was not found.", provider_name(route)))
                     }
+                } else if let Some(frame)=vision.as_ref() {
+                    client.as_ref().expect("HTTP client").desktop_completion(route,model.base_url.as_deref(),key.as_deref(),&name,system_prompt,&history,&prompt,frame,native_motor).await.map_err(|e|redact_provider_text(&e.to_string()))
                 } else {
                     client
                         .as_ref()
@@ -8074,23 +8478,34 @@ impl Session {
         );
     }
 
+    fn finish_unverified(&mut self) {
+        self.pending_done_summary = None;
+        self.work_verified_ok = false;
+        let message = String::from(
+            "I couldn’t verify completion. Please check the result before continuing.",
+        );
+        self.spoken_reply_override = Some(message.clone());
+        self.finish(message, true);
+    }
+
     fn verify_work_with_critic(&mut self, claimed_summary: String) {
         let mut model = self.s.active_model.clone();
         let Some(route) = model.route else {
-            self.work_verified_ok = true;
-            self.finish(claimed_summary, true);
+            self.finish_unverified();
             return;
         };
-        if !self.s.allows(&model) {
-            self.work_verified_ok = true;
-            self.finish(claimed_summary, true);
+        if !self.s.allows(&model)
+            || self.s.private_target.is_some()
+            || self.s.mode == AgentMode::Background
+            || self.foreground_protection_state().1
+        {
+            self.finish_unverified();
             return;
         }
         let name = model.model_id.clone().unwrap_or_default();
         let key = resolve_provider_api_key(&model, &self.keys);
         if route == ProviderRoute::AzureOpenAi && key.is_none() {
-            self.work_verified_ok = true;
-            self.finish(claimed_summary, true);
+            self.finish_unverified();
             return;
         }
         let status = format!(
@@ -8103,6 +8518,9 @@ impl Session {
         self.sync_caption_banner();
 
         let request_text = self.turn_request.clone();
+        let session_meter = Arc::clone(&self.wave_c.session_meter);
+        let locality = model.effective_locality();
+        let previous_origin = model.remote_origin.clone();
         let plan_summary = format_plan_steps_summary(&self.s.active_plan_steps);
         let baseline_fp = self.turn_baseline_fp.clone();
         let monitor_override = self.capture_monitor_override;
@@ -8164,6 +8582,11 @@ impl Session {
                 }
 
                 let full_critic_prompt = format!("{VISUAL_VERIFIER_PROMPT}\n\n{body}");
+
+                if vision.is_none(){let _=tx.send(Event::WorkVerified(id,Err("No current frame".into())));return;}
+                let Ok(mut meter)=SessionWaveCEngine::begin_metered_attempt(&session_meter,route,&name,locality,MeterRole::Verify).await else {
+                    let _=tx.send(Event::WorkVerified(id,Err("Verification budget unavailable".into())));return;
+                };
                 let result = if route.is_subscription() {
                     if let Some(bin) = subscription_binary(route) {
                         match route {
@@ -8205,7 +8628,6 @@ impl Session {
                                 .await
                             }
                         }
-                        .map(|r| r.text)
                         .map_err(|e| redact_provider_text(&e.to_string()))
                     } else {
                         Err("CLI unavailable".into())
@@ -8214,6 +8636,7 @@ impl Session {
                     let client = StreamingProviderClient::new()
                         .with_reasoning_effort(model.reasoning_effort);
                     let _ = client.refresh_locality(&mut model, key.as_deref()).await;
+                    if locality!=model.effective_locality() || previous_origin!=model.remote_origin{let _=tx.send(Event::WorkVerified(id,Err("Verifier destination changed".into())));return;}
                     client
                         .stream_sse_chat_completion_with_vision(
                             route,
@@ -8227,10 +8650,16 @@ impl Session {
                             |_| {},
                         )
                         .await
-                        .map(|r| r.text)
                         .map_err(|e| redact_provider_text(&e.to_string()))
                 };
 
+                let result=result.and_then(|reply|{
+                    meter.observe_usage(MeterUsage{input_tokens:full_critic_prompt.len().div_ceil(4) as u64,output_tokens:reply.text.len().div_ceil(4) as u64,..Default::default()});
+                    let _=meter.settle_now();
+                    model.apply_verification(ProbeResult::completed(reply.latency_ms,now_epoch_ms()/1000,reply.served_model));
+                    if !reply.completed_cleanly|| !model.is_verified(){return Err("Unverified critic result".to_owned());}
+                    Ok(reply.text)
+                });
                 let _ = tx.send(Event::WorkVerified(id, result));
             })
             .abort_handle(),
@@ -8294,29 +8723,7 @@ impl Session {
         );
         let reply = row.action_summary.clone();
         let transcript_for_projection = row.transcript.clone();
-        if speak && self.model_turn {
-            for (role, content) in [
-                ("user", transcript_for_projection.as_str()),
-                ("assistant", reply.as_str()),
-            ] {
-                self.history.push_back(ChatMessage {
-                    role: role.into(),
-                    content: truncate_preview(content, 4096),
-                });
-            }
-            while self.history.len() > 12 {
-                self.history.pop_front();
-            }
-            let _ = self.wave_c.record_settled_exchange(
-                self.turn,
-                &transcript_for_projection,
-                &reply,
-                0,
-                transcript_for_projection.len() / 4,
-                reply.len() / 4,
-            );
-            self.s.session_cost_display = self.wave_c.formatted_spend();
-        }
+        let commit_history = speak && self.model_turn;
         self.s.status_message = if speak { "Ready".into() } else { reply.clone() };
         let has_new_spoken_override = self
             .spoken_reply_override
@@ -8352,6 +8759,14 @@ impl Session {
             && (!already_spoke || has_new_spoken_override)
         {
             self.speak(tts_text, Some(self.turn), None);
+        }
+        if commit_history {
+            if self.s.speaking && !tts_muted && self.audio.speech_task.is_some() {
+                self.spoken_history =
+                    Some((self.turn, self.audio.playback, transcript_for_projection));
+            } else {
+                self.commit_exchange(self.turn, transcript_for_projection, reply);
+            }
         }
         if self.s.listening {
             self.set_buddy_mode(
@@ -8582,7 +8997,25 @@ impl Session {
                 return;
             }
             if let SafetyDecision::Block { reason } = decision {
-                self.finish(format!("Stopped by safety policy: {reason}"), false);
+                if self.s.mode == AgentMode::Guide && reason == "Guide mode never injects OS input"
+                {
+                    let action = match &cmd {
+                        ActionCommand::LaunchApp { target } => {
+                            format!("open {}", target.trim_end_matches(':'))
+                        }
+                        ActionCommand::Scroll { .. } => plain_action(&cmd),
+                        _ => "run that action".into(),
+                    };
+                    let help = format!(
+                        "Guide is view-only. To {action}, select Drive and repeat the command. Nothing ran."
+                    );
+                    self.finish(help.clone(), true);
+                    if !self.s.busy {
+                        self.s.status_message = help;
+                    }
+                } else {
+                    self.finish(format!("Stopped by safety policy: {reason}"), false);
+                }
                 return;
             }
             if let Some(reply) = extract_spoken_reply(&cmd) {
@@ -8612,7 +9045,13 @@ impl Session {
                         self.plan.pop_front();
                         continue;
                     }
-                    if self.model_turn && !self.wave_c.async_ops.is_empty() {
+                    if self.model_turn
+                        && (!self.wave_c.async_ops.is_empty()
+                            || (self.live
+                                && matches!(self.s.mode, AgentMode::Drive | AgentMode::Background)
+                                && (self.turn_ever_mutated
+                                    || !self.s.active_plan_steps.is_empty())))
+                    {
                         let assessor_decision = self.wave_c.assess_completion(
                             reply,
                             self.plan.len() == 1,
@@ -8649,7 +9088,10 @@ impl Session {
                 continue;
             }
             if let SetPlan { steps } = &cmd {
-                let _ = self.wave_c.activate_plan_dag(steps, &self.turn_request);
+                if let Err(reason) = self.wave_c.activate_plan_dag(steps, &self.turn_request) {
+                    self.finish(format!("Invalid plan. {reason}"), false);
+                    return;
+                }
                 self.s.active_plan_steps = steps
                     .iter()
                     .map(|label| PlanStepProgress {
@@ -8668,14 +9110,18 @@ impl Session {
                     .checked_sub(1)
                     .and_then(|idx| self.s.active_plan_steps.get_mut(idx))
                 {
+                    if self.live
+                        && self.model_turn
+                        && !self.wave_c.has_settled_evidence(&format!("s{step}"))
+                    {
+                        self.round_steps.push(format!(
+                            "Step {step} still needs an observation before completion"
+                        ));
+                        self.plan.pop_front();
+                        continue;
+                    }
                     item.completed = true;
                     let label = item.label.clone();
-                    self.wave_c.record_step_evidence(
-                        &format!("s{step}"),
-                        "complete_plan_step",
-                        &label,
-                        None,
-                    );
                     self.round_steps
                         .push(format!("Completed step {step}: {label}"));
                     self.sync_caption_banner();
@@ -8692,6 +9138,20 @@ impl Session {
                     self.preview_action(self.s.turn_log[0].commands_executed, &cmd, &decision);
                     self.plan.pop_front();
                     continue;
+                }
+                if self.live
+                    && (self
+                        .active_grant
+                        .as_ref()
+                        .is_none_or(|l| self.authority.verify_lease(l, Instant::now()).is_err())
+                        || !matches!(decision, SafetyDecision::Allow)
+                        || self.s.mode != AgentMode::Drive
+                        || self.origin.is_none()
+                        || !self.desktop.policy_gate.settings.blocked_regions.is_empty()
+                        || !matches!(self.boundary_check(&cmd, true), BoundaryDecision::Allow))
+                {
+                    self.cancel_turn("Continuous scrolling requires a stable Drive target and unrestricted scrolling. Try a single scroll.");
+                    return;
                 }
                 let dy = *dy_per_tick;
                 let step_ms = (*interval_ms).clamp(16, 250) as u64;
@@ -9199,15 +9659,98 @@ impl Session {
         if !self.check_binding() {
             return;
         }
-        if let Some(ref lease) = self.active_grant
-            && let Err(err) = self.authority.verify_lease(lease, Instant::now())
-        {
+        let Some(lease) = self.active_grant.as_ref() else {
+            self.cancel_turn("No execution authority. No input sent.");
+            return;
+        };
+        if let Err(err) = self.authority.verify_lease(lease, Instant::now()) {
             tracing::warn!(
                 target: "skystrike::control",
                 reason = %err,
                 "Authority GrantLease verification refused dispatch"
             );
             self.cancel_turn("Execution authority revoked or expired");
+            return;
+        }
+        if self.live
+            && let BoundaryDecision::Deny(_) = self.boundary_check(&cmd, true)
+        {
+            self.cancel_turn("The target or safety policy changed. Please repeat the command.");
+            return;
+        }
+        let mode = self.s.mode;
+        let private = mode == AgentMode::Background;
+        let target = if independent(&cmd) && !private {
+            None
+        } else {
+            self.origin
+        };
+        self.desktop
+            .release_active_dispatch(Err("superseded before settlement"));
+        self.desktop.dispatch_action_seq = self.desktop.dispatch_action_seq.wrapping_add(1);
+        let action_seq = self.desktop.dispatch_action_seq;
+        let idem_key = format!("turn:{id}:step:{action_seq}");
+        let now = Instant::now();
+        match self
+            .desktop
+            .idempotency
+            .reserve_canonical("desktop_act", &idem_key, &cmd, now)
+        {
+            Ok(IdempotencyOutcome::New { reservation_id }) => {
+                if self
+                    .desktop
+                    .idempotency
+                    .mark_running(&reservation_id, format!("tx-{id}-{action_seq}"))
+                    .is_err()
+                {
+                    self.cancel_turn("Could not start the reserved action.");
+                    return;
+                }
+                self.desktop.active_idempotency_id = Some(reservation_id);
+            }
+            Ok(IdempotencyOutcome::Conflict { .. }) => {
+                self.cancel_turn("Conflicting duplicate action dispatch rejected");
+                return;
+            }
+            Ok(_) => {
+                self.cancel_turn("Duplicate dispatch suppressed");
+                return;
+            }
+            Err(_) => {
+                self.cancel_turn("Cannot reserve this action safely. No input sent.");
+                return;
+            }
+        }
+        let mut write_keys = vec![ResourceKey::desktop_primary()];
+        if let Some(win) = target {
+            write_keys.push(ResourceKey::Window(win.hwnd as u64));
+        }
+        let claims: Vec<ResourceClaim> = write_keys
+            .iter()
+            .map(|k| ResourceClaim::write(k.clone(), self.desktop.scheduler.current_epoch(k)))
+            .collect();
+        match self
+            .desktop
+            .scheduler
+            .try_acquire(format!("turn-{id}"), claims)
+        {
+            Ok(Some(lease)) => {
+                self.desktop.active_resource_lease = Some((lease, write_keys));
+            }
+            Ok(None) | Err(_) => {
+                self.desktop
+                    .release_active_dispatch(Err("resource scheduler contention"));
+                self.cancel_turn("Desktop resource scheduler busy");
+                return;
+            }
+        }
+        if self
+            .desktop
+            .journal
+            .begin(id, u64::from(action_seq), lease.epoch, &cmd)
+            .is_err()
+        {
+            self.cancel_turn("Cannot reserve the private action log. Close any second SkyStrike session and try again.");
             return;
         }
         let expected_window_title = match &cmd {
@@ -9334,67 +9877,6 @@ impl Session {
             }
             return;
         }
-        let mode = self.s.mode;
-        let private = mode == AgentMode::Background;
-        let target = if independent(&cmd) && !private {
-            None
-        } else {
-            self.origin
-        };
-        self.desktop
-            .release_active_dispatch(Err("superseded before settlement"));
-        self.desktop.dispatch_action_seq = self.desktop.dispatch_action_seq.wrapping_add(1);
-        let action_seq = self.desktop.dispatch_action_seq;
-        let idem_key = format!("turn:{id}:step:{action_seq}");
-        let now = Instant::now();
-        match self
-            .desktop
-            .idempotency
-            .reserve_canonical("desktop_act", &idem_key, &cmd, now)
-        {
-            Ok(IdempotencyOutcome::New { reservation_id }) => {
-                let _ = self
-                    .desktop
-                    .idempotency
-                    .mark_running(&reservation_id, format!("tx-{id}-{action_seq}"));
-                self.desktop.active_idempotency_id = Some(reservation_id);
-            }
-            Ok(IdempotencyOutcome::Conflict { .. }) => {
-                self.cancel_turn("Conflicting duplicate action dispatch rejected");
-                return;
-            }
-            Ok(_) => {}
-            Err(err) => {
-                tracing::warn!(
-                    target: "skystrike::control",
-                    reason = %err,
-                    "IdempotencyLedger reserve failed"
-                );
-            }
-        }
-        let mut write_keys = vec![ResourceKey::desktop_primary()];
-        if let Some(win) = target {
-            write_keys.push(ResourceKey::Window(win.hwnd as u64));
-        }
-        let claims: Vec<ResourceClaim> = write_keys
-            .iter()
-            .map(|k| ResourceClaim::write(k.clone(), self.desktop.scheduler.current_epoch(k)))
-            .collect();
-        match self
-            .desktop
-            .scheduler
-            .try_acquire(format!("turn-{id}"), claims)
-        {
-            Ok(Some(lease)) => {
-                self.desktop.active_resource_lease = Some((lease, write_keys));
-            }
-            Ok(None) | Err(_) => {
-                self.desktop
-                    .release_active_dispatch(Err("resource scheduler contention"));
-                self.cancel_turn("Desktop resource scheduler busy");
-                return;
-            }
-        }
         let bound = self.desktop.bound.clone();
         let named = self.desktop.named.clone();
         self.desktop.launch = None;
@@ -9402,7 +9884,7 @@ impl Session {
         let turn_cancel_gen = self.turn_cancel_gen;
         let elements = self.s.latest_ui_elements.clone();
         let live = self.live;
-        let wait_for_settle = self.plan.len() <= 1;
+
         let post_type_settle_ms: u64 = if live
             && self.last_cmd_was_type
             && matches!(
@@ -9464,6 +9946,8 @@ impl Session {
         )
         .then(|| injector.click_progress());
         self.desktop.click_progress = click_receipt.clone();
+        let observation = Arc::new(AtomicU8::new(0));
+        self.desktop.click_observation = click_borrow_target.map(|_| Arc::clone(&observation));
         self.task = Some(
             tokio::spawn(async move {
                 let run = async {
@@ -9485,8 +9969,7 @@ impl Session {
                             cmd,
                             ActionCommand::Drag { .. } | ActionCommand::Stroke { .. }
                         );
-                    let strict_pixel_drift = (approved.is_some() && click_borrow_target.is_none())
-                        || (click_borrow_target.is_none() && !allow_canvas_drag);
+                    let strict_pixel_drift = approved.is_some() || !allow_canvas_drag;
                     for (base, point) in baselines.iter().zip(points) {
                         let Some(base) = base else { continue };
                         let patch = capture_target_patch(base.rect)
@@ -9535,14 +10018,13 @@ impl Session {
                                 tokio::time::sleep(Duration::from_millis(10)).await;
                             }
                         });
-                        let baseline = if wait_for_settle {
-                            tokio::task::spawn_blocking(|| capture_settle_baseline_hash(None).ok())
-                                .await
-                                .ok()
-                                .flatten()
-                        } else {
-                            None
-                        };
+                        let roi = CaptureRect::centered_around(cx, cy, 128, 96);
+                        let baseline = tokio::task::spawn_blocking(move || {
+                            capture_settle_baseline_hash(Some(roi)).ok()
+                        })
+                        .await
+                        .ok()
+                        .flatten();
                         dispatch_overlay_effect(
                             &overlay,
                             &overlay_effects,
@@ -9562,12 +10044,30 @@ impl Session {
                             if let Some(receipt) = &click_receipt {
                                 receipt.store(clicks, Ordering::Release);
                             }
-                            if wait_for_settle && let Some(base_hash) = baseline {
+                            if let Some(base_hash) = baseline {
                                 let abort_settle = Arc::clone(&abort_flag);
-                                let _ = tokio::task::spawn_blocking(move || {
-                                    wait_for_visual_settle(None, base_hash, 350, 50, &abort_settle)
+                                if let Ok(report) = tokio::task::spawn_blocking(move || {
+                                    wait_for_visual_settle(
+                                        Some(roi),
+                                        base_hash,
+                                        350,
+                                        50,
+                                        &abort_settle,
+                                    )
                                 })
-                                .await;
+                                .await
+                                {
+                                    observation.store(
+                                        if report.reacted && report.settled {
+                                            2
+                                        } else if report.frames_checked > 0 {
+                                            1
+                                        } else {
+                                            0
+                                        },
+                                        Ordering::Release,
+                                    );
+                                }
                             }
                         }
                         watcher.abort();
@@ -10082,18 +10582,6 @@ fn format_step_for_planner(cmd: &ActionCommand, vision: Option<VisionGeometry>) 
     }
 }
 
-pub(crate) fn antigravity_fast_model_for_tier(model_id: &str, tier: TaskTier) -> String {
-    if tier != TaskTier::FastUi {
-        return model_id.to_owned();
-    }
-    match model_id {
-        "gemini-helium-medium" | "gemini-helium-high" => "gemini-helium-low".to_owned(),
-        "gemini-4-neon-medium" | "gemini-4-neon-high" => "gemini-4-neon-low".to_owned(),
-        "gemini-4-hydrogen-medium" | "gemini-4-hydrogen-high" => "gemini-4-hydrogen-low".to_owned(),
-        other => other.to_owned(),
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn build_antigravity_full_prompt_for_tier(
     round: u8,
@@ -10227,7 +10715,9 @@ pub(crate) fn desired_caption_banner(
     aborted: bool,
 ) -> Option<OverlayCaptionBanner> {
     let queue_count = snap.queued_tasks.len();
-    let transcript = snap.last_transcript.trim();
+    let mut voice_line = skystrike_core::i18n::VoiceLine::new(crate::text_measure::locale());
+    voice_line.set_transcript(snap.last_transcript.trim());
+    let transcript = voice_line.visible_tail().unwrap_or_default();
     let latest_turn = snap.turn_log.front();
     let active_spoken = snap
         .active_spoken_reply
@@ -10821,7 +11311,7 @@ pub fn humanize_command(cmd: &ActionCommand) -> String {
         ActionCommand::FocusWindow { title } => format!("Focused \"{title}\""),
         ActionCommand::CloseWindow { title } => format!("Closed \"{title}\""),
         ActionCommand::OpenUrl { url } => format!("Opened {url}"),
-        ActionCommand::LaunchApp { target } => format!("Opened {target}"),
+        ActionCommand::LaunchApp { target } => format!("Opened {}", target.trim_end_matches(':')),
         ActionCommand::ClipboardRead => "Read clipboard".into(),
         ActionCommand::ClipboardWrite { .. } => "Copied to clipboard".into(),
         ActionCommand::SetVolume { percent } => format!("Set volume to {percent}%"),
@@ -11244,6 +11734,62 @@ pub fn model_status_badge(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn simulated_disconnect_stops_on_cancel_denial_and_practice() {
+        let mut session = actor();
+        session.retry_mic("unplug".into());
+        assert!(session.audio.mic_retry.is_some());
+        session.command(LiveSessionCommand::SetListening(false));
+        assert!(session.audio.mic_retry.is_none());
+        session.s.safe_check = true;
+        session.retry_mic("stall".into());
+        assert!(!session.s.listening && session.audio.mic_retry.is_none());
+        session.event(Event::MicOpened(
+            session.audio.mic_epoch,
+            Err("Access denied (0x80070005)".into()),
+        ));
+        assert!(session.audio.mic_retry.is_none() && session.s.mic_error.is_some());
+    }
+
+    #[tokio::test]
+    async fn quota_does_not_divert_local_commands_or_replace_selected_model() {
+        let mut session = actor();
+        session.s.mode = AgentMode::DryRun;
+        session.s.settings.active_model = verified(ProviderRoute::AntigravityCli);
+        session.s.settings.active_model.model_id = Some("gemini-helium-medium".into());
+        session.submit("say init", "Typed", 0.);
+        session.s.busy = true;
+        session.s.thinking_summary = Some("planning".into());
+        session.event(Event::Planned(
+            session.turn,
+            Err("429 quota exhausted".into()),
+        ));
+        assert!(session.s.status_message.contains("Provider limit"));
+        session.submit("open discord", "Typed", 0.);
+        assert!(session.s.latency.fast_path && !session.s.busy);
+        assert_eq!(
+            session.s.active_model.model_id.as_deref(),
+            Some("gemini-helium-medium")
+        );
+    }
+
+    #[test]
+    fn interrupted_model_history_keeps_only_drained_sentences() {
+        let mut session = actor();
+        session.spoken_history = Some((1, session.audio.playback, "Tell me two things".into()));
+        session
+            .heard_cursor
+            .lock()
+            .unwrap()
+            .push_sentence(24000, "First sentence.".into());
+        session.s.active_spoken_reply = Some("First sentence. Second sentence.".into());
+        session.interrupt_speech();
+        assert_eq!(session.history.back().unwrap().content, "First sentence.");
+        session.spoken_history = Some((2, session.audio.playback - 1, "Stale".into()));
+        session.settle_spoken_history();
+        assert_eq!(session.history.len(), 2);
+    }
 
     fn actor() -> Session {
         let mut s = LiveSessionSnapshot::new(std::env::temp_dir(), None, None, false);
@@ -11771,6 +12317,40 @@ mod tests {
             assert_eq!(session.s.turn_log[0].action_summary, NO_WINDOW);
             assert_eq!(session.s.turn_log[0].commands_executed, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn voice_and_text_share_the_local_gate_and_scroll_repeat() {
+        let mut session = actor();
+        for mode in [AgentMode::Guide, AgentMode::DryRun] {
+            session.s.mode = mode;
+            for utterance in ["Hey Sky Strike, please open Discord.", "Scroll down!"] {
+                session.command(LiveSessionCommand::SubmitTextTurn(utterance.into()));
+                let typed = session.s.turn_log[0].action_summary.clone();
+                session.heard(TranscriptionOutput {
+                    text: utterance.into(),
+                    engine_used: SpeechEngineKind::ParakeetV3,
+                    stt_ms: 18.,
+                    accelerator_label: "CPU".into(),
+                });
+                let row = &session.s.turn_log[0];
+                assert_eq!(row.action_summary, typed);
+                assert!(row.latency.fast_path && row.commands_executed == 0);
+                if mode == AgentMode::Guide {
+                    assert!(
+                        typed.contains("select Drive") && typed.contains("Nothing ran"),
+                        "{typed}"
+                    );
+                } else {
+                    assert!(typed.contains("Dry-Run: would"), "{typed}");
+                }
+            }
+        }
+        session.command(LiveSessionCommand::SubmitTextTurn("again".into()));
+        assert_eq!(
+            session.s.turn_log[0].action_summary,
+            "Dry-Run: would scroll down"
+        );
     }
 
     #[tokio::test]
@@ -12758,6 +13338,7 @@ mod tests {
         session.s.mode = AgentMode::Drive;
         session.s.busy = true;
         session.origin = None;
+        session.begin_turn_authority(GrantOwner::Tui);
         // Two real injector waits exercise dispatch and continuation without
         // opening an app or sending desktop input from a unit test.
         let first = ActionCommand::Wait { ms: 4 };
@@ -15395,7 +15976,10 @@ mod tests {
         assert!(session.s.queued_tasks.is_empty());
         assert_eq!(session.s.turn_log.len(), 2);
         assert_eq!(session.s.turn_log[1].commands_executed, 1);
-        assert_eq!(session.s.turn_log[1].action_summary, "Opened chrome");
+        assert_eq!(
+            session.s.turn_log[1].action_summary,
+            "Asked Windows to open chrome"
+        );
         assert_eq!(session.s.turn_log[0].transcript, "say queued next");
         assert_eq!(session.s.turn_log[0].action_summary, "queued next");
     }
@@ -15904,15 +16488,6 @@ mod tests {
                 ..
             }
         ));
-
-        assert_eq!(
-            antigravity_fast_model_for_tier("gemini-helium-medium", TaskTier::FastUi),
-            "gemini-helium-low"
-        );
-        assert_eq!(
-            antigravity_fast_model_for_tier("gemini-helium-medium", TaskTier::DeepCreative),
-            "gemini-helium-medium"
-        );
     }
 
     #[test]
@@ -16247,6 +16822,7 @@ mod tests {
             session.s.permission = PermissionMode::Turbo;
             session.s.busy = true;
             session.turn = 88;
+            session.begin_turn_authority(GrantOwner::Tui);
             session.s.turn_log.push_front(SessionTurnRecord {
                 id: 88,
                 transcript: "terminal echo".into(),
@@ -16298,6 +16874,7 @@ mod tests {
             });
             session.s.busy = true;
             session.turn = 89;
+            session.begin_turn_authority(GrantOwner::Tui);
             session.s.turn_log.push_front(SessionTurnRecord {
                 id: 89,
                 transcript: "ground click render".into(),
@@ -16872,7 +17449,8 @@ mod tests {
             ControlResponse::AckShutdown
         );
         shutdown.lock().deadline = Some(Instant::now());
-        let _ = handle.join();
+        handle.join().unwrap();
+        assert!(shutdown.lock().close_requested);
         assert!(rx.try_recv().is_ok());
     }
 }

@@ -171,6 +171,7 @@ struct MutableSessionState {
 
 /// Live SkyStrike desktop + ConPTY terminal + multi-tab CDP browser MCP backend.
 pub struct LiveMcpBackend {
+    attachment: Option<(String, u32)>,
     session_id: String,
     mode: AgentMode,
     workspace_root: PathBuf,
@@ -229,6 +230,7 @@ impl LiveMcpBackend {
         let browser_pool = Arc::new(BrowserSessionPool::new(DEFAULT_MAX_SESSIONS));
 
         Ok(Self {
+            attachment: None,
             session_id,
             mode,
             workspace_root,
@@ -265,6 +267,35 @@ impl LiveMcpBackend {
     #[cfg(test)]
     pub(crate) fn safety_state(&self) -> &Arc<SafetyHookState> {
         &self.safety
+    }
+
+    // Re-check the same, owner-only host before each operation. A dead host, changed
+    // process, private target, pause, or mode downgrade must stop the detached worker.
+    fn check_host(&self) -> Result<(), StrikeError> {
+        if let Some((pipe, host_pid)) = &self.attachment {
+            let allowed =
+                skyproto::pipe::OverlappedPipeClient::connect(pipe).and_then(|mut client| {
+                    client.exchange(
+                        &ControlRequest::CheckAccess {
+                            host_pid: *host_pid,
+                            drive: self.mode == AgentMode::Drive,
+                        },
+                        500,
+                    )
+                });
+            if !matches!(allowed,Ok(ControlResponse::Pong{pid}) if pid==*host_pid) {
+                self.safety.abort_with(AbortReason::StopRequested);
+                self.hold_gen.fetch_add(1, Ordering::AcqRel);
+                let _ = self.safety.let_go_records();
+                return Err(StrikeError::PolicyRefused {
+                    category: "host".into(),
+                    reason:
+                        "Host unavailable or policy changed. Reattach after checking SkyStrike."
+                            .into(),
+                });
+            }
+        }
+        Ok(())
     }
 
     fn next_observation_id(&self) -> u64 {
@@ -472,6 +503,7 @@ impl LiveMcpBackend {
     /// checks hardware abort/takeover state, honors `DryRun` previews cleanly without
     /// injecting OS input, and injects via `WinInputInjector` with verified focus in `Drive`.
     fn dispatch_command(&self, cmd: &ActionCommand) -> Result<(), StrikeError> {
+        self.check_host()?;
         {
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             self.sync_safety_lifecycle(&mut g);
@@ -796,6 +828,7 @@ impl McpBackend for LiveMcpBackend {
     }
 
     fn observe(&self, params: &DesktopObserveParams) -> Result<ObserveBackendReply, StrikeError> {
+        self.check_host()?;
         if !params.include_image {
             let elements = self.collect_live_uia_elements();
             let obs_id = self.next_observation_id();
@@ -921,6 +954,7 @@ impl McpBackend for LiveMcpBackend {
 
         // Enforce live hardware abort / takeover latch on all non-release actions.
         if !is_priority_release {
+            self.check_host()?;
             let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
             self.sync_safety_lifecycle(&mut g);
             if g.lifecycle.is_blocked() {
@@ -1094,6 +1128,9 @@ impl McpBackend for LiveMcpBackend {
     ) -> Result<OverlayAnnotateResult, StrikeError> {
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let cleared = params.shapes.is_empty();
+        if !cleared {
+            self.check_host()?;
+        }
         g.overlay_shapes = params.shapes.clone();
         g.scene_revision = g.scene_revision.saturating_add(1);
         Ok(OverlayAnnotateResult {
@@ -1104,6 +1141,13 @@ impl McpBackend for LiveMcpBackend {
     }
 
     fn terminal_op(&self, params: &TerminalOpParams) -> Result<TerminalOpResult, StrikeError> {
+        self.check_host()?;
+        if self.session_status()?.state.is_blocked() {
+            return Err(StrikeError::PolicyRefused {
+                category: "lifecycle".into(),
+                reason: "Session paused or stopped".into(),
+            });
+        }
         // Defense-in-depth mode gating: Guide & DryRun never execute shell commands or write files.
         let is_mutating = matches!(
             params.op,
@@ -1323,6 +1367,13 @@ impl McpBackend for LiveMcpBackend {
     }
 
     fn browser_act(&self, params: &BrowserActParams) -> Result<BrowserOpResult, StrikeError> {
+        self.check_host()?;
+        if self.session_status()?.state.is_blocked() {
+            return Err(StrikeError::PolicyRefused {
+                category: "lifecycle".into(),
+                reason: "Session paused or stopped".into(),
+            });
+        }
         let is_read_only = matches!(
             params.op,
             BrowserOpKind::Observe | BrowserOpKind::ListSelectOptions
@@ -1813,11 +1864,13 @@ pub fn run_mcp_command(opts: McpCommandOptions) -> ExitStatusCode {
     }
 
     // 2. `--attach-only` MUST verify a live SkyStrike host pipe via owner-SID + Ping/Pong handshake.
+    let mut attachment = None;
     if opts.attach_only {
         let endpoint = std::env::var(MCP_BINDING_ENV_KEYS[0]).ok();
         let instance = std::env::var(MCP_BINDING_ENV_KEYS[1]).ok();
         match verify_attach_only_pipe(endpoint.as_deref(), instance.as_deref()) {
             Ok(host_pid) => {
+                attachment = endpoint.clone().map(|pipe| (pipe, host_pid));
                 sink.diag(&format!(
                     "skystrike-cli mcp: attached to live SkyStrike host pid={host_pid} ({})",
                     endpoint.as_deref().unwrap_or("")
@@ -1836,7 +1889,14 @@ pub fn run_mcp_command(opts: McpCommandOptions) -> ExitStatusCode {
         .cwd
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let backend = match LiveMcpBackend::new(opts.mode, cwd) {
-        Ok(b) => Arc::new(b),
+        Ok(mut b) => {
+            b.attachment = attachment;
+            if let Err(e) = b.check_host() {
+                sink.diag(&e.to_string());
+                return ExitStatusCode::Blocked;
+            }
+            Arc::new(b)
+        }
         Err(e) => {
             sink.diag(&format!("failed to initialize LiveMcpBackend: {e}"));
             return ExitStatusCode::Runtime;

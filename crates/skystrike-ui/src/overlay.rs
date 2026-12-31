@@ -891,7 +891,7 @@ pub fn compute_unified_top_bar_layout_ex(
     // Pre-paginate the reply text so multi-page Pokémon replies extend hold lifetime cleanly
     // before fading out (leaving single-page replies at exact `CAPTION_BANNER_LIFETIME_S`).
     let drawer_fs = 12.4_f32;
-    let max_drawer_w = (mon_w - 48.0).clamp(240.0, 740.0);
+    let max_drawer_w = (mon_w - 48.0).clamp(240.0, 540.0);
     let drawer_pad_x = 18.0_f32;
     let drawer_accent_pad = 8.0_f32;
     let drawer_text_max_w = (max_drawer_w - drawer_pad_x * 2.0 - drawer_accent_pad).max(120.0);
@@ -3100,6 +3100,9 @@ fn glyph_rows(ch: char) -> Option<[u8; 7]> {
 }
 
 fn draw_bitmap_text(pixmap: &mut Pixmap, text: &str, x: i32, y: i32, color: [u8; 4]) {
+    if !text.is_ascii() && crate::text_measure::draw(pixmap, text, x as f32, y as f32, 10., color) {
+        return;
+    }
     let paint = paint_rgba(color);
     let mut cursor_x = x;
     for ch in text.chars() {

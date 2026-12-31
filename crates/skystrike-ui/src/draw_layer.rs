@@ -724,6 +724,9 @@ pub(crate) fn measure_vector_text(text: &str, font_size: f32) -> f32 {
     if text.is_empty() {
         return 0.0;
     }
+    if let Some(width) = crate::text_measure::measure(text, font_size) {
+        return width;
+    }
     let tracking = font_size * 0.08;
     let mut total = 0.0_f32;
     let mut count = 0usize;
@@ -748,6 +751,9 @@ pub(crate) fn draw_vector_text(
     color: [u8; 4],
 ) {
     if text.is_empty() || color[3] == 0 || font_size <= 2.0 {
+        return;
+    }
+    if crate::text_measure::draw(pixmap, text, x, y, font_size, color) {
         return;
     }
     let mut paint = Paint::default();

@@ -3,6 +3,7 @@
 //! hardened zero-wakeup overlay guards (`PriorStop`, `OverlayCanvas`, `CaptureVisibilityBarrier`),
 //! and cross-OS / Win32 per-monitor `tiny-skia` click-through overlay.
 
+mod action_journal;
 pub mod buddy;
 pub mod draw_layer;
 pub mod hud;
@@ -15,6 +16,7 @@ pub mod session;
 pub mod session_wave_c;
 pub mod snapshot;
 pub mod spotify_theme;
+mod text_measure;
 pub mod theme;
 
 pub use buddy::{BuddyFlight, BuddyMode, BuddyState, render_buddy};

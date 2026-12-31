@@ -11,6 +11,9 @@ default = []
 portable-backend = []
 
 [dependencies]
+cosmic-text = "0.16"
+unicode-segmentation = "1"
+sys-locale = "0.3"
 eframe.workspace = true
 egui.workspace = true
 image.workspace = true

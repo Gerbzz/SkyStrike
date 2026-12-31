@@ -314,7 +314,7 @@ impl CommandPalette {
             is_open: false,
             query: String::new(),
             selected_index: 0,
-            locale: Locale::En,
+            locale: crate::text_measure::locale(),
             commands,
             mru: VecDeque::with_capacity(MAX_MRU_ENTRIES),
             cached_hits: Vec::new(),

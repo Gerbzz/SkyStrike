@@ -77,5 +77,8 @@ debug = 0
 [profile.release.package.tiny-skia]
 opt-level = 3
 
+[profile.release.package.ort]
+opt-level = 3
+
 [profile.release.package.image]
 opt-level = 3

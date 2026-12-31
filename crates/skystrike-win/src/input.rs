@@ -3544,7 +3544,7 @@ impl LaunchReceipt {
         let Some(proc_stem) = Path::new(process_name).file_stem() else {
             return false;
         };
-        let app_stem = Path::new(app.trim().trim_matches('"')).file_stem();
+        let app_stem = Path::new(app.trim().trim_matches('"').trim_end_matches(':')).file_stem();
         app_stem.is_some_and(|stem| proc_stem.eq_ignore_ascii_case(stem))
             || self
                 .resolved_exe_stem
@@ -3607,6 +3607,26 @@ fn top_level_windows() -> Result<Vec<(isize, u32)>, String> {
     Ok(windows)
 }
 
+// Prefer an exact installed-app match for common protocol shortcuts. A fuzzy
+// near-match must never redirect a protocol to another application.
+#[cfg(any(windows, test))]
+fn installed_alias(
+    clean: &str,
+    lookup: impl FnOnce(&str) -> Option<crate::app_index::ResolvedLaunch>,
+) -> Option<crate::app_index::ResolvedLaunch> {
+    let name = match clean {
+        "discord:" => "discord",
+        "spotify:" => "spotify",
+        "steam:" => "steam",
+        _ => return None,
+    };
+    lookup(name).filter(|r| {
+        r.display_name.eq_ignore_ascii_case(name)
+            || r.exe_stem
+                .as_deref()
+                .is_some_and(|s| s.eq_ignore_ascii_case(name))
+    })
+}
 impl WinInputInjector {
     pub fn launch(&self, target: &str) -> Result<LaunchReceipt, String> {
         let clean = validate_launch_target(target)?;
@@ -3632,7 +3652,7 @@ impl WinInputInjector {
             let resolved = if !Path::new(&clean).is_file() && !clean.contains(':') {
                 crate::app_index::resolve_launch_target(&clean)
             } else {
-                None
+                installed_alias(&clean, crate::app_index::resolve_launch_target)
             };
             let effective_target = resolved
                 .as_ref()
@@ -4579,7 +4599,7 @@ fn current_foreground_hwnd() -> Option<isize> {
 }
 
 #[cfg(windows)]
-fn window_center_point(hwnd: isize) -> Option<(i32, i32)> {
+pub fn window_center_point(hwnd: isize) -> Option<(i32, i32)> {
     use windows::Win32::Foundation::{HWND, RECT};
     use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
     let mut rect = RECT::default();
@@ -5876,6 +5896,20 @@ mod tests {
         assert!(unique_visible_window("Notes", &[]).is_err());
     }
 
+    #[test]
+    fn installed_protocol_alias_is_exact_and_retains_shell_fallback() {
+        let fixture = |name: &str| {
+            Some(crate::app_index::ResolvedLaunch {
+                launch_target: "fixture.lnk".into(),
+                display_name: name.into(),
+                exe_stem: None,
+            })
+        };
+        assert!(installed_alias("discord:", |_| fixture("Discord")).is_some());
+        assert!(installed_alias("discord:", |_| fixture("Discord Canary")).is_none());
+        assert!(installed_alias("discord:", |_| None).is_none());
+        assert!(installed_alias("ms-settings:", |_| panic!("not an app")).is_none());
+    }
     #[test]
     fn multiple_new_launch_windows_are_terminal_with_or_without_a_process_handle() {
         let first = WindowIdentity {

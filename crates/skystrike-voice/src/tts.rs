@@ -386,7 +386,7 @@ impl VoiceSpeaker {
 
     /// Fire-and-forget entry point for existing callers.
     pub fn speak_async(&self, text: impl Into<String>) {
-        let _ = self.start_reply(text);
+        let _ = self.start_reply(text, None);
     }
 
     /// Await synthesis and actual WASAPI drain, for example for a setup sample.
@@ -397,7 +397,7 @@ impl VoiceSpeaker {
     ) -> impl Future<Output = Result<(), VoiceError>> + Send + 'static {
         // Capture the generation before the waiter can be scheduled. A Stop
         // between scheduling and first poll must invalidate this reply too.
-        let reply = self.start_reply(text);
+        let reply = self.start_reply(text, None);
         async move {
             reply?
                 .await
@@ -405,9 +405,24 @@ impl VoiceSpeaker {
         }
     }
 
+    /// Capture one render generation for the whole answer. Only complete sentences
+    /// with a drained WASAPI receipt advance the caller's cursor.
+    pub fn speak_tracked(
+        &self,
+        text: String,
+        cursor: Arc<Mutex<crate::barge_in::SentenceCursor>>,
+    ) -> impl Future<Output = Result<(), VoiceError>> + Send + 'static {
+        let reply = self.start_reply(text, Some(cursor));
+        async move {
+            reply?
+                .await
+                .map_err(|_| VoiceError::AudioDevice("Speech worker stopped".into()))?
+        }
+    }
     fn start_reply(
         &self,
         text: impl Into<String>,
+        cursor: Option<Arc<Mutex<crate::barge_in::SentenceCursor>>>,
     ) -> Result<tokio::sync::oneshot::Receiver<Result<(), VoiceError>>, VoiceError> {
         let generation = self.render.generation();
         if self.is_muted() {
@@ -429,15 +444,44 @@ impl VoiceSpeaker {
         std::thread::Builder::new()
             .name("skystrike-tts-speak".into())
             .spawn(move || {
-                let result = speak_reply_blocking(
-                    text,
-                    voice.as_deref(),
-                    generation,
-                    &render,
-                    &muted,
-                    record_echo,
-                    record,
-                );
+                let result = (|| {
+                    let mut rest = text.as_str();
+                    let mut echo = Some(record_echo);
+                    while !rest.trim().is_empty() {
+                        let part = if cursor.is_some() {
+                            crate::barge_in::extract_next_sentence(rest, true).unwrap_or(rest)
+                        } else {
+                            rest
+                        };
+                        let samples = speak_reply_blocking(
+                            part.trim().to_owned(),
+                            voice.as_deref(),
+                            generation,
+                            &render,
+                            &muted,
+                            |_| {
+                                if let Some(rec) = echo.take() {
+                                    rec(&text);
+                                }
+                            },
+                        )?;
+                        if muted.load(Ordering::Acquire)
+                            || render
+                                .upgrade()
+                                .is_none_or(|r| r.generation() != generation)
+                        {
+                            return Err(interrupted_err());
+                        }
+                        if let Some(cursor) = &cursor {
+                            cursor
+                                .lock()
+                                .map_err(|_| interrupted_err())?
+                                .push_sentence(samples, part.to_owned());
+                        }
+                        rest = &rest[part.len()..];
+                    }
+                    record(text).then_some(()).ok_or_else(interrupted_err)
+                })();
                 let _ = tx.send(result);
             })
             .map_err(|e| VoiceError::AudioDevice(format!("Cannot start speech worker: {e}")))?;
@@ -507,8 +551,9 @@ fn speak_reply_blocking(
     render: &Weak<WasapiRenderStream>,
     muted: &AtomicBool,
     record_echo: impl FnOnce(&str),
-    record_final: impl FnOnce(String) -> bool,
-) -> Result<(), VoiceError> {
+) -> Result<usize, VoiceError> {
+    let reported_samples =
+        |n: usize, hz: u32| n.saturating_mul(24_000).div_ceil(hz.max(1) as usize);
     let is_cancelled = || {
         muted.load(Ordering::Acquire)
             || render
@@ -537,12 +582,13 @@ fn speak_reply_blocking(
                 .ok_or_else(interrupted_err)?;
             record_echo(&text);
             played.recv().map_err(|_| interrupted_err())?;
-            return record_final(text).then_some(()).ok_or_else(interrupted_err);
+            return Ok(reported_samples(pcm.len(), rate));
         }
 
         let clauses = split_tts_clauses(&text);
         if clauses.len() >= 2 {
             let mut record_echo = Some(record_echo);
+            let mut samples = 0usize;
             let final_played = stream_clauses_with(
                 &text,
                 &clauses,
@@ -560,6 +606,7 @@ fn speak_reply_blocking(
                 },
                 |remaining| synthesize_windows_native_pcm16(remaining, None),
                 |rate, pcm, is_first| {
+                    samples = samples.saturating_add(reported_samples(pcm.len(), rate));
                     let receipt = render
                         .upgrade()
                         .and_then(|stream| stream.enqueue_reply(rate, pcm, generation))?;
@@ -570,7 +617,7 @@ fn speak_reply_blocking(
                 },
             )?;
             final_played.recv().map_err(|_| interrupted_err())?;
-            return record_final(text).then_some(()).ok_or_else(interrupted_err);
+            return Ok(samples);
         }
     }
 
@@ -591,7 +638,7 @@ fn speak_reply_blocking(
     // Flushing, render failure and stream shutdown disconnect
     // all outstanding replies, without holding the stream open.
     played.recv().map_err(|_| interrupted_err())?;
-    record_final(text).then_some(()).ok_or_else(interrupted_err)
+    Ok(reported_samples(pcm.len(), rate))
 }
 
 /// Synthesizes and enqueues `clauses` one-by-one in order, checking `is_cancelled` before and

@@ -10,6 +10,7 @@ pub mod cli_agents;
 mod cli_diagnostics;
 pub use cli_diagnostics::auth_failure;
 pub mod codex;
+pub mod dexter;
 pub mod ff_live_gemini;
 pub mod ff_live_openai;
 pub mod grounder;

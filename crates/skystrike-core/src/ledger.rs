@@ -3298,6 +3298,70 @@ impl TaskStore {
         Ok(())
     }
 
+    /// Commit an operator edit with the same CAS and durable event boundary as runner progress.
+    pub fn edit_draft(
+        &mut self,
+        task_id: &str,
+        expected_revision: u64,
+        query: Option<String>,
+        status: TaskStatus,
+        reason: &str,
+        now_ms: u64,
+    ) -> Result<TaskRecord, StrikeError> {
+        let mut record = self
+            .tasks
+            .get(task_id)
+            .cloned()
+            .ok_or_else(|| StrikeError::NotFound {
+                entity: "task".into(),
+                id: task_id.into(),
+            })?;
+        if record.owner_token.is_some()
+            || record.revision != expected_revision
+            || !record.status.can_transition_to(status)
+            || !matches!(
+                status,
+                TaskStatus::AwaitingInput | TaskStatus::Paused | TaskStatus::Stopped
+            )
+        {
+            return Err(StrikeError::InvalidRequest {
+                reason: "Draft is owned, stale or closed".into(),
+            });
+        }
+        if let Some(q) = query {
+            if q.trim().is_empty()
+                || q.len() > 4096
+                || crate::memory_store::contains_sensitive_memory(&q)
+            {
+                return Err(StrikeError::InvalidRequest {
+                    reason: "Draft text rejected".into(),
+                });
+            }
+            record.query = q;
+            record.plan_revision = record.plan_revision.saturating_add(1);
+        }
+        record.updated_at_ms = now_ms.max(record.updated_at_ms);
+        record.revision = record.revision.saturating_add(1);
+        record.status = status;
+        self.commit_mutation(record, "draft", JsonValue::String(reason.into()), now_ms)
+    }
+
+    /// Erase a closed task and its events together at a durable snapshot boundary.
+    pub fn destroy_closed(&mut self, id: &str) -> Result<(), StrikeError> {
+        if self
+            .tasks
+            .get(id)
+            .is_none_or(|t| !t.status.is_terminal() || t.owner_token.is_some())
+        {
+            return Err(StrikeError::InvalidRequest {
+                reason: "Stop the task first".into(),
+            });
+        }
+        self.tasks.remove(id);
+        self.events.retain(|event| event.task_id != id);
+        self.compact()
+    }
+
     pub fn get_task(&self, task_id: &str) -> Option<&TaskRecord> {
         self.tasks.get(task_id)
     }

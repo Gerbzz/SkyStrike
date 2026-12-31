@@ -64,7 +64,15 @@ fn load_guardrail_config(
             )
         })?
     } else {
-        InputRailConfig::default()
+        let path = super::commands_wave_b::default_vault_dir()
+            .with_file_name("guardrail")
+            .join("local.json");
+        let remote = skystrike_providers::input_rail::LocalRailProfile::effective(&path)
+            .map_err(|e| (e.to_string(), ExitStatusCode::Config))?;
+        InputRailConfig {
+            remote,
+            ..Default::default()
+        }
     };
 
     if opts.enable_remote
@@ -92,6 +100,7 @@ fn load_guardrail_config(
     }
 
     if let Some(remote) = cfg.remote.as_mut()
+        && (opts.config_path.is_some() || opts.remote_url.is_some())
         && remote.api_key.is_none()
         && let Ok(env_key) = std::env::var("SKYSTRIKE_GUARDRAIL_API_KEY")
         && !env_key.trim().is_empty()

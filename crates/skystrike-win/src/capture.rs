@@ -1630,7 +1630,8 @@ impl VisualSettleMachine {
             return false;
         }
         self.quiet_consecutive = self.quiet_consecutive.saturating_add(1);
-        if self.quiet_consecutive >= MIN_QUIET_CONSECUTIVE_FRAMES
+        if sample_hash != self.baseline_hash
+            && self.quiet_consecutive >= MIN_QUIET_CONSECUTIVE_FRAMES
             && now_ms.saturating_sub(self.last_change_ms) >= self.quiet_ms
         {
             self.settled = true;
@@ -1658,6 +1659,7 @@ impl VisualSettleMachine {
         adjusted_cadence
     }
 
+    // A transient blink back to baseline is never a settled change.
     fn report(&self, elapsed_ms: u64) -> SettleReport {
         SettleReport {
             reacted: self.reacted,
@@ -3278,6 +3280,24 @@ mod tests {
         assert!(is_all_black_bgra(&[]));
         assert!(is_all_black_bgra(&[0, 0, 0, 255, 0, 0, 0, 255]));
         assert!(!is_all_black_bgra(&[0, 0, 0, 255, 0, 1, 0, 255]));
+    }
+
+    #[test]
+    fn receiver_counts_delivery_separately_from_visible_change() {
+        let mut received = 0;
+        for (sample, stable) in [
+            ([9, 9, 9, 9], false),
+            ([5, 9, 9, 9], false),
+            ([5, 5, 5, 5], true),
+        ] {
+            let mut machine = VisualSettleMachine::new(9, 50);
+            received += 1;
+            for (i, hash) in sample.into_iter().enumerate() {
+                machine.observe(i as u64 * 40, hash);
+            }
+            assert_eq!(machine.report(120).settled, stable);
+        }
+        assert_eq!(received, 3);
     }
 
     #[test]

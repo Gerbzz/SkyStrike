@@ -14,13 +14,28 @@ pub fn control_pipe_name(pid: u32) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlRequest {
     Ping,
-    Snapshot { hwnd: Option<i64> },
+    Snapshot {
+        hwnd: Option<i64>,
+    },
     Shutdown,
-    SnapshotFor { hwnd: Option<i64>, request_id: u64 },
+    SnapshotFor {
+        hwnd: Option<i64>,
+        request_id: u64,
+    },
     Pause,
     Resume,
     Stop,
     Status,
+    /// Check an attached child against the current host mode and privacy state.
+    CheckAccess {
+        host_pid: u32,
+        drive: bool,
+    },
+    /// Offer a draft for manual review. This must never submit input.
+    ReviewDraft {
+        id: String,
+        text: String,
+    },
 }
 
 /// Control responses returned by the `--uia-worker`, host controller, or sidecar.

@@ -97,6 +97,29 @@ impl SkyProtoQuicSession {
         self.send_uni_bytes(&packet).await
     }
 
+    /// Write an ordered sparse update to the visual lane. A fallback is returned
+    /// to the caller so it can send a fresh keyframe instead of an empty delta.
+    pub async fn send_tile_update(
+        &self,
+        seq: u32,
+        qpc_us: u64,
+        packet: &crate::tiles::TilePacket,
+    ) -> Result<bool, ProtoError> {
+        if packet.full_frame_fallback {
+            return Ok(false);
+        }
+        let bytes = crate::tiles::encode_tile_packet(packet)?;
+        self.send_visual_frame(
+            FrameFlags::DELTA,
+            seq,
+            qpc_us,
+            packet.dirty_tiles.len() as u32,
+            &bytes,
+        )
+        .await?;
+        Ok(true)
+    }
+
     /// Lane 2 (UIA): sends compact Postcard binary UIA DOM delta bytes on a dedicated uni-stream.
     pub async fn send_uia_frame(
         &self,
