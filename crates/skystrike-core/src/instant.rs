@@ -504,7 +504,72 @@ pub fn is_fast_shortcut_safe(text: &str, cmd: &ActionCommand) -> bool {
     }
 }
 
-/// Checks `is_match` before allocating `Captures` so non-matching utterances do zero heap work.
+fn spoken_wheel_request(raw: &str) -> Option<String> {
+    let lower = raw.to_ascii_lowercase();
+    if !lower.starts_with("scroll ") && !lower.starts_with("go ") {
+        return None;
+    }
+    let words: Vec<_> = lower.split_whitespace().collect();
+    let (direction, tail) = match words.as_slice() {
+        [
+            "scroll",
+            "the",
+            "page" | "screen" | "window" | "list",
+            d,
+            rest @ ..,
+        ] => (*d, rest),
+        ["scroll", "a", "little" | "bit", d] => (*d, &["a", "bit"][..]),
+        ["scroll", "back", d, rest @ ..] | ["scroll", d, rest @ ..] => (*d, rest),
+        ["go", d, "a", "little" | "bit"] | ["go", "a", "little" | "bit", d]
+            if matches!(*d, "up" | "down") =>
+        {
+            (*d, &["a", "bit"][..])
+        }
+        _ => return None,
+    };
+    if !matches!(direction, "up" | "down" | "left" | "right") {
+        return None;
+    }
+    let amount = match tail {
+        [] | ["again"] | ["some", "more"] => "".into(),
+        ["a", "bit" | "little"]
+        | ["a", "little" | "bit", "more"]
+        | ["a", "little", "bit", "more"]
+        | ["just", "a", "bit" | "little"] => " a bit".into(),
+        ["once"] => " 1".into(),
+        ["twice"] => " 2".into(),
+        [
+            n,
+            "times" | "time" | "notches" | "clicks" | "steps" | "lines",
+        ]
+        | [
+            "by" | "another",
+            n,
+            "times" | "notches" | "clicks" | "steps" | "lines",
+        ] => {
+            let count = match *n {
+                "one" => 1,
+                "two" => 2,
+                "three" => 3,
+                "four" => 4,
+                "five" => 5,
+                "six" => 6,
+                "seven" => 7,
+                "eight" => 8,
+                "nine" => 9,
+                "ten" => 10,
+                _ => n.parse::<u8>().ok()?,
+            };
+            if count == 0 {
+                return None;
+            }
+            format!(" {count}")
+        }
+        _ => return None,
+    };
+    Some(format!("scroll {direction}{amount}"))
+}
+
 #[inline]
 fn try_captures(rx: &Regex, text: &str) -> Option<Captures> {
     if !rx.is_match(text) {
@@ -515,7 +580,7 @@ fn try_captures(rx: &Regex, text: &str) -> Option<Captures> {
     caps.is_match().then_some(caps)
 }
 
-/// Precompiled `<10 µs` zero-LLM fast-path grammar (`instant.match`).
+/// Precompiled local command grammar (`instant.match`).
 ///
 /// Covers multilingual `scroll`, `tab`, `zoom`, `press`, `type`, `open`, `click`,
 /// `undo`/`redo`, `stop`, and `again` without invoking any LLM or screenshot.
@@ -563,7 +628,11 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         });
     }
 
-    if let Some(caps) = try_captures(&pats.scroll, &clean) {
+    // Normalize only complete, bounded wheel requests. Leave named destinations,
+    // negations, "until" conditions and multi-step commands to the planner.
+    let spoken = spoken_wheel_request(&clean);
+    if let Some(caps) = try_captures(&pats.scroll, spoken.as_deref().unwrap_or(&clean)) {
+        let clean = spoken.as_deref().unwrap_or(&clean);
         let dir = caps
             .get_group(1)
             .map(|sp| clean[sp.range()].to_ascii_lowercase())?;
@@ -2981,6 +3050,38 @@ mod tests {
         }
     }
 
+    #[test]
+    fn spoken_wheel_is_bounded_and_rejects_compounds() {
+        let ctx = InstantContext::default();
+        for (phrase, dy) in [
+            ("Scroll down twice.", -240),
+            ("scroll the page down three times", -360),
+            ("scroll back up a little more", 240),
+            ("scroll a bit down", -240),
+            ("scroll up another two notches", 240),
+            ("go down a little", -240),
+        ] {
+            assert_eq!(
+                match_instant(phrase, &ctx),
+                Some(ActionCommand::Scroll {
+                    x: None,
+                    y: None,
+                    dx: 0,
+                    dy
+                }),
+                "{phrase}"
+            );
+        }
+        for phrase in [
+            "scroll down until you see dogs",
+            "scroll down and click agree",
+            "scroll up three pages then left",
+            "do not scroll down",
+            "scroll down in another app",
+        ] {
+            assert!(spoken_wheel_request(phrase).is_none(), "{phrase}");
+        }
+    }
     #[test]
     fn matches_natural_scroll_and_tab_phrasing() {
         let ctx = InstantContext::default();

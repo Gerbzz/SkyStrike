@@ -153,13 +153,12 @@ const LIVELY_SURFACE_PROBE_MS: u64 = 12;
 /// Number of interpolated pointer steps for a smooth freehand canvas/viewport drag stroke.
 #[cfg(any(windows, test))]
 const FREEHAND_DRAG_STEPS: usize = 12;
-/// Per-step interval (ms) for a smooth freehand canvas drag so WinUI 3 / DirectInk canvases
-/// (like Windows 11 Paint) sample every point across distinct 60 Hz frames without coalescing.
+/// Only for freehand moves, which explicitly disable WM_MOUSEMOVE coalescing.
 #[cfg(any(windows, test))]
-const FREEHAND_DRAG_STEP_MS: u64 = 6;
-/// Per-step interval (ms) for continuous multi-point freehand `stroke` curves.
+const FREEHAND_DRAG_STEP_MS: u64 = 2;
+/// Target pace. Short segments share a timeline instead of stacking timer delays.
 #[cfg(any(windows, test))]
-const FREEHAND_STROKE_STEP_MS: u64 = 6;
+const FREEHAND_STROKE_PX_PER_MS: u64 = 4;
 /// Pre-press hover settle (ms) before `LEFTDOWN` on a freehand canvas.
 #[cfg(windows)]
 const FREEHAND_HOVER_SETTLE_MS: u64 = 8;
@@ -1211,10 +1210,26 @@ impl WinInputInjector {
         }
     }
     fn move_pointer(&self, hwnd: isize, x: i32, y: i32) -> Result<(), String> {
+        self.move_pointer_sample(hwnd, x, y, false)
+    }
+    fn move_pointer_sample(
+        &self,
+        hwnd: isize,
+        x: i32,
+        y: i32,
+        drawing: bool,
+    ) -> Result<(), String> {
         #[cfg(windows)]
         {
             self.check_point(hwnd, x, y)?;
-            send_exact(&[absolute_move(x, y)])?;
+            let mut sample = absolute_move(x, y);
+            if drawing {
+                use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_MOVE_NOCOALESCE;
+                unsafe {
+                    sample.Anonymous.mi.dwFlags |= MOUSEEVENTF_MOVE_NOCOALESCE;
+                }
+            }
+            send_exact(&[sample])?;
             // Wait up to 6 ms for the Windows Raw Input Thread to apply `SendInput`
             // before failing with a false cursor-drift error during rapid canvas strokes.
             for attempt in 0..=6 {
@@ -1231,7 +1246,7 @@ impl WinInputInjector {
         }
         #[cfg(not(windows))]
         {
-            let _ = (hwnd, x, y);
+            let _ = (hwnd, x, y, drawing);
             Err("Input requires Windows".into())
         }
     }
@@ -1532,7 +1547,7 @@ impl WinInputInjector {
                                     FREEHAND_DRAG_STEPS,
                                     FREEHAND_DRAG_STEP_MS,
                                     check_freehand_point,
-                                    |ix, iy| self.move_pointer(hwnd, ix, iy),
+                                    |ix, iy| self.move_pointer_sample(hwnd, ix, iy, true),
                                     |ms| tokio::time::sleep(Duration::from_millis(ms)),
                                 )
                                 .await?;
@@ -1613,9 +1628,9 @@ impl WinInputInjector {
                     async {
                         run_freehand_stroke_points_with(
                             points,
-                            FREEHAND_STROKE_STEP_MS,
+                            FREEHAND_STROKE_PX_PER_MS,
                             check_freehand_point,
-                            |ix, iy| self.move_pointer(hwnd, ix, iy),
+                            |ix, iy| self.move_pointer_sample(hwnd, ix, iy, true),
                             |ms| tokio::time::sleep(Duration::from_millis(ms)),
                         )
                         .await?;
@@ -2373,7 +2388,7 @@ async fn run_freehand_drag_steps_with<F: std::future::Future<Output = ()>>(
 #[cfg(any(windows, test))]
 async fn run_freehand_stroke_points_with<F: std::future::Future<Output = ()>>(
     points: &[(i32, i32)],
-    step_ms: u64,
+    px_per_ms: u64,
     mut check_step: impl FnMut(i32, i32) -> Result<(), String>,
     mut move_to: impl FnMut(i32, i32) -> Result<(), String>,
     mut sleep_ms: impl FnMut(u64) -> F,
@@ -2381,17 +2396,30 @@ async fn run_freehand_stroke_points_with<F: std::future::Future<Output = ()>>(
     if points.len() < 2 {
         return Err("Stroke requires at least two points".into());
     }
+    let mut deadline = Instant::now();
     for segment in points.windows(2) {
         let (x1, y1) = segment[0];
         let (x2, y2) = segment[1];
         let dist =
             ((i64::from(x2) - i64::from(x1)) as f64).hypot((i64::from(y2) - i64::from(y1)) as f64);
         let steps = ((dist / 8.0).ceil() as usize).clamp(4, 24);
+        let interval = Duration::from_secs_f64(
+            (dist / px_per_ms.max(1) as f64).clamp(1., 48.) / (1000. * steps as f64),
+        );
         for step in 1..=steps {
             let (ix, iy) = interpolate_drag_point(x1, y1, x2, y2, step, steps);
             check_step(ix, iy)?;
             move_to(ix, iy)?;
-            sleep_ms(step_ms).await;
+            // Charge actual guard and delivery time against pacing. A stalled
+            // receiver must never trigger a large burst of catch-up moves.
+            let now = Instant::now();
+            deadline += interval;
+            let delay = deadline.saturating_duration_since(now).as_millis() as u64;
+            if delay > 0 {
+                sleep_ms(delay).await;
+            } else if now.saturating_duration_since(deadline) > Duration::from_millis(24) {
+                deadline = now;
+            }
         }
     }
     let &(last_x, last_y) = points.last().expect("points.len() >= 2");
@@ -7478,3 +7506,7 @@ mod tests {
         assert_eq!(resolved.2.as_deref(), Some("Untitled - Paint"));
     }
 }
+
+#[cfg(all(test, windows))]
+#[path = "canvas_test.rs"]
+mod canvas_test;

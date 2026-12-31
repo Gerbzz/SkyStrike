@@ -3079,6 +3079,7 @@ struct Session {
     turn_task_tier: TaskTier,
     last_cmd_was_type: bool,
     auto_scroll_task: Option<AbortHandle>,
+    local_lookup: Option<(u64, SnapshotRequest)>,
     pending_deictic_target: Option<(Instant, UiElement, Option<WindowIdentity>)>,
     work_verified_ok: bool,
     operator_run: Option<crate::operator_tasks::Run>,
@@ -3193,6 +3194,7 @@ impl Session {
             turn_task_tier: TaskTier::FastUi,
             last_cmd_was_type: false,
             auto_scroll_task: None,
+            local_lookup: None,
             pending_deictic_target: None,
             work_verified_ok: false,
             operator_run: None,
@@ -5352,7 +5354,7 @@ impl Session {
                         self.gemini_preview(reply)
                     }
                     Ok(reply) if reply.completed_cleanly && !reply.text.trim().is_empty() => {
-                        self.s.turn_log[0].latency.wire_ms = reply.latency_ms as f64;
+                        self.s.turn_log[0].latency.wire_ms += reply.latency_ms as f64;
                         let Some(route) = self.s.active_model.route else {
                             if already_streamed > 0 {
                                 self.clear_annotations();
@@ -5406,6 +5408,16 @@ impl Session {
                             .to_owned();
                         self.wave_c.sync_active_brain_route(route, &telemetry_model);
                         if self.native_metered != Some(id) {
+                            self.run_evidence(
+                                id,
+                                format!(
+                                    "Planner round {} · {} ms · {} ms total planning",
+                                    self.round,
+                                    reply.latency_ms,
+                                    self.s.turn_log[0].latency.wire_ms as u64
+                                ),
+                                false,
+                            );
                             let in_tokens = (self.turn_request.len() / 4) as u64;
                             let out_tokens = (reply.text.len() / 4) as u64;
                             let settled_micro_usd =
@@ -7518,6 +7530,7 @@ impl Session {
             changed = true;
         }
         if self.desktop.last_poll.elapsed() > Duration::from_millis(90)
+            || self.local_lookup.is_some()
             || self.desktop.refreshing.is_some()
             || self
                 .desktop
@@ -7529,6 +7542,26 @@ impl Session {
                 return true;
             }
             changed |= self.desktop.poll(&mut self.s);
+        }
+        if let Some((id, request)) = self.local_lookup {
+            if !self.s.busy || self.turn != id {
+                self.local_lookup = None;
+            } else if self.desktop.target.as_ref().map(target_id) != self.origin {
+                self.cancel_turn(DRIFT);
+                return true;
+            } else if self.desktop.ready(request)
+                || request.since.elapsed() >= Duration::from_millis(180)
+            {
+                self.local_lookup = None;
+                let text = self.turn_request.clone();
+                self.original_elements = self.s.latest_ui_elements.clone();
+                self.s.turn_log[0].latency.uia_ms += request.since.elapsed().as_secs_f64() * 1000.;
+                if self.desktop.ready(request) && self.try_dispatch_instant_ui_target(&text) {
+                    return true;
+                }
+                self.plan_with_model(&text);
+                return true;
+            }
         }
         if let Some(p) = self.desktop.pending_observation.take() {
             if self.turn != p.turn
@@ -7774,6 +7807,8 @@ impl Session {
         }
     }
     fn cancel_turn(&mut self, message: &str) {
+        self.local_lookup = None;
+        self.pending_deictic_target = None;
         if self.s.busy {
             self.run_evidence(
                 self.turn,
@@ -8165,9 +8200,24 @@ impl Session {
             attribution_line: String::new(),
         });
         self.s.turn_log.truncate(MAX_TURN_LOG);
-        self.instant.cursor_pos = current_cursor_pos();
-        self.instant.now_secs = self.epoch.elapsed().as_secs_f64();
-        self.instant.active_app = self.desktop.target.as_ref().map(|t| t.process_name.clone());
+        self.refresh_instant_context();
+        // A short answer to "This one?" refers to the highlighted control,
+        // even if the cursor moved to the HUD to submit the reply.
+        if self.pending_deictic_target.is_some() && is_deictic_confirm_click(text) {
+            if let Some(cmd) = self.try_resolve_deictic_confirm(text) {
+                self.s.turn_log[0].latency.fast_path = true;
+                self.s.turn_log[0].path_summary = "Local highlighted control".into();
+                self.plan.push_back(cmd);
+                self.advance();
+            } else {
+                self.finish(
+                    "The highlighted control changed or expired. No click sent.".into(),
+                    false,
+                );
+            }
+            return;
+        }
+        self.pending_deictic_target = None;
         let instant = match_instant(text, &self.instant);
         if instant.is_none() && is_cursor_click(text) {
             self.finish("Cursor position unavailable. No click sent.".into(), false);
@@ -8213,15 +8263,23 @@ impl Session {
         if let Some(cmd) = instant {
             self.s.turn_log[0].latency.fast_path = true;
             self.plan.push_back(cmd);
-        } else if let Some(cmd) = self.try_resolve_deictic_confirm(text) {
-            self.s.turn_log[0].latency.fast_path = true;
-            self.s.turn_log[0].path_summary = "Instant UI confirm (<15 ms)".into();
-            self.plan.push_back(cmd);
         } else if self.try_dispatch_instant_ui_target(text) {
             return;
         } else if let Some(plan) = parse_direct_commands(text) {
             self.s.turn_log[0].path_summary = "Direct local command".into();
             self.plan = plan;
+        } else if self.live
+            && self.s.mode == AgentMode::Drive
+            && parse_ui_target_query(text).is_some()
+            && (self.desktop.generation == 0
+                || self.s.latest_ui_elements.is_empty()
+                || now_epoch_ms().saturating_sub(self.desktop.capture_ms) > 180)
+            && let Some(origin) = self.origin
+            && let Some(request) = self.desktop.request(origin.hwnd)
+        {
+            self.local_lookup = Some((self.turn, request));
+            self.s.status_message = "Checking visible controls…".into();
+            return;
         } else {
             self.plan_with_model(text);
             return;
@@ -8237,16 +8295,17 @@ impl Session {
         if pointed_at.elapsed() > Duration::from_secs(25) {
             return None;
         }
-        if pointed_origin.is_some() && self.origin.is_some() && pointed_origin != self.origin {
+        if pointed_origin != self.origin || (self.live && self.origin.is_none()) {
             return None;
         }
-        let (cx, cy) = el.center();
-        Some(ActionCommand::Click {
-            x: cx,
-            y: cy,
-            button: MouseButton::Left,
-            count: 1,
-        })
+        let id = self
+            .s
+            .latest_ui_elements
+            .iter()
+            .position(|current| same_plan_element(&el, current))?
+            + 1;
+        resolve_numbered_target(id, &self.s.latest_ui_elements)?;
+        Some(ActionCommand::ClickElement { id })
     }
 
     fn try_dispatch_instant_ui_target(&mut self, text: &str) -> bool {
@@ -8258,6 +8317,19 @@ impl Session {
             return false;
         };
         let el = resolved.element;
+        let Some(index) = self
+            .s
+            .latest_ui_elements
+            .iter()
+            .position(|e| same_plan_element(e, &el))
+        else {
+            return false;
+        };
+        if resolved.verb == UiTargetVerb::Click
+            && resolve_numbered_target(index + 1, &self.s.latest_ui_elements).is_none()
+        {
+            return false;
+        }
         let (cx, cy) = el.center();
         match resolved.verb {
             UiTargetVerb::Point => {
@@ -8278,7 +8350,7 @@ impl Session {
                 self.pending_deictic_target = Some((Instant::now(), el, self.origin));
                 if let Some(entry) = self.s.turn_log.front_mut() {
                     entry.latency.fast_path = true;
-                    entry.path_summary = "Instant UI map (<15 ms)".into();
+                    entry.path_summary = "Local UI map".into();
                 }
                 self.spoken_reply_override = Some("This one?".into());
                 self.finish(format!("{} — This one?", resolved.caption), true);
@@ -8288,14 +8360,10 @@ impl Session {
                 self.pending_deictic_target = None;
                 if let Some(entry) = self.s.turn_log.front_mut() {
                     entry.latency.fast_path = true;
-                    entry.path_summary = "Instant UI click (<15 ms)".into();
+                    entry.path_summary = "Local UI click".into();
                 }
-                self.plan.push_back(ActionCommand::Click {
-                    x: cx,
-                    y: cy,
-                    button: MouseButton::Left,
-                    count: 1,
-                });
+                self.plan
+                    .push_back(ActionCommand::ClickElement { id: index + 1 });
                 self.advance();
                 true
             }
@@ -8465,6 +8533,15 @@ impl Session {
                 pointer_start: current_cursor_pos(),
             }
         });
+        if ctx.is_some()
+            && let ActionCommand::Stroke { points } = cmd
+        {
+            for pair in points.windows(2) {
+                if let Err(reason) = regions.check(&monitors, pair[0], pair[1]) {
+                    return BoundaryDecision::Deny(reason);
+                }
+            }
+        }
         if recheck {
             let Some(bound) = previous else {
                 return BoundaryDecision::Deny(PolicyReason::BoundaryUnresolved);
@@ -8641,7 +8718,7 @@ impl Session {
             id: self.turn.saturating_add(100_000),
             transcript: text.to_owned(),
             action_summary: summary.clone(),
-            path_summary: "Express parallel (<1 ms)".into(),
+            path_summary: "Local parallel command".into(),
             commands_executed: 1,
             latency: TurnLatencyMetrics {
                 stt_ms,
@@ -8653,7 +8730,7 @@ impl Session {
             spoken_reply: None,
             speech: SpeechState::Muted,
             served_model: None,
-            attribution_line: format!("{source} · Express parallel (<1 ms)"),
+            attribution_line: format!("{source} · Local parallel command"),
         };
         if self.s.turn_log.is_empty() {
             self.s.turn_log.push_front(record);
@@ -8690,7 +8767,7 @@ impl Session {
     /// This transport cannot authorize actions. Render text and previews
     /// directly so a change of mode can never resume an unverified plan.
     fn gemini_preview(&mut self, reply: StreamCompletionResult) {
-        self.s.turn_log[0].latency.wire_ms = reply.latency_ms as f64;
+        self.s.turn_log[0].latency.wire_ms += reply.latency_ms as f64;
         self.s
             .settings
             .active_model
@@ -9465,6 +9542,7 @@ impl Session {
         self.sync_caption_banner();
     }
     fn finish(&mut self, message: String, speak: bool) {
+        self.local_lookup = None;
         self.settle_attached(false);
         self.desktop_replay = Default::default();
         if self.operator_run.is_some() {
@@ -10123,6 +10201,30 @@ impl Session {
             if !matches_plan_target(&cmd, &self.original_elements, elements, follow_up) {
                 self.finish(DRIFT.into(), false);
                 return;
+            }
+            if self.live
+                && self.model_turn
+                && self.s.mode == AgentMode::Drive
+                && matches!(decision, SafetyDecision::Allow)
+                && self
+                    .plan
+                    .get(1)
+                    .is_some_and(|next| matches!(next, Stroke { .. }))
+                && self.desktop.generation != 0
+                && now_epoch_ms()
+                    .checked_sub(self.desktop.capture_ms)
+                    .is_some_and(|age| age <= 200)
+                && let Some(fg) = &self.desktop.target
+                && Some(target_id(fg)) == self.origin
+                && selected_paint_tool(&fg.process_name, &cmd, elements)
+                && selected_paint_tool(&fg.process_name, &cmd, &self.original_elements)
+                && let Some((x, y)) = point
+                && point_on_target(x, y, self.origin)
+                && !point_on_own_process(x, y)
+            {
+                self.plan.pop_front();
+                self.append("Paint freehand tool already selected".into());
+                continue;
             }
             let mut baselines = [None, None];
             if !private {
@@ -11059,6 +11161,55 @@ fn parse_direct_commands(text: &str) -> Option<VecDeque<ActionCommand>> {
         .collect();
     plan.ok().filter(|p| !p.is_empty())
 }
+// Elide only a redundant, positively identified selection. Never continue a
+// sequence on the assumption that a failed or unobserved click selected a tool.
+fn selected_paint_tool(process: &str, cmd: &ActionCommand, elements: &[UiElement]) -> bool {
+    if !matches!(
+        process.to_ascii_lowercase().as_str(),
+        "mspaint" | "mspaint.exe" | "paint" | "paint.exe"
+    ) {
+        return false;
+    }
+    let selected = |e: &UiElement| {
+        !e.runtime_id.is_empty()
+            && e.is_enabled
+            && !e.is_password
+            && matches!(
+                e.control_type.to_ascii_lowercase().as_str(),
+                "button" | "radiobutton" | "togglebutton" | "listitem"
+            )
+            && matches!(
+                e.name.trim().to_ascii_lowercase().as_str(),
+                "pencil" | "brush" | "pencil tool" | "brush tool"
+            )
+            && matches!(
+                (e.is_selected, e.is_checked),
+                (Some(true), None | Some(true)) | (None, Some(true))
+            )
+    };
+    match cmd {
+        ActionCommand::ClickElement { .. } => target_element(cmd, elements).is_some_and(selected),
+        ActionCommand::Click {
+            x,
+            y,
+            button: MouseButton::Left,
+            count: 1,
+        } => {
+            let mut hits = elements.iter().filter(|e| {
+                let [l, t, r, b] = e.bounds;
+                (l..r).contains(x)
+                    && (t..b).contains(y)
+                    && !matches!(
+                        e.control_type.to_ascii_lowercase().as_str(),
+                        "group" | "window" | "pane" | "toolbar"
+                    )
+            });
+            hits.next().is_some_and(selected) && hits.next().is_none()
+        }
+        _ => false,
+    }
+}
+
 fn matches_plan_target(
     cmd: &ActionCommand,
     original: &[UiElement],
@@ -13200,7 +13351,13 @@ mod tests {
         let mut session = actor();
         for mode in [AgentMode::Guide, AgentMode::DryRun] {
             session.s.mode = mode;
-            for utterance in ["Hey Sky Strike, please open Discord.", "Scroll down!"] {
+            for utterance in [
+                "Hey Sky Strike, please open Discord.",
+                "Scroll down!",
+                "scroll the page down three times",
+                "Scroll back up a bit",
+                "Scroll down twice",
+            ] {
                 session.command(LiveSessionCommand::SubmitTextTurn(utterance.into()));
                 let typed = session.s.turn_log[0].action_summary.clone();
                 session.heard(TranscriptionOutput {
@@ -13830,6 +13987,129 @@ mod tests {
                 served_model,
             }),
         ));
+    }
+
+    #[test]
+    fn selected_tool_needs_positive_exclusive_proof_and_no_op_halts_tail() {
+        let mut el = UiElement {
+            runtime_id: vec![1, 9],
+            name: "Pencil".into(),
+            control_type: "Button".into(),
+            bounds: [20, 40, 50, 70],
+            is_enabled: true,
+            is_password: false,
+            is_selected: Some(true),
+            is_checked: None,
+            is_expanded: None,
+        };
+        let cmd = ActionCommand::Click {
+            x: 30,
+            y: 50,
+            button: MouseButton::Left,
+            count: 1,
+        };
+        assert!(selected_paint_tool(
+            "mspaint.exe",
+            &cmd,
+            std::slice::from_ref(&el)
+        ));
+        assert!(!selected_paint_tool(
+            "browser.exe",
+            &cmd,
+            std::slice::from_ref(&el)
+        ));
+        assert!(!selected_paint_tool(
+            "mspaint.exe",
+            &cmd,
+            &[el.clone(), el.clone()]
+        ));
+        el.is_selected = None;
+        assert!(!selected_paint_tool(
+            "mspaint.exe",
+            &cmd,
+            std::slice::from_ref(&el)
+        ));
+        el.is_checked = Some(true);
+        el.is_password = true;
+        assert!(!selected_paint_tool(
+            "mspaint.exe",
+            &cmd,
+            std::slice::from_ref(&el)
+        ));
+        for status in [0, 1] {
+            let mut session = pending_triple_click();
+            session.plan = VecDeque::from([
+                cmd.clone(),
+                ActionCommand::Stroke {
+                    points: vec![(50, 100), (60, 110)],
+                },
+            ]);
+            session.desktop.click_observation = Some(Arc::new(AtomicU8::new(status)));
+            session.event(Event::Executed(session.turn, Ok(None)));
+            assert!(!session.s.busy && session.plan.is_empty());
+            assert_eq!(session.s.turn_log[0].commands_executed, 1);
+            assert!(
+                session.s.turn_log[0]
+                    .action_summary
+                    .contains("Click dispatched")
+            );
+        }
+    }
+
+    #[test]
+    fn scripted_drawing_reply_reaches_desktop_preview_and_counts_every_path() {
+        let mut session = actor();
+        session.s.mode = AgentMode::DryRun;
+        session.s.settings.active_model = verified(ProviderRoute::OpenAi);
+        let served_model = session.s.active_model.model_id.clone();
+        session.submit("say init", "Typed", 0.);
+        session.s.turn_log[0].action_summary.clear();
+        session.s.busy = true;
+        session.s.thinking_summary = Some("Testing".into());
+        session.model_turn = true;
+        session.turn_request = "draw a dog".into();
+        session.origin = Some(WindowIdentity {
+            hwnd: 42,
+            pid: 22,
+            creation_time_100ns: 1,
+        });
+        session.s.latest_ui_elements = vec![UiElement {
+            runtime_id: vec![1, 2],
+            name: "Canvas".into(),
+            control_type: "Pane".into(),
+            bounds: [-1000, 0, 0, 680],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        }];
+        session.original_elements = session.s.latest_ui_elements.clone();
+        session.turn_task_tier = classify_task_tier(&session.turn_request, Some("mspaint.exe"));
+        session.last_vision = Some(VisionGeometry {
+            monitor_rect: [-1000, 0, 0, 680],
+            frame_w: 1000,
+            frame_h: 680,
+        });
+        let text = include_str!("../../skystrike-win/src/puppy-curves.actions");
+        session.event(Event::Planned(
+            session.turn,
+            Ok(StreamCompletionResult {
+                text: text.into(),
+                completed_cleanly: true,
+                latency_ms: 12,
+                served_model,
+            }),
+        ));
+        let row = &session.s.turn_log[0];
+        assert_eq!(row.commands_executed, 0);
+        assert_eq!(
+            row.action_summary.matches("Dry-Run: would").count(),
+            29,
+            "{}",
+            row.action_summary
+        );
+        assert!(!session.s.busy && session.plan.is_empty());
     }
 
     #[test]
@@ -17303,6 +17583,35 @@ mod tests {
     }
 
     #[test]
+    fn changed_highlight_stops_before_cursor_fallback_and_model() {
+        let mut session = actor();
+        session.s.mode = AgentMode::DryRun;
+        let el = UiElement {
+            runtime_id: vec![1, 2],
+            name: "Settings".into(),
+            control_type: "Button".into(),
+            bounds: [100, 10, 180, 30],
+            is_enabled: true,
+            is_password: false,
+            is_selected: None,
+            is_checked: None,
+            is_expanded: None,
+        };
+        session.s.latest_ui_elements = vec![el.clone()];
+        session.pending_deictic_target = Some((Instant::now(), el, None));
+        session.s.latest_ui_elements[0].runtime_id[1] = 3;
+        session.submit("click it", "Typed", 0.);
+        let row = &session.s.turn_log[0];
+        assert!(
+            row.action_summary.contains("No click sent"),
+            "{}",
+            row.action_summary
+        );
+        assert_eq!(row.commands_executed, 0);
+        assert!(!session.model_turn && session.plan.is_empty());
+    }
+
+    #[test]
     fn hot_uia_deictic_point_circles_instantly_and_yes_followup_clicks_without_llm() {
         let mut session = actor();
         session.s.mode = AgentMode::Drive;
@@ -17353,23 +17662,12 @@ mod tests {
             session.s.pending_annotations[0].label.as_deref(),
             Some("This one?")
         );
-        assert_eq!(
-            session.s.turn_log[0].path_summary,
-            "Instant UI map (<15 ms)"
-        );
+        assert_eq!(session.s.turn_log[0].path_summary, "Local UI map");
 
         let cmd = session
             .try_resolve_deictic_confirm("yeah click it")
             .expect("affirmative followup must resolve to click");
-        assert!(matches!(
-            cmd,
-            ActionCommand::Click {
-                x: 590,
-                y: 65,
-                button: MouseButton::Left,
-                ..
-            }
-        ));
+        assert!(matches!(cmd, ActionCommand::ClickElement { id: 1 }));
     }
 
     #[test]
@@ -17455,10 +17753,7 @@ mod tests {
         session.submit("set volume to 40", "Voice", 12.0);
         assert!(session.task_queue.is_empty());
         assert_eq!(session.s.turn_log[0].transcript, "draw a dog");
-        assert_eq!(
-            session.s.turn_log[1].path_summary,
-            "Express parallel (<1 ms)"
-        );
+        assert_eq!(session.s.turn_log[1].path_summary, "Local parallel command");
 
         session.submit("open chrome", "Voice", 12.0);
         assert_eq!(session.task_queue.len(), 1);

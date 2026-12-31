@@ -1,0 +1,146 @@
+//! Measures delivery to a private, hidden test-only window. No desktop injection.
+use super::{FREEHAND_STROKE_PX_PER_MS, run_freehand_stroke_points_with};
+use skystrike_core::{
+    parser::{PlannerResponse, parse_planner_response_in_space},
+    types::{ActionCommand, CoordinateSpace},
+};
+use std::{
+    cell::RefCell,
+    time::{Duration, Instant},
+};
+use windows::{
+    Win32::{
+        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        UI::WindowsAndMessaging::*,
+    },
+    core::w,
+};
+thread_local! {
+ static HITS:RefCell<Vec<(u32,i32,i32)>>=const {RefCell::new(Vec::new())};
+}
+unsafe extern "system" fn receive(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if matches!(msg, WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP) {
+        HITS.with_borrow_mut(|hits| hits.push((msg, (lp.0 & 65535) as i32, (lp.0 >> 16) as i32)));
+        LRESULT(0)
+    } else {
+        unsafe { DefWindowProcW(hwnd, msg, wp, lp) }
+    }
+}
+#[tokio::test]
+#[ignore = "explicit local canvas timing benchmark"]
+async fn drawing_receiver() {
+    let fixture = if std::env::var_os("SKYSTRIKE_TEST_CURVES").is_some() {
+        include_str!("puppy-curves.actions")
+    } else {
+        include_str!("puppy.actions")
+    };
+    let PlannerResponse::Actions(actions) =
+        parse_planner_response_in_space(fixture, CoordinateSpace::Norm1000, 1000, 680).unwrap()
+    else {
+        panic!()
+    };
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("SkyStrike hidden canvas"),
+            WS_POPUP,
+            0,
+            0,
+            1000,
+            680,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    let original = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, receive as *const () as isize) };
+    assert_ne!(original, 0);
+    let send = |msg, x: i32, y: i32| unsafe {
+        SendMessageW(
+            hwnd,
+            msg,
+            Some(WPARAM(usize::from(msg != WM_LBUTTONUP))),
+            Some(LPARAM(((y << 16) | x) as isize)),
+        );
+    };
+    let (mut checks, mut moves) = (0, 0);
+    let start = Instant::now();
+    let mut paths = String::new();
+    for action in &actions {
+        let ActionCommand::Stroke { points } = action else {
+            panic!()
+        };
+        HITS.with_borrow_mut(Vec::clear);
+        send(WM_LBUTTONDOWN, points[0].0, points[0].1);
+        let mut expected = vec![(WM_LBUTTONDOWN, points[0].0, points[0].1)];
+        run_freehand_stroke_points_with(
+            points,
+            FREEHAND_STROKE_PX_PER_MS,
+            |x, y| {
+                assert!((0..1000).contains(&x) && (0..680).contains(&y));
+                checks += 1;
+                Ok(())
+            },
+            |x, y| {
+                moves += 1;
+                expected.push((WM_MOUSEMOVE, x, y));
+                send(WM_MOUSEMOVE, x, y);
+                Ok(())
+            },
+            |ms| tokio::time::sleep(Duration::from_millis(ms)),
+        )
+        .await
+        .unwrap();
+        let &(x, y) = points.last().unwrap();
+        send(WM_LBUTTONUP, x, y);
+        expected.push((WM_LBUTTONUP, x, y));
+        HITS.with_borrow(|hits| {
+            assert_eq!(hits, &expected);
+            for (_, x, y) in hits {
+                paths.push_str(&format!("{x},{y} "));
+            }
+            paths.push('\n');
+        });
+    }
+    let ms = start.elapsed().as_millis();
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, original);
+        DestroyWindow(hwnd).unwrap();
+    }
+    assert_eq!(checks, moves + actions.len());
+    println!(
+        "strokes={} checks={checks} received_moves={moves} elapsed_ms={ms}",
+        actions.len()
+    );
+    if let Some(file) = std::env::var_os("SKYSTRIKE_CANVAS_TRACE") {
+        std::fs::write(file, paths).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn deadline_pacing_aborts_before_the_rejected_sample() {
+    let mut guards = 0;
+    let mut received = Vec::new();
+    let result = run_freehand_stroke_points_with(
+        &[(0, 0), (32, 0), (32, 32)],
+        FREEHAND_STROKE_PX_PER_MS,
+        |_, _| {
+            guards += 1;
+            if guards == 5 {
+                return Err("takeover".to_owned());
+            }
+            Ok(())
+        },
+        |x, y| {
+            received.push((x, y));
+            Ok(())
+        },
+        |_| async {},
+    )
+    .await;
+    assert_eq!(result.unwrap_err(), "takeover");
+    assert_eq!(received, [(8, 0), (16, 0), (24, 0), (32, 0)]);
+}
