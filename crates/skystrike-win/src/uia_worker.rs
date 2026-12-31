@@ -2060,11 +2060,14 @@ unsafe fn walk_cached_uia_element(
                 String::new()
             })
     };
+    // An empty document can be the editor about to receive focus. Include
+    // visible editors before the click so the resulting focus can be bound
+    // to the same runtime ID. This confers no input or password permission.
     if is_password
         || (!is_offscreen
             && has_valid_bounds
             && (in_visible_window || has_focus)
-            && (!name.trim().is_empty() || (has_focus && matches!(ct, "Document" | "Edit"))))
+            && (!name.trim().is_empty() || matches!(ct, "Document" | "Edit")))
     {
         if has_focus {
             focused.push(out.len());

@@ -628,34 +628,8 @@ fn page_reveal_seconds(page: &[String]) -> f64 {
     (chars / POKEMON_CHARS_PER_SEC).clamp(0.45, 2.6)
 }
 
-fn slice_page_chars(page: &[String], max_chars: usize) -> Vec<String> {
-    let mut remaining = max_chars;
-    let mut out = Vec::with_capacity(page.len());
-    for line in page {
-        if remaining == 0 {
-            break;
-        }
-        let count = line.chars().count();
-        if count <= remaining {
-            out.push(line.clone());
-            remaining -= count;
-        } else {
-            let partial: String = line.chars().take(remaining).collect();
-            out.push(partial);
-            remaining = 0;
-        }
-    }
-    if out.is_empty()
-        && let Some(first) = page.first()
-    {
-        out.push(first.chars().take(1).collect());
-    }
-    out
-}
-
-/// Computes the active Pokémon dialogue page, revealed typewriter lines, completion flag, and
-/// extra fade-hold duration needed for multi-page messages.
-/// At deterministic `age_s <= 0.001` (static snapshot / unit tests), reveals the full first page.
+/// A status update may reset the age, but it must never erase and retype
+/// the transcript. Keep manual navigation for long replies.
 fn resolve_pokemon_dialogue(
     pages: &[Vec<String>],
     age_s: f64,
@@ -665,69 +639,32 @@ fn resolve_pokemon_dialogue(
     if total == 0 {
         return (Vec::new(), 0, 0, true, 0.0);
     }
-    let extra_hold_s: f64 = if total > 1 {
-        pages[..total - 1]
-            .iter()
-            .map(|p| page_reveal_seconds(p) + POKEMON_PAGE_HOLD_S)
-            .sum::<f64>()
-            + page_reveal_seconds(&pages[total - 1])
-    } else {
-        0.0
-    };
-
-    if let Some((idx, page_age_s)) = manual_page {
-        let p_idx = idx % total;
-        let page = &pages[p_idx];
-        let total_chars = page_char_count(page);
-        if page_age_s <= 0.001 {
-            return (page.clone(), p_idx, total, true, extra_hold_s);
-        }
-        let revealed = ((page_age_s * (POKEMON_CHARS_PER_SEC * 1.35)).floor() as usize).max(1);
-        if revealed >= total_chars {
-            return (page.clone(), p_idx, total, true, extra_hold_s);
-        }
-        return (
-            slice_page_chars(page, revealed),
-            p_idx,
-            total,
-            false,
-            extra_hold_s,
-        );
-    }
-
-    if age_s <= 0.001 {
-        return (pages[0].clone(), 0, total, true, extra_hold_s);
-    }
-
     let mut elapsed = age_s;
-    for (p_idx, page) in pages.iter().enumerate() {
-        let reveal_s = page_reveal_seconds(page);
-        let is_last = p_idx + 1 == total;
-        let slot_s = reveal_s + POKEMON_PAGE_HOLD_S;
-        if is_last || elapsed < slot_s {
-            let total_chars = page_char_count(page);
-            let revealed = ((elapsed * POKEMON_CHARS_PER_SEC).floor() as usize).max(1);
-            if revealed >= total_chars {
-                return (page.clone(), p_idx, total, true, extra_hold_s);
-            }
-            return (
-                slice_page_chars(page, revealed),
-                p_idx,
-                total,
-                false,
-                extra_hold_s,
-            );
+    let mut index = 0;
+    let mut extra = 0.;
+    for (i, p) in pages.iter().take(total - 1).enumerate() {
+        let slot = page_reveal_seconds(p) + POKEMON_PAGE_HOLD_S;
+        extra += slot;
+        if elapsed >= slot {
+            index = i + 1;
         }
-        elapsed -= slot_s;
+        elapsed -= slot;
     }
+    if let Some((page, _)) = manual_page {
+        index = page % total
+    }
+    (pages[index].clone(), index, total, true, extra)
+}
 
-    (
-        pages[total - 1].clone(),
-        total - 1,
-        total,
-        true,
-        extra_hold_s,
-    )
+#[cfg(test)]
+#[test]
+fn transcript_is_complete_even_when_status_restarts() {
+    let pages = vec![vec!["Open the editor and create a shape".to_owned()]];
+    for age in [0., 0.02, 0.3, 1., 0.005, 0.4] {
+        let (lines, _, _, complete, _) = resolve_pokemon_dialogue(&pages, age, None);
+        assert!(complete);
+        assert_eq!(lines, pages[0]);
+    }
 }
 
 fn caption_banner_opacity_with_extra(
@@ -870,7 +807,7 @@ pub fn compute_unified_top_bar_layout(
 
 /// Extended floating-bar layout supporting free-form dragging anywhere inside `frame_bounds`
 /// (`custom_anchor` in overlay-local coordinates), smart above/below Pokémon dialogue flip,
-/// and multi-page Pokémon typewriter pagination with zero `"..."` ellipsis clipping.
+/// and static, paginated captions with zero `"..."` ellipsis clipping.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_unified_top_bar_layout_ex(
     monitor_rect: (f32, f32, f32, f32),

@@ -121,38 +121,232 @@ impl Delivery {
         if sha256_hex(&bytes) != self.digest {
             return Err("Source changed since review. Nothing copied.");
         }
-        let stage = dest.with_file_name(format!(
-            ".sky-{}-{}.partial",
-            &self.digest[..16],
-            std::process::id()
-        ));
-        let mut f = File::create_new(&stage).map_err(|_| BAD)?;
-        let result = (|| {
-            f.write_all(&bytes)
-                .and_then(|_| f.sync_all())
-                .map_err(|_| BAD)?;
-            drop(f);
-            if ensure_safe_regular_file(&stage).map_err(|_| BAD)?.is_none()
-                || sha256_hex(&read(&stage)?) != self.digest
-                || path(documents, &self.to, false)? != dest
-                || !authorized()
-            {
-                return Err(BAD);
-            }
-            // Atomically publish without overwriting even a racing creator.
-            fs::hard_link(&stage, &dest).map_err(|_| BAD)
-        })();
-        let cleanup = fs::remove_file(stage);
-        result?;
-        if cleanup.is_err()
-            || path(documents, &self.to, true)? != dest
-            || sha256_hex(&read(&dest)?) != self.digest
-        {
-            return Err("Copy may exist. Inspect the destination before retrying.");
-        }
-        Ok(())
+        publish_new(documents, &self.to, &dest, &self.digest, &bytes, authorized)
     }
 }
+fn publish_new(
+    documents: &Path,
+    to: &str,
+    dest: &Path,
+    digest: &str,
+    bytes: &[u8],
+    authorized: impl Fn() -> bool,
+) -> Result<()> {
+    let stage = dest.with_file_name(format!(
+        ".sky-{}-{}.partial",
+        &digest[..16],
+        std::process::id()
+    ));
+    let mut f = File::create_new(&stage).map_err(|_| BAD)?;
+    let result = (|| {
+        f.write_all(bytes)
+            .and_then(|_| f.sync_all())
+            .map_err(|_| BAD)?;
+        drop(f);
+        if ensure_safe_regular_file(&stage).map_err(|_| BAD)?.is_none()
+            || sha256_hex(&read(&stage)?) != digest
+            || path(documents, to, false)? != dest
+            || !authorized()
+        {
+            return Err(BAD);
+        }
+        // Atomically publish without overwriting even a racing creator.
+        fs::hard_link(&stage, dest).map_err(|_| BAD)
+    })();
+    let cleanup = fs::remove_file(stage);
+    result?;
+    if cleanup.is_err() || path(documents, to, true)? != dest || sha256_hex(&read(dest)?) != digest
+    {
+        return Err("Copy may exist. Inspect the destination before retrying.");
+    }
+    Ok(())
+}
+
+// A deterministic, capped surface of revolution. The model supplies only
+// height/radius pairs in mm, never OBJ syntax, code, or a filename.
+#[derive(Clone, Debug)]
+pub struct RevolvedMesh {
+    bytes: Vec<u8>,
+    name: String,
+    height: f64,
+    radius: f64,
+}
+impl RevolvedMesh {
+    pub fn from_mm(profile: &str) -> Result<Self> {
+        use std::fmt::Write as _;
+        const INVALID: &str =
+            "Use 3 to 48 increasing height/radius pairs in mm starting at height 0.";
+        const N: usize = 64;
+        if profile.len() > 512
+            || !profile
+                .bytes()
+                .all(|b| b.is_ascii_digit() || b == b' ' || b == b'.')
+        {
+            return Err(INVALID);
+        }
+        let v = profile
+            .split_whitespace()
+            .map(|s| s.parse::<f64>().map_err(|_| INVALID))
+            .collect::<Result<Vec<_>>>()?;
+        if !(6..=96).contains(&v.len()) || !v.len().is_multiple_of(2) || v[0] != 0.0 {
+            return Err(INVALID);
+        }
+        let points: Vec<_> = v.as_chunks::<2>().0.iter().map(|p| (p[0], p[1])).collect();
+        if points
+            .iter()
+            .any(|&(h, r)| !(0.0..=4000.).contains(&h) || !(0.1..=1000.).contains(&r))
+            || points.windows(2).any(|w| w[1].0 - w[0].0 < 0.1)
+        {
+            return Err(INVALID);
+        }
+        let slopes: Vec<_> = points
+            .windows(2)
+            .map(|w| (w[1].1 - w[0].1) / (w[1].0 - w[0].0))
+            .collect();
+        // Shape-preserving cubic interpolation. Flatten at local extrema so
+        // small details never invert or overshoot into neighboring rings.
+        let tangent = |i: usize| {
+            if i == 0 {
+                return slopes[0];
+            }
+            if i == slopes.len() {
+                return slopes[i - 1];
+            }
+            let (a, b) = (slopes[i - 1], slopes[i]);
+            if a * b <= 0.0 {
+                0.
+            } else {
+                2. * a * b / (a + b)
+            }
+        };
+        let mut rings = vec![points[0]];
+        for (i, w) in points.windows(2).enumerate() {
+            let ((h, r), (top, end)) = (w[0], w[1]);
+            let dh = top - h;
+            for j in 1..=6 {
+                let t = j as f64 / 6.;
+                let u = 1. - t;
+                let radius = r
+                    + (end - r) * t * t * (3. - 2. * t)
+                    + dh * t * u * (u * tangent(i) - t * tangent(i + 1));
+                rings.push((h + t * dh, radius));
+            }
+        }
+        let mut obj = String::from("o SkyStrike\n");
+        for &(y, r) in &rings {
+            for j in 0..N {
+                let (s, c) = (std::f64::consts::TAU * j as f64 / N as f64).sin_cos();
+                writeln!(
+                    obj,
+                    "v {:.9} {:.9} {:.9}",
+                    r * c * 0.001,
+                    y * 0.001,
+                    r * s * 0.001
+                )
+                .unwrap();
+            }
+        }
+        obj.push_str("s 1\n");
+        for i in 0..rings.len() - 1 {
+            for j in 0..N {
+                let a = i * N + j + 1;
+                let b = i * N + (j + 1) % N + 1;
+                writeln!(obj, "f {a} {} {} {b}", a + N, b + N).unwrap();
+            }
+        }
+        obj.push_str("s off\nf");
+        for j in 1..=N {
+            write!(obj, " {j}").unwrap()
+        }
+        obj.push_str("\nf");
+        for j in (1..=N).rev() {
+            write!(obj, " {}", (rings.len() - 1) * N + j).unwrap()
+        }
+        obj.push('\n');
+        let bytes = obj.into_bytes();
+        let name = format!("SkyStrike-{}.obj", &sha256_hex(&bytes)[..16]);
+        Ok(Self {
+            bytes,
+            name,
+            height: points.last().unwrap().0,
+            radius: points.iter().map(|p| p.1).fold(0., f64::max),
+        })
+    }
+    pub fn filename(&self) -> &str {
+        &self.name
+    }
+    pub fn review(&self, downloads: &Path) -> Result<String> {
+        path(downloads, &self.name, false)?;
+        Ok(format!(
+            "Create {} mm × Ø{} mm mesh in Downloads/{}",
+            self.height,
+            self.radius * 2.,
+            self.name
+        ))
+    }
+    pub fn publish(&self, downloads: &Path, authorized: impl Fn() -> bool) -> Result<()> {
+        if !authorized() {
+            return Err("Cancelled");
+        }
+        let dest = path(downloads, &self.name, false)?;
+        publish_new(
+            downloads,
+            &self.name,
+            &dest,
+            &sha256_hex(&self.bytes),
+            &self.bytes,
+            authorized,
+        )
+    }
+}
+
+#[cfg(test)]
+mod mesh_tests {
+    use super::*;
+    #[test]
+    fn profile_is_data_only_and_cannot_overwrite_or_publish_after_revocation() {
+        for p in [
+            "",
+            "0 3 1 2",
+            "0 4 1 4 1 3",
+            "0 4 2 4 1 3",
+            "0 4 1 4 2 0",
+            "0 4 1 NaN 2 3",
+            "0 4 1 4 2 3\nmtllib other.mtl",
+            "0 4 1 4 2 3 ../other",
+            "0 4 1 4 5000 3",
+        ] {
+            assert!(RevolvedMesh::from_mm(p).is_err(), "{p}");
+        }
+        let mesh = RevolvedMesh::from_mm("0 30 1 31 42 10 190 20").unwrap();
+        let root = std::env::temp_dir().join(format!(
+            "sky-mesh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        assert!(mesh.review(&root).unwrap().contains(mesh.filename()));
+        let calls = std::cell::Cell::new(0);
+        assert!(
+            mesh.publish(&root, || {
+                calls.set(calls.get() + 1);
+                calls.get() == 1
+            })
+            .is_err()
+        );
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        mesh.publish(&root, || true).unwrap();
+        assert!(mesh.publish(&root, || true).is_err());
+        let file = root.join(mesh.filename());
+        assert_eq!(read(&file).unwrap(), mesh.bytes);
+        fs::remove_file(file).unwrap();
+        fs::remove_dir(root).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

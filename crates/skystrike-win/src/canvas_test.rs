@@ -42,10 +42,26 @@ async fn drawing_receiver() {
     let actions = if let Some((head, tail)) = fixture.split_once(" fit 0 0 1000 1000 ") {
         // Reuse the canvas in the streamed reply. Require point-for-point equality
         // with the long form before counting actual messages at the receiver.
-        let short = format!(
+        let mut short = format!(
             "{head} fit 0 0 1000 1000 {}",
             tail.replace(" fit 0 0 1000 1000 ", " same ")
         );
+        if std::env::var_os("SKYSTRIKE_TEST_CURVES").is_some() {
+            // Known paired paths of this fixture. Validate the short representation
+            // against the independently specified full paths before delivery.
+            short = short
+                .lines()
+                .enumerate()
+                .map(|(n, line)| {
+                    if [3, 10, 13, 16, 19, 21, 23].contains(&n) {
+                        "mirror"
+                    } else {
+                        line
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        }
         let mut stream = skystrike_core::parser::IncrementalActionParser::new(
             CoordinateSpace::Norm1000,
             1000,
@@ -173,4 +189,57 @@ async fn deadline_pacing_aborts_before_the_rejected_sample() {
     .await;
     assert_eq!(result.unwrap_err(), "takeover");
     assert_eq!(received, [(8, 0), (16, 0), (24, 0), (32, 0)]);
+}
+
+/// Deliver only to a private, never-shown control. Global keyboard injection
+/// and live foreground handoff are deliberately outside this receiver test.
+#[test]
+#[ignore = "explicit hidden Windows edit receiver"]
+fn private_editor_receiver() {
+    use skystrike_core::instant::{InstantContext, match_instant};
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            w!("EDIT"),
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            480,
+            60,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+    let mut expected = String::new();
+    for (phrase, exact, limit) in [
+        ("Type in hello from Gerbs", "hello from Gerbs", 1),
+        ("type \" — café!\"", " — café!", 32),
+    ] {
+        let Some(ActionCommand::Type { text }) = match_instant(phrase, &InstantContext::default())
+        else {
+            panic!("dictation rejected")
+        };
+        assert_eq!(text, exact);
+        for part in super::typing_batches(&text, limit).unwrap() {
+            for unit in part.encode_utf16() {
+                unsafe {
+                    SendMessageW(hwnd, WM_CHAR, Some(WPARAM(unit as usize)), Some(LPARAM(1)));
+                }
+            }
+        }
+        expected.push_str(exact);
+        let mut got = [0u16; 96];
+        let n = unsafe { GetWindowTextW(hwnd, &mut got) };
+        assert_eq!(String::from_utf16(&got[..n as usize]).unwrap(), expected);
+        println!(
+            "Hidden editor confirmed exact text after {} UTF-16 units",
+            n
+        );
+    }
+    unsafe { DestroyWindow(hwnd).unwrap() };
 }

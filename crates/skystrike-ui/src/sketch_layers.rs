@@ -1,0 +1,276 @@
+//! Fit overlapping outlines in simple freehand sketches before dispatch.
+//! The planner supplies visible foreground objects first. A later curve may
+//! enter an earlier silhouette at its ends. Keep its one visible arc only.
+//! No path connects disjoint pieces and no new desktop action is added.
+use super::*;
+type Point = (i32, i32);
+fn inside(poly: &[Point], (x, y): (f64, f64)) -> bool {
+    let mut within = false;
+    for edge in poly.windows(2) {
+        let (a, b) = (edge[0], edge[1]);
+        let (x1, y1, x2, y2) = (a.0 as f64, a.1 as f64, b.0 as f64, b.1 as f64);
+        if (y1 > y) != (y2 > y) && x < x1 + (x2 - x1) * (y - y1) / (y2 - y1) {
+            within = !within
+        }
+    }
+    within
+}
+fn trim_back(points: &[Point], front: &[Point]) -> Option<Vec<Point>> {
+    if points.len() < 5 || front.len() < 5 || front.first() != front.last() {
+        return None;
+    }
+    let closed = points.first() == points.last();
+    let count = points.len() - usize::from(closed);
+    let hidden: Vec<_> = points[..count]
+        .iter()
+        .map(|&(x, y)| inside(front, (x.into(), y.into())))
+        .collect();
+    let buried = hidden.iter().filter(|v| **v).count();
+    // Preserve nested detail, tangencies and ambiguous, mostly hidden paths.
+    if buried < 2 || buried * 3 > count * 2 {
+        return None;
+    }
+    let start = if closed {
+        hidden.iter().position(|v| *v)?
+    } else {
+        0
+    };
+    let mut result = Vec::new();
+    let mut entered = false;
+    for i in 0..(count + usize::from(closed)) {
+        let j = (start + i) % count;
+        let p = points[j];
+        if i > 0 {
+            let prev = (j + count - 1) % count;
+            if hidden[j] != hidden[prev] {
+                if entered && !hidden[j] {
+                    return None;
+                }
+                if hidden[j] {
+                    entered = true
+                }
+                let a = points[prev];
+                let at = |t: f64| {
+                    (
+                        a.0 as f64 + (p.0 as f64 - a.0 as f64) * t,
+                        a.1 as f64 + (p.1 as f64 - a.1 as f64) * t,
+                    )
+                };
+                let (mut lo, mut hi) = (0., 1.);
+                for _ in 0..24 {
+                    let mid = (lo + hi) * 0.5;
+                    if inside(front, at(mid)) == hidden[prev] {
+                        lo = mid
+                    } else {
+                        hi = mid
+                    }
+                }
+                let (x, y) = at(hi);
+                result.push((x.round() as i32, y.round() as i32));
+            }
+        }
+        if !hidden[j] {
+            result.push(p)
+        }
+    }
+    result.dedup();
+    (result.len() >= 3 && result.len() <= points.len() && result.first() != result.last())
+        .then_some(result)
+}
+
+pub(super) fn compose(request: &str, process: Option<&str>, cmds: &mut [ActionCommand]) -> usize {
+    if !paint_sketch(request, process) || cmds.len() > 96 {
+        return 0;
+    }
+    let lower = request.to_ascii_lowercase();
+    if [
+        "overlap",
+        "intersect",
+        "transparent",
+        "diagram",
+        "venn",
+        "grid",
+        "wireframe",
+        "logo",
+        "pattern",
+        "letter",
+        "graph",
+        "abstract",
+        "x-ray",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+    {
+        return 0;
+    }
+    let mut front: Vec<Vec<Point>> = vec![];
+    let mut adjusted = 0;
+    for cmd in cmds {
+        let ActionCommand::Stroke { points } = cmd else {
+            continue;
+        };
+        if points.len() > 64 {
+            continue;
+        }
+        let original = points.clone();
+        for mask in &front {
+            if let Some(visible) = trim_back(points, mask) {
+                *points = visible;
+            }
+        }
+        adjusted += usize::from(*points != original);
+        if original.len() >= 5 && original.first() == original.last() && front.len() < 16 {
+            let extent = |axis: fn(&Point) -> i32| {
+                let (lo, hi) = original
+                    .iter()
+                    .map(axis)
+                    .fold((i32::MAX, i32::MIN), |(lo, hi), x| (lo.min(x), hi.max(x)));
+                hi.abs_diff(lo)
+            };
+            if extent(|p| p.0) >= 32 && extent(|p| p.1) >= 32 {
+                front.push(original)
+            }
+        }
+    }
+    adjusted
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn outline(points: Vec<Point>) -> ActionCommand {
+        ActionCommand::Stroke { points }
+    }
+    #[test]
+    fn launch_then_paint_clips_only_occluded_arcs_before_the_input_gate() {
+        let goal = "Open Paint and draw a dog";
+        assert!(paint_sketch(goal, Some("mspaint.exe")));
+        assert!(paint_sketch(
+            "Open up Paint, then sketch a bird.",
+            Some("paint.exe")
+        ));
+        for s in [
+            "Open Blender and draw a dog",
+            "open Paint and draw a dog and save it",
+            "open Paint and type hello",
+            "open Paint and draw a 3D model in Blender",
+        ] {
+            assert!(!paint_sketch(s, Some("mspaint.exe")), "{s}")
+        }
+        let front = outline(vec![
+            (-110, 10),
+            (-10, 10),
+            (-10, 110),
+            (-110, 110),
+            (-110, 10),
+        ]);
+        let back = outline(vec![
+            (-100, 70),
+            (-60, 60),
+            (-20, 70),
+            (-20, 170),
+            (-60, 200),
+            (-100, 170),
+            (-100, 70),
+        ]);
+        let detail = outline(vec![(-62, 30), (-60, 35), (-58, 30), (-60, 28), (-62, 30)]);
+        let prior = vec![front.clone(), back.clone(), detail.clone()];
+        let mut cmds = prior.clone();
+        assert_eq!(compose(goal, Some("mspaint.exe"), &mut cmds), 1);
+        assert_eq!(cmds[0], front);
+        assert_eq!(
+            cmds[1],
+            outline(vec![
+                (-20, 110),
+                (-20, 170),
+                (-60, 200),
+                (-100, 170),
+                (-100, 110)
+            ])
+        );
+        assert_eq!(cmds[2], detail);
+        for (s, app) in [
+            ("draw overlapping rings", "mspaint.exe"),
+            ("draw a dog", "blender.exe"),
+        ] {
+            let mut c = prior.clone();
+            assert_eq!(compose(s, Some(app), &mut c), 0);
+            assert_eq!(c, prior);
+        }
+    }
+    #[test]
+    fn never_join_disjoint_visible_lines_across_a_foreground_object() {
+        let front = [(10, 10), (80, 10), (80, 80), (10, 80), (10, 10)];
+        assert!(
+            trim_back(
+                &[(0, 20), (5, 20), (20, 20), (40, 20), (90, 20), (120, 20)],
+                &front
+            )
+            .is_none()
+        );
+        assert_eq!(
+            trim_back(
+                &[(20, 20), (40, 20), (90, 20), (120, 20), (140, 20)],
+                &front
+            ),
+            Some(vec![(80, 20), (90, 20), (120, 20), (140, 20)])
+        );
+    }
+
+    // A deliberately intersecting test sketch. Only this test owns these points.
+    #[test]
+    fn planner_paths_remove_body_seam_without_erasing_nested_features() {
+        let sample = r#"<actions>
+loop fit 0 0 1000 1000 500 108 630 149 673 275 630 413 500 471 370 413 327 275 370 149
+loop same 367 160 283 140 220 254 234 397 309 389 357 311
+mirror
+oval same 433 281 16 20
+mirror
+loop same 468 343 500 338 532 343 500 367
+curve same 500 367 500 391 476 398 451 387
+mirror
+loop same 500 322 653 395 723 575 691 749 500 784 309 749 277 575 347 395
+curve same 331 684 319 852 352 880 423 875 443 842 447 740
+mirror
+curve same 309 529 249 496 210 442 165 460 196 555 302 595
+</actions>"#;
+        let PlannerResponse::Actions(before) =
+            parse_planner_response_in_space(sample, CoordinateSpace::Norm1000, 600, 600).unwrap()
+        else {
+            panic!()
+        };
+        let mut after = before.clone();
+        let n = compose("open Paint and draw a dog", Some("mspaint.exe"), &mut after);
+        assert_eq!(before.len(), 12);
+        assert_eq!(before.len(), after.len());
+        assert_eq!(&before[3..8], &after[3..8], "nested facial features");
+        let (ActionCommand::Stroke { points: front }, ActionCommand::Stroke { points: back }) =
+            (&after[0], &after[8])
+        else {
+            panic!()
+        };
+        assert!(
+            back[1..back.len() - 1]
+                .iter()
+                .all(|&(x, y)| !inside(front, (x as f64, y as f64)))
+        );
+        assert!(n >= 3);
+        println!("12 synthetic planner paths, {n} clipped, all nested details preserved");
+        if let Some(dir) = std::env::var_os("SKYSTRIKE_TEST_SKETCH_DIR") {
+            use std::io::Write;
+            for (name, paths) in [("before", &before), ("after", &after)] {
+                let mut file =
+                    std::fs::File::create_new(PathBuf::from(&dir).join(format!("{name}.txt")))
+                        .unwrap();
+                for cmd in paths {
+                    let ActionCommand::Stroke { points } = cmd else {
+                        panic!()
+                    };
+                    for (x, y) in points {
+                        write!(file, "{x},{y} ").unwrap();
+                    }
+                    writeln!(file).unwrap();
+                }
+            }
+        }
+    }
+}

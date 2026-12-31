@@ -56,7 +56,7 @@ fn patterns() -> &'static InstantPatterns {
         let rx = |pat: &str| Regex::new(pat).expect("valid static instant regex-automata pattern");
         InstantPatterns {
             polite_prefix: rx(
-                r"(?i)^(?:hey\s+sky[\s-]?strike[,\s]+|sky[\s-]?strike[,\s]+|hey[,\s]+|hi[,\s]+|yo[,\s]+|okay[,\s]+|ok[,\s]+|alright[,\s]+|please[,\s]+|can\s+you\s+|could\s+you\s+|would\s+you\s+|will\s+you\s+|go\s+ahead\s+and\s+|just\s+)+",
+                r"(?i)^(?:hey\s+sky[\s-]?strike[,.!?:\s]+|sky[\s-]?strike[,.!?:\s]+|hey[,\s]+|hi[,\s]+|yo[,\s]+|okay[,\s]+|ok[,\s]+|alright[,\s]+|please[,\s]+|can\s+you\s+|could\s+you\s+|would\s+you\s+|will\s+you\s+|go\s+ahead\s+and\s+|just\s+)+",
             ),
             polite_suffix: rx(
                 r"(?i)(?:[,\s]+(?:please|for\s+me|right\s+now|now|real\s+quick|quickly|thanks|thank\s+you|buddy))+[.!?]*$",
@@ -171,7 +171,7 @@ fn canonical_launch_target(lower: &str) -> Option<&'static str> {
         "microsoft edge" | "ms edge" | "msedge" | "edge" => Some("msedge"),
         "mozilla firefox" | "firefox" => Some("firefox"),
         "discord" | "dis cord" => Some("discord:"),
-        "windows notepad" => Some("notepad"),
+        "windows notepad" | "note pad" => Some("notepad"),
         "spotify" => Some("spotify:"),
         "file explorer" | "windows explorer" | "explorer" => Some("explorer"),
         "terminal" | "windows terminal" | "wt" => Some("wt"),
@@ -260,6 +260,16 @@ fn strip_polite(input: &str, pats: &InstantPatterns) -> String {
     if let Some(m) = pats.polite_prefix.find(s) {
         s = s[m.end()..].trim();
     }
+    if s.get(..3).is_some_and(|h| h.eq_ignore_ascii_case("go "))
+        && s[3..].split_whitespace().next().is_some_and(|word| {
+            matches!(
+                word.to_ascii_lowercase().as_str(),
+                "scroll" | "click" | "tap"
+            )
+        })
+    {
+        s = s[3..].trim_start();
+    }
     // Punctuation in a dictation payload is data.
     if pats.type_cmd.is_match(s) {
         return s.to_owned();
@@ -294,8 +304,30 @@ fn strip_polite(input: &str, pats: &InstantPatterns) -> String {
     }
 }
 
-pub(crate) fn clean_command(input: &str) -> String {
+pub fn clean_command(input: &str) -> String {
     strip_polite(input, patterns())
+}
+
+/// Only the short, unquoted "type in …" voice shortcut is subject to
+/// recognizer-added sentence punctuation. Typed and quoted data stay literal.
+pub fn spoken_shortcut(raw: &str) -> &str {
+    let Some(without_stop) = raw.strip_suffix('.') else {
+        return raw;
+    };
+    let clean = clean_command(without_stop);
+    let Some(payload) = clean
+        .get(8..)
+        .filter(|_| clean[..8].eq_ignore_ascii_case("type in "))
+    else {
+        return raw;
+    };
+    if (1..=6).contains(&payload.split_whitespace().count())
+        && payload.chars().all(|c| c.is_alphabetic() || c == ' ')
+    {
+        without_stop
+    } else {
+        raw
+    }
 }
 
 /// Use the exact same complete-utterance match for barge-in and instant Stop.
@@ -969,15 +1001,121 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
     if let Some(caps) = try_captures(&pats.type_cmd, &clean) {
         let body = clean[caps.get_group(1)?.range()].trim();
         let lower = body.to_ascii_lowercase();
+        // Only the unquoted spoken preposition is syntax. Quoted text is literal.
+        if let Some(rest) = clean.get(5..).map(str::trim_start)
+            && rest.get(..3).is_some_and(|p| p.eq_ignore_ascii_case("in "))
+        {
+            let literal = rest[3..].trim();
+            if literal.is_empty()
+                || literal
+                    .trim_end_matches(['.', '?', '!'])
+                    .eq_ignore_ascii_case("notepad")
+                || canonical_launch_target(
+                    &literal
+                        .trim_end_matches(['.', '?', '!'])
+                        .to_ascii_lowercase(),
+                )
+                .is_some()
+                || ["the ", "my ", "this ", "that "]
+                    .iter()
+                    .any(|p| literal.to_ascii_lowercase().starts_with(p))
+            {
+                return None;
+            }
+            let parsed = crate::parser::parse_action_line(&format!("type {literal}")).ok()?;
+            return matches!(parsed, ActionCommand::Type { .. }).then_some(parsed);
+        }
         if !lower.starts_with("a ") && !lower.starts_with("an ") && !lower.starts_with("the ") {
             return crate::parser::parse_action_line(&clean).ok();
         }
     }
 
+    // Parse only a complete single destination. Never guess an address from prose.
+    let lower = clean.to_ascii_lowercase();
+    for prefix in [
+        "go to ",
+        "navigate to ",
+        "visit ",
+        "take me to ",
+        "open ",
+        "open up ",
+    ] {
+        if !lower.starts_with(prefix) {
+            continue;
+        }
+        let dest = clean[prefix.len()..].trim();
+        if dest.is_empty() || dest.contains(char::is_control) {
+            return None;
+        }
+        let spoken = dest.to_ascii_lowercase();
+        if spoken.starts_with("https://") {
+            return validated_open_url(dest.to_owned());
+        }
+        if spoken.contains("://") {
+            return None;
+        }
+        if spoken.contains(" dot ") && !spoken.contains(['/', '?', '#']) {
+            return bare_domain_url(&spoken.replace(" dot ", ".")).and_then(validated_open_url);
+        }
+        let host = spoken.split(['/', '?', '#']).next().unwrap_or_default();
+        if bare_domain_url(host).is_some() && !dest.contains(char::is_whitespace) {
+            return validated_open_url(format!("https://{dest}"));
+        }
+    }
     if let Some(caps) = try_captures(&pats.search_web_cmd, &clean)
         && let Some(query_span) = caps.get_group(3)
     {
         let query = clean[query_span.range()].trim();
+        // A follow-up instruction is not part of the text the user meant to send to a search engine.
+        let q = query.to_ascii_lowercase();
+        if [
+            "this",
+            "that",
+            "it",
+            "this on google",
+            "that on google",
+            "it on google",
+        ]
+        .contains(&q.as_str())
+            || q.contains(" then ")
+            || q.contains([';', '\n'])
+            || q.contains(". ")
+            || [" and ", ", "].iter().any(|sep| {
+                q.split(sep).skip(1).any(|part| {
+                    matches!(
+                        part.split_whitespace().next(),
+                        Some(
+                            "click"
+                                | "go"
+                                | "scroll"
+                                | "find"
+                                | "show"
+                                | "open"
+                                | "compare"
+                                | "check"
+                                | "tell"
+                                | "look"
+                                | "read"
+                                | "download"
+                                | "summarize"
+                                | "give"
+                                | "get"
+                                | "pick"
+                                | "send"
+                                | "use"
+                                | "choose"
+                                | "select"
+                                | "report"
+                                | "write"
+                                | "stop"
+                        )
+                    )
+                })
+            })
+            || crate::memory_store::contains_sensitive_memory(query)
+        {
+            return None;
+        }
         if !query.is_empty() {
             let encoded = encode_query_component(query);
             if !encoded.is_empty() {
@@ -1766,13 +1904,8 @@ const SYNONYMS: &[SynonymSpec] = &[
         role_class: RoleClass::Interactive,
         is_search_bar: false,
         strict_input_role: false,
-        aliases: &[
-            "downloads",
-            "download",
-            "downloads button",
-            "show downloads",
-        ],
-        keywords: &["download", "downloads"],
+        aliases: &["downloads", "downloads button", "show downloads"],
+        keywords: &["downloads"],
     },
     SynonymSpec {
         role_class: RoleClass::Interactive,
@@ -2408,6 +2541,25 @@ mod tests {
                     Some(ActionCommand::MediaKey { action })
                 );
             }
+        }
+    }
+
+    #[test]
+    fn voice_preposition_is_distinct_from_an_explicit_payload() {
+        assert_eq!(
+            spoken_shortcut("Type in hello from Gerbs."),
+            "Type in hello from Gerbs"
+        );
+        for raw in [
+            "type \"hello.\"",
+            "type in \"hello.\"",
+            "Type an entire thought.",
+            "type in https://example.org.",
+            "type in a.b.c.",
+            "type in 0.25.",
+            "stop.",
+        ] {
+            assert_eq!(spoken_shortcut(raw), raw);
         }
     }
 
@@ -3396,6 +3548,113 @@ mod tests {
             is_checked: None,
             is_expanded: None,
         }
+    }
+
+    #[test]
+    fn browser_voice_navigation_is_a_single_validated_destination() {
+        let ctx = InstantContext::default();
+        for (phrase, url) in [
+            ("go to example.com", "https://example.com"),
+            (
+                "Hey SkyStrike. Can you go to example dot org?",
+                "https://example.org",
+            ),
+            (
+                "navigate to https://example.org/UpperCase?A=Test",
+                "https://example.org/UpperCase?A=Test",
+            ),
+            ("open example.com/Case", "https://example.com/Case"),
+            ("go to https://example.com/help", "https://example.com/help"),
+        ] {
+            assert_eq!(
+                match_instant(phrase, &ctx),
+                Some(ActionCommand::OpenUrl { url: url.into() }),
+                "{phrase}"
+            );
+        }
+        for phrase in [
+            "go to http://example.com",
+            "go to https://me@example.org",
+            "go to 127.0.0.1",
+            "go to https://localhost",
+            "go to example.org then click something",
+            "google cats and then open the first result",
+            "search Google for keycaps and compare the results",
+            "look up this on google",
+            "don't go to example.com",
+            "research this on Google",
+        ] {
+            assert!(
+                !matches!(
+                    match_instant(phrase, &ctx),
+                    Some(ActionCommand::OpenUrl { .. })
+                ),
+                "{phrase}"
+            );
+        }
+    }
+    #[test]
+    fn spoken_type_in_keeps_the_payload_and_quotes_are_literal() {
+        let ctx = InstantContext::default();
+        for (spoken, expected) in [
+            ("Type in hello from Gerbs", "hello from Gerbs"),
+            ("type \"in the morning.\"", "in the morning."),
+            ("type in \"An Example!\"", "An Example!"),
+        ] {
+            assert_eq!(
+                match_instant(spoken, &ctx),
+                Some(ActionCommand::Type {
+                    text: expected.into()
+                })
+            );
+        }
+        assert!(match_instant("type in the password box", &ctx).is_none());
+    }
+    #[test]
+    fn browser_voice_scroll_preserves_whole_request() {
+        let ctx = InstantContext::default();
+        for (text, dy) in [
+            ("Go scroll down", -360),
+            ("Hey SkyStrike. Can you scroll up?", 360),
+            ("Go ahead and scroll back up", 360),
+            ("Sky Strike, go scroll the page down twice.", -240),
+        ] {
+            assert!(
+                matches!(match_instant(text,&ctx),Some(ActionCommand::Scroll{dy:y,..}) if y==dy),
+                "{text}"
+            );
+        }
+        for text in [
+            "go scroll down then click download",
+            "don't go scroll up",
+            "scroll up until you see options",
+        ] {
+            assert!(match_instant(text, &ctx).is_none(), "{text}");
+        }
+    }
+    #[test]
+    fn browser_voice_download_button_is_not_the_downloads_toolbar() {
+        let toolbar = make_el("Downloads", "Button", [5, 5, 60, 30]);
+        let page = make_el("Download", "Button", [55, 320, 160, 350]);
+        let q = parse_ui_target_query("Click the download button").unwrap();
+        assert!(
+            resolve_ui_target_from_elements(&q, std::slice::from_ref(&toolbar)).is_none(),
+            "singular matched toolbar"
+        );
+        assert_eq!(
+            resolve_ui_target_from_elements(&q, &[toolbar.clone(), page.clone()])
+                .unwrap()
+                .element,
+            page
+        );
+        assert!(resolve_ui_target_from_elements(&q, &[page.clone(), page.clone()]).is_none());
+        let q = parse_ui_target_query("click downloads").unwrap();
+        assert_eq!(
+            resolve_ui_target_from_elements(&q, &[toolbar.clone(), page])
+                .unwrap()
+                .element,
+            toolbar
+        );
     }
 
     #[test]

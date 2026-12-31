@@ -189,3 +189,278 @@ fn missing_pixels_and_expired_request_stop_in_place() {
     assert!(s.tick());
     assert!(!s.s.busy && s.plan.is_empty() && s.desktop.pending_observation.is_none());
 }
+
+fn page_fixture() -> Session {
+    let mut s = fixture();
+    s.desktop.target.as_mut().unwrap().process_name = "chrome.exe".into();
+    let mut button = control(1);
+    button.control_type = "Button".into();
+    button.is_checked = None;
+    button.name = "Export".into();
+    s.s.latest_ui_elements = vec![button];
+    s.original_elements = s.s.latest_ui_elements.clone();
+    s.desktop.click_anchor = s.click_anchor(&click());
+    s.wave_c.arm_post_action_verifier(
+        &s.original_elements,
+        s.desktop.target.as_ref().map(target_window_info).as_ref(),
+        None,
+    );
+    s.wave_c.mark_action_complete();
+    s
+}
+
+#[test]
+fn stable_button_with_changed_page_discards_stale_tail_and_replans_once() {
+    let mut s = page_fixture();
+    s.uncertain_click(1, "sent".into());
+    assert!(s.s.busy && s.plan.is_empty());
+    let mut result = control(15);
+    result.control_type = "Heading".into();
+    result.name = "Available exports".into();
+    s.s.latest_ui_elements.push(result);
+    assert!(review(&mut s, now_epoch_ms() + 5));
+    assert!(
+        s.desktop
+            .reviewed_click
+            .as_ref()
+            .unwrap()
+            .repeats(&click(), &s.original_elements)
+    );
+    assert_eq!(s.round, 2);
+    assert_eq!(s.s.turn_log[0].commands_executed, 1);
+    assert!(!s.work_verified_ok && s.pending_done_summary.is_none());
+    assert!(
+        s.round_steps
+            .last()
+            .unwrap()
+            .contains("Page content changed")
+    );
+}
+#[test]
+fn stale_private_noop_and_focus_loss_do_not_repeat_button() {
+    for case in 0..5 {
+        let mut s = page_fixture();
+        s.uncertain_click(1, "sent".into());
+        let mut result = control(9);
+        result.control_type = "Document".into();
+        if case == 1 {
+            result.is_password = true
+        }
+        if case == 2 {
+            s.desktop.target.as_mut().unwrap().hwnd += 1
+        }
+        if case == 3 {
+            s.release_turn_authority()
+        }
+        if case != 0 {
+            s.s.latest_ui_elements.push(result)
+        }
+        assert!(
+            !review(&mut s, if case == 4 { 0 } else { now_epoch_ms() + 5 }),
+            "{case}"
+        );
+        assert!(!s.s.busy && s.plan.is_empty());
+        assert_eq!(s.s.turn_log[0].commands_executed, 1);
+    }
+}
+#[test]
+fn near_miss_is_recentered_before_policy_without_covering_a_neighbor() {
+    let mut b = control(1);
+    b.control_type = "Button".into();
+    b.name = "Export".into();
+    b.is_checked = None;
+    b.bounds = [100, 100, 185, 150];
+    let a = ActionCommand::Click {
+        x: 94,
+        y: 110,
+        button: MouseButton::Left,
+        count: 1,
+    };
+    let fix = |els: &[UiElement]| continuity::recenter("Click the Export button", &a, els);
+    assert_eq!(
+        fix(&[b.clone()]),
+        Some(ActionCommand::ClickElement { id: 1 })
+    );
+    let mut neighbor = control(9);
+    neighbor.bounds = [86, 91, 97, 128];
+    assert!(fix(&[b.clone(), neighbor]).is_none());
+    assert!(fix(&[b.clone(), b.clone()]).is_none());
+    b.bounds[0] = 121;
+    assert!(fix(&[b]).is_none());
+}
+#[test]
+fn visible_route_is_independent_of_research_keyword() {
+    for text in [
+        "Show me cats on Google",
+        "Research avionics on Google",
+        "Compare these prices in my browser",
+        "look through this tab",
+    ] {
+        assert!(continuity::visible_destination(text), "{text}")
+    }
+    for text in [
+        "Research notes",
+        "What is on Google?",
+        "How do I search on Google?",
+        "Do not type in my browser",
+    ] {
+        assert!(!continuity::visible_destination(text), "{text}")
+    }
+}
+#[test]
+fn blender_instruction_does_not_split_during_live_drive_or_reuse_paint() {
+    let mut s = fixture();
+    s.s.busy = false;
+    let out = TranscriptionOutput {
+        text: "Open up Blender and draw a 3D bat".into(),
+        engine_used: SpeechEngineKind::ParakeetV3,
+        stt_ms: 20.,
+        accelerator_label: "CPU".into(),
+    };
+    assert!(!s.try_dispatch_live_leading_clause(&out));
+    assert!(s.audio.live_dispatched_clause.is_none());
+    assert!(
+        matches!(split_leading_live_clause(&out.text,&s.instant),Some((ActionCommand::LaunchApp{target},rest)) if target=="Blender" && rest=="draw a 3D bat")
+    );
+    assert!(!paint_sketch("draw a bat in Blender", Some("mspaint.exe")));
+    assert!(paint_sketch("draw a bat", Some("mspaint.exe")));
+}
+#[test]
+fn focus_loss_clears_queued_input_and_cancellation_invalidates_recovery() {
+    let mut s = page_fixture();
+    s.wait_for_original();
+    assert!(s.flow.switched.is_some() && s.plan.is_empty());
+    s.cancel_turn("Stop now");
+    assert!(s.flow.switched.is_none() && s.desktop.click_anchor.is_none());
+    assert_eq!(s.s.turn_log[0].commands_executed, 1);
+}
+#[test]
+fn diagnostics_never_write_free_text() {
+    let dir = std::env::temp_dir().join(format!(
+        "sky-stage-test-{}-{}",
+        std::process::id(),
+        now_epoch_ms()
+    ));
+    let mut s = fixture();
+    s.wave_c.telemetry_ledger =
+        Some(skystrike_core::telemetry_ledger::JsonlLedger::new(dir.clone()).unwrap());
+    s.turn_request = "private words".into();
+    s.stage(TurnStage::Planning);
+    s.stage(TurnStage::ModelFailed);
+    let log = std::fs::read_dir(dir)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let data = std::fs::read_to_string(log).unwrap();
+    assert_eq!(data.lines().count(), 2);
+    assert!(
+        data.contains("model_failed") && !data.contains("private") && !data.contains("Test.exe")
+    );
+}
+
+#[test]
+fn verified_editor_focus_reopens_the_goal_without_replaying_an_old_type() {
+    for role in ["Edit", "Document"] {
+        for case in [
+            "ok",
+            "unfocused",
+            "different",
+            "password",
+            "disabled",
+            "stale",
+        ] {
+            let mut s = fixture();
+            let mut el = control(1);
+            el.control_type = role.into();
+            el.name.clear();
+            el.is_checked = None;
+            s.s.latest_ui_elements = vec![el.clone()];
+            s.original_elements = s.s.latest_ui_elements.clone();
+            s.desktop.click_anchor = Some(s.click_anchor(&click()).unwrap());
+            s.wave_c.arm_post_action_verifier(
+                &s.original_elements,
+                s.desktop.target.as_ref().map(target_window_info).as_ref(),
+                None,
+            );
+            s.wave_c.mark_action_complete();
+            s.uncertain_click(1, "sent".into());
+            match case {
+                "different" => el.runtime_id.push(2),
+                "password" => el.is_password = true,
+                "disabled" => el.is_enabled = false,
+                _ => (),
+            }
+            s.desktop.focused = (case != "unfocused").then_some(el);
+            let stamp = if case == "stale" {
+                1
+            } else {
+                now_epoch_ms() + 5
+            };
+            assert_eq!(review(&mut s, stamp), case == "ok", "{role}: {case}");
+            assert!(s.plan.is_empty());
+            assert_eq!(s.s.turn_log[0].commands_executed, 1);
+        }
+    }
+}
+#[test]
+fn final_audio_required_for_dictation_launch_and_questions_but_not_stop() {
+    for text in [
+        "Type in hello from Gerbs",
+        "Open Blender",
+        "Open Blender and make a baseball bat",
+        "Could you type the following?",
+        "type one two three four five six",
+    ] {
+        assert!(continuity::needs_final_audio(text), "{text}");
+    }
+    for text in ["no, no, no, stop", "go scroll down"] {
+        assert!(!continuity::needs_final_audio(text), "{text}");
+    }
+    for t in [
+        "Can you type stuff? Type, type, type.",
+        "Can't you type in Notepad?",
+        "Can you not type a notepad?",
+        "Type ity type type. You can't type, can you?",
+        "Can you type in Notepad?",
+    ] {
+        assert!(continuity::typing_question(t), "{t}");
+    }
+    for t in [
+        "type hello",
+        "Can you type in hello from Gerbs",
+        "type in \"can you type in Notepad?\"",
+        "Can you type \"why can't you type?\"",
+    ] {
+        assert!(!continuity::typing_question(t), "{t}");
+    }
+    for t in [
+        "Type in Notepad",
+        "type in the password box",
+        "type in Note Pad.",
+    ] {
+        assert!(
+            !matches!(
+                match_instant(t, &InstantContext::default()),
+                Some(ActionCommand::Type { .. })
+            ),
+            "{t}"
+        );
+    }
+}
+
+#[test]
+fn stale_coordinates_do_not_adopt_a_new_target_at_the_same_position() {
+    let s = fixture();
+    let window = s.origin.unwrap();
+    let old = vec![control(1)];
+    let mut new = old.clone();
+    assert!(!changed_target(window, &click(), &old, &new));
+    new[0].runtime_id.push(4);
+    assert!(changed_target(window, &click(), &old, &new));
+    assert!(changed_target(window, &click(), &old, &[]));
+    let mut moved = old.clone();
+    moved[0].bounds[0] += 1;
+    assert!(changed_target(window, &click(), &old, &moved));
+}

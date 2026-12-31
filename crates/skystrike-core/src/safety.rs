@@ -357,7 +357,7 @@ impl SafetyGate {
         }
         if let ActionCommand::BrowserAct { op, target, .. } = cmd {
             let op_norm = op.trim().to_ascii_lowercase();
-            if matches!(op_norm.as_str(), "download" | "deliver") {
+            if matches!(op_norm.as_str(), "download" | "deliver" | "revolve") {
                 if !matches!(mode, AgentMode::Drive | AgentMode::DryRun) {
                     return SafetyDecision::Block {
                         reason: "File handoff requires Drive".into(),
@@ -1036,7 +1036,7 @@ pub fn classify_risk(cmd: &ActionCommand) -> (RiskTier, String) {
         }
         ActionCommand::BrowserAct { op, target, value } => {
             let op_norm = op.trim().to_ascii_lowercase();
-            if matches!(op_norm.as_str(), "download" | "deliver") {
+            if matches!(op_norm.as_str(), "download" | "deliver" | "revolve") {
                 return (RiskTier::Tier3Critical, "Reviewed file handoff".into());
             }
             if matches!(op_norm.as_str(), "click" | "type" | "select")

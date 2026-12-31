@@ -2942,21 +2942,74 @@ fn with_uia_root<T>(
 #[cfg(windows)]
 #[path = "press_fence.rs"]
 mod press_fence;
+// A missing IsOffscreen property is common on document editors. A missing
+// value is distinct from a provider error or an affirmative hidden result.
+#[cfg(windows)]
+fn editor_visibility(
+    offscreen: Option<bool>,
+    focus_only: bool,
+    direct_hit: impl FnOnce() -> bool,
+) -> bool {
+    match offscreen {
+        Some(hidden) => !hidden,
+        None => focus_only && direct_hit(),
+    }
+}
+#[cfg(windows)]
+fn optional_ui_bool(
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+    el: &IUIAutomationElement,
+    property: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
+) -> Result<Option<bool>, String> {
+    let value = unsafe { el.GetCurrentPropertyValueEx(property, true) }.map_err(uia_error)?;
+    if unsafe { uia.CheckNotSupported(&value) }
+        .map_err(uia_error)?
+        .as_bool()
+    {
+        return Ok(None);
+    }
+    if value.vt() != windows::Win32::System::Variant::VT_BOOL {
+        return Err(format!("Invalid accessibility property {}", property.0));
+    }
+    bool::try_from(&value).map(Some).map_err(uia_error)
+}
+
+#[cfg(windows)]
+fn focused_editor_at_point(
+    hwnd: isize,
+    uia: &windows::Win32::UI::Accessibility::IUIAutomation,
+    el: &IUIAutomationElement,
+    approved: &UiElement,
+) -> bool {
+    use windows::Win32::{Foundation::POINT, UI::WindowsAndMessaging::GetForegroundWindow};
+    if validate_text_target(approved).is_err()
+        || !matches!(approved.control_type.as_str(), "Edit" | "Document")
+    {
+        return false;
+    }
+    let (x, y) = approved.center();
+    unsafe {
+        if GetForegroundWindow().0 as isize != hwnd || root_window_at_point_raw(x, y) != Some(hwnd)
+        {
+            return false;
+        }
+        let Ok(hit) = uia.ElementFromPoint(POINT { x, y }) else {
+            return false;
+        };
+        uia.CompareElements(el, &hit).is_ok_and(|v| v.as_bool())
+            && crate::uia_worker::runtime_id(&hit).as_ref() == Some(&approved.runtime_id)
+            && el.CurrentHasKeyboardFocus().is_ok_and(|v| v.as_bool())
+    }
+}
+
 #[cfg(windows)]
 fn strict_ui_bool(
     uia: &windows::Win32::UI::Accessibility::IUIAutomation,
     el: &IUIAutomationElement,
     property: windows::Win32::UI::Accessibility::UIA_PROPERTY_ID,
 ) -> Result<bool, String> {
-    let value = unsafe { el.GetCurrentPropertyValueEx(property, true) }.map_err(uia_error)?;
-    if unsafe { uia.CheckNotSupported(&value) }
-        .map_err(uia_error)?
-        .as_bool()
-        || value.vt() != windows::Win32::System::Variant::VT_BOOL
-    {
-        return Err(format!("UIA property {} unavailable", property.0));
-    }
-    bool::try_from(&value).map_err(uia_error)
+    optional_ui_bool(uia, el, property)?
+        .ok_or_else(|| format!("UIA property {} unavailable", property.0))
 }
 #[cfg(all(windows, test))]
 fn dispatch_exact_control(
@@ -2995,6 +3048,7 @@ fn dispatch_fenced(
             )
             .map_err(error)?;
         let matches = root.FindAll(TreeScope_Subtree, &condition).map_err(error)?;
+        let focus_only = matches!(&operation, ControlOperation::VerifyFocus);
         let verify = |el: &IUIAutomationElement| -> Result<bool, String> {
             let name = el.CurrentName().map_err(error)?.to_string();
             let role =
@@ -3007,8 +3061,12 @@ fn dispatch_fenced(
                 role,
                 [rect.left, rect.top, rect.right, rect.bottom],
             ) && strict_ui_bool(uia, el, UIA_IsEnabledPropertyId)?
-                && !strict_ui_bool(uia, el, UIA_IsOffscreenPropertyId)?
                 && !strict_ui_bool(uia, el, UIA_IsPasswordPropertyId)?
+                && editor_visibility(
+                    optional_ui_bool(uia, el, UIA_IsOffscreenPropertyId)?,
+                    focus_only,
+                    || focused_editor_at_point(hwnd, uia, el, approved),
+                )
                 && crate::uia_worker::matches_live_state(el, approved))
         };
         let mut selected = None;
@@ -4534,8 +4592,23 @@ fn click_with_mouse_borrow_with(
             }
         }
 
-        // 5. Dispatch the requested click(s).
+        // Verify the correction, including between the halves of a double-click.
+        // A missing pointer sample cannot be treated as a successful move.
         for idx in 0..total_clicks {
+            if get_cursor().is_none_or(|pos| !cursor_within_tolerance(pos, target))
+                || is_button_down()
+            {
+                let reason = "Pointer missed the target or was taken over".to_owned();
+                return if clicks_sent == 0 {
+                    Err(WinError::Aborted(reason))
+                } else {
+                    Err(WinError::PartialGesture {
+                        sent: clicks_sent,
+                        total: total_clicks,
+                        reason,
+                    })
+                };
+            }
             if abort.load(Ordering::Acquire) {
                 return if clicks_sent == 0 {
                     Err(WinError::Aborted("aborted before click dispatch".into()))
@@ -4640,6 +4713,54 @@ fn activate_unfocused_window_at_point(x: i32, y: i32, abort: &AtomicBool) {
     }
 }
 
+/// Snapshot of the desktop coordinate space used to interpret a visual plan.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct Placement {
+    pub bounds: [i32; 4],
+    pub desktop: [i32; 4],
+    pub dpi: u32,
+}
+
+pub fn placement(hwnd: isize) -> Option<Placement> {
+    #[cfg(windows)]
+    {
+        use windows::Win32::{
+            Foundation::{HWND, RECT},
+            UI::{
+                HiDpi::GetDpiForWindow,
+                WindowsAndMessaging::{
+                    GetSystemMetrics, GetWindowRect, IsIconic, SM_CXVIRTUALSCREEN,
+                    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+                },
+            },
+        };
+        let h = HWND(hwnd as _);
+        let mut r = RECT::default();
+        unsafe {
+            GetWindowRect(h, &mut r).ok()?;
+            let dpi = GetDpiForWindow(h);
+            if dpi == 0 || IsIconic(h).as_bool() || r.right <= r.left || r.bottom <= r.top {
+                return None;
+            }
+            Some(Placement {
+                bounds: [r.left, r.top, r.right, r.bottom],
+                desktop: [
+                    GetSystemMetrics(SM_XVIRTUALSCREEN),
+                    GetSystemMetrics(SM_YVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CXVIRTUALSCREEN),
+                    GetSystemMetrics(SM_CYVIRTUALSCREEN),
+                ],
+                dpi,
+            })
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = hwnd;
+        None
+    }
+}
+
 /// OpenSky-style non-fighting mouse borrow-and-return click:
 /// 1. Waits up to 400 ms if the user is holding a mouse button, yielding cleanly if still dragging.
 /// 2. Activates the target app window if unfocused so Electron/Chromium/WinUI buttons click on the first hit.
@@ -4655,8 +4776,32 @@ pub fn click_with_mouse_borrow(
 ) -> Result<(), WinError> {
     #[cfg(windows)]
     {
-        use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
         activate_unfocused_window_at_point(x, y, abort);
+        click_bound(x, y, button, clicks, abort, || true)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (x, y, button, clicks, abort);
+        Err(WinError::Os("requires Windows".into()))
+    }
+}
+
+/// Never activate a window under a stale point. Recheck the caller's target
+/// after the cursor moves and directly before each button-down.
+pub fn click_bound(
+    x: i32,
+    y: i32,
+    button: MouseButton,
+    clicks: u8,
+    abort: &AtomicBool,
+    valid: impl Fn() -> bool,
+) -> Result<(), WinError> {
+    if !valid() {
+        return Err(WinError::Aborted("Click target moved".into()));
+    }
+    #[cfg(windows)]
+    {
+        use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
         let receipt = AtomicU8::new(0);
         click_with_mouse_borrow_with(
             x,
@@ -4673,6 +4818,9 @@ pub fn click_with_mouse_borrow(
                 }
             },
             |btn| {
+                if abort.load(Ordering::Acquire) || !valid() {
+                    return Err("Target moved during hover".to_owned());
+                }
                 send_held_click_with(btn, &receipt, crate::hooks::send_inputs, || {
                     if sleep_abortable_with(CLICK_HOLD_MS, abort, |ms| {
                         std::thread::sleep(Duration::from_millis(ms))
@@ -7087,6 +7235,58 @@ mod tests {
             .unwrap_err();
             assert_eq!(err, "Foreground target changed");
             assert_eq!(batches_dispatched, 1);
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn unsupported_visibility_only_accepts_a_proven_focused_editor() {
+        assert!(editor_visibility(None, true, || true));
+        assert!(!editor_visibility(None, false, || true));
+        assert!(!editor_visibility(None, true, || false));
+        assert!(!editor_visibility(Some(true), true, || panic!()));
+        assert!(editor_visibility(Some(false), true, || panic!()));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn verified_reaim_sends_at_most_one_click() {
+        use std::cell::Cell;
+        for persistent in [true, false] {
+            let moves = Cell::new(0);
+            let sent = Cell::new(0);
+            let cursor = Cell::new((10, 15));
+            let result = click_with_mouse_borrow_with(
+                50,
+                40,
+                MouseButton::Left,
+                1,
+                &AtomicBool::new(false),
+                || false,
+                || Some(cursor.get()),
+                |x, y| {
+                    moves.set(moves.get() + 1);
+                    cursor.set((
+                        if persistent || moves.get() == 1 {
+                            x - 6
+                        } else {
+                            x
+                        },
+                        y,
+                    ));
+                    Ok(())
+                },
+                |_, _| {},
+                |_| {
+                    assert_eq!(cursor.get(), (50, 40));
+                    sent.set(sent.get() + 1);
+                    Ok(())
+                },
+                |_| {},
+            );
+            assert_eq!(moves.get(), 2);
+            assert_eq!(result.is_ok(), !persistent);
+            assert_eq!(sent.get(), if persistent { 0 } else { 1 });
         }
     }
 

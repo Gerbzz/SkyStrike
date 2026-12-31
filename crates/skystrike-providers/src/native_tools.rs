@@ -878,8 +878,8 @@ pub fn desktop_tool_declarations(
     let mut tools = vec![
         func(
             "browser",
-            "Standalone step. seek searches current window by keywords. open starts an isolated browser. scan, scroll_to and click use that isolated page. download takes a public URL and known SHA-256. deliver takes a Downloads data filename and new Documents subpath. File changes require user review.",
-            json!({"op":{"type":"string","enum":["seek","open","scan","scroll_to","click","download","deliver"]},"target":{"type":"string","minLength":1},"value":{"type":"string"}}),
+            "Standalone step. show opens a URL in the visible default browser. seek searches the current window by keywords. open starts an isolated browser. scan, scroll_to and click use that isolated page. download takes a public URL and known SHA-256. deliver takes a Downloads data filename and new Documents subpath. revolve takes target mm and numeric height/radius pairs in value for a new OBJ. File changes require user review.",
+            json!({"op":{"type":"string","enum":["show","seek","open","scan","scroll_to","click","download","deliver","revolve"]},"target":{"type":"string","minLength":1},"value":{"type":"string"}}),
             &["op", "target"],
         ),
         func(
@@ -1432,11 +1432,19 @@ fn validate_single_call(
                     !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
                 })
             };
-            let extra = matches!(op, "download" | "deliver");
+            let extra = matches!(op, "download" | "deliver" | "revolve");
             if batch_len != 1
                 || !matches!(
                     op,
-                    "open" | "scan" | "scroll_to" | "click" | "seek" | "download" | "deliver"
+                    "show"
+                        | "open"
+                        | "scan"
+                        | "scroll_to"
+                        | "click"
+                        | "seek"
+                        | "download"
+                        | "deliver"
+                        | "revolve"
                 )
                 || !obj.get("target").is_some_and(valid)
                 || match obj.get("value") {

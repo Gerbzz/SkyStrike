@@ -675,6 +675,29 @@ pub struct JsonlLedger {
     access: Arc<Mutex<()>>,
 }
 
+#[derive(Debug, Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TurnStage {
+    FrameCaptured,
+    SketchPlanner,
+    SpeechDetected,
+    TranscriptReady,
+    TranscriptionFailed,
+    InputRejected,
+    Submitted,
+    Planning,
+    ModelReply,
+    ModelFailed,
+    InvalidPlan,
+    NoRoute,
+    ConsentRequired,
+    TargetChanged,
+    LayoutChanged,
+    Redraw,
+    Unconfirmed,
+    Completed,
+    Ended,
+}
 impl JsonlLedger {
     /// Opens or creates a daily sharded ledger rooted at an absolute `base_dir`.
     pub fn new(base_dir: PathBuf) -> io::Result<Self> {
@@ -713,6 +736,25 @@ impl JsonlLedger {
     /// Appends a zero-PII [`HistoryRecord`] to `history-YYYY-MM-DD.jsonl`.
     pub fn record_history(&self, record: HistoryRecord) -> io::Result<()> {
         self.append_row("history", record.timestamp_ms, &record)
+    }
+
+    /// Operational breadcrumbs. Fixed vocabulary only. No request, window or model text.
+    pub fn record_stage(&self, timestamp_ms: u64, turn: u64, stage: TurnStage) -> io::Result<()> {
+        #[derive(Serialize)]
+        struct Stage {
+            timestamp_ms: u64,
+            turn: u64,
+            stage: TurnStage,
+        }
+        self.append_row(
+            "stages",
+            timestamp_ms,
+            &Stage {
+                timestamp_ms,
+                turn,
+                stage,
+            },
+        )
     }
 
     fn append_row(&self, kind: &str, timestamp_ms: u64, row: &impl Serialize) -> io::Result<()> {

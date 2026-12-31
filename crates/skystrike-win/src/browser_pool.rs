@@ -3385,6 +3385,33 @@ mod tests {
             true
         );
         assert_eq!(s.outline("export").await.unwrap()[0][2], "visible");
+        let receiver = s.tabs.get(&id).unwrap().cdp.clone();
+        receiver.send_command("Runtime.evaluate",json!({"expression":r#"window.hits=0;const exportBtn=document.querySelector("button"); exportBtn.onclick=()=>{hits++;setTimeout(()=>{const h=document.createElement("h2");h.innerText="Prepared report";h.style.position="fixed";h.style.bottom="0";document.body.append(h)},90)}"#})).await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        s.dispatch_named_isolated("click", "Export project", None, None)
+            .await
+            .unwrap();
+        let start = std::time::Instant::now();
+        loop {
+            if s.outline("prepared report")
+                .await
+                .unwrap()
+                .iter()
+                .any(|e| e[1] == "Prepared report")
+            {
+                break;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(3));
+            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        }
+        let hits = receiver
+            .send_command(
+                "Runtime.evaluate",
+                json!({"expression":"window.hits","returnByValue":true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hits["result"]["value"], 1);
         s.tabs.get_mut(&id).unwrap().origin = "https://example.org".into();
         assert!(s.outline("export").await.is_err());
         browser.terminate();

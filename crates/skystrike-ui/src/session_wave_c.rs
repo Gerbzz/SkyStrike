@@ -1584,6 +1584,13 @@ impl SessionWaveCEngine {
         for call in validated {
             let before = out.len();
             match call.canonical_name.as_str() {
+                "browser" if call.arguments["op"] == "show" => {
+                    let url = call.arguments["target"].as_str()?;
+                    skystrike_core::safety::validate_open_url(url).ok()?;
+                    out.push(ActionCommand::OpenUrl {
+                        url: url.to_owned(),
+                    });
+                }
                 "browser" => out.push(ActionCommand::BrowserAct {
                     op: call.arguments["op"].as_str()?.to_owned(),
                     target: call.arguments["target"].as_str()?.to_owned(),
@@ -2416,6 +2423,29 @@ mod tests {
             ProviderRoute::LmStudio,
         ] {
             let raw = r#"{"tool_calls":[{"name":"browser","id":"c1","arguments":{"op":"seek","target":"export"}}]}"#;
+            let mesh = r#"{"tool_calls":[{"name":"browser","id":"c1","arguments":{"op":"revolve","target":"mm","value":"0 4 10 5 40 2"}}]}"#;
+            assert!(
+                matches!(engine.try_decode_native_tool_json(route,"test",mesh,[0,0,640,480]).as_deref(),Some([ActionCommand::BrowserAct{op,target,value:Some(p)}]) if op=="revolve" && target=="mm" && p=="0 4 10 5 40 2")
+            );
+            let show = raw
+                .replace("seek", "show")
+                .replace("export", "https://example.org/");
+            assert_eq!(
+                engine.try_decode_native_tool_json(route, "test", &show, [0, 0, 640, 480]),
+                Some(vec![ActionCommand::OpenUrl {
+                    url: "https://example.org/".into()
+                }])
+            );
+            assert!(
+                engine
+                    .try_decode_native_tool_json(
+                        route,
+                        "test",
+                        &show.replace("https://example.org/", "file:///private"),
+                        [0, 0, 640, 480]
+                    )
+                    .is_none()
+            );
             assert_eq!(
                 engine.try_decode_native_tool_json(route, "test", raw, [0, 0, 640, 480]),
                 Some(vec![ActionCommand::BrowserAct {
