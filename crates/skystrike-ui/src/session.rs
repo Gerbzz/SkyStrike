@@ -3,6 +3,8 @@
 
 #[path = "attached_dispatch.rs"]
 mod attached_dispatch;
+#[path = "click_review.rs"]
+mod click_review;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -2524,6 +2526,7 @@ struct Loaded {
     silero: Option<SileroNeuralVad>,
 }
 enum Event {
+    ReviewTargetLost(u64),
     Reflex(u64, FrameTicket, crate::reflex::Query, Option<(i32, i32)>),
     DesktopAttempt(
         u64,
@@ -2779,12 +2782,15 @@ struct SnapshotRequest {
     since: Instant,
 }
 struct PendingObservation {
+    review: Option<click_review::Anchor>,
     turn: u64,
     target: WindowIdentity,
     request: SnapshotRequest,
 }
 struct Desktop {
     pending_observation: Option<PendingObservation>,
+    click_anchor: Option<click_review::Anchor>,
+    reviewed_click: Option<click_review::Anchor>,
     supervisor: Option<UiaPrefetchSupervisor>,
     tracker: ForegroundWindowTracker,
     target: Option<ForegroundTarget>,
@@ -2915,6 +2921,8 @@ impl Desktop {
         Self {
             supervisor,
             pending_observation: None,
+            click_anchor: None,
+            reviewed_click: None,
             tracker: ForegroundWindowTracker::for_current_process(),
             target: None,
             generation: 0,
@@ -5557,6 +5565,11 @@ impl Session {
                 );
                 self.s.session_cost_display = self.wave_c.formatted_spend();
             }
+            Event::ReviewTargetLost(id)
+                if id == self.turn && self.s.busy && self.desktop.reviewed_click.is_some() =>
+            {
+                self.cancel_turn("Could not recheck the same window. Stopped after the click.");
+            }
             Event::Planned(id, result) if id == self.turn && self.s.thinking_summary.is_some() => {
                 self.s.thinking_summary = None;
                 let ready = self.draft.take();
@@ -5681,8 +5694,7 @@ impl Session {
                                 raw,
                                 rect,
                             ) {
-                                self.plan = commands.into();
-                                self.advance();
+                                self.accept_model_plan(commands);
                                 return;
                             }
                             if raw.contains("\"tool_calls\"") || raw.contains("\"arguments\"") {
@@ -5758,8 +5770,7 @@ impl Session {
                                 {
                                     self.reviewer_standby = self.stage_codex(true);
                                 }
-                                self.plan = commands.into();
-                                self.advance();
+                                self.accept_model_plan(commands);
                             }
                             Ok(PlannerResponse::Prose(note)) => {
                                 self.spoken_reply_override = Some(note.clone());
@@ -5781,8 +5792,7 @@ impl Session {
                                     &reply.text,
                                     mon_rect,
                                 ) {
-                                    self.plan = commands.into();
-                                    self.advance();
+                                    self.accept_model_plan(commands);
                                 } else {
                                     if already_streamed > 0 {
                                         self.clear_annotations();
@@ -5989,7 +5999,8 @@ impl Session {
                             && !self.foreground_protection_state().1
                             && matches!(
                                 cmd,
-                                ActionCommand::Type { .. }
+                                ActionCommand::ClickElement { .. }
+                                    | ActionCommand::Type { .. }
                                     | ActionCommand::TypeElement { .. }
                                     | ActionCommand::Press { .. }
                                     | ActionCommand::Click { .. }
@@ -6006,6 +6017,7 @@ impl Session {
                                 .and_then(|target| {
                                     self.desktop.request(target.hwnd).map(|request| {
                                         PendingObservation {
+                                            review: None,
                                             target,
                                             request,
                                             turn: self.turn,
@@ -6027,11 +6039,11 @@ impl Session {
                                 self.turn,
                                 match status {
                                     2 => "Target area changed and settled. Result unverified.",
-                                    1 => "No stable target change. Remaining steps stopped.",
+                                    1 => "No stable change in the click area.",
                                     _ => "No target image available. Remaining steps stopped.",
                                 }
                                 .into(),
-                                status != 2,
+                                status == 0,
                             );
                         }
                         let hist_disp = match receipt {
@@ -6065,13 +6077,11 @@ impl Session {
                                 .position(|s| !s.completed)
                                 .map_or(1, |idx| idx + 1)
                         );
-                        if observed.is_some_and(|status| status != 2) {
-                            self.plan.clear();
-                            self.spoken_reply_override =
-                                Some("I couldn’t verify that click.".into());
-                            self.finish(message, true);
+                        if let Some(status) = observed.filter(|s| *s != 2) {
+                            self.uncertain_click(status, message);
                             return;
                         }
+                        self.desktop.click_anchor = None;
                         self.wave_c.record_step_evidence(
                             &active_step_id,
                             "desktop_act",
@@ -7929,21 +7939,45 @@ impl Session {
             }
         }
         if let Some(p) = self.desktop.pending_observation.take() {
+            let reviewing = p.review.is_some();
             if self.turn != p.turn
                 || self.s.mode != AgentMode::Drive
                 || self.desktop.target.as_ref().map(target_id) != Some(p.target)
-                || p.request.since.elapsed() > Duration::from_secs(2)
+                || p.request.since.elapsed()
+                    > if reviewing {
+                        Duration::from_millis(650)
+                    } else {
+                        Duration::from_secs(2)
+                    }
+                || (reviewing && !self.review_allowed(p.target))
                 || self.foreground_protection_state().1
                 || self.hooks.is_aborted()
                 || self.hooks.turn_cancel_gen() != self.turn_cancel_gen
             {
                 self.wave_c.verifier_job = None;
+                if reviewing && self.turn == p.turn && self.s.busy {
+                    self.cancel_turn("No fresh check of the same window. Stopped after the click.");
+                    return true;
+                }
             } else if self.desktop.ready(p.request) {
                 let window = self.desktop.target.as_ref().map(target_window_info);
                 let (diff, receipt) = self.wave_c.observe_post_action_verifier(
                     window.as_ref(),
                     Some((&self.s.latest_ui_elements, self.desktop.capture_ms)),
                 );
+                if let Some(anchor) = p.review {
+                    if capture_foreground_window(std::process::id())
+                        .as_ref()
+                        .map(target_id)
+                        != Some(p.target)
+                    {
+                        self.cancel_turn(DRIFT);
+                    } else if self.settle_click_review(anchor, diff.as_ref(), receipt.as_ref()) {
+                        let request = self.turn_request.clone();
+                        self.plan_with_model(&request);
+                    }
+                    return true;
+                }
                 if let (Some(diff), Some(_)) = (diff, receipt) {
                     self.run_evidence(
                         self.turn,
@@ -9507,6 +9541,7 @@ impl Session {
         }
         let capture_live_vision =
             self.live && self.s.mode != AgentMode::Background && self.s.private_target.is_none();
+        let reviewed_window = self.desktop.reviewed_click.as_ref().map(|a| a.window);
         let target_hwnd = self.origin.map(|w| w.hwnd);
         let monitor_override = self.capture_monitor_override;
         let zoom_crop = self.pending_zoom_crop.take();
@@ -9600,6 +9635,10 @@ impl Session {
                     return;
                 }
                 let own_pid = std::process::id();
+                let still_bound=||reviewed_window.is_none_or(|w|capture_foreground_window(own_pid).as_ref().map(target_id)==Some(w));
+                if !still_bound(){
+                    let _=tx.send(Event::ReviewTargetLost(id));return;
+                }
                 let req_for_mon = request_text.clone();
                 let (desktop_context, captured, curr_fp, is_zoom_crop) = if capture_live_vision {
                     tokio::task::spawn_blocking(move || {
@@ -9677,6 +9716,9 @@ impl Session {
                     .as_ref()
                     .map(|cap| VisionAttachment::from_captured(&cap.frame))
                     .filter(VisionAttachment::is_valid);
+                if reviewed_window.is_some() && (!still_bound() || vision.is_none()) {
+                    let _=tx.send(Event::ReviewTargetLost(id));return;
+                }
                 let monitor_rect = captured.as_ref().map(|cap| cap.monitor_rect);
                 let ui_controls = if focused_sketch { planner_controls(&elements,monitor_rect,true) } else {format_compact_ui_controls(&elements, monitor_rect)};
                 let mut diff_notes = String::new();
@@ -9687,7 +9729,7 @@ impl Session {
                     let step_diff = prev_fp.as_ref().map(|p| p.diff(curr));
                     let total_diff = baseline_fp.as_ref().map(|b| b.diff(curr));
                     if let Some(sd) = step_diff {
-                        if sd.diff_pct < 0.05 {
+                        if reviewed_window.is_none() && sd.diff_pct < 0.05 {
                             diff_notes.push_str(&format!(
                                 "\nOBJECTIVE SCREEN CHECK: 0.00% pixels changed after your last action (streak {}). Your last click/stroke/key had NO visible effect—diagnose why (wrong monitor/window/tool/focus/coords), zoom in, or switch strategy!",
                                 no_change_streak.saturating_add(1)
@@ -9758,7 +9800,7 @@ impl Session {
                 let mut prompt = format!("User request: {request_text}");
                 if round > 1 && !prior_steps.is_empty() {
                     prompt.push_str(&format!(
-                        "\nCompleted steps so far (round {round}/{MAX_AGENT_ROUNDS}): {}\nInspect the fresh screenshot and emit the next <actions> or done \"...\" if finished.",
+                        "\nActions and observations so far (round {round}/{MAX_AGENT_ROUNDS}): {}\nInspect the fresh screenshot and emit the next <actions> or done \"...\" if finished.",
                         prior_steps.join(" -> ")
                     ));
                 }
@@ -10234,6 +10276,18 @@ impl Session {
         self.desktop.refreshing = None;
         self.desktop.transition = None;
         self.desktop.launch = None;
+        self.desktop.click_anchor = None;
+        self.desktop.reviewed_click = None;
+        self.desktop.click_observation = None;
+        if self
+            .desktop
+            .pending_observation
+            .as_ref()
+            .is_some_and(|p| p.review.is_some())
+        {
+            self.desktop.pending_observation = None;
+            self.wave_c.verifier_job = None;
+        }
         self.plan.clear();
         self.last_cmd_was_type = false;
         self.s.busy = false;
@@ -11438,6 +11492,21 @@ impl Session {
             self.cancel_turn("Attached action expired or target changed");
             return;
         }
+        if let Some(anchor) = self.desktop.reviewed_click.as_ref() {
+            if !self.review_allowed(anchor.window)
+                || capture_foreground_window(std::process::id())
+                    .as_ref()
+                    .map(target_id)
+                    != Some(anchor.window)
+            {
+                self.cancel_turn(DRIFT);
+                return;
+            }
+            if anchor.repeats(&cmd, &self.s.latest_ui_elements) {
+                self.stop_unconfirmed_click("Stopped before repeating the same click.".into());
+                return;
+            }
+        }
         let Some(lease) = self.active_grant.as_ref() else {
             self.cancel_turn("No execution authority. No input sent.");
             return;
@@ -11825,6 +11894,11 @@ impl Session {
                 | ActionCommand::TypeElement { .. }
         )
         .then(|| injector.click_progress());
+        self.desktop.click_anchor = if approved.is_none() && click_borrow_target.is_some() {
+            self.click_anchor(&cmd)
+        } else {
+            None
+        };
         self.desktop.click_progress = click_receipt.clone();
         let observation = Arc::new(AtomicU8::new(0));
         self.desktop.click_observation = click_borrow_target.map(|_| Arc::clone(&observation));
@@ -12529,7 +12603,7 @@ pub(crate) fn build_antigravity_full_prompt_for_tier(
     input.push_str(&format!("\nUser request: {request_text}"));
     if round > 1 && !prior_steps.is_empty() {
         input.push_str(&format!(
-            "\nCompleted steps so far (round {round}/{MAX_AGENT_ROUNDS}): {}\nInspect the fresh screenshot carefully. If ANY part of the goal is unfinished, partial, or still needs drawing/erasing/fixing, emit the next <actions> WITHOUT done. Emit standalone done \"...\" (no other actions) ONLY once visually verified complete.",
+            "\nActions and observations so far (round {round}/{MAX_AGENT_ROUNDS}): {}\nInspect the fresh screenshot carefully. If ANY part of the goal is unfinished, partial, or still needs drawing/erasing/fixing, emit the next <actions> WITHOUT done. Emit standalone done \"...\" (no other actions) ONLY once visually verified complete.",
             prior_steps.join(" -> ")
         ));
     }
@@ -12584,7 +12658,7 @@ pub(crate) fn build_antigravity_prompt_for_tier(
             prior_steps.join(" -> ")
         };
         let mut delta = format!(
-            "Completed steps so far (round {round}/{MAX_AGENT_ROUNDS}): {steps}\nGoal: {request_text}\nInspect the fresh screenshot carefully. If ANY part of the goal is unfinished, partial, or still needs drawing/erasing/fixing, emit the next <actions> WITHOUT done. Emit standalone done \"...\" (no other actions) ONLY once visually verified complete."
+            "Actions and observations so far (round {round}/{MAX_AGENT_ROUNDS}): {steps}\nGoal: {request_text}\nInspect the fresh screenshot carefully. If ANY part of the goal is unfinished, partial, or still needs drawing/erasing/fixing, emit the next <actions> WITHOUT done. Emit standalone done \"...\" (no other actions) ONLY once visually verified complete."
         );
         if let Some(line) = monitor_line {
             delta.push('\n');
@@ -15329,7 +15403,17 @@ mod tests {
                 },
             ]);
             session.desktop.click_observation = Some(Arc::new(AtomicU8::new(status)));
+            assert!(session.enqueue_task("say should not run", "Typed", 0., None));
             session.event(Event::Executed(session.turn, Ok(None)));
+            assert!(session.task_queue.is_empty() && session.s.queued_tasks.is_empty());
+            assert_eq!(session.s.turn_log.len(), 1);
+            assert!(
+                session
+                    .s
+                    .run_events
+                    .iter()
+                    .any(|e| e.message == "Discarded after click · stroke")
+            );
             assert!(!session.s.busy && session.plan.is_empty());
             assert_eq!(session.s.turn_log[0].commands_executed, 1);
             assert!(
@@ -15408,6 +15492,20 @@ mod tests {
             served.clone(),
         );
         let row = &session.s.turn_log[0];
+        assert!(
+            session
+                .s
+                .run_events
+                .iter()
+                .any(|e| e.message.ends_with("proposed · launch → wait → type"))
+        );
+        assert!(
+            !session
+                .s
+                .run_events
+                .iter()
+                .any(|e| e.message.contains("hello"))
+        );
         assert_eq!(
             row.action_summary,
             "Dry-Run: would open notepad · Dry-Run: would wait 100 ms · Dry-Run: would type \"hello\""
@@ -18576,7 +18674,7 @@ mod tests {
         assert!(!r2.contains("prior user turn"));
         assert!(!r2.contains("prior assistant turn"));
         assert!(r2.starts_with(
-            "Completed steps so far (round 2/48): Moved cursor to (40, 200) -> Waited 300 ms"
+            "Actions and observations so far (round 2/48): Moved cursor to (40, 200) -> Waited 300 ms"
         ));
         assert!(r2.contains("Goal: find the gaming server"));
         assert!(r2.contains(monitor));
@@ -18594,7 +18692,7 @@ mod tests {
         );
         assert!(fallback.starts_with(SYSTEM_AUTOMATION_PROMPT));
         assert!(fallback.contains("User request: find the gaming server"));
-        assert!(fallback.contains("Completed steps so far (round 2/48):"));
+        assert!(fallback.contains("Actions and observations so far (round 2/48):"));
 
         // Overlay highlights on Monitor 1 MUST stay strictly inside Monitor 1 even near the right edge!
         let (bx, by, bw, bh) = clamp_box_inside_monitor(2480, 720, 400, 300, [0, 0, 2560, 1440]);

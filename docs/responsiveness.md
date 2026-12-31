@@ -7,6 +7,14 @@
 * In Drive, “point at the blue circle” uses a local binary shape classifier with GPU scoring when available. The detector handles a limited palette and a few shapes. Visual clicks require a unique enabled, identifiable UI control centered on the match and ordinary target validation. Otherwise a match is marked without clicking. This is not a language model or unrestricted automatic pointing.
 * Use the existing Stop or physical interrupt for cancellation. Guide, Dry-Run, private sessions and preview-only routes keep their restrictions.
 
+## Checking what happened after a click
+
+Open **Diagnostics → Run inspector**, choose the turn and look for the proposed actions, dispatch and verification messages. The outline shows the first eight action types in each batch and the count of any others. “Discarded after click” lists commands that will not run, including any premature completion report. “None” means the batch had no more commands. The model might have intended to inspect another frame before proposing more. These outline events live in the session and omit parameters, typed text, URLs and prompts. The on-disk action history cannot reconstruct a model's unused steps.
+
+In an ordinary Drive turn, an inconclusive click region can trigger one extra check of the original named control. For a supported single click, SkyStrike discards the old batch, waits up to 650 ms for a new accessibility snapshot and compares the same window, runtime identity, label, role, bounds and control state. A real checked, selected or expanded state transition can trigger a fresh planning round subject to the existing permissions, consent and budget. That observation alone never establishes task completion. The original click is not retried. Repeated clicks on the same target are guarded during the rest of that turn.
+
+Missing or ambiguous controls, missing pixels, a stale snapshot, a window change or a stop cannot authorize another step. When SkyStrike stops on an uncertain click it also clears pending requests. A moving view or an app that exposes no accessible controls can still be inconclusive. These checks do not provide a way to automate restricted games.
+
 ## How models can use the tools
 
 The common planner accepts both the text DSL and validated native browser calls. Native calls take an operation, a target and an optional second value. Native browser operations are standalone. A new action never acquires input authority from a partial model response. The service still needs to return a complete response with acceptable model identification. Some providers only support preview.
