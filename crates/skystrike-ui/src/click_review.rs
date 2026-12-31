@@ -6,6 +6,64 @@ use super::*;
 mod tests;
 use skystrike_core::verifier::{DiffStatus, SemanticChangeKind, SemanticDiff};
 
+// Start a local control read as soon as the button is up. This probe can
+// shorten the pixel wait, never accept an action or advance a plan. The
+// existing review still requires a new post-dispatch observation.
+pub(super) struct EarlyProbe {
+    request: SnapshotRequest,
+    window: WindowIdentity,
+    wake: Arc<AtomicBool>,
+    started: Instant,
+}
+impl Session {
+    pub(super) fn begin_early_probe(&mut self, wake: Arc<AtomicBool>) {
+        if let Some(anchor) = &self.desktop.click_anchor
+            && self.review_allowed(anchor.window)
+            && let Some(request) = self.desktop.request(anchor.window.hwnd)
+        {
+            self.flow.probe = Some(EarlyProbe {
+                request,
+                window: anchor.window,
+                wake,
+                started: Instant::now(),
+            });
+        }
+    }
+    pub(super) fn poll_early_probe(&mut self) {
+        let Some(mut probe) = self.flow.probe.take() else {
+            return;
+        };
+        let Some(anchor) = self.desktop.click_anchor.as_ref() else {
+            return;
+        };
+        if anchor.window != probe.window
+            || !self.review_allowed(probe.window)
+            || probe.started.elapsed() >= Duration::from_millis(350)
+            || probe.wake.load(Ordering::Acquire)
+        {
+            return;
+        }
+        if self.desktop.ready(probe.request) {
+            let after = &self.s.latest_ui_elements;
+            let diff = SemanticDiff::between(&self.original_elements, after, None, None);
+            if probe.started.elapsed() >= Duration::from_millis(20)
+                && (anchor.wider_change(after, &diff)
+                    || anchor.changed(after, &diff)
+                    || anchor.focused_editor(self.desktop.focused.as_ref(), after))
+            {
+                probe.wake.store(true, Ordering::Release);
+                return;
+            }
+            if probe.request.since.elapsed() >= Duration::from_millis(60) {
+                let Some(next) = self.desktop.request(probe.window.hwnd) else {
+                    return;
+                };
+                probe.request = next;
+            }
+        }
+        self.flow.probe = Some(probe);
+    }
+}
 pub(super) struct Anchor {
     pub(super) window: WindowIdentity,
     control: UiElement,
@@ -273,7 +331,7 @@ impl Session {
                 );
             }
         }
-        let isolated=commands.iter().any(|cmd|matches!(cmd,ActionCommand::BrowserAct{op,..} if matches!(op.as_str(),"open"|"new_tab"|"scan"|"click"|"scroll_to"|"observe"|"switch_tab"|"close_tab"|"type"|"select"|"refresh"|"back"|"scroll"|"options")));
+        let isolated=commands.iter().any(|cmd|matches!(cmd,ActionCommand::BrowserAct{op,..} if matches!(op.as_str(),"open"|"new_tab"|"scan"|"wait_for"|"click"|"scroll_to"|"observe"|"switch_tab"|"close_tab"|"type"|"select"|"refresh"|"back"|"scroll"|"options")));
         if isolated
             && continuity::visible_destination(&self.turn_request)
             && self.live

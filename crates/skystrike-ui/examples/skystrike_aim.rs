@@ -129,10 +129,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let t = c
         .send_command("Target.createTarget", json!({"url":"about:blank"}))
         .await?;
-    let tab = WsTabCdpFactory::new(v.port)
-        .open_tab_cdp(t["targetId"].as_str().ok_or("No tab")?)
+    let dedicated = WsTabCdpFactory::new(v.port)
+        .open_dedicated_tab(t["targetId"].as_str().ok_or("No tab")?)
         .await?;
-    let tab = tab.as_ref();
+    let tab = dedicated.as_ref();
     async fn js(
         tab: &dyn CdpClient,
         expression: &str,
@@ -286,14 +286,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skystrike_win::hooks::SafetyHookState::new(),
         )
     });
+    // Start the compositor subscription after resetting the trial. The clock
+    // includes subscription and the initial JPEG as well as subsequent redraws.
     js(tab, "startTrial()").await?;
+    let mut after = Instant::now();
+    let mut frames = if std::env::var_os("SKYSTRIKE_BENCH_SNAPSHOT").is_none() {
+        TabFrames::start(dedicated.clone()).await.ok()
+    } else {
+        None
+    };
+    let mut streamed = 0;
     let mut stages = [0.; 3];
     let mut reused = 0;
     let mut changed = 0;
     let mut report = Value::Null;
     for _ in 0..30 {
         let now = Instant::now();
-        let jpeg = capture(tab).await?;
+        let fresh = if let Some(feed) = frames.as_mut() {
+            feed.next_after(after).await
+        } else {
+            None
+        };
+        let jpeg = if let Some(f) = fresh {
+            streamed += 1;
+            base64::engine::general_purpose::STANDARD.decode(&f.jpeg_base64)?
+        } else {
+            if let Some(old) = frames.take() {
+                old.stop().await?;
+            }
+            capture(tab).await?
+        };
+        if image::ImageReader::with_format(std::io::Cursor::new(&jpeg), image::ImageFormat::Jpeg)
+            .into_dimensions()?
+            != (1280, 720)
+        {
+            return Err("Unexpected viewport".into());
+        }
         let decode = Instant::now();
         let (x, y) = if let Some((model, key, client)) = &cloud {
             let result=client.desktop_completion(route,endpoint.as_deref(),(!loopback).then_some(key.as_str()),model,"Locate the blue circular target in this synthetic screen. Return one native left click at its center.",&[],"Image 1280x720, origin top left.",&VisionAttachment::new(jpeg,1280,720),MotorTargetMode::Unspecified).await.map_err(|_|"Provider request failed")?;
@@ -328,12 +356,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             p
         };
         let action = Instant::now();
+        after = Instant::now();
         click(tab, x, y).await?;
         report = js(tab, "receipt()").await?;
         stages[0] += (decode - now).as_secs_f64();
         stages[1] += (action - decode).as_secs_f64();
         stages[2] += action.elapsed().as_secs_f64();
     }
+    if let Some(feed) = frames {
+        feed.stop().await?;
+    }
+    println!("Fresh compositor frames {streamed}/30");
     let mut times: Vec<f64> = serde_json::from_value(report["delta"].clone())?;
     let n = times.len();
     let misses = report["bad"].as_u64().ok_or("No receipt")?;

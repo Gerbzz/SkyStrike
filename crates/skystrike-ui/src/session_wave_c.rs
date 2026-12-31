@@ -1890,7 +1890,7 @@ pub async fn execute_browser_action(
         #[cfg(all(windows, not(feature = "portable-backend")))]
         let initial = tokio::time::timeout(std::time::Duration::from_millis(850), async {
             loop {
-                if let Ok(rows) = session.outline("").await
+                if let Ok(rows) = session.initial_outline().await
                     && !rows.is_empty()
                 {
                     break format!("Untrusted initial page: {}", json!(rows));
@@ -1953,17 +1953,31 @@ pub async fn execute_browser_action(
         .get_session(&sid)
         .map_err(|e| format!("CDP session lookup failed: {e}"))?;
 
-    if matches!(op_lower.as_str(), "observe" | "scan") {
+    if matches!(op_lower.as_str(), "observe" | "scan" | "wait_for") {
         let session = session_arc.lock().await;
         let tabs = session.list_tabs();
         #[cfg(all(windows, not(feature = "portable-backend")))]
-        let rows = session
-            .outline(&target)
-            .await
-            .map_err(|_| "Page changed before inspection. Observe again.")?;
+        let rows = if op_lower == "wait_for" {
+            session.wait_for_label(&target).await.map_err(
+                |_| "Could not confirm the requested label in this tab. No follow-up input sent.",
+            )?
+        } else {
+            session
+                .outline(&target)
+                .await
+                .map_err(|_| "Page changed before inspection. Observe again.")?
+        };
+        #[cfg(any(not(windows), feature = "portable-backend"))]
+        if op_lower == "wait_for" {
+            return Err("This browser backend does not support rendered waits.".into());
+        }
         #[cfg(any(not(windows), feature = "portable-backend"))]
         let rows: Vec<serde_json::Value> = Vec::new();
-        let summary = format!("CDP browser: {} open tab(s)", tabs.len());
+        let summary = if op_lower == "wait_for" {
+            "Found the requested label in the isolated tab.".into()
+        } else {
+            format!("CDP browser: {} open tab(s)", tabs.len())
+        };
         let note = json!({ "tabs": tabs.iter().map(|t| (&t.tab_id,t.is_active)).collect::<Vec<_>>(), "untrusted_rendered_text": rows }).to_string();
         return Ok(WaveCActionOutcome {
             summary,
@@ -2031,6 +2045,15 @@ pub async fn execute_browser_action(
     };
 
     let mut active = session_arc.lock().await;
+    #[cfg(all(windows, not(feature = "portable-backend")))]
+    let baseline = if matches!(op_lower.as_str(), "click" | "back" | "refresh") {
+        tokio::time::timeout(std::time::Duration::from_millis(100), active.outline(""))
+            .await
+            .ok()
+            .and_then(Result::ok)
+    } else {
+        None
+    };
     let res = active
         .execute_action(action)
         .await
@@ -2048,8 +2071,15 @@ pub async fn execute_browser_action(
         op_lower.as_str(),
         "scroll" | "scroll_to" | "click" | "switch_tab" | "refresh" | "back"
     ) {
-        if let Ok(Ok(rows)) =
-            tokio::time::timeout(std::time::Duration::from_millis(220), active.outline("")).await
+        if let Ok(Ok(rows)) = tokio::time::timeout(std::time::Duration::from_millis(400), async {
+            if let Some(previous) = baseline
+                && let Ok(rows) = active.changed_outline(&previous).await
+            {
+                return Ok(rows);
+            }
+            active.outline("").await
+        })
+        .await
         {
             out_str.push_str(&format!(" Untrusted page after input: {}", json!(rows)));
         } else {
@@ -2423,6 +2453,10 @@ mod tests {
             ProviderRoute::LmStudio,
         ] {
             let raw = r#"{"tool_calls":[{"name":"browser","id":"c1","arguments":{"op":"seek","target":"export"}}]}"#;
+            let wait = raw.replace("seek", "wait_for");
+            assert!(
+                matches!(engine.try_decode_native_tool_json(route,"test",&wait,[0,0,640,480]).as_deref(),Some([ActionCommand::BrowserAct{op,target,value:None}]) if op=="wait_for" && target=="export")
+            );
             let mesh = r#"{"tool_calls":[{"name":"browser","id":"c1","arguments":{"op":"revolve","target":"mm","value":"0 4 10 5 40 2"}}]}"#;
             assert!(
                 matches!(engine.try_decode_native_tool_json(route,"test",mesh,[0,0,640,480]).as_deref(),Some([ActionCommand::BrowserAct{op,target,value:Some(p)}]) if op=="revolve" && target=="mm" && p=="0 4 10 5 40 2")

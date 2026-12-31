@@ -60,3 +60,24 @@ The receiver accepts trusted pointer events on a private canvas and counts misse
 These timings exclude speech, real model inference, the OS input path, human approvals and internet latency. Compare cloud agents only with equivalent targets, input and receipt rules, model, server locality and network conditions. A specialist detector score does not establish broad task success. For context see [FlashCUA's measurements](https://cmu-l3.github.io/blog/2026/flashcua/).
 
 Windows uses DirectX 12, Linux uses Vulkan and macOS uses Metal for wgpu by default. The separate Glow renderer remains available. The optional `skystrike-ui/full-renderers` feature restores wgpu's broader backend selection.
+
+## Fast paths and measurement
+
+* A direct app launch or focus followed by one explicit short dictation or ordinary wheel step can stay local. The app transition must be verified first. Typing requires a fresh, uniquely focused, enabled, non-password editor. Existing approval, drift, interruption and protected-window checks still apply. A drawing, send request or longer instruction stays with the planner.
+* The first routine visual request for a named control can prioritize likely candidates from the entire accessibility snapshot, using at most 24 entries when the matches fit. The original identifiers remain valid. A missing match, many candidates or a more involved request keeps the broader list.
+* A bound click starts a local accessibility read alongside the visual stability check. If fresh evidence arrives, the pixel wait may end early. The post-action reviewer still needs a fresh observation from the intended window. The early read alone authorizes nothing.
+* An isolated tab watches rendered labels with a bounded observer after a click. A planner can use `browser wait_for "Archive ready"` to wait locally for an exact visible label for up to 1.8 seconds. The actor retires old actions before replanning. Password values, hidden text and cross-origin documents are excluded. A timeout never causes a second click.
+
+### Reproduce the browser comparison on Windows
+
+Build the release example as above. From the repository root, run the script below with PowerShell.
+
+```powershell
+.\scripts\measure-browser-latency.ps1 -Trials 5 | Export-Csv -NoTypeInformation -Path .\target\browser-latency.csv
+```
+
+The script alternates the order of the same executable's two capture modes and checks its hash, detector device, hit count and misses. Set `-MinimumSpeedup` to enforce a ratio in a controlled environment. The default only enforces correctness. Compare trial means and the p95 for each trial. Check the Streamed column to see whether Chromium supported the capture method throughout. Zero streamed frames is expected for the snapshot baseline.
+
+The private test tab can receive JPEG compositor events instead of requesting a separate screenshot per target. SkyStrike checks receipt times, compositor order, age and dimensions. A stall falls back to snapshots. This optimization applies to the disposable CDP receiver. It does not turn on screencasting in ordinary sessions or imply similar gains in Paint, hosted inference or speech. Forcing `SKYSTRIKE_BENCH_SNAPSHOT=1` selects the original capture mode.
+
+Design references include [BUADive's active control waits](https://github.com/AliSharjeell/BUADive/blob/5e94039b0b5ad71cf15910632b75eaae233e911a/crates/buadive-agent/src/executor.rs#L2481) and [compact UI descriptions](https://github.com/AliSharjeell/BUADive/blob/5e94039b0b5ad71cf15910632b75eaae233e911a/crates/buadive-uia/src/types.rs#L262). The local browser event reader and the safety checks are SkyStrike implementations.

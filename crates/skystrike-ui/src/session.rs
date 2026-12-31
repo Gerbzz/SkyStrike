@@ -2531,6 +2531,7 @@ struct Loaded {
     silero: Option<SileroNeuralVad>,
 }
 enum Event {
+    PostClickProbe(u64, Arc<AtomicBool>),
     ReviewTargetLost(u64),
     Reflex(u64, FrameTicket, crate::reflex::Query, Option<(i32, i32)>),
     DesktopAttempt(
@@ -5856,7 +5857,11 @@ impl Session {
                     }
                 }
             }
+            Event::PostClickProbe(id, wake) if id == self.turn && self.s.busy => {
+                self.begin_early_probe(wake);
+            }
             Event::Executed(id, result) if id == self.turn && self.s.busy => {
+                self.flow.probe = None;
                 self.task = None;
                 if self.hooks.is_aborted()
                     || self.hooks.physical_takeover_detected()
@@ -6334,6 +6339,12 @@ impl Session {
                         }
                         self.round_steps.push(outcome.planner_note.clone());
                         self.append(outcome.summary);
+                        if self.model_turn
+                            && matches!(&cmd,ActionCommand::BrowserAct{op,..} if op=="wait_for")
+                        {
+                            self.new_view("Inspect the returned page before acting. The awaited text appeared. Do not repeat the earlier input.");
+                            return;
+                        }
                         if tools::file_action(&cmd) && self.model_turn {
                             self.new_view("Review the file receipt. Verify any requested application import separately from file creation. Never repeat the file operation.");
                             return;
@@ -8012,6 +8023,12 @@ impl Session {
         }
         if self.desktop.last_poll.elapsed() > Duration::from_millis(90)
             || self.local_lookup.is_some()
+            || self.flow.probe.is_some()
+            || self
+                .desktop
+                .pending_observation
+                .as_ref()
+                .is_some_and(|p| p.review.is_some() && !self.desktop.ready(p.request))
             || self.desktop.refreshing.is_some()
             || self
                 .desktop
@@ -8024,6 +8041,7 @@ impl Session {
             }
             changed |= self.desktop.poll(&mut self.s);
         }
+        self.poll_early_probe();
         if self.flow.switched.is_some() {
             self.check_original();
             return true;
@@ -8169,6 +8187,30 @@ impl Session {
                     } else {
                         format!("Verified {app} is active")
                     });
+                    if std::mem::take(&mut self.flow.local_follow) {
+                        if !self.live
+                            || self.s.mode != AgentMode::Drive
+                            || self.attached.is_some()
+                            || self.s.safe_check
+                            || self.s.private_target.is_some()
+                            || self.foreground_protection_state().1
+                            || self.plan.len() != 1
+                            || !continuity::follow_target_ok(
+                                self.plan.front(),
+                                self.desktop.focused.as_ref(),
+                                &self.s.latest_ui_elements,
+                            )
+                        {
+                            self.cancel_turn("The app opened but I couldn't confirm a safe target for the next action.");
+                            return true;
+                        }
+                        self.original_elements = self.s.latest_ui_elements.clone();
+                        self.flow.pin = self.origin;
+                        self.flow.geometry =
+                            self.origin.and_then(|w| continuity::placement(w.hwnd));
+                        self.advance();
+                        return true;
+                    }
                     if self.model_turn
                         && self.live
                         && self.s.mode == AgentMode::Drive
@@ -8839,9 +8881,7 @@ impl Session {
             && self.s.private_target.is_none()
             && !self.s.safe_check
             && self.attached.is_none()
-            && self.s.active_model.route.is_some()
-            && self.s.allows(&self.s.active_model)
-            && let Some((cmd, _)) = split_leading_live_clause(text, &self.instant)
+            && let Some((cmd, rest)) = split_leading_live_clause(text, &self.instant)
             && matches!(
                 cmd,
                 ActionCommand::LaunchApp { .. }
@@ -8850,10 +8890,22 @@ impl Session {
             )
             && matches!(self.action_policy(&cmd), SafetyDecision::Allow)
         {
-            self.model_turn = true;
-            self.plan.push_back(cmd);
-            self.advance();
-            return;
+            if let Some(next) =
+                continuity::local_follow(&cmd, &rest, source != "Typed" && stt_ms > 0.)
+            {
+                self.flow.local_follow = true;
+                self.s.turn_log[0].latency.fast_path = true;
+                self.s.turn_log[0].path_summary = "Local command after verified app change".into();
+                self.plan.extend([cmd, next]);
+                self.advance();
+                return;
+            }
+            if self.s.active_model.route.is_some() && self.s.allows(&self.s.active_model) {
+                self.model_turn = true;
+                self.plan.push_back(cmd);
+                self.advance();
+                return;
+            }
         }
         let instant = match_instant(text, &self.instant);
         if instant.is_none() && is_cursor_click(text) {
@@ -9201,7 +9253,7 @@ impl Session {
                     "back" | "refresh" | "switch_tab" | "close_tab" | "close" => {
                         PolicyAction::FocusWindow
                     }
-                    "observe" | "options" | "scan" => PolicyAction::ReadOnly,
+                    "observe" | "options" | "scan" | "wait_for" => PolicyAction::ReadOnly,
                     "deliver" | "revolve" => PolicyAction::Text,
                     _ => PolicyAction::Click { at: cursor },
                 }
@@ -9935,7 +9987,10 @@ impl Session {
                     let _=tx.send(Event::ReviewTargetLost(id));return;
                 }
                 let monitor_rect = captured.as_ref().map(|cap| cap.monitor_rect);
-                let ui_controls = if focused_sketch { planner_controls(&elements,monitor_rect,true) } else {format_compact_ui_controls(&elements, monitor_rect)};
+                let ui_controls=if focused_sketch {planner_controls(&elements,monitor_rect,true,None)} else if task_tier==TaskTier::FastUi && vision.is_some() && round<=1 {
+                    let query=parse_ui_target_query(&request_text);
+                    planner_controls(&elements,monitor_rect,false,query.as_ref().map(|q|q.target_phrase.as_str()))
+                } else {format_compact_ui_controls(&elements, monitor_rect)};
                 let mut diff_notes = String::new();
                 if round > 1
                     && !is_zoom_crop
@@ -11960,6 +12015,7 @@ impl Session {
                     | ActionCommand::Scroll { .. }
                     | ActionCommand::ClickElement { .. }
                     | ActionCommand::LaunchApp { .. }
+                    | ActionCommand::OpenUrl { .. }
                     | ActionCommand::Click { .. }
                     | ActionCommand::FocusWindow { .. }
             )
@@ -12211,6 +12267,7 @@ impl Session {
         } else {
             None
         };
+        let early_probe = self.desktop.click_anchor.is_some();
         self.desktop.click_progress = click_receipt.clone();
         let observation = Arc::new(AtomicU8::new(0));
         self.desktop.click_observation = click_borrow_target.map(|_| Arc::clone(&observation));
@@ -12330,6 +12387,10 @@ impl Session {
                                 receipt.store(clicks, Ordering::Release);
                             }
                             if let Some(base_hash) = baseline {
+                                if early_probe {
+                                    let _ =
+                                        tx.send(Event::PostClickProbe(id, Arc::clone(&abort_flag)));
+                                }
                                 let abort_settle = Arc::clone(&abort_flag);
                                 if let Ok(report) = tokio::task::spawn_blocking(move || {
                                     wait_for_visual_settle(
@@ -13363,7 +13424,7 @@ pub(crate) fn format_compact_ui_controls(
     elements: &[UiElement],
     monitor_rect: Option<[i32; 4]>,
 ) -> String {
-    planner_controls(elements, monitor_rect, false)
+    planner_controls(elements, monitor_rect, false, None)
 }
 
 // Keep the original control IDs even when a sketch only needs the current tool
@@ -13372,6 +13433,7 @@ fn planner_controls(
     elements: &[UiElement],
     monitor_rect: Option<[i32; 4]>,
     sketch: bool,
+    query: Option<&str>,
 ) -> String {
     let [ml, mt, mr, mb] = monitor_rect
         .unwrap_or_else(|| VisionGeometry::from_primary_or_cursor_monitor().monitor_rect);
@@ -13422,8 +13484,45 @@ fn planner_controls(
         })
         .collect();
     ranked.sort_by_key(|&(prio, idx, _)| (prio, idx));
+    let mut limit = if sketch { 20 } else { 80 };
+    // For a short, named control request plus a fresh screen, preserve the
+    // original IDs, all matching candidates and the surrounding context.
+    // Ambiguous lists and unmatched requests retain the broad fallback.
+    if let Some(phrase) = query.filter(|s| !sketch && !s.trim().is_empty() && ranked.len() > 24) {
+        let lower = phrase.to_lowercase();
+        let words: Vec<_> = lower
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| w.chars().count() >= 2)
+            .take(8)
+            .collect();
+        let score = |e: &UiElement| {
+            let name = e.name.to_lowercase();
+            if name.trim() == lower.trim() {
+                return 10;
+            }
+            if name.contains(&lower) {
+                return 9;
+            }
+            words
+                .iter()
+                .filter(|&&word| {
+                    name.split(|c: char| !c.is_alphanumeric())
+                        .any(|token| token == word)
+                })
+                .count()
+        };
+        let hits = ranked
+            .iter()
+            .filter(|(_, _, e)| score(e) > 0)
+            .take(25)
+            .count();
+        if (1..=24).contains(&hits) {
+            ranked.sort_by_cached_key(|(_, _, e)| std::cmp::Reverse(score(e)));
+            limit = 24;
+        }
+    }
     let mut lines = Vec::new();
-    for (_, i, e) in ranked.into_iter().take(if sketch { 20 } else { 80 }) {
+    for (_, i, e) in ranked.into_iter().take(limit) {
         let role = e.control_type.replace(['|', '\r', '\n'], " ");
         let name = truncate_preview(&e.name, 100).replace(['|', '\r', '\n'], " ");
         let [x1, y1, x2, y2] = e.bounds;
@@ -18953,7 +19052,7 @@ mod tests {
         let mut tools = elements.clone();
         tools[1].name = "Secret brush".into();
         tools[3].name = "Pencil".into();
-        let filtered = planner_controls(&tools, Some([0, 0, 1920, 1080]), true);
+        let filtered = planner_controls(&tools, Some([0, 0, 1920, 1080]), true, None);
         assert!(filtered.contains("4|Edit|Pencil|"));
         assert!(!filtered.contains("Secret") && !filtered.contains("Send"));
 

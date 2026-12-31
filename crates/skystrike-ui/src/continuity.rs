@@ -26,6 +26,8 @@ pub(super) fn click_bound(
 
 #[derive(Default)]
 pub(super) struct Flow {
+    pub(super) local_follow: bool,
+    pub(super) probe: Option<click_review::EarlyProbe>,
     pub(super) switched: Option<Instant>,
     pub(super) geometry: Option<Placement>,
     pub(super) rediscovered: bool,
@@ -398,4 +400,106 @@ pub(super) fn typing_question(raw: &str) -> bool {
             || t.contains("couldn't you type")
             || t.starts_with("why ")
             || t.starts_with("how "))
+}
+
+// Only explicit, single-action tails qualify. Never infer a click, a submit,
+// a destination, or instructions from a page. The session still validates the
+// newly foregrounded window and the normal policy at dispatch.
+pub(super) fn local_follow(
+    first: &ActionCommand,
+    tail: &str,
+    spoken: bool,
+) -> Option<ActionCommand> {
+    if !matches!(
+        first,
+        ActionCommand::LaunchApp { .. } | ActionCommand::FocusWindow { .. }
+    ) || tail.len() > 320
+        || tail.chars().any(char::is_control)
+        || typing_question(tail)
+    {
+        return None;
+    }
+    let raw = if spoken {
+        skystrike_core::instant::spoken_shortcut(tail)
+    } else {
+        tail
+    };
+    let command = match_instant(raw, &InstantContext::default())?;
+    match &command {
+        ActionCommand::Scroll {
+            x: None, y: None, ..
+        } if is_fast_shortcut_safe(raw, &command) => Some(command),
+        ActionCommand::Type { text }
+            if raw.to_ascii_lowercase().starts_with("type ")
+                && !text.is_empty()
+                && !text.chars().any(char::is_control) =>
+        {
+            let payload = raw[5..].trim();
+            let payload = if payload
+                .get(..3)
+                .is_some_and(|p| p.eq_ignore_ascii_case("in "))
+            {
+                payload[3..].trim()
+            } else {
+                payload
+            };
+            let quoted = payload
+                .strip_prefix('"')
+                .and_then(|p| p.strip_suffix('"'))
+                .is_some_and(|p| p == text && !p.contains('"'));
+            if !quoted
+                && (payload != text
+                    || text.len() > 160
+                    || text.split_whitespace().count() > 12
+                    || text.contains([',', ';', '?', '"', '!'])
+                    || text.trim_end_matches('.').contains('.')
+                    || text.split_whitespace().any(|w| {
+                        matches!(
+                            w.to_ascii_lowercase().as_str(),
+                            "and"
+                                | "then"
+                                | "after"
+                                | "before"
+                                | "next"
+                                | "into"
+                                | "in"
+                                | "press"
+                                | "click"
+                                | "send"
+                                | "submit"
+                                | "instead"
+                                | "except"
+                                | "unless"
+                                | "but"
+                                | "when"
+                                | "if"
+                                | "it"
+                                | "that"
+                                | "this"
+                                | "something"
+                                | "stuff"
+                        )
+                    }))
+            {
+                return None;
+            }
+            Some(command)
+        }
+        _ => None,
+    }
+}
+pub(super) fn follow_target_ok(
+    cmd: Option<&ActionCommand>,
+    focus: Option<&UiElement>,
+    elements: &[UiElement],
+) -> bool {
+    match cmd {
+        Some(ActionCommand::Type { .. }) => focus
+            .and_then(|f| safety::verified_focus(f, elements))
+            .is_some_and(|f| matches!(f.control_type.as_str(), "Edit" | "Document")),
+        Some(ActionCommand::Scroll {
+            x: None, y: None, ..
+        }) => true,
+        _ => false,
+    }
 }

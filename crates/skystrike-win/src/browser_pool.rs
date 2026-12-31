@@ -2030,6 +2030,46 @@ impl BrowserSession {
     /// Semantic read, including rendered controls above and below the viewport.
     /// The isolated world and pinned origin are checked again on each observation.
     pub async fn outline(&self, query: &str) -> Result<Vec<Value>, BrowserPoolError> {
+        self.read_outline(query, Value::Null).await
+    }
+    /// Wait inside the original isolated world. Navigation destroys the world,
+    /// and a fresh read must re-check the origin. Never retry an effect.
+    pub async fn initial_outline(&self) -> Result<Vec<Value>, BrowserPoolError> {
+        self.read_outline("", json!({"mode":"any","ms":730})).await
+    }
+    pub async fn changed_outline(&self, before: &[Value]) -> Result<Vec<Value>, BrowserPoolError> {
+        self.read_outline("", json!({"mode":"change","ms":230,"previous":before}))
+            .await
+    }
+    /// Only exact, visible, re-filtered labels count. Timed-out or hidden labels
+    /// must never authorize following steps, even if the page contains them.
+    pub async fn wait_for_label(&self, label: &str) -> Result<Vec<Value>, BrowserPoolError> {
+        let query = label.trim();
+        let invalid = || BrowserError::new(BrowserErrorCode::Changed);
+        if query.is_empty()
+            || query.chars().count() > 128
+            || query.chars().any(char::is_control)
+            || skystrike_core::memory_store::contains_sensitive_memory(query)
+        {
+            return Err(invalid().into());
+        }
+        let rows = tokio::time::timeout(
+            Duration::from_millis(2300),
+            self.read_outline(query, json!({"mode":"label","ms":1800})),
+        )
+        .await
+        .map_err(|_| invalid())??;
+        if !rows.iter().any(|r| {
+            r[2] == "visible"
+                && r[1]
+                    .as_str()
+                    .is_some_and(|s| s.to_lowercase() == query.to_lowercase())
+        }) {
+            return Err(invalid().into());
+        }
+        Ok(rows)
+    }
+    async fn read_outline(&self, query: &str, wait: Value) -> Result<Vec<Value>, BrowserPoolError> {
         let tab = self.active_tab()?;
         let raw = self
             .eval_isolated(
@@ -2038,6 +2078,7 @@ impl BrowserSession {
                 vec![
                     json!(tab.origin),
                     json!(query.chars().take(128).collect::<String>()),
+                    wait,
                 ],
             )
             .await?;
@@ -2441,6 +2482,7 @@ struct WsCdpInner {
 
 /// Live RFC 6455 loopback WebSocket [`CdpClient`] driving launched Chromium/Edge instances.
 pub struct WsCdpClient {
+    frames: tokio::sync::broadcast::Sender<Arc<CompositorFrame>>,
     downloads: tokio::sync::broadcast::Sender<Value>,
     inner: Arc<WsCdpInner>,
 }
@@ -2517,15 +2559,26 @@ impl WsCdpClient {
         let pending: PendingCdpMap = Arc::new(StdMutex::new(HashMap::new()));
         let pending_reader = Arc::clone(&pending);
         let (downloads, _) = tokio::sync::broadcast::channel(64);
+        let (frames, _) = tokio::sync::broadcast::channel(4);
+        let video = frames.clone();
         let events = downloads.clone();
 
         let reader = tokio::spawn(async move {
             while let Some(item) = stream.next().await {
                 match item {
                     Ok(Message::Text(txt)) => {
-                        let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                        let Ok(mut val) = serde_json::from_str::<Value>(&txt) else {
                             continue;
                         };
+                        if val["method"] == "Page.screencastFrame" && val.get("id").is_none() {
+                            if video.receiver_count() > 0
+                                && let Some(frame) =
+                                    CompositorFrame::from_event(val["params"].take())
+                            {
+                                let _ = video.send(Arc::new(frame));
+                            }
+                            continue;
+                        }
                         if val.get("id").is_none()
                             && matches!(
                                 val["method"].as_str(),
@@ -2546,7 +2599,7 @@ impl WsCdpClient {
                             if val.get("error").is_some() {
                                 let _ = tx.send(Err(BrowserError::new(BrowserErrorCode::Changed)));
                             } else {
-                                let result = val.get("result").cloned().unwrap_or(Value::Null);
+                                let result = val["result"].take();
                                 let _ = tx.send(Ok(result));
                             }
                         }
@@ -2562,6 +2615,7 @@ impl WsCdpClient {
         });
 
         Ok(Arc::new(Self {
+            frames,
             downloads,
             inner: Arc::new(WsCdpInner {
                 attached: AtomicBool::new(true),
@@ -2661,6 +2715,111 @@ impl CdpClient for WsCdpClient {
     }
 }
 
+/// Optional, in-memory stream for a dedicated disposable target. It never
+/// attaches to the user's browser, starts on normal tabs or saves frames.
+#[derive(Debug)]
+pub struct CompositorFrame {
+    session: u64,
+    received: Instant,
+    timestamp: f64,
+    pub jpeg_base64: String,
+}
+impl CompositorFrame {
+    fn from_event(mut params: Value) -> Option<Self> {
+        let session = params["sessionId"].as_u64()?;
+        let timestamp = params["metadata"]["timestamp"].as_f64()?;
+        let Value::String(jpeg_base64) = params["data"].take() else {
+            return None;
+        };
+        if !(1..=4_000_000).contains(&jpeg_base64.len())
+            || !timestamp.is_finite()
+            || timestamp <= 0.
+        {
+            return None;
+        }
+        Some(Self {
+            session,
+            received: Instant::now(),
+            timestamp,
+            jpeg_base64,
+        })
+    }
+    fn fresh(&self, after: Instant, last: f64, now: f64) -> bool {
+        // Chromium reports compositor ticks in a different clock domain. Order
+        // them within that domain and bound the local handoff with Instant.
+        self.received > after
+            && self.received.elapsed() <= Duration::from_millis(150)
+            && self.timestamp > last
+            && (now - self.timestamp).abs() <= 0.15
+    }
+}
+pub struct TabFrames {
+    channel: tokio::sync::broadcast::Receiver<Arc<CompositorFrame>>,
+    tab: Arc<WsCdpClient>,
+    last: f64,
+}
+impl TabFrames {
+    pub async fn start(tab: Arc<WsCdpClient>) -> Result<Self, BrowserError> {
+        let channel = tab.frames.subscribe();
+        tab.send_command(
+            "Page.startScreencast",
+            json!({"format":"jpeg","quality":80,"everyNthFrame":1}),
+        )
+        .await?;
+        Ok(Self {
+            channel,
+            tab,
+            last: 0.,
+        })
+    }
+    /// Reject old frames rather than guessing whether input changed the scene.
+    /// The caller still has to verify the target, dimensions and actual receipt.
+    pub async fn next_after(&mut self, after: Instant) -> Option<Arc<CompositorFrame>> {
+        tokio::time::timeout(Duration::from_millis(85), async {
+            loop {
+                let frame = self.channel.recv().await.ok()?;
+                self.tab
+                    .send_command(
+                        "Page.screencastFrameAck",
+                        json!({"sessionId":frame.session}),
+                    )
+                    .await
+                    .ok()?;
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .ok()?
+                    .as_secs_f64();
+                let fresh = frame.fresh(after, self.last, now);
+                self.last = self.last.max(frame.timestamp);
+                if fresh {
+                    return Some(frame);
+                }
+            }
+        })
+        .await
+        .ok()
+        .flatten()
+    }
+    pub async fn stop(self) -> Result<(), BrowserError> {
+        self.tab
+            .send_command("Page.stopScreencast", json!({}))
+            .await
+            .map(|_| ())
+    }
+}
+#[cfg(test)]
+#[test]
+fn compositor_requires_new_frame_with_sane_capture_time() {
+    let event = json!({"sessionId":3,"data":"abc","metadata":{"timestamp":123.45}});
+    let frame = CompositorFrame::from_event(event).unwrap();
+    let early = frame.received - Duration::from_millis(10);
+    assert!(frame.fresh(early, 123.44, 123.46));
+    assert!(!frame.fresh(frame.received, 123.44, 123.46));
+    assert!(!frame.fresh(early, 123.45, 123.46));
+    assert!(!frame.fresh(early, 123.44, 123.22));
+    assert!(!frame.fresh(early, 123.44, 123.65));
+    assert!(CompositorFrame::from_event(json!({"sessionId":2,"data":"test"})).is_none());
+}
 /// Pure-async per-tab CDP WebSocket factory (never calls `block_in_place` or nested `block_on`).
 pub struct WsTabCdpFactory {
     pub port: u16,
@@ -2672,16 +2831,27 @@ impl WsTabCdpFactory {
     }
 }
 
+impl WsTabCdpFactory {
+    pub async fn open_dedicated_tab(
+        &self,
+        target_id: &str,
+    ) -> Result<Arc<WsCdpClient>, BrowserError> {
+        validate_cdp_target_id(target_id)?;
+        WsCdpClient::connect(&format!(
+            "ws://127.0.0.1:{}/devtools/page/{target_id}",
+            self.port
+        ))
+        .await
+    }
+}
 impl TabCdpFactory for WsTabCdpFactory {
     fn open_tab_cdp(
         &self,
         target_id: &str,
     ) -> BoxFuture<'_, Result<Arc<dyn CdpClient>, BrowserError>> {
-        let validation = validate_cdp_target_id(target_id);
-        let ws_url = format!("ws://127.0.0.1:{}/devtools/page/{target_id}", self.port);
+        let target_id = target_id.to_owned();
         Box::pin(async move {
-            validation?;
-            let client = WsCdpClient::connect(&ws_url).await?;
+            let client = self.open_dedicated_tab(&target_id).await?;
             Ok(client as Arc<dyn CdpClient>)
         })
     }
@@ -3388,22 +3558,32 @@ mod tests {
         let receiver = s.tabs.get(&id).unwrap().cdp.clone();
         receiver.send_command("Runtime.evaluate",json!({"expression":r#"window.hits=0;const exportBtn=document.querySelector("button"); exportBtn.onclick=()=>{hits++;setTimeout(()=>{const h=document.createElement("h2");h.innerText="Prepared report";h.style.position="fixed";h.style.bottom="0";document.body.append(h)},90)}"#})).await.unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+        let prior = s.outline("").await.unwrap();
+        let start = std::time::Instant::now();
         s.dispatch_named_isolated("click", "Export project", None, None)
             .await
             .unwrap();
-        let start = std::time::Instant::now();
-        loop {
-            if s.outline("prepared report")
-                .await
-                .unwrap()
+        let changed = s.changed_outline(&prior).await.unwrap();
+        assert!(
+            changed
                 .iter()
-                .any(|e| e[1] == "Prepared report")
-            {
-                break;
-            }
-            assert!(start.elapsed() < std::time::Duration::from_secs(3));
-            tokio::time::sleep(std::time::Duration::from_millis(40)).await;
-        }
+                .any(|r| r[1] == "Prepared report" && r[2] == "visible")
+        );
+        println!(
+            "click to new rendered label {:.1}ms",
+            start.elapsed().as_secs_f64() * 1e3
+        );
+        receiver.send_command("Runtime.evaluate",json!({"expression":r#"setTimeout(()=>{document.querySelector('h2').innerText="Archive ready"},125)"#})).await.unwrap();
+        let start = std::time::Instant::now();
+        let rows = s.wait_for_label("Archive ready").await.unwrap();
+        assert_eq!(rows[0][1], "Archive ready");
+        println!(
+            "delayed exact wait {:.1}ms",
+            start.elapsed().as_secs_f64() * 1e3
+        );
+        assert!(s.wait_for_label(" ").await.is_err());
+        assert!(s.wait_for_label("Private").await.is_err());
+        assert!(s.wait_for_label("Archive").await.is_err());
         let hits = receiver
             .send_command(
                 "Runtime.evaluate",
@@ -3414,6 +3594,7 @@ mod tests {
         assert_eq!(hits["result"]["value"], 1);
         s.tabs.get_mut(&id).unwrap().origin = "https://example.org".into();
         assert!(s.outline("export").await.is_err());
+        assert!(s.wait_for_label("Archive ready").await.is_err());
         browser.terminate();
     }
 

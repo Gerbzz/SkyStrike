@@ -195,7 +195,7 @@ plan \"step 1 | step 2 | step 3\" | step_done N | monitor N
 click X Y [left|right|middle] [xN] | click_norm X Y | double_click X Y | right_click X Y | move X Y | drag X1 Y1 X2 Y2 | stroke X1 Y1 X2 Y2 X3 Y3 ...
 click_el #N (prefer listed UIA #N) | type \"text\" | type #N \"text\" | press KEY[+KEY] (ctrl+l, enter, alt+tab) | scroll [X Y] DX DY
 invoke \"name\" | focus \"title\" | open_url \"https://...\" | launch \"app\" | wait MS | set_volume 0..100 | zoom X Y [W H] | look \"reason\"
-terminal \"cmd\" | browser open|new_tab|switch_tab|close_tab|click|type|select|scroll|scroll_to|back|refresh|options|observe \"target\" [\"val\"] | ground_click \"label\" [left|right|middle] [xN] | game_hold \"w+shift\" MS | game_look DX DY [steps]
+terminal \"cmd\" | browser open|new_tab|switch_tab|close_tab|click|type|select|scroll|scroll_to|back|refresh|options|observe|wait_for \"target\" [\"val\"] | ground_click \"label\" [left|right|middle] [xN] | game_hold \"w+shift\" MS | game_look DX DY [steps]
 say \"short reply\" | ask \"question\" | done \"summary\"
 
 Rules:
@@ -1466,6 +1466,7 @@ pub fn parse_action_line_in_space(
                     | "scroll"
                     | "scroll_to"
                     | "scan"
+                    | "wait_for"
                     | "seek"
                     | "download"
                     | "deliver"
@@ -1484,6 +1485,16 @@ pub fn parse_action_line_in_space(
             }
             let (target, value) = match op.as_str() {
                 "back" | "refresh" | "observe" | "close" => (String::new(), None),
+                "wait_for"
+                    if tokens.len() != 2
+                        || unquote(&tokens[1]).trim().is_empty()
+                        || unquote(&tokens[1]).chars().count() > 128 =>
+                {
+                    return Err(DslError::InvalidArgs(
+                        "browser".into(),
+                        "Expected one exact rendered label".into(),
+                    ));
+                }
                 "scroll" => {
                     if tokens.len() < 3 {
                         return Err(DslError::InvalidArgs(

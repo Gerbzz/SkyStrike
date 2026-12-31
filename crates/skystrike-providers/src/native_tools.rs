@@ -878,8 +878,8 @@ pub fn desktop_tool_declarations(
     let mut tools = vec![
         func(
             "browser",
-            "Standalone step. show opens a URL in the visible default browser. seek searches the current window by keywords. open starts an isolated browser. scan, scroll_to and click use that isolated page. download takes a public URL and known SHA-256. deliver takes a Downloads data filename and new Documents subpath. revolve takes target mm and numeric height/radius pairs in value for a new OBJ. File changes require user review.",
-            json!({"op":{"type":"string","enum":["show","seek","open","scan","scroll_to","click","download","deliver","revolve"]},"target":{"type":"string","minLength":1},"value":{"type":"string"}}),
+            "Standalone step. show opens a URL in the visible default browser. seek searches the current window by keywords. open starts an isolated browser. scan, wait_for (exact visible label), scroll_to and click use that isolated page. download takes a public URL and known SHA-256. deliver takes a Downloads data filename and new Documents subpath. revolve takes target mm and numeric height/radius pairs in value for a new OBJ. File changes require user review.",
+            json!({"op":{"type":"string","enum":["show","seek","open","scan","wait_for","scroll_to","click","download","deliver","revolve"]},"target":{"type":"string","minLength":1},"value":{"type":"string"}}),
             &["op", "target"],
         ),
         func(
@@ -1439,6 +1439,7 @@ fn validate_single_call(
                     "show"
                         | "open"
                         | "scan"
+                        | "wait_for"
                         | "scroll_to"
                         | "click"
                         | "seek"
@@ -1446,6 +1447,10 @@ fn validate_single_call(
                         | "deliver"
                         | "revolve"
                 )
+                || (op == "wait_for"
+                    && obj["target"]
+                        .as_str()
+                        .is_none_or(|s| s.chars().count() > 128))
                 || !obj.get("target").is_some_and(valid)
                 || match obj.get("value") {
                     Some(v) => !extra || !valid(v),

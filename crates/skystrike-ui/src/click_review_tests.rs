@@ -464,3 +464,148 @@ fn stale_coordinates_do_not_adopt_a_new_target_at_the_same_position() {
     moved[0].bounds[0] += 1;
     assert!(changed_target(window, &click(), &old, &moved));
 }
+
+#[test]
+fn parallel_click_probe_only_shortens_settle_on_fresh_bound_evidence() {
+    for scenario in ["changed", "old", "other", "quiet", "stop", "late"] {
+        let mut s = fixture();
+        let existing = s.desktop.pending_observation.take().unwrap();
+        let wake = Arc::new(AtomicBool::new(false));
+        let started =
+            Instant::now() - Duration::from_millis(if scenario == "late" { 360 } else { 30 });
+        s.flow.probe = Some(EarlyProbe {
+            request: existing.request,
+            window: existing.target,
+            wake: wake.clone(),
+            started,
+        });
+        s.desktop.request_id = existing.request.id;
+        s.desktop.capture_ms = existing.request.requested_ms;
+        s.original_elements = s.s.latest_ui_elements.clone();
+        s.s.latest_ui_elements[0].is_checked = Some(true);
+        match scenario {
+            "old" => s.desktop.request_id -= 1,
+            "other" => s.origin = None,
+            "quiet" => s.s.latest_ui_elements[0].is_checked = Some(false),
+            "stop" => s.s.busy = false,
+            _ => {}
+        }
+        let before = s.plan.clone();
+        s.poll_early_probe();
+        assert_eq!(
+            wake.load(Ordering::Acquire),
+            scenario == "changed",
+            "{scenario}"
+        );
+        assert_eq!(s.plan, before);
+        assert!(s.desktop.reviewed_click.is_none());
+    }
+}
+
+#[test]
+fn verified_local_follow_keeps_text_exact_and_does_not_autosubmit() {
+    let follow = |utterance: &str, spoken| {
+        let (head, tail) = split_leading_live_clause(utterance, &InstantContext::default())?;
+        continuity::local_follow(&head, &tail, spoken)
+    };
+    let typed = follow("open Notepad and type in hello from Gerbs", false);
+    assert_eq!(
+        typed,
+        Some(ActionCommand::Type {
+            text: "hello from Gerbs".into()
+        })
+    );
+    assert_eq!(
+        follow("Open Notepad and type in hello from Gerbs.", true),
+        typed
+    );
+    assert_eq!(
+        follow("open Notepad and type in hello from Gerbs.", false),
+        Some(ActionCommand::Type {
+            text: "hello from Gerbs.".into()
+        })
+    );
+    assert!(matches!(
+        follow("open Chrome and scroll down", false),
+        Some(ActionCommand::Scroll { .. })
+    ));
+    for bad in [
+        "open Notepad and type hello and send",
+        "open Notepad and type that",
+        "open Notepad and type hello then press enter",
+        "open Notepad and type in Notepad?",
+        "open Chrome and click Download",
+        "open Paint and draw a dog",
+        "open example.org and scroll down",
+        "open Notepad and press enter",
+    ] {
+        assert_eq!(follow(bad, false), None, "{bad}");
+    }
+    let mut editor = control(1);
+    editor.control_type = "Document".into();
+    assert!(continuity::follow_target_ok(
+        typed.as_ref(),
+        Some(&editor),
+        std::slice::from_ref(&editor)
+    ));
+    assert!(!continuity::follow_target_ok(
+        typed.as_ref(),
+        None,
+        std::slice::from_ref(&editor)
+    ));
+    assert!(!continuity::follow_target_ok(
+        typed.as_ref(),
+        Some(&editor),
+        &[editor.clone(), editor.clone()]
+    ));
+    editor.is_password = true;
+    assert!(!continuity::follow_target_ok(
+        typed.as_ref(),
+        Some(&editor),
+        std::slice::from_ref(&editor)
+    ));
+}
+
+#[test]
+fn named_control_budget_brings_late_candidates_forward_with_their_original_ids() {
+    let mut data: Vec<_> = (1..=120).map(control).collect();
+    data[113].name = "Export report".into();
+    data[101].name = "Export preview".into();
+    data[102].is_password = true;
+    data[102].name = "Export secret".into();
+    let query = parse_ui_target_query("click Export report").unwrap();
+    let screen = Some([0, 0, 1600, 1000]);
+    let old = format_compact_ui_controls(&data, screen);
+    let compact = planner_controls(&data, screen, false, Some(&query.target_phrase));
+    assert!(!old.contains("Export report"));
+    assert!(
+        compact.contains("114|CheckBox|Export report|")
+            && compact.contains("102|CheckBox|Export preview|")
+    );
+    assert!(!compact.contains("secret"));
+    assert!(compact.len() * 2 < old.len());
+    assert_eq!(
+        old,
+        planner_controls(&data, screen, false, Some("unmatched"))
+    );
+    assert_eq!(old, planner_controls(&data, screen, false, Some("Test")));
+    println!(
+        "Unnamed broad list {} bytes, named filtered list {} bytes",
+        old.len(),
+        compact.len()
+    );
+}
+#[test]
+fn browser_wait_requires_one_label() {
+    let parse = skystrike_core::parser::parse_action_line;
+    assert!(
+        matches!(parse(r#"browser wait_for "Archive ready""#),Ok(ActionCommand::BrowserAct{op,target,value:None}) if op=="wait_for" && target=="Archive ready")
+    );
+    for bad in [
+        "browser wait_for",
+        r#"browser wait_for """#,
+        r#"browser wait_for "A" "B""#,
+    ] {
+        assert!(parse(bad).is_err());
+    }
+}
