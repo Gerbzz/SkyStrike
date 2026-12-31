@@ -81,3 +81,27 @@ The script alternates the order of the same executable's two capture modes and c
 The private test tab can receive JPEG compositor events instead of requesting a separate screenshot per target. SkyStrike checks receipt times, compositor order, age and dimensions. A stall falls back to snapshots. This optimization applies to the disposable CDP receiver. It does not turn on screencasting in ordinary sessions or imply similar gains in Paint, hosted inference or speech. Forcing `SKYSTRIKE_BENCH_SNAPSHOT=1` selects the original capture mode.
 
 Design references include [BUADive's active control waits](https://github.com/AliSharjeell/BUADive/blob/5e94039b0b5ad71cf15910632b75eaae233e911a/crates/buadive-agent/src/executor.rs#L2481) and [compact UI descriptions](https://github.com/AliSharjeell/BUADive/blob/5e94039b0b5ad71cf15910632b75eaae233e911a/crates/buadive-uia/src/types.rs#L262). The local browser event reader and the safety checks are SkyStrike implementations.
+
+## Voice and foreground recovery
+
+In a live local session the detector keeps about 540 ms of pre-roll, such as a quiet first syllable before sustained speech. The 120 ms preview handles stop and eligible shortcuts. Longer requests use the full audio ending 340 ms after the last detected voice. SkyStrike starts decoding those samples while the endpoint detector waits. Resumed speech invalidates the preview. The final command must match the same utterance generation and captured length to reuse that work.
+
+Parakeet receives consistent margins around speech. When the first 80 ms are quiet and steady, the recognizer estimates the background level to find the speech edges. The decoder shortens internal pauses of at least 500 ms below 1/512 of the peak amplitude to 200 ms, keeping 100 ms on each side. This changes the local inference buffer only. It does not shorten the user's pause allowance or rewrite names. A pause after the spoken words “type in” can introduce a comma. The voice command parser strips that separator while preserving punctuation inside the payload.
+
+A manual mouse or keyboard takeover cancels pending input. An already-enabled local hands-free stream stays open for the next request. The interrupted utterance and late results cannot restart the action. Explicit Stop, double Escape and mic-off still close capture. Push-to-talk, setup, reconnect and live streaming remain excluded from takeover recovery.
+
+When the HUD has foreground at submission, one direct Drive request may yield focus to the tracked external window. This requires the same process, creation time, handle and placement, a visible, uncloaked window and no takeover or cancellation. No minimized app is restored. A new foreground owner, lost target or changed frame stops stale input. A retry after zero effects may proceed immediately. A failed follow-up reports the prior action count.
+
+### Reproduce on Windows
+
+Run the following commands with the locally cached SkyStrike speech models and Windows offline synthesis. The tests use synthetic audio only. The session test uses Guide mode with no provider or input worker.
+
+```powershell
+$env:SKYSTRIKE_SPEECH_TEST_MODELS = Join-Path $env:LOCALAPPDATA 'PWDS\SkyStrike\models'
+cargo test --locked -p skystrike-ui --test speech_commands -- --ignored --nocapture --test-threads=1
+cargo test --locked -p skystrike-ui --lib -- synthetic_dictation_crosses_session_pause_once --ignored --nocapture --test-threads=1
+```
+
+The comparison runs the same locally synthesized clips through both the previous and current audio paths. It reports exact matches after removing punctuation, spaces and case. It includes a 20 dB attenuation and a pause of 830 ms. Results are specific to the installed synthesizer and models. A separate test uses up to three installed English voices with deterministic noise. Both sets informed the tuning. Independent human speech, real background noise, unusual names and device timing still need separate evaluation.
+
+The local stage ledger records microphone interruptions, missing or filtered transcripts, skipped stale results, focus handoffs and plan error categories without adding transcript text, titles, screenshots or audio.

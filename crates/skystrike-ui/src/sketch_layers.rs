@@ -4,6 +4,74 @@
 //! No path connects disjoint pieces and no new desktop action is added.
 use super::*;
 type Point = (i32, i32);
+
+/// A numeric reference for a correction, never implicit arguments for the parser.
+#[derive(Clone, Copy)]
+pub(super) struct Canvas {
+    window: WindowIdentity,
+    placement: continuity::Placement,
+    frame: VisionGeometry,
+    bounds: [u16; 4],
+}
+impl Canvas {
+    /// Called only on a complete, successfully parsed batch containing strokes.
+    pub(super) fn remember(
+        plan: &str,
+        window: WindowIdentity,
+        placement: continuity::Placement,
+        frame: VisionGeometry,
+    ) -> Option<Self> {
+        let mut bounds = None;
+        for line in plan
+            .trim()
+            .strip_prefix("<actions>")?
+            .strip_suffix("</actions>")?
+            .lines()
+        {
+            let mut words = line.split_ascii_whitespace();
+            if !matches!(words.next(), Some("curve" | "loop" | "oval" | "stroke")) {
+                continue;
+            }
+            match words.next()? {
+                "same" if bounds.is_some() => continue,
+                "fit" => (),
+                _ => return None,
+            }
+            let mut rect = [0; 4];
+            for v in &mut rect {
+                *v = words.next()?.parse::<u16>().ok()?;
+            }
+            let [l, t, r, b] = rect;
+            if r > 1000 || b > 1000 || l >= r || t >= b || bounds.is_some_and(|old| old != rect) {
+                return None;
+            }
+            bounds = Some(rect);
+        }
+        Some(Self {
+            window,
+            placement,
+            frame,
+            bounds: bounds?,
+        })
+    }
+    pub(super) fn hint(
+        self,
+        window: Option<WindowIdentity>,
+        placement: Option<continuity::Placement>,
+        frame: VisionGeometry,
+    ) -> Option<String> {
+        if Some(self.window) != window
+            || placement.as_ref() != Some(&self.placement)
+            || self.frame != frame
+        {
+            return None;
+        }
+        let [l, t, r, b] = self.bounds;
+        Some(format!(
+            "Prior fitted area was fit {l} {t} {r} {b}. Recheck it against the current canvas before use."
+        ))
+    }
+}
 fn inside(poly: &[Point], (x, y): (f64, f64)) -> bool {
     let mut within = false;
     for edge in poly.windows(2) {
@@ -137,6 +205,67 @@ pub(super) fn compose(request: &str, process: Option<&str>, cmds: &mut [ActionCo
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repair_uses_a_standalone_fit_and_only_hints_for_same_view() {
+        let (_, body) = PAINT_REPAIR_PROMPT
+            .split_once("Example syntax only:\n")
+            .unwrap();
+        let parse = |text: &str| {
+            parse_planner_response_in_space(text, CoordinateSpace::Norm1000, 1280, 960)
+        };
+        let (example, _) = body.split_once("\nUse loop").unwrap();
+        assert!(matches!(parse(example),Ok(PlannerResponse::Actions(v)) if v.len()==2));
+        #[cfg(all(windows, not(feature = "portable-backend")))]
+        let layout = continuity::Placement {
+            bounds: [0, 0, 800, 600],
+            desktop: [0, 0, 1280, 960],
+            dpi: 96,
+        };
+        #[cfg(any(not(windows), feature = "portable-backend"))]
+        let layout = ();
+        let w = WindowIdentity {
+            hwnd: 1,
+            pid: 2,
+            creation_time_100ns: 3,
+        };
+        let frame = VisionGeometry {
+            monitor_rect: [0, 0, 1280, 960],
+            frame_w: 1280,
+            frame_h: 960,
+        };
+        let c = Canvas::remember(example, w, layout, frame).unwrap();
+        assert!(
+            c.hint(Some(w), Some(layout), frame)
+                .unwrap()
+                .contains("fit 200 300 800 900")
+        );
+        assert!(
+            c.hint(Some(WindowIdentity { pid: 22, ..w }), Some(layout), frame)
+                .is_none()
+        );
+        assert!(
+            c.hint(
+                Some(w),
+                Some(layout),
+                VisionGeometry {
+                    frame_w: 960,
+                    ..frame
+                }
+            )
+            .is_none()
+        );
+        assert!(c.hint(Some(w), None, frame).is_none());
+        assert!(
+            Canvas::remember(
+                &example.replace("same", "fit 0 0 500 500"),
+                w,
+                layout,
+                frame
+            )
+            .is_none()
+        );
+        assert!(parse(&example.replace("fit 200 300 800 900", "same")).is_err());
+    }
     fn outline(points: Vec<Point>) -> ActionCommand {
         ActionCommand::Stroke { points }
     }

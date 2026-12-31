@@ -609,3 +609,81 @@ fn browser_wait_requires_one_label() {
         assert!(parse(bad).is_err());
     }
 }
+
+#[test]
+fn hud_handoff_once_requires_unmodified_explicit_drive_target() {
+    for case in 0..10 {
+        let mut s = fixture();
+        let expected = s.origin.unwrap();
+        s.round = 0;
+        s.s.turn_log[0].commands_executed = 0;
+        s.flow.hud_at_submit = Some((90, expected));
+        s.desktop.pending_observation = None;
+        s.desktop.click_anchor = None;
+        s.model_turn = false;
+        s.record_voice_dispatch("test request");
+        match case {
+            0 | 1 => (),
+            2 => s.desktop.target.as_mut().unwrap().creation_time_100ns += 1,
+            3 => s.origin.as_mut().unwrap().pid += 1,
+            4 => s.s.mode = AgentMode::Guide,
+            5 => s.hooks.abort_with(AbortReason::StopRequested),
+            6 => s.round = 2,
+            7 => s.s.turn_log[0].commands_executed = 1,
+            8 => s.s.private_target = Some("test".into()),
+            _ => s.turn_ever_mutated = true,
+        }
+        let mut count = 0;
+        let ok = s.handoff_once(|hud, id, _| {
+            count += 1;
+            assert_eq!(hud, 90);
+            assert_eq!(id, expected);
+            case == 0
+        });
+        assert_eq!(count, usize::from(case < 2), "case {case}");
+        assert_eq!(ok, case == 0);
+        assert!(s.handoff_once(|_, _, _| panic!("must not retry")));
+        if !ok {
+            assert!(!s.s.busy && s.plan.is_empty() && s.task_queue.is_empty());
+            assert!(s.s.provider_notice.as_deref().unwrap().contains("window"));
+            if case == 1 {
+                assert!(!s.should_suppress_duplicate_voice("test request", false));
+            }
+            if case == 7 {
+                assert!(s.should_suppress_duplicate_voice("test request", false));
+            }
+        }
+    }
+}
+
+#[test]
+fn pause_after_spoken_prefix_keeps_only_the_payload() {
+    let raw = "Type in, hello from Gerbs.";
+    let normalized = continuity::spoken_instruction(raw);
+    assert_eq!(normalized, "Type in hello from Gerbs");
+    assert_eq!(
+        match_instant(&normalized, &InstantContext::default()),
+        Some(ActionCommand::Type {
+            text: "hello from Gerbs".into()
+        })
+    );
+    for s in [
+        "Type \"in, hello.\"",
+        "Type in London, Paris.",
+        "Don't type in, this.",
+        "Why can't you type in, Notepad?",
+    ] {
+        assert_eq!(continuity::spoken_instruction(s), s);
+    }
+    assert_eq!(
+        continuity::spoken_instruction("Type in, \"a, b.\""),
+        "Type in \"a, b.\""
+    );
+    assert!(
+        match_instant(
+            &continuity::spoken_instruction("type in, the password box."),
+            &InstantContext::default()
+        )
+        .is_none()
+    );
+}

@@ -26,6 +26,8 @@ pub(super) fn click_bound(
 
 #[derive(Default)]
 pub(super) struct Flow {
+    pub(super) sketch: Option<sketch_layers::Canvas>,
+    pub(super) hud_at_submit: Option<(isize, WindowIdentity)>,
     pub(super) local_follow: bool,
     pub(super) probe: Option<click_review::EarlyProbe>,
     pub(super) switched: Option<Instant>,
@@ -126,7 +128,101 @@ pub(super) fn recenter(
     Some(ActionCommand::ClickElement { id })
 }
 
+#[cfg(all(windows, not(feature = "portable-backend")))]
+pub(super) use skystrike_win::uia_worker::foreground_hud;
+#[cfg(any(not(windows), feature = "portable-backend"))]
+pub(super) fn foreground_hud() -> Option<isize> {
+    None
+}
+
 impl Session {
+    fn handoff_active(&self) -> bool {
+        self.s.busy
+            && self.s.mode == AgentMode::Drive
+            && self.s.private_target.is_none()
+            && self.attached.is_none()
+            && self.operator_run.is_none()
+            && self.s.hook_error.is_none()
+            && !self.s.safe_check
+            && self.s.pending_confirmation.is_none()
+            && self.round == 0
+            && !self.turn_ever_mutated
+            && self
+                .s
+                .turn_log
+                .front()
+                .is_some_and(|r| r.commands_executed == 0)
+            && !self.hooks.is_aborted()
+            && !self.hooks.physical_takeover_detected()
+            && self.hooks.turn_cancel_gen() == self.turn_cancel_gen
+            && self.desktop.emergency_seq == self.hooks.emergency_stop_seq()
+            && !self.foreground_protection_state().1
+    }
+    pub(super) fn prepare_foreground(&mut self) -> bool {
+        self.handoff_once(|hud, expected, session| {
+            #[cfg(all(windows, not(feature = "portable-backend")))]
+            {
+                skystrike_win::uia_worker::yield_hud(hud, expected, || session.handoff_active())
+            }
+            #[cfg(any(not(windows), feature = "portable-backend"))]
+            {
+                let _ = (hud, expected, session);
+                false
+            }
+        })
+    }
+    pub(super) fn handoff_once(
+        &mut self,
+        activate: impl FnOnce(isize, WindowIdentity, &Session) -> bool,
+    ) -> bool {
+        let Some((hud, expected)) = self.flow.hud_at_submit.take() else {
+            return true;
+        };
+        self.discard_speech_frame();
+        if self.origin == Some(expected)
+            && self.desktop.target.as_ref().map(target_id) == Some(expected)
+            && self.handoff_active()
+            && activate(hud, expected, self)
+            && self.handoff_active()
+        {
+            self.stage(TurnStage::HudRestored);
+            return true;
+        }
+        self.stage(TurnStage::HudBlocked);
+        self.report_focus_loss();
+        false
+    }
+    pub(super) fn report_focus_loss(&mut self) {
+        let silent = self.hooks.is_aborted()
+            || self.hooks.physical_takeover_detected()
+            || self.hooks.emergency_stop_seq() != self.desktop.emergency_seq;
+        let sent = self.turn_ever_mutated
+            || self
+                .s
+                .turn_log
+                .front()
+                .is_some_and(|r| r.commands_executed > 0);
+        let hint = if sent {
+            "The window changed. Check the result before continuing."
+        } else {
+            // An explicit retry, even inside the normal duplicate cooldown, is safe
+            // only if the original command never reached the desktop.
+            self.audio.last_voice_dispatch = None;
+            "I lost the target window. Bring it to the front and ask again."
+        };
+        self.spoken_reply_override = None;
+        self.cancel_turn(hint);
+        self.s.provider_notice = Some(hint.to_string());
+        if self.live
+            && !silent
+            && !self.s.tts_muted
+            && self.s.settings.tts_muted != Some(true)
+            && !self.audio.vad.is_active()
+            && !self.hooks.emergency_stop_latched()
+        {
+            self.speak(hint.to_string(), Some(self.turn), None);
+        }
+    }
     pub(super) fn stage(&self, stage: TurnStage) {
         if let Some(log) = &self.wave_c.telemetry_ledger {
             let _ = log.record_stage(now_epoch_ms(), self.turn, stage);
@@ -369,6 +465,25 @@ pub(super) fn needs_final_audio(raw: &str) -> bool {
         || parts.count() >= 6
 }
 
+/// A pause after the instruction can be transcribed as a comma. Restrict
+/// normalization to the recognized prefix. Never edit the quoted/typed data.
+pub(super) fn spoken_instruction(raw: &str) -> String {
+    use skystrike_core::instant::{clean_command, spoken_shortcut};
+    let mut text = raw.to_owned();
+    if raw.contains(',') {
+        let clean = clean_command(raw);
+        if clean
+            .get(..9)
+            .is_some_and(|s| s.eq_ignore_ascii_case("type in, "))
+            && raw.ends_with(&clean)
+            && clean.len() > 9
+        {
+            text.remove(raw.len() - clean.len() + 7);
+        }
+    }
+    spoken_shortcut(&text).to_owned()
+}
+
 pub(super) fn typing_question(raw: &str) -> bool {
     let t = raw.trim().to_ascii_lowercase().replace('’', "'");
     if !t.contains("type") {
@@ -419,8 +534,10 @@ pub(super) fn local_follow(
     {
         return None;
     }
+    let normalized;
     let raw = if spoken {
-        skystrike_core::instant::spoken_shortcut(tail)
+        normalized = spoken_instruction(tail);
+        normalized.as_str()
     } else {
         tail
     };

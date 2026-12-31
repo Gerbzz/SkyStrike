@@ -105,6 +105,87 @@ pub fn prepare_stt_audio(samples_16k: &[i16]) -> Vec<f32> {
     out
 }
 
+/// Give a segmented Parakeet command consistent acoustic context even when
+/// Silero changes its onset or offset by several frames. Only near-silent
+/// outer edges can be removed. Never trim a gap inside a command or boost
+/// background noise. Pad in memory rather than waiting on the microphone.
+fn command_window(samples: &[i16]) -> std::borrow::Cow<'_, [i16]> {
+    use std::borrow::Cow;
+    const CONTEXT: usize = 16 * 280;
+    let peak = samples
+        .iter()
+        .map(|s| s.unsigned_abs())
+        .max()
+        .unwrap_or_default();
+    if peak < 256 {
+        return Cow::Borrowed(samples);
+    }
+    // Under continuous fan/hiss noise the first and last samples can both
+    // exceed a fixed gate. Estimate only from a quiet, steady 80 ms lead.
+    // A loud or short lead (push-to-talk, no pre-roll) is not room tone.
+    let mut threshold = peak / 512;
+    if let Some(lead) = samples.get(..16 * 80) {
+        let levels = lead
+            .as_chunks::<320>()
+            .0
+            .iter()
+            .map(|f| f.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0));
+        let high = levels.clone().max().unwrap_or(0);
+        let low = levels.min().unwrap_or(0);
+        if high <= peak / 16 && low >= high / 2 {
+            threshold = threshold.max((high + high / 4).min(peak / 32));
+        }
+    }
+    let audible = |s: &i16| s.unsigned_abs() > threshold;
+    let Some(start) = samples.iter().position(audible) else {
+        return Cow::Borrowed(samples);
+    };
+    let end = samples.iter().rposition(audible).unwrap_or(start);
+    let left = start.saturating_sub(CONTEXT);
+    let right = (end + CONTEXT).min(samples.len());
+    if start >= CONTEXT && end + CONTEXT <= samples.len() {
+        return Cow::Borrowed(&samples[left..right]);
+    }
+    let mut aligned = Vec::with_capacity(2 * CONTEXT + end - start);
+    aligned.resize(CONTEXT.saturating_sub(start), 0);
+    aligned.extend_from_slice(&samples[left..right]);
+    aligned.resize(2 * CONTEXT + end - start, 0);
+    Cow::Owned(aligned)
+}
+
+/// Shorten long internal near-silences only in Parakeet's inference buffer.
+/// Leave at least 100 ms on each side of a join and keep every sample
+/// above -54 dB relative to peak. Never change endpoint or stop timing.
+fn command_audio(samples: &[i16]) -> std::borrow::Cow<'_, [i16]> {
+    const MIN_GAP: usize = 16 * 500;
+    const KEEP: usize = 16 * 100;
+    let window = command_window(samples);
+    if window.len() < MIN_GAP {
+        return window;
+    }
+    let floor = window.iter().map(|v| v.unsigned_abs()).max().unwrap_or(0) / 512;
+    let mut previous = None;
+    let mut from = 0;
+    let mut out = Vec::new();
+    for (i, sample) in window.iter().enumerate() {
+        if sample.unsigned_abs() <= floor {
+            continue;
+        }
+        if let Some(end) = previous
+            && i - end >= MIN_GAP
+        {
+            out.extend_from_slice(&window[from..end + KEEP]);
+            from = i - KEEP;
+        }
+        previous = Some(i + 1);
+    }
+    if from == 0 {
+        return window;
+    }
+    out.extend_from_slice(&window[from..]);
+    std::borrow::Cow::Owned(out)
+}
+
 /// Guards against autoregressive decoder repetition loops (e.g. Moonshine repeating
 /// `"open open open open open..."` on trailing noise/silence).
 pub fn collapse_decoder_repetition(text: &str) -> String {
@@ -802,6 +883,17 @@ impl LocalMultiEngineRecognizer {
     }
 
     /// Loads (or reuses) the selected speech engine and transcribes `16 kHz` mono PCM16 audio.
+    pub fn transcribe_command(
+        &mut self,
+        samples: &[i16],
+    ) -> Result<TranscriptionOutput, VoiceError> {
+        if self.actual_engine() == SpeechEngineKind::ParakeetV3 {
+            self.transcribe_16k_pcm16(&command_audio(samples))
+        } else {
+            self.transcribe_16k_pcm16(samples)
+        }
+    }
+
     pub fn transcribe_16k_pcm16(
         &mut self,
         samples_16k: &[i16],
@@ -841,6 +933,56 @@ impl LocalMultiEngineRecognizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stable_low_noise_is_not_mistaken_for_voice_at_both_edges() {
+        let noise = |frames: usize| {
+            (0..frames)
+                .map(|i| if i % 2 == 0 { 82 } else { -82 })
+                .collect::<Vec<i16>>()
+        };
+        let speak = |n| [noise(n), vec![8_000; 3200], noise(n)].concat();
+        assert_eq!(command_window(&speak(8400)), command_window(&speak(5000)));
+        let mut initial = speak(8400);
+        initial[0] = 1500;
+        assert!(command_window(&initial).contains(&1500));
+    }
+
+    #[test]
+    fn command_audio_only_shortens_near_silence_between_words() {
+        let before = vec![12_000; 450];
+        let after = vec![-90; 320];
+        let sample = |silence: usize, level: i16| {
+            [before.clone(), vec![level; silence], after.clone()].concat()
+        };
+        let gap = sample(16 * 830, 0);
+        let short = sample(16 * 200, 0);
+        assert_eq!(command_audio(&gap), command_window(&short));
+        let quiet = sample(16 * 830, 30);
+        assert_eq!(command_audio(&quiet), command_window(&quiet));
+        let brief = sample(16 * 420, 0);
+        assert_eq!(command_audio(&brief), command_window(&brief));
+        assert_eq!(command_audio(&[0; 16_000]).len(), 16_000);
+    }
+
+    #[test]
+    fn command_window_retains_quiet_syllables_and_internal_pauses() {
+        let body = [
+            vec![65; 670],
+            vec![18000; 1600],
+            vec![0; 12000],
+            vec![-600; 310],
+        ]
+        .concat();
+        let expected = command_window(&body);
+        assert!(expected.windows(body.len()).any(|w| w == body));
+        for lead in [20, 300, 3000, 8900] {
+            let samples = [vec![0; lead], body.clone(), vec![0; 9120]].concat();
+            assert_eq!(command_window(&samples), expected);
+        }
+        assert_eq!(command_window(&[0; 90]).len(), 90);
+        assert!(command_window(&[]).is_empty());
+    }
 
     #[test]
     fn directml_tries_first_then_records_the_real_fallback() {

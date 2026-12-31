@@ -93,6 +93,7 @@ pub struct AdaptiveEnergyVad {
     steady_ms: u32,
     steady_lo: f32,
     steady_hi: f32,
+    pub(crate) preroll_ms: Option<u32>,
     preroll: VecDeque<Vec<i16>>,
     utterance: Vec<i16>,
     last_voiced_len: usize,
@@ -124,10 +125,23 @@ impl AdaptiveEnergyVad {
             steady_ms: 0,
             steady_lo: 0.0,
             steady_hi: 0.0,
+            preroll_ms: None,
             preroll: VecDeque::with_capacity(12),
             utterance: Vec::new(),
             last_voiced_len: 0,
         }
+    }
+
+    /// Once the entire trailing pad is buffered, these are exactly the samples
+    /// SpeechEnd will return unless speech resumes. Additional speech always
+    /// increases the end index, even when its duration is just one frame.
+    pub(crate) fn settled_audio(&self) -> Option<&[i16]> {
+        let pad = self.trailing_pad_ms? as usize * self.sample_rate_hz as usize / 1000;
+        let end = self.last_voiced_len.checked_add(pad)?;
+        if !self.active || self.silent_ms == 0 || self.utterance.len() < end {
+            return None;
+        }
+        self.utterance.get(..end)
     }
 
     pub fn noise_floor_db(&self) -> f32 {
@@ -171,7 +185,8 @@ impl AdaptiveEnergyVad {
         }
 
         if !self.active {
-            let mut slot = if self.preroll.len() >= 10 {
+            // Capture callbacks vary in size. Bound pre-roll by duration, not callback count.
+            let mut slot = if self.preroll_ms.is_none() && self.preroll.len() >= 10 {
                 let mut reused = self.preroll.pop_front().unwrap_or_default();
                 reused.clear();
                 reused
@@ -180,6 +195,17 @@ impl AdaptiveEnergyVad {
             };
             slot.extend_from_slice(samples);
             self.preroll.push_back(slot);
+            if let Some(ms) = self.preroll_ms {
+                let budget = (self.sample_rate_hz as usize * ms as usize) / 1000;
+                let mut buffered: usize = self.preroll.iter().map(Vec::len).sum();
+                while let Some(first) = self.preroll.front() {
+                    if buffered - first.len() < budget {
+                        break;
+                    }
+                    buffered -= first.len();
+                    self.preroll.pop_front();
+                }
+            }
             if voiced {
                 self.voiced_ms = self.voiced_ms.saturating_add(chunk_ms);
                 self.peak_db = self.peak_db.max(db);

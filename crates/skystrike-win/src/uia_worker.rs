@@ -461,6 +461,82 @@ pub fn capture_foreground_window(exclude_pid: u32) -> Option<ForegroundTarget> {
     }
 }
 
+/// Identify a foreground SkyStrike window without reading the title or contents of any other app.
+#[cfg(windows)]
+pub fn foreground_hud() -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    unsafe {
+        let h = GetForegroundWindow();
+        let mut pid = 0;
+        (!h.is_invalid()
+            && GetWindowThreadProcessId(h, Some(&mut pid)) != 0
+            && pid == std::process::id())
+        .then_some(h.0 as isize)
+    }
+}
+
+/// Yield only our own foreground to the specific still-visible window tracked at
+/// submission. Never restore minimized apps or fight another foreground owner.
+#[cfg(windows)]
+pub fn yield_hud(
+    hud: isize,
+    target: skystrike_core::WindowIdentity,
+    active: impl Fn() -> bool,
+) -> bool {
+    use windows::Win32::{
+        Foundation::HWND,
+        Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
+        UI::WindowsAndMessaging::{GetForegroundWindow, IsWindowVisible, SetForegroundWindow},
+    };
+    let hwnd = HWND(target.hwnd as _);
+    let Some(layout) = crate::input::placement(target.hwnd) else {
+        return false;
+    };
+    unsafe {
+        let mut cloaked = 0u32;
+        if target.pid == std::process::id()
+            || target.creation_time_100ns == 0
+            || !IsWindowVisible(hwnd).as_bool()
+            || DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED,
+                (&mut cloaked as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            )
+            .is_err()
+            || cloaked != 0
+            || !same_window(target)
+            || !active()
+            || foreground_hud() != Some(hud)
+        {
+            return false;
+        }
+        if !SetForegroundWindow(hwnd).as_bool() {
+            return false;
+        }
+        // Windows can defer activation across input queues. Wait briefly only
+        // while our original HUD still owns focus. Never issue a second request.
+        for _ in 0..8 {
+            if !active() {
+                return false;
+            }
+            let current = GetForegroundWindow();
+            if current == hwnd {
+                return crate::input::placement(target.hwnd) == Some(layout)
+                    && capture_foreground_window(std::process::id()).is_some_and(|t| {
+                        (t.hwnd, t.pid, t.creation_time_100ns)
+                            == (target.hwnd, target.pid, target.creation_time_100ns)
+                    });
+            }
+            if current.0 as isize != hud {
+                return false;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(4));
+        }
+        false
+    }
+}
+
 /// Safely restores (if iconic) and refocuses a previously tracked user window (`hwnd`) before
 /// injecting input so starter chips and voice turns never target SkyStrike itself.
 /// Fails closed with [`WinError::Os`] if `hwnd` is null, invalid (`!IsWindow`), or vanished.

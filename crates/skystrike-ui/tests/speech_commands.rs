@@ -74,3 +74,238 @@ fn spoken_interrupts_with_parakeet() {
     }
     assert!(mistakes.is_empty(), "Mismatches {mistakes:?}");
 }
+
+#[test]
+#[ignore = "Requires cached Parakeet, Silero and Windows offline speech synthesis"]
+fn speech_boundaries_with_parakeet() {
+    use skystrike_voice::{
+        neural_vad::{HybridVoiceDetector, SileroNeuralVad},
+        vad::VadSignal,
+    };
+    let root = std::path::PathBuf::from(std::env::var_os("SKYSTRIKE_SPEECH_TEST_MODELS").unwrap());
+    ensure_ort_initialized(&root, AcceleratorMode::Auto).unwrap();
+    let mut rec = LocalMultiEngineRecognizer::new(SpeechEngineConfig {
+        models_root: root.clone(),
+        engine: SpeechEngineKind::ParakeetV3,
+        ..Default::default()
+    });
+    let mut previous = HybridVoiceDetector::new(16000);
+    previous.set_hangover_ms(1050, 1750);
+    previous.set_trailing_pad_ms(Some(300));
+    previous
+        .attach_silero(SileroNeuralVad::load(&root.join("vad/silero_vad_v4.onnx"), 0.45).unwrap());
+    let mut detector = HybridVoiceDetector::for_commands();
+    detector
+        .attach_silero(SileroNeuralVad::load(&root.join("vad/silero_vad_v4.onnx"), 0.45).unwrap());
+    let canonical = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    let (mut old_matches, mut new_matches, mut total) = (0, 0, 0);
+    for phrase in [
+        "Can't you type in Notepad?",
+        "Type in hello from Gerbs.",
+        "Open Paint and draw a dog.",
+        "Open Blender and make a three dimensional baseball bat.",
+        "Don't stop drawing.",
+        "No, no, no, stop.",
+        "Scroll down.",
+        "Open Blender.|Draw a baseball bat.",
+        "Type in|hello from Gerbs.",
+        "Please open the browser and show me the results.",
+        "Scroll up a little bit.",
+        "Find the download button on this page.",
+        "Do not click anything.",
+        "Can you hear me now?",
+        "Open Notepad and write a short note.",
+    ] {
+        let mut speech = vec![];
+        for part in phrase.split('|') {
+            if !speech.is_empty() {
+                speech.extend(vec![0; 16 * 830]);
+            }
+            let (hz, raw) = synthesize_text_to_pcm16(part, None).unwrap();
+            let resampled = resample_mono_i16(&raw, hz, 16000);
+            let start = resampled
+                .iter()
+                .position(|x| x.unsigned_abs() > 60)
+                .unwrap()
+                .saturating_sub(320);
+            let end = (resampled
+                .iter()
+                .rposition(|x| x.unsigned_abs() > 60)
+                .unwrap()
+                + 320)
+                .min(resampled.len());
+            speech.extend_from_slice(&resampled[start..end]);
+        }
+        for gain in [1, 10] {
+            previous.reset();
+            detector.reset();
+            let mut pcm = vec![0_i16; 8000];
+            pcm.extend(speech.iter().map(|s| s / gain));
+            pcm.extend(vec![0; 16 * 1650]);
+            let mut old = vec![];
+            let mut utterances = vec![];
+            let mut candidate = None;
+            for frame in pcm.chunks(320) {
+                for e in previous.feed(frame) {
+                    if let VadSignal::SpeechEnd { pcm } = e {
+                        old.push(pcm);
+                    }
+                }
+                for e in detector.feed(frame) {
+                    if let VadSignal::SpeechEnd { pcm } = e {
+                        assert_eq!(candidate.take(), Some(pcm.clone()));
+                        utterances.push(pcm);
+                    }
+                }
+                if let Some(audio) = detector.settled_audio() {
+                    candidate = Some(audio.to_vec());
+                }
+            }
+            let full = rec
+                .transcribe_16k_pcm16(&pcm[4000..pcm.len() - 16 * 1400])
+                .unwrap()
+                .text;
+            let segments: Vec<_> = old
+                .iter()
+                .map(|u| rec.transcribe_16k_pcm16(u).unwrap().text)
+                .collect();
+            let normalized: Vec<_> = utterances
+                .iter()
+                .map(|u| rec.transcribe_command(u).unwrap().text)
+                .collect();
+            assert_eq!(normalized.len(), 1, "split or missing command for {phrase}");
+            total += 1;
+            let expected = canonical(phrase);
+            old_matches += usize::from(segments.len() == 1 && canonical(&segments[0]) == expected);
+            new_matches += usize::from(canonical(&normalized[0]) == expected);
+            let words = normalized[0].to_lowercase();
+            if phrase.contains("baseball") {
+                assert!(
+                    words.contains("blender") && words.contains("baseball bat"),
+                    "{words}"
+                );
+            }
+            if phrase == "Type in hello from Gerbs." {
+                assert!(words.contains("hello from gerbs"), "{words}");
+            }
+            if phrase.contains("Notepad?") {
+                assert!(
+                    words.contains("notepad") && words.contains("type"),
+                    "{words}"
+                );
+            }
+            assert_eq!(is_stop_command(&words), phrase == "No, no, no, stop.");
+            println!(
+                "gain 1/{gain} {phrase:?} segmented {segments:?} norm {normalized:?} vs {full:?}"
+            );
+        }
+    }
+    println!(
+        "Words matched on {old_matches}/{total} original and {new_matches}/{total} revised synthetic commands"
+    );
+    assert!(new_matches >= old_matches && new_matches + 1 >= total);
+}
+
+/// Separate from the tuning clips. Measure recognition with other voices
+/// and deterministic room noise. No device or live speech is used here.
+#[test]
+#[ignore = "Requires installed Windows English voices, Silero and Parakeet"]
+fn speech_with_background_noise() {
+    use skystrike_voice::{
+        neural_vad::{HybridVoiceDetector, SileroNeuralVad},
+        tts::enumerate_tts_voices,
+        vad::VadSignal,
+    };
+    let root = std::path::PathBuf::from(std::env::var_os("SKYSTRIKE_SPEECH_TEST_MODELS").unwrap());
+    ensure_ort_initialized(&root, AcceleratorMode::Auto).unwrap();
+    let mut rec = LocalMultiEngineRecognizer::new(SpeechEngineConfig {
+        models_root: root.clone(),
+        engine: SpeechEngineKind::ParakeetV3,
+        ..Default::default()
+    });
+    let mut old = HybridVoiceDetector::new(16000);
+    old.set_hangover_ms(1050, 1750);
+    old.set_trailing_pad_ms(Some(300));
+    let mut revised = HybridVoiceDetector::for_commands();
+    for vad in [&mut old, &mut revised] {
+        vad.attach_silero(
+            SileroNeuralVad::load(&root.join("vad/silero_vad_v4.onnx"), 0.45).unwrap(),
+        );
+    }
+    let mut samples = 0;
+    let mut matches = [0, 0];
+    let mut seed = 42u32;
+    let mut voices = 0;
+    let words = |s: &str| {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect::<String>()
+    };
+    for v in enumerate_tts_voices()
+        .into_iter()
+        .filter(|v| v.language.starts_with("en-") && !v.id.starts_with("kitten:"))
+        .take(3)
+    {
+        voices += 1;
+        for phrase in [
+            "Show me the previous page.",
+            "Move the window to the left.",
+            "Please do not send the message.",
+            "Could you open the calculator?",
+            "Type a short sentence about the weather.",
+            "Find the print button.",
+            "Don't stop reading.",
+            "Stop now.",
+        ] {
+            let (hz, raw) = synthesize_text_to_pcm16(phrase, Some(&v.id)).unwrap();
+            let mut pcm = vec![0; 8000];
+            pcm.extend(resample_mono_i16(&raw, hz, 16000));
+            pcm.extend(vec![0; 32000]);
+            for s in &mut pcm {
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                *s = *s / 4 + (seed >> 24) as i16 - 128;
+            }
+            samples += 1;
+            for (n, detector) in [&mut old, &mut revised].into_iter().enumerate() {
+                detector.reset();
+                let mut heard = vec![];
+                for frame in pcm.chunks(320) {
+                    for e in detector.feed(frame) {
+                        if let VadSignal::SpeechEnd { pcm } = e {
+                            let out = if n == 0 {
+                                rec.transcribe_16k_pcm16(&pcm)
+                            } else {
+                                rec.transcribe_command(&pcm)
+                            }
+                            .unwrap();
+                            heard.push(out.text);
+                        }
+                    }
+                }
+                if heard.len() == 1 && words(&heard[0]) == words(phrase) {
+                    matches[n] += 1;
+                } else {
+                    println!("fixture {samples}, variant {n}, {phrase:?} => {heard:?}");
+                }
+                if n == 1 && phrase == "Don't stop reading." {
+                    assert!(!heard.iter().any(|t| is_stop_command(t)));
+                }
+            }
+        }
+    }
+    println!(
+        "Noisy synthetic sample, {voices} voices, {samples} trials, original {}, revised {}",
+        matches[0], matches[1]
+    );
+    assert!(samples > 0);
+    assert!(
+        matches[1] >= matches[0],
+        "speech regression in noisy fixture"
+    );
+}

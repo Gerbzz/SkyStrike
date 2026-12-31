@@ -129,6 +129,20 @@ impl HybridVoiceDetector {
         }
     }
 
+    /// Speech settings for the desktop session, also used by the offline audio fixture.
+    pub fn for_commands() -> Self {
+        let mut detector = Self::new(16_000);
+        detector.energy.preroll_ms = Some(540);
+        detector.set_hangover_ms(1_050, 1_750);
+        detector.set_trailing_pad_ms(Some(340));
+        detector
+    }
+
+    /// A read-only candidate for offline decoding. This never ends the utterance.
+    pub fn settled_audio(&self) -> Option<&[i16]> {
+        self.energy.settled_audio()
+    }
+
     /// Configures the silence hangover and steady-noise escape durations (in milliseconds)
     /// used to finalize an utterance without splitting natural mid-sentence pauses.
     pub fn set_hangover_ms(&mut self, hangover_ms: u32, noise_escape_ms: u32) {
@@ -335,6 +349,37 @@ impl HybridVoiceDetector {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settled_audio_cannot_drop_a_word_after_a_mid_sentence_pause() {
+        let mut vad = HybridVoiceDetector::for_commands();
+        for _ in 0..12 {
+            vad.feed(&[6000; 320]);
+        }
+        for _ in 0..20 {
+            vad.feed(&[0; 320]);
+        }
+        let partial = vad.settled_audio().unwrap().to_vec();
+        for _ in 0..6 {
+            vad.feed(&[4000; 320]);
+        }
+        assert!(vad.settled_audio().is_none());
+        for _ in 0..22 {
+            vad.feed(&[0; 320]);
+        }
+        let final_audio = vad.settled_audio().unwrap().to_vec();
+        assert!(final_audio.len() > partial.len() && final_audio.contains(&4000));
+        let mut finished = Vec::new();
+        for _ in 0..40 {
+            for event in vad.feed(&[0; 320]) {
+                if let VadSignal::SpeechEnd { pcm } = event {
+                    finished.push(pcm);
+                }
+            }
+        }
+        assert_eq!(finished, [final_audio]);
+        assert!(vad.settled_audio().is_none());
+    }
 
     #[test]
     fn missing_scores_cannot_trigger_a_partial_utterance_or_reuse_onset() {
