@@ -143,6 +143,14 @@ impl HybridVoiceDetector {
         self.energy.settled_audio()
     }
 
+    /// Give a trailing connector or dictation prefix more time. Never retain
+    /// audio across utterances, reset, or a microphone change.
+    pub fn wait_for_continuation(&mut self) {
+        if self.energy.is_active() {
+            self.energy.continuation_pause = true;
+        }
+    }
+
     /// Configures the silence hangover and steady-noise escape durations (in milliseconds)
     /// used to finalize an utterance without splitting natural mid-sentence pauses.
     pub fn set_hangover_ms(&mut self, hangover_ms: u32, noise_escape_ms: u32) {

@@ -1395,6 +1395,16 @@ impl SkyStrikeApp {
         self.session.send(LiveSessionCommand::SubmitTextTurn(clean));
     }
 
+    fn edit_history_prompt(&mut self, transcript: &str) {
+        // Editing is never a submission. Keep an existing draft intact.
+        if !self.composer_input.is_empty() || transcript.trim().is_empty() {
+            return;
+        }
+        self.composer_input = transcript.to_owned();
+        self.history_open = false;
+        self.focus_composer = true;
+    }
+
     fn submit_composer(&mut self) {
         let clean = std::mem::take(&mut self.composer_input);
         self.submit_prompt(&clean);
@@ -2254,7 +2264,7 @@ impl SkyStrikeApp {
                 self.render_workspace_utility_strip(ui, p, &glass, s);
             }
 
-            if s.busy || s.listening || s.speaking {
+            if s.busy || s.listening || s.speaking || s.voice_status().is_some() {
                 self.render_live_feedback_strip(ui, p, &glass, s, dark);
             }
 
@@ -2885,6 +2895,8 @@ impl SkyStrikeApp {
                         (p.accent, "Working...".to_string())
                     } else if s.speaking {
                         (p.sky_accent, "Speaking...".to_string())
+                    } else if let Some((_, message)) = s.voice_status() {
+                        (p.accent, message.to_owned())
                     } else if s.listening {
                         (
                             p.accent,
@@ -3363,6 +3375,7 @@ impl SkyStrikeApp {
         s: &LiveSessionSnapshot,
     ) {
         let mut replay_prompt: Option<String> = None;
+        let mut edit_prompt: Option<String> = None;
         egui::Frame::new()
             .fill(glass.card_bg)
             .stroke(Stroke::new(1.0, glass.border_strong))
@@ -3426,7 +3439,10 @@ impl SkyStrikeApp {
                             let right_w = HISTORY_RUN_AGAIN_W.max(
                                 measure_text_width(ui, "Run again", font_semibold(12.0)).ceil()
                                     + 26.0,
-                            );
+                            ) + measure_text_width(ui, "Edit", font_semibold(12.0))
+                                .ceil()
+                                + 26.0
+                                + spacing;
                             let left_w = (row_w - right_w - spacing)
                                 .max(120.0)
                                 .min((row_w - right_w).max(0.0));
@@ -3449,6 +3465,15 @@ impl SkyStrikeApp {
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if compact_pill_button(ui, p, "Run again", false).clicked() {
                                         replay_prompt = Some(turn.transcript.clone());
+                                    }
+                                    let enabled = self.composer_input.is_empty()
+                                        && !turn.transcript.trim().is_empty();
+                                    if compact_pill_button_enabled(ui, p, "Edit", false, enabled)
+                                        .on_hover_text("Correct this request before sending")
+                                        .on_disabled_hover_text("Finish your current draft first")
+                                        .clicked()
+                                    {
+                                        edit_prompt = Some(turn.transcript.clone());
                                     }
                                 });
                             });
@@ -3496,7 +3521,9 @@ impl SkyStrikeApp {
                     );
                 }
             });
-        if let Some(prompt) = replay_prompt {
+        if let Some(prompt) = edit_prompt {
+            self.edit_history_prompt(&prompt);
+        } else if let Some(prompt) = replay_prompt {
             self.history_open = false;
             self.submit_prompt(&prompt);
         }
@@ -9805,6 +9832,21 @@ mod tests {
     }
 
     #[test]
+    fn editing_a_misheard_turn_requires_explicit_submission_and_protects_drafts() {
+        let mut app = SkyStrikeApp::new(HudLaunchConfig::default());
+        app.history_open = true;
+        app.edit_history_prompt("Open a note pad and type hello");
+        assert!(!app.history_open && app.focus_composer);
+        assert_eq!(app.composer_input, "Open a note pad and type hello");
+        app.composer_input = "Unsaved draft".into();
+        app.history_open = true;
+        app.edit_history_prompt("Run a different task");
+        assert!(app.history_open);
+        assert_eq!(app.composer_input, "Unsaved draft");
+        assert!(app.session.snapshot().turn_log.is_empty());
+    }
+
+    #[test]
     fn recent_turns_and_history_never_collide_with_run_again_or_show_raw_markdown() {
         let ctx = egui::Context::default();
         apply_studio_visuals(&ctx);
@@ -9889,6 +9931,9 @@ mod tests {
                     );
                 }
 
+                if history_open {
+                    assert!(text_shapes.iter().any(|(text, _)| text == "Edit"));
+                }
                 // Verify every "Run again" button has zero horizontal overlap with any text on the same row.
                 let run_again_rects: Vec<Rect> = text_shapes
                     .iter()

@@ -452,6 +452,30 @@ impl Session {
 
 /// Keep fast reflexes for short local commands. A short pause inside dictation
 /// or a compound goal is not enough evidence to discard the remaining audio.
+pub(super) fn empty_dictation(raw: &str) -> bool {
+    let clean = skystrike_core::instant::clean_command(raw);
+    matches!(
+        clean
+            .trim_end_matches(['.', ',', ':', '…', ' '])
+            .to_ascii_lowercase()
+            .as_str(),
+        "type" | "type in" | "dictate"
+    )
+}
+
+pub(super) fn unfinished_clause(raw: &str) -> bool {
+    empty_dictation(raw)
+        || matches!(
+            raw.split_whitespace()
+                .next_back()
+                .unwrap_or_default()
+                .trim_end_matches(['.', ',', ':', '…'])
+                .to_ascii_lowercase()
+                .as_str(),
+            "and" | "then" | "or" | "but" | "with" | "from" | "the" | "a" | "an"
+        )
+}
+
 pub(super) fn needs_final_audio(raw: &str) -> bool {
     let text = skystrike_core::instant::clean_command(raw).to_ascii_lowercase();
     let mut parts = text.split_whitespace();

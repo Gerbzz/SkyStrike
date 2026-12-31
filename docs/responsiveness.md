@@ -104,4 +104,8 @@ cargo test --locked -p skystrike-ui --lib -- synthetic_dictation_crosses_session
 
 The comparison runs the same locally synthesized clips through both the previous and current audio paths. It reports exact matches after removing punctuation, spaces and case. It includes a 20 dB attenuation and a pause of 830 ms. Results are specific to the installed synthesizer and models. A separate test uses up to three installed English voices with deterministic noise. Both sets informed the tuning. Independent human speech, real background noise, unusual names and device timing still need separate evaluation.
 
+The Windows session fixture also tests a 1,420 ms hesitation after a dictation prefix. With a recognized unfinished clause, the current pause can extend to two seconds. Speech resuming resets the ordinary cutoff. A completed candidate already decoding at the endpoint can supply the final result only when its generation and sample count still match. A stop, takeover, superseding request or recognition timeout invalidates it. The stop channel remains independent of this reuse.
+
+The fixture takes the Guide transcript through the instant parser and production UTF-16 batching, sends WM_CHAR to a hidden EDIT control it owns, and checks the result character for character. This exercises the payload without claiming live microphone, application launch, focus, permissions, SendInput or Notepad integration. In History, **Edit** copies a request into an empty composer. Review it before sending. **Run again** still submits immediately.
+
 The local stage ledger records microphone interruptions, missing or filtered transcripts, skipped stale results, focus handoffs and plan error categories without adding transcript text, titles, screenshots or audio.

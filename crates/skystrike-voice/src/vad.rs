@@ -85,6 +85,7 @@ pub struct AdaptiveEnergyVad {
     active: bool,
     voiced_ms: u32,
     silent_ms: u32,
+    pub(crate) continuation_pause: bool,
     active_elapsed_ms: u32,
     next_partial_ms: u32,
     early_stt_fired: bool,
@@ -117,6 +118,7 @@ impl AdaptiveEnergyVad {
             active: false,
             voiced_ms: 0,
             silent_ms: 0,
+            continuation_pause: false,
             active_elapsed_ms: 0,
             next_partial_ms: PARTIAL_INTENT_INTERVAL_MS,
             early_stt_fired: false,
@@ -216,6 +218,7 @@ impl AdaptiveEnergyVad {
             if self.voiced_ms >= self.start_ms {
                 self.active = true;
                 self.silent_ms = 0;
+                self.continuation_pause = false;
                 self.active_elapsed_ms = self.voiced_ms;
                 self.next_partial_ms = self.partial_intent_ms;
                 self.early_stt_fired = false;
@@ -240,6 +243,7 @@ impl AdaptiveEnergyVad {
             self.last_voiced_len = self.utterance.len();
             self.peak_db = self.peak_db.max(db);
             self.silent_ms = 0;
+            self.continuation_pause = false;
             self.early_stt_fired = false;
             self.shortcut_fired = false;
 
@@ -270,7 +274,14 @@ impl AdaptiveEnergyVad {
         }
 
         let escaped = self.noise_escape_ms > 0 && self.steady_ms >= self.noise_escape_ms;
-        let hangover_expired = self.silent_ms >= self.hangover_ms;
+        // Hold only a single unfinished clause. The next voiced frame
+        // restores normal latency, even if a continuation was requested twice.
+        let hangover = if self.continuation_pause {
+            self.hangover_ms.max(2_000)
+        } else {
+            self.hangover_ms
+        };
+        let hangover_expired = self.silent_ms >= hangover;
         let will_end =
             hangover_expired || escaped || self.active_elapsed_ms >= self.max_utterance_ms;
 
@@ -323,6 +334,7 @@ impl AdaptiveEnergyVad {
         self.active = false;
         self.voiced_ms = 0;
         self.silent_ms = 0;
+        self.continuation_pause = false;
         self.active_elapsed_ms = 0;
         self.next_partial_ms = self.partial_intent_ms;
         self.early_stt_fired = false;
@@ -338,6 +350,36 @@ impl AdaptiveEnergyVad {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unfinished_pause_is_bounded_and_does_not_delay_the_next_endpoint() {
+        for resume in [true, false] {
+            let mut vad = AdaptiveEnergyVad::new(16000);
+            vad.hangover_ms = 1050;
+            for _ in 0..20 {
+                vad.feed(&[8000; 320]);
+            }
+            vad.continuation_pause = true;
+            for _ in 0..75 {
+                vad.feed(&[0; 320]);
+            }
+            assert!(vad.is_active());
+            if resume {
+                for _ in 0..7 {
+                    vad.feed(&[8000; 320]);
+                }
+                assert!(!vad.continuation_pause);
+                for _ in 0..53 {
+                    vad.feed(&[0; 320]);
+                }
+            } else {
+                for _ in 0..25 {
+                    vad.feed(&[0; 320]);
+                }
+            }
+            assert!(!vad.is_active() && !vad.continuation_pause);
+        }
+    }
 
     #[test]
     fn emits_early_stt_120ms_shortcut_260ms_partial_1s_and_hangover_500ms() {

@@ -843,8 +843,25 @@ pub struct PlanStepProgress {
     pub completed: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum VoiceFeedback {
+    #[default]
+    Idle,
+    Opening,
+    Reconnect,
+    Paused,
+    Decoding,
+    Unclear,
+    Incomplete,
+    Duplicate,
+    Failed,
+    TimedOut,
+}
+
 #[derive(Debug, Clone)]
 pub struct LiveSessionSnapshot {
+    voice_feedback: VoiceFeedback,
+    review_needed: bool,
     pub settings: UserSettings,
     pub listening: bool,
     pub live_stream_enabled: bool,
@@ -957,6 +974,36 @@ fn whisper_endpoint() -> Option<String> {
 }
 
 impl LiveSessionSnapshot {
+    // Only fixed labels are safe to display over another app. Diagnostic errors,
+    // recognized text and prior command details stay out of this status.
+    pub(crate) fn voice_status(&self) -> Option<(&'static str, &'static str)> {
+        if self.mic_error.is_some() {
+            return Some(("Mic off", "Check the microphone in Settings"));
+        }
+        Some(match self.voice_feedback {
+            VoiceFeedback::Idle if self.review_needed && !self.vad_speech_active => (
+                "Check result",
+                "Check History for the result before trying again.",
+            ),
+            VoiceFeedback::Idle => return None,
+            VoiceFeedback::Paused => ("Paused", "Listening for a new request"),
+            VoiceFeedback::Opening => ("Starting", "Opening the microphone…"),
+            VoiceFeedback::Reconnect => ("Reconnecting", "Waiting for the microphone…"),
+            VoiceFeedback::Decoding => ("Transcribing", "Recognizing speech…"),
+            VoiceFeedback::Unclear => ("Try again", "I couldn't make out a command"),
+            VoiceFeedback::Incomplete => (
+                "Missing text",
+                "Say the full request or type the words to enter.",
+            ),
+            VoiceFeedback::Duplicate => ("Repeated", "Skipped a repeated request"),
+            VoiceFeedback::Failed => ("Voice error", "Couldn't transcribe. Try again or type."),
+            VoiceFeedback::TimedOut => (
+                "Timed out",
+                "Speech recognition timed out. Try again or type.",
+            ),
+        })
+    }
+
     fn set_numbers_visible(&mut self, visible: bool) {
         self.show_numbers = visible;
         self.settings.show_numbers = visible;
@@ -1013,6 +1060,8 @@ impl LiveSessionSnapshot {
             live_stream_transport_label: String::new(),
             ptt_mode: settings.ptt_mode,
             ptt_pressed: false,
+            voice_feedback: VoiceFeedback::Idle,
+            review_needed: false,
             vad_speech_active: false,
             vu_level_rms: 0.,
             vu_dbfs: -96.,
@@ -2572,6 +2621,14 @@ enum Event {
     Login(ProviderRoute, Result<(), String>),
 }
 
+// The final PCM may already be decoding on the recognizer worker. Only the
+// matching generation can complete this submission. Stop always has priority.
+struct FinalDecode {
+    id: u64,
+    preview: Option<u64>,
+    deadline: Instant,
+}
+
 struct Audio {
     speaker: Arc<VoiceSpeaker>,
     render: Arc<WasapiRenderStream>,
@@ -2599,7 +2656,7 @@ struct Audio {
     endpoint_checked: bool,
     transcription: u64,
     utterance_gen: u64,
-    early_stt_id: u64,
+    final_decode: Option<FinalDecode>,
     settled_len: Option<usize>,
     early_stt_gen: u64,
     early_stt_in_flight: bool,
@@ -2686,7 +2743,7 @@ impl Audio {
             endpoint_checked: false,
             transcription: 0,
             utterance_gen: 0,
-            early_stt_id: 0,
+            final_decode: None,
             settled_len: None,
             early_stt_gen: 0,
             early_stt_in_flight: false,
@@ -6558,6 +6615,7 @@ impl Session {
                 self.audio.opening = None;
                 match result {
                     Ok(mic) => {
+                        self.s.voice_feedback = VoiceFeedback::Idle;
                         self.audio.mic = Some(mic);
                         self.audio.mic_last_packet = Some(Instant::now());
                         self.s.listening = true;
@@ -6598,6 +6656,10 @@ impl Session {
                 self.heard(output);
             }
             Event::Heard(id, result) if id == self.audio.transcription => {
+                if self.expire_final_decode() {
+                    return;
+                }
+                self.audio.final_decode = None;
                 let live_clause = self
                     .audio
                     .pending_heard_live_clause
@@ -6607,6 +6669,7 @@ impl Session {
                 match result {
                     Ok(output) => self.heard_with_live_clause(output, live_clause),
                     Err(e) => {
+                        self.s.voice_feedback = VoiceFeedback::Failed;
                         self.stage(TurnStage::TranscriptionFailed);
                         self.s.status_message = format!("Could not transcribe: {e}");
                     }
@@ -6619,9 +6682,26 @@ impl Session {
                 self.audio.pending_heard_live_clause = None;
                 self.heard(output);
             }
+            Event::EarlyHeard(generation, result)
+                if self
+                    .audio
+                    .final_decode
+                    .as_ref()
+                    .is_some_and(|pending| pending.preview == Some(generation)) =>
+            {
+                let pending = self.audio.final_decode.as_ref().expect("matching final");
+                self.event(Event::Heard(pending.id, result));
+            }
             Event::EarlyHeard(early_gen, result) if early_gen == self.audio.early_stt_gen => {
                 self.audio.early_stt_in_flight = false;
                 if let Ok(output) = result {
+                    if self.live
+                        && !self.s.safe_check
+                        && !self.s.ptt_pressed
+                        && continuity::unfinished_clause(&output.text)
+                    {
+                        self.audio.vad.wait_for_continuation();
+                    }
                     self.audio.early_stt_result = Some((early_gen, output));
                     if self.audio.shortcut_pause_reached_gen == Some(early_gen)
                         && self.try_dispatch_early_shortcut()
@@ -6969,6 +7049,7 @@ impl Session {
             return;
         }
         let stop = Arc::new(AudioStop::default());
+        self.s.voice_feedback = VoiceFeedback::Opening;
         self.audio.opening = Some(stop.clone());
         let (tx, rx) = mpsc::unbounded_channel();
         self.audio.pcm = rx;
@@ -6998,6 +7079,7 @@ impl Session {
             return;
         };
         self.close_mic();
+        self.s.voice_feedback = VoiceFeedback::Reconnect;
         self.stage(TurnStage::MicrophoneRetry);
         self.audio.mic_attempt = attempt + 1;
         self.audio.mic_retry = Some(Instant::now() + delay);
@@ -7019,7 +7101,7 @@ impl Session {
         self.audio.mic_attempt = 0;
         self.stop_live_bridge();
         self.audio.mic_epoch += 1;
-        self.audio.transcription += 1;
+        self.invalidate_decode();
         self.audio.reset_early_stt();
         self.audio.pending_heard_live_clause = None;
         self.discard_speech_frame();
@@ -7061,6 +7143,7 @@ impl Session {
             PttEvent::Pressed => {
                 // Releasing PTT while the test microphone is opening must never
                 // convert a practice utterance into a live desktop request.
+                self.invalidate_decode();
                 self.audio.resume_after_ptt = self.s.listening || self.s.safe_check;
                 self.audio.vad.reset();
                 self.audio.reset_early_stt();
@@ -7098,7 +7181,6 @@ impl Session {
     }
 
     fn spawn_early_stt(&mut self, pcm_so_far: Vec<i16>) {
-        self.audio.early_stt_id = self.audio.early_stt_id.wrapping_add(1);
         let early_gen = self.audio.early_stt_gen;
         self.audio.early_stt_in_flight = true;
         self.audio.early_stt_result = None;
@@ -7352,7 +7434,7 @@ impl Session {
             .take()
             .expect("validated smart-endpoint early_stt_result");
         let live_clause = self.audio.live_dispatched_clause.take().map(|(_, cmd)| cmd);
-        self.audio.transcription += 1;
+        self.invalidate_decode();
         self.audio.pending_heard_live_clause = None;
         self.audio.vad.reset();
         self.audio.reset_early_stt();
@@ -7412,7 +7494,9 @@ impl Session {
         {
             return false;
         }
-        if self.live && continuity::needs_final_audio(&text) {
+        if self.live
+            && (continuity::needs_final_audio(&text) || continuity::unfinished_clause(&text))
+        {
             return false;
         }
         if !is_fast_shortcut_safe(&text, &cmd) {
@@ -7423,11 +7507,12 @@ impl Session {
             .early_stt_result
             .take()
             .expect("validated early_stt_result");
-        self.audio.transcription += 1;
+        self.invalidate_decode();
         self.audio.pending_heard_live_clause = None;
         self.audio.vad.reset();
         self.audio.reset_early_stt();
         if self.should_suppress_duplicate_voice(&text, true) {
+            self.s.voice_feedback = VoiceFeedback::Duplicate;
             self.stage(TurnStage::TranscriptDuplicate);
             return true;
         }
@@ -7561,6 +7646,8 @@ impl Session {
         for signal in signals {
             match signal {
                 VadSignal::SpeechStart => {
+                    self.s.voice_feedback = VoiceFeedback::Idle;
+                    self.s.review_needed = false;
                     self.stage(TurnStage::SpeechDetected);
                     self.discard_speech_frame();
                     self.audio.reset_early_stt();
@@ -7578,8 +7665,15 @@ impl Session {
                         && !self.s.ptt_pressed
                         && !self.audio.partial_live_fired_for_utterance
                         && !self.audio.early_stt_in_flight
+                        // A live Drive session never dispatches a leading clause.
+                        // Keep partial Stop recognition whenever something can be
+                        // interrupted, without queueing useless 1 s decodes at idle.
                         && (self.s.busy
-                            || (self.audio.live_dispatched_clause.is_none()
+                            || self.s.speaking
+                            || self.auto_scroll_task.is_some()
+                            || self.audio.final_decode.is_some()
+                            || ((!self.live || self.s.mode != AgentMode::Drive)
+                                && self.audio.live_dispatched_clause.is_none()
                                 && matches!(self.s.mode, AgentMode::Drive | AgentMode::DryRun)))
                         && pcm_so_far.len() <= 16_000 * 6
                     {
@@ -7626,9 +7720,20 @@ impl Session {
                     } else {
                         None
                     };
+                    let pending = self.live
+                        && !self.s.safe_check
+                        && !self.s.ptt_pressed
+                        && self.audio.early_stt_in_flight
+                        && self.audio.settled_len == Some(pcm.len());
+                    let generation = self.audio.early_stt_gen;
                     self.audio.reset_early_stt();
                     if let Some(out) = reused {
+                        self.invalidate_decode();
                         self.heard_with_live_clause(out, live_clause);
+                    } else if pending {
+                        self.begin_final_decode(Some(generation), pcm.len());
+                        self.audio.pending_heard_live_clause =
+                            live_clause.map(|cmd| (self.audio.transcription, cmd));
                     } else {
                         self.transcribe(pcm);
                         self.audio.pending_heard_live_clause =
@@ -7664,8 +7769,45 @@ impl Session {
         }
     }
 
+    fn expire_final_decode(&mut self) -> bool {
+        if self
+            .audio
+            .final_decode
+            .as_ref()
+            .is_some_and(|p| Instant::now() >= p.deadline)
+        {
+            self.invalidate_decode();
+            self.stage(TurnStage::TranscriptionFailed);
+            self.s.voice_feedback = VoiceFeedback::TimedOut;
+            if !self.s.busy {
+                self.s.status_message =
+                    "Speech recognition timed out. Try again or type your request.".into();
+            }
+            return true;
+        }
+        false
+    }
+
+    fn invalidate_decode(&mut self) {
+        self.audio.transcription = self.audio.transcription.wrapping_add(1);
+        self.audio.final_decode = None;
+        self.audio.pending_heard_live_clause = None;
+        self.s.voice_feedback = VoiceFeedback::Idle;
+    }
+
+    fn begin_final_decode(&mut self, preview: Option<u64>, samples: usize) {
+        self.invalidate_decode();
+        self.s.voice_feedback = VoiceFeedback::Decoding;
+        self.audio.final_decode = Some(FinalDecode {
+            id: self.audio.transcription,
+            preview,
+            // Allow cold startup and long push-to-talk dictation. Never run late commands.
+            deadline: Instant::now() + Duration::from_secs(12 + (samples / 16000) as u64),
+        });
+    }
+
     fn transcribe(&mut self, pcm: Vec<i16>) {
-        self.audio.transcription += 1;
+        self.begin_final_decode(None, pcm.len());
         let (id, recognizer, events) = (
             self.audio.transcription,
             self.audio.recognizer.clone(),
@@ -7700,11 +7842,13 @@ impl Session {
         live_clause: Option<ActionCommand>,
     ) {
         let text = out.text.trim();
+        self.s.voice_feedback = VoiceFeedback::Idle;
         self.stage(TurnStage::TranscriptReady);
         self.s.actual_engine_label = engine_name(out.engine_used).into();
         self.s.actual_accelerator_label = out.accelerator_label;
         self.s.last_transcribe_ms = Some(out.stt_ms.round() as u32);
         if text.is_empty() {
+            self.s.voice_feedback = VoiceFeedback::Unclear;
             self.stage(TurnStage::TranscriptEmpty);
             if !self.s.busy && !self.s.speaking {
                 self.s.status_message = "I didn't hear a command. Try again.".into();
@@ -7753,7 +7897,17 @@ impl Session {
             return;
         }
         if is_ambient_stt_noise(text) {
+            self.s.voice_feedback = VoiceFeedback::Unclear;
             self.stage(TurnStage::TranscriptNoise);
+            return;
+        }
+        if continuity::empty_dictation(text) {
+            self.s.voice_feedback = VoiceFeedback::Incomplete;
+            self.s.last_transcript = text.to_owned();
+            if !self.s.busy {
+                self.s.status_message =
+                    "Didn't catch the text to enter. Please repeat the full request.".into();
+            }
             return;
         }
         let mut effective_text = continuity::spoken_instruction(text);
@@ -7774,6 +7928,7 @@ impl Session {
         self.refresh_instant_context();
         let is_repeatable_step = match_instant(&effective_text, &self.instant).is_some();
         if self.should_suppress_duplicate_voice(&effective_text, is_repeatable_step) {
+            self.s.voice_feedback = VoiceFeedback::Duplicate;
             self.stage(TurnStage::TranscriptDuplicate);
             return;
         }
@@ -8061,6 +8216,7 @@ impl Session {
             return true;
         }
         let mut changed = self.reconcile_cancelled_clicks();
+        changed |= self.expire_final_decode();
         if self.audio.mic.is_some()
             && self
                 .audio
@@ -8380,7 +8536,7 @@ impl Session {
         self.s.speaking = false;
         if keep_listening {
             // Preserve a running local stream only. Never open a microphone on pause.
-            self.audio.transcription += 1;
+            self.invalidate_decode();
             self.audio.reset_early_stt();
             self.audio.pending_heard_live_clause = None;
             self.audio.last_voice_dispatch = None;
@@ -8396,6 +8552,9 @@ impl Session {
             self.close_mic();
         }
         self.cancel_turn(message);
+        if keep_listening {
+            self.s.voice_feedback = VoiceFeedback::Paused;
+        }
         self.clear_annotations();
         self.s.set_numbers_visible(false);
         self.set_buddy_mode(BuddyMode::Idle, None);
@@ -8843,7 +9002,9 @@ impl Session {
         let text = owned_text.as_str();
         self.interrupt_speech();
         self.s.speaking = false;
-        self.audio.transcription += 1;
+        self.invalidate_decode();
+        self.s.provider_notice = None;
+        self.s.review_needed = false;
         self.desktop.gate.clear_emergency_stop_for_next_turn();
         if self.hooks.is_aborted() || self.hooks.emergency_stop_latched() {
             self.hooks.clear_emergency_stop_latch();
@@ -10744,6 +10905,12 @@ impl Session {
         let audit = row.action_summary.clone();
         let transcript_for_projection = row.transcript.clone();
         let commit_history = speak && self.model_turn;
+        self.s.review_needed = !speak
+            && !self.work_verified_ok
+            && self.s.provider_notice.is_none()
+            && !self.hooks.is_aborted()
+            && !audit.is_empty()
+            && self.s.mode == AgentMode::Drive;
         self.s.status_message = if speak { "Ready".into() } else { audit.clone() };
         let has_new_spoken_override = self
             .spoken_reply_override
@@ -13371,6 +13538,23 @@ pub(crate) fn desired_caption_banner(
         .map(|t| t.action_summary.trim())
         .filter(|s| !s.is_empty());
 
+    if aborted
+        && snap.listening
+        && !snap.busy
+        && snap.pending_confirmation.is_none()
+        && (snap.voice_status().is_some() || snap.vad_speech_active)
+    {
+        let (header, detail) = snap
+            .voice_status()
+            .unwrap_or(("Listening", "Hearing a new request…"));
+        return Some(OverlayCaptionBanner {
+            header: header.into(),
+            text: detail.into(),
+            queue_count,
+            active: true,
+        });
+    }
+
     if aborted {
         let status = snap.status_message.trim();
         let text = if !status.is_empty() && status != "Ready" {
@@ -13392,6 +13576,22 @@ pub(crate) fn desired_caption_banner(
             text: conf.target_summary.clone(),
             queue_count,
             active: true,
+        });
+    }
+
+    if !snap.busy
+        && !snap.speaking
+        && let Some((header, message)) = snap.voice_status()
+    {
+        return Some(OverlayCaptionBanner {
+            header: header.into(),
+            text: if transcript.is_empty() || !snap.listening {
+                message.into()
+            } else {
+                transcript.to_owned()
+            },
+            queue_count,
+            active: snap.listening,
         });
     }
 
@@ -18487,7 +18687,7 @@ mod tests {
         // foreground target or input worker. No listening stream is opened.
         session.live = true;
         let mut pcm = vec![0; 8000];
-        for (part, pause) in [("Type in", 830), ("hello from Gerbs.", 1700)] {
+        for (part, pause) in [("Type in", 1420), ("hello from Gerbs.", 1700)] {
             let (hz, samples) = synthesize_text_to_pcm16(part, None).unwrap();
             let speech = resample_mono_i16(&samples, hz, 16000);
             let start = speech
@@ -18512,7 +18712,13 @@ mod tests {
             }
         }
         assert!(seen > 0);
-        assert_eq!(session.s.turn_log.len(), 1);
+        let received: Vec<_> = session
+            .s
+            .turn_log
+            .iter()
+            .map(|t| t.transcript.as_str())
+            .collect();
+        assert_eq!(received.len(), 1, "synthetic transcripts {received:?}");
         let row = &session.s.turn_log[0];
         assert_eq!(row.commands_executed, 0);
         assert!(
@@ -18527,6 +18733,54 @@ mod tests {
             "{}",
             row.transcript
         );
+        let Some(ActionCommand::Type { text }) =
+            match_instant(&row.transcript, &InstantContext::default())
+        else {
+            panic!("Missing dictation action")
+        };
+        // Isolated receiver only. Deliberately bypass foreground injection
+        // and never invoke another application or the user's clipboard.
+        use windows::Win32::{
+            Foundation::{LPARAM, WPARAM},
+            UI::WindowsAndMessaging::{
+                CreateWindowExW, DestroyWindow, GetWindowTextW, IsWindowVisible, SendMessageW,
+                WM_CHAR, WS_EX_NOACTIVATE, WS_POPUP,
+            },
+        };
+        use windows::core::w;
+        let hwnd = unsafe {
+            CreateWindowExW(
+                WS_EX_NOACTIVATE,
+                w!("EDIT"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                480,
+                60,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+        for chunk in ::skystrike_win::input::typing_batches(&text, 1).unwrap() {
+            for unit in chunk.encode_utf16() {
+                unsafe {
+                    SendMessageW(hwnd, WM_CHAR, Some(WPARAM(unit as usize)), Some(LPARAM(1)));
+                }
+            }
+        }
+        let mut actual = [0u16; 96];
+        let n = unsafe { GetWindowTextW(hwnd, &mut actual) };
+        unsafe { DestroyWindow(hwnd).unwrap() };
+        assert_eq!(
+            String::from_utf16(&actual[..n as usize]).unwrap(),
+            "hello from Gerbs"
+        );
+        println!("Received exact synthetic dictation in a hidden Windows EDIT control.");
         println!(
             "Synthetic session received {} previews, one turn, zero desktop actions. Transcript: {}",
             seen, row.transcript
@@ -18543,6 +18797,179 @@ mod tests {
         assert!(!s.s.busy && s.plan.is_empty());
         assert!(s.s.status_message.contains("after 18 actions"));
         assert!(!s.s.status_message.contains("No input sent."));
+    }
+
+    fn command_output(text: &str) -> Result<TranscriptionOutput, String> {
+        Ok(TranscriptionOutput {
+            text: text.to_string(),
+            engine_used: SpeechEngineKind::ParakeetV3,
+            stt_ms: 1030.0,
+            accelerator_label: "CPU".into(),
+        })
+    }
+
+    #[tokio::test]
+    async fn final_decode_promotes_only_the_whole_utterance_once() {
+        let mut s = actor();
+        s.live = true;
+        s.s.listening = true;
+        s.s.mode = AgentMode::Guide;
+        assert!(s.desktop.target.is_none() && s.s.active_model.route.is_none());
+        for _ in 0..16 {
+            s.audio_chunk(vec![8000; 320]);
+        }
+        for _ in 0..24 {
+            s.audio_chunk(vec![0; 320]);
+        }
+        let stale = s.audio.early_stt_gen;
+        assert!(s.audio.settled_len.is_some());
+        for _ in 0..16 {
+            s.audio_chunk(vec![8000; 320]);
+        }
+        for _ in 0..90 {
+            s.audio_chunk(vec![0; 320]);
+        }
+        let pending = s.audio.final_decode.as_ref().expect("final decode");
+        let generation = pending.preview.expect("reuse matching worker");
+        assert_ne!(generation, stale);
+        assert_eq!(s.s.voice_status().unwrap().0, "Transcribing");
+        s.event(Event::EarlyHeard(stale, command_output("Type in")));
+        assert!(s.s.turn_log.is_empty());
+        for _ in 0..2 {
+            s.event(Event::EarlyHeard(
+                generation,
+                command_output("Type in hello from Gerbs"),
+            ));
+        }
+        assert_eq!(s.s.turn_log.len(), 1);
+        assert_eq!(s.s.turn_log[0].commands_executed, 0);
+        assert_eq!(s.s.turn_log[0].transcript, "Type in hello from Gerbs");
+        assert!(s.audio.final_decode.is_none() && s.s.voice_status().is_none());
+    }
+
+    #[tokio::test]
+    async fn final_decode_ignores_late_results_after_timeout_close_and_takeover() {
+        for case in 0..3 {
+            let mut s = actor();
+            s.s.listening = true;
+            s.begin_final_decode(Some(987), 32000);
+            let old = s.audio.transcription;
+            match case {
+                0 => {
+                    s.audio.final_decode.as_mut().unwrap().deadline = Instant::now();
+                    assert!(s.tick());
+                    assert_eq!(s.s.voice_status().unwrap().0, "Timed out");
+                }
+                1 => s.close_mic(),
+                _ => s.interrupt_task("Paused", true),
+            }
+            s.event(Event::EarlyHeard(987, command_output("Type in old text")));
+            s.event(Event::Heard(old, command_output("Type in old text")));
+            assert!(s.audio.final_decode.is_none() && s.s.turn_log.is_empty());
+        }
+    }
+
+    #[test]
+    fn paused_with_a_live_mic_shows_readiness_and_rejects_expired_audio_before_tick() {
+        let mut s = actor();
+        s.s.listening = true;
+        s.interrupt_task("Paused", true);
+        assert_eq!(desired_caption_banner(&s.s, true).unwrap().header, "Paused");
+        s.begin_final_decode(Some(321), 48000);
+        s.audio.final_decode.as_mut().unwrap().deadline = Instant::now();
+        s.event(Event::EarlyHeard(
+            321,
+            command_output("type a delayed message"),
+        ));
+        assert!(s.s.turn_log.is_empty());
+        assert_eq!(
+            desired_caption_banner(&s.s, true).unwrap().header,
+            "Timed out"
+        );
+        s.close_mic();
+        assert_eq!(
+            desired_caption_banner(&s.s, true).unwrap().header,
+            "Stopped"
+        );
+    }
+
+    #[test]
+    fn incomplete_dictation_never_types_the_preposition_or_reinterprets_a_literal() {
+        let mut s = actor();
+        s.s.listening = true;
+        s.heard(command_output("Type in.").unwrap());
+        assert!(s.s.turn_log.is_empty());
+        assert_eq!(s.s.voice_status().unwrap().0, "Missing text");
+        for partial in [
+            "Open the",
+            "Please type in,",
+            "Open the browser and then",
+            "Go to a",
+        ] {
+            assert!(continuity::unfinished_clause(partial), "{partial}");
+        }
+        for complete in [
+            "Type \"in\"",
+            "scroll down",
+            "no, no, stop",
+            "open the browser",
+        ] {
+            assert!(!continuity::unfinished_clause(complete), "{complete}");
+        }
+    }
+
+    #[tokio::test]
+    async fn idle_drive_skips_partial_work_but_keeps_the_busy_stop_lane() {
+        for busy in [false, true] {
+            let mut s = actor();
+            s.s.listening = true;
+            s.live = true;
+            s.s.busy = busy;
+            s.s.mode = AgentMode::Drive;
+            assert!(s.desktop.target.is_none());
+            for _ in 0..64 {
+                s.audio_chunk(vec![8000; 320]);
+            }
+            assert_eq!(s.audio.partial_live_fired_for_utterance, busy);
+            assert!(s.s.turn_log.is_empty());
+        }
+    }
+
+    #[test]
+    fn unconfirmed_click_keeps_the_request_and_points_to_history_while_listening() {
+        let mut s = actor();
+        s.submit("say first", "Typed", 0.);
+        s.s.mode = AgentMode::Drive;
+        s.s.listening = true;
+        s.s.busy = true;
+        s.s.last_transcript = "the new request".into();
+        s.s.last_spoken = Some("previous reply".into());
+        s.work_verified_ok = false;
+        s.stop_unconfirmed_click("Check before continuing.".into());
+        let banner = desired_caption_banner(&s.s, false).unwrap();
+        assert_eq!(banner.header, "Check result");
+        assert_eq!(banner.text, "the new request");
+        assert!(!s.s.busy && s.plan.is_empty());
+    }
+
+    #[test]
+    fn voice_failures_change_status_without_replaying_words_or_private_errors() {
+        let mut s = actor();
+        s.s.listening = true;
+        s.s.last_transcript = "previous request".into();
+        for (result, header) in [
+            (command_output(""), "Try again"),
+            (command_output("um"), "Try again"),
+            (Err("private provider error".into()), "Voice error"),
+        ] {
+            s.begin_final_decode(None, 16000);
+            s.event(Event::Heard(s.audio.transcription, result));
+            let banner = desired_caption_banner(&s.s, false).unwrap();
+            assert_eq!(banner.header, header);
+            assert_eq!(banner.text, "previous request");
+            assert!(!s.s.voice_status().unwrap().1.contains("private"));
+            assert!(s.s.turn_log.is_empty());
+        }
     }
 
     #[tokio::test]

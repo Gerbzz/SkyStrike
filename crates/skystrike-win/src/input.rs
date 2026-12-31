@@ -2149,7 +2149,7 @@ fn validate_typing(text: &str) -> Result<(), String> {
 
 /// Keep each surrogate pair in one submission, including single-character pacing.
 #[cfg(any(windows, test))]
-fn typing_batches(text: &str, max_units: usize) -> Result<Vec<&str>, String> {
+pub fn typing_batches(text: &str, max_units: usize) -> Result<Vec<&str>, String> {
     validate_typing(text)?;
     let mut chunks = Vec::new();
     let (mut start, mut units) = (0, 0);
