@@ -299,7 +299,38 @@ pub(crate) fn clean_command(input: &str) -> String {
 /// This check does not depend on a previous command, focus, or the active model.
 pub fn is_stop_command(text: &str) -> bool {
     let pats = patterns();
-    pats.stop.is_match(&strip_polite(text, pats))
+    stop_utterance(&strip_polite(text, pats), pats)
+}
+
+// Spoken interruptions often arrive punctuated or repeated. Match a *whole*
+// interruption, never a substring of dictation, a title, or a longer instruction.
+fn stop_utterance(clean: &str, pats: &InstantPatterns) -> bool {
+    if pats.stop.is_match(clean) {
+        return true;
+    }
+    let mut words = clean
+        .split(|c: char| !c.is_alphanumeric() && c != '\'' && c != '’')
+        .filter(|s| !s.is_empty())
+        .peekable();
+    let mut stopped = false;
+    let mut negatives = 0;
+    while let Some(word) = words.next() {
+        match word.to_ascii_lowercase().as_str() {
+            "no" | "nope" => negatives += 1,
+            "stop" | "cancel" | "abort" | "halt" | "enough" | "wait" => stopped = true,
+            "hey" | "please" | "just" | "now" | "okay" | "ok" | "oh" | "skystrike" | "whoa"
+            | "woah" | "actually" | "immediately" => {}
+            "sky"
+                if words
+                    .next_if(|w| w.eq_ignore_ascii_case("strike"))
+                    .is_some() => {}
+            "it" | "that" | "this" | "everything" | "drawing" | "painting" | "scrolling"
+            | "working" | "doing" | "all" | "right" | "there"
+                if stopped => {}
+            _ => return false,
+        }
+    }
+    stopped || negatives >= 2
 }
 
 /// Action to take when a spoken/typed utterance arrives while SkyStrike is busy executing a task.
@@ -355,7 +386,7 @@ pub fn detect_busy_preemption(text: &str, active_app: Option<&str>) -> Option<Pr
     if clean.is_empty() {
         return None;
     }
-    if pats.stop.is_match(&clean) {
+    if stop_utterance(&clean, pats) {
         return Some(PreemptIntent::StopOnly);
     }
     // 1. Trailing abandonment clause (e.g. "close out of paint i don't want to paint anymore").
@@ -364,7 +395,7 @@ pub fn detect_busy_preemption(text: &str, active_app: Option<&str>) -> Option<Pr
             .trim()
             .trim_end_matches([',', '.', ';', '!', '?'])
             .trim();
-        if head.is_empty() || pats.stop.is_match(head) {
+        if head.is_empty() || stop_utterance(head, pats) {
             return Some(PreemptIntent::StopOnly);
         }
         return Some(PreemptIntent::PreemptAndRun(head.to_owned()));
@@ -596,7 +627,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         return None;
     }
 
-    if pats.stop.is_match(&clean) {
+    if stop_utterance(&clean, pats) {
         return Some(ActionCommand::Done {
             summary: "Stopped.".into(),
         });
@@ -2127,6 +2158,12 @@ mod tests {
             "cancel?",
             " ‘Stop;’ ",
             "\"STOP.\"",
+            "No, no, no, stop!",
+            "No no stop drawing",
+            "wait wait wait",
+            "STOP! Stop. Stop!",
+            "no-no-no… STOP, please",
+            "Hey Sky Strike, no, no, just stop it right now.",
             "“Please stop, please!”",
             "«Stop…»",
             "Hey SkyStrike, quiet.",
@@ -2143,6 +2180,10 @@ mod tests {
         }
         for s in [
             "Stop sending emails to Bob",
+            "don’t stop drawing",
+            "the bus stop",
+            "draw a stop sign",
+            "no stop signs",
             "Stop. Keep typing",
             "cancel my meeting?",
             "please stop by",
