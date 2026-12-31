@@ -158,7 +158,7 @@ const FREEHAND_DRAG_STEPS: usize = 12;
 const FREEHAND_DRAG_STEP_MS: u64 = 2;
 /// Target pace. Short segments share a timeline instead of stacking timer delays.
 #[cfg(any(windows, test))]
-const FREEHAND_STROKE_PX_PER_MS: u64 = 4;
+const FREEHAND_STROKE_PX_PER_MS: u64 = 8;
 /// Pre-press hover settle (ms) before `LEFTDOWN` on a freehand canvas.
 #[cfg(windows)]
 const FREEHAND_HOVER_SETTLE_MS: u64 = 8;
@@ -2404,16 +2404,33 @@ async fn run_freehand_stroke_points_with<F: std::future::Future<Output = ()>>(
             ((i64::from(x2) - i64::from(x1)) as f64).hypot((i64::from(y2) - i64::from(y1)) as f64);
         let steps = ((dist / 8.0).ceil() as usize).clamp(4, 24);
         let interval = Duration::from_secs_f64(
-            (dist / px_per_ms.max(1) as f64).clamp(1., 48.) / (1000. * steps as f64),
+            (dist / px_per_ms.max(1) as f64).min(48.) / (1000. * steps as f64),
         );
+        // Short curves already contain closely spaced samples. Guard the
+        // same intermediate positions, but deliver only distinct points up
+        // to eight pixels apart. Never drop a segment's final waypoint.
+        let stride = if dist <= 8.0 {
+            steps
+        } else if dist <= 16.0 {
+            2
+        } else {
+            1
+        };
+        let mut sent = (x1, y1);
         for step in 1..=steps {
             let (ix, iy) = interpolate_drag_point(x1, y1, x2, y2, step, steps);
             check_step(ix, iy)?;
-            move_to(ix, iy)?;
+            deadline += interval;
+            if step < steps && !step.is_multiple_of(stride) {
+                continue;
+            }
+            if (ix, iy) != sent {
+                move_to(ix, iy)?;
+                sent = (ix, iy);
+            }
             // Charge actual guard and delivery time against pacing. A stalled
             // receiver must never trigger a large burst of catch-up moves.
             let now = Instant::now();
-            deadline += interval;
             let delay = deadline.saturating_duration_since(now).as_millis() as u64;
             if delay > 0 {
                 sleep_ms(delay).await;

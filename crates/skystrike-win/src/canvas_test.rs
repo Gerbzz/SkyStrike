@@ -115,6 +115,7 @@ async fn drawing_receiver() {
     let (mut checks, mut moves) = (0, 0);
     let start = Instant::now();
     let mut paths = String::new();
+    let mut first_movement = None;
     for action in &actions {
         let ActionCommand::Stroke { points } = action else {
             panic!()
@@ -131,6 +132,7 @@ async fn drawing_receiver() {
                 Ok(())
             },
             |x, y| {
+                first_movement.get_or_insert(start.elapsed());
                 moves += 1;
                 expected.push((WM_MOUSEMOVE, x, y));
                 send(WM_MOUSEMOVE, x, y);
@@ -145,6 +147,13 @@ async fn drawing_receiver() {
         expected.push((WM_LBUTTONUP, x, y));
         HITS.with_borrow(|hits| {
             assert_eq!(hits, &expected);
+            let mut delivered = hits.iter();
+            for &(x, y) in points {
+                assert!(
+                    delivered.any(|&(_, px, py)| (px, py) == (x, y)),
+                    "Lost original vertex"
+                );
+            }
             for (_, x, y) in hits {
                 paths.push_str(&format!("{x},{y} "));
             }
@@ -156,7 +165,11 @@ async fn drawing_receiver() {
         SetWindowLongPtrW(hwnd, GWLP_WNDPROC, original);
         DestroyWindow(hwnd).unwrap();
     }
-    assert_eq!(checks, moves + actions.len());
+    assert!(checks >= moves + actions.len());
+    println!(
+        "Playback only, first delivered motion after {} µs",
+        first_movement.unwrap().as_micros()
+    );
     println!(
         "strokes={} checks={checks} received_moves={moves} elapsed_ms={ms}",
         actions.len()
@@ -164,6 +177,30 @@ async fn drawing_receiver() {
     if let Some(file) = std::env::var_os("SKYSTRIKE_CANVAS_TRACE") {
         std::fs::write(file, paths).unwrap();
     }
+}
+
+#[tokio::test]
+async fn dense_segments_keep_waypoints_and_abort_inside_a_coalesced_segment() {
+    let mut received = vec![];
+    let mut checked = vec![];
+    let res = run_freehand_stroke_points_with(
+        &[(0, 0), (2, 1), (3, 1), (11, 1)],
+        FREEHAND_STROKE_PX_PER_MS,
+        |x, y| {
+            checked.push((x, y));
+            if x == 7 { Err("pause".into()) } else { Ok(()) }
+        },
+        |x, y| {
+            received.push((x, y));
+            Ok(())
+        },
+        |_| async {},
+    )
+    .await;
+    assert_eq!(res.unwrap_err(), "pause");
+    assert_eq!(received, [(2, 1), (3, 1)]);
+    assert_eq!(checked.last(), Some(&(7, 1)));
+    assert_eq!(checked.len(), 10);
 }
 
 #[tokio::test]

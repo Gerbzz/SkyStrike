@@ -900,6 +900,38 @@ pub async fn run_codex_pipelined(
     standby: Option<CodexStandby>,
     preview: impl FnMut(&str),
 ) -> Result<identified::StreamCompletionResult, ProviderError> {
+    run_codex_timed(
+        binary_path,
+        model,
+        prompt,
+        effort,
+        image,
+        standby,
+        preview,
+        |_| {},
+    )
+    .await
+}
+
+/// Transport boundaries only. Never forward account, prompt or trace contents.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CodexMilestone {
+    Started,
+    Reused,
+    InputWritten,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_codex_timed(
+    binary_path: &Path,
+    model: &str,
+    prompt: &str,
+    effort: Option<crate::ReasoningEffort>,
+    image: Option<&crate::VisionAttachment>,
+    standby: Option<CodexStandby>,
+    preview: impl FnMut(&str),
+    mut milestone: impl FnMut(CodexMilestone),
+) -> Result<identified::StreamCompletionResult, ProviderError> {
     let start = Instant::now();
     let binary = native_executable(binary_path)?;
     if image.is_some_and(|frame| !frame.is_valid()) {
@@ -918,12 +950,15 @@ pub async fn run_codex_pipelined(
             if let (Some(guard), Some(frame)) = (&warm.image, image) {
                 guard.fill(&frame.jpeg_bytes)?;
             }
+            milestone(CodexMilestone::Reused);
             warm
         } else {
             let guard = image
                 .map(|frame| TempImageGuard::write_jpeg(&frame.jpeg_bytes))
                 .transpose()?;
-            PreparedExec::new(binary, model, effort, guard)?
+            let worker = PreparedExec::new(binary, model, effort, guard)?;
+            milestone(CodexMilestone::Started);
+            worker
         };
         let child = &mut worker.child;
         let mut stdin = child
@@ -932,7 +967,9 @@ pub async fn run_codex_pipelined(
             .ok_or_else(|| ProviderError::Transport("Codex stdin unavailable".into()))?;
         let write = async move {
             stdin.write_all(prompt.as_bytes()).await?;
-            stdin.shutdown().await
+            stdin.shutdown().await?;
+            milestone(CodexMilestone::InputWritten);
+            Ok::<_, std::io::Error>(())
         };
         let out = child
             .stdout
@@ -1074,12 +1111,32 @@ mod tests {
             let start = Instant::now();
             let mut text = String::new();
             let mut first = None;
-            let r =
-                run_codex_pipelined(&bin, "test-gpt", request, None, Some(&frame), ticket, |s| {
+            let mut milestones = vec![];
+            let r = run_codex_timed(
+                &bin,
+                "test-gpt",
+                request,
+                None,
+                Some(&frame),
+                ticket,
+                |s| {
                     first.get_or_insert(start.elapsed());
                     text.push_str(s);
-                })
-                .await;
+                },
+                |stage| milestones.push(stage),
+            )
+            .await;
+            assert_eq!(
+                milestones,
+                [
+                    if warm {
+                        CodexMilestone::Reused
+                    } else {
+                        CodexMilestone::Started
+                    },
+                    CodexMilestone::InputWritten
+                ]
+            );
             let elapsed = start.elapsed();
             eprintln!(
                 "offline fixture request={request} staged={warm} first={}ms terminal={}ms",

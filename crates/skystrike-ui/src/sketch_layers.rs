@@ -29,7 +29,10 @@ impl Canvas {
             .lines()
         {
             let mut words = line.split_ascii_whitespace();
-            if !matches!(words.next(), Some("curve" | "loop" | "oval" | "stroke")) {
+            if !matches!(
+                words.next(),
+                Some("curve" | "loop" | "oval" | "stroke" | "ink" | "sym")
+            ) {
                 continue;
             }
             match words.next()? {
@@ -53,6 +56,29 @@ impl Canvas {
             frame,
             bounds: bounds?,
         })
+    }
+    pub(super) fn placement(self) -> continuity::Placement {
+        self.placement
+    }
+    pub(super) fn review_rect(
+        self,
+        window: WindowIdentity,
+        frame: VisionGeometry,
+        monitor: [i32; 4],
+    ) -> Option<[i32; 4]> {
+        if window != self.window || self.frame != frame || frame.monitor_rect != monitor {
+            return None;
+        }
+        let [l, t, r, b] = self.bounds;
+        let (left, top) = frame.map_norm1000_to_screen(l.into(), t.into());
+        let (right, bottom) = frame.map_norm1000_to_screen(r.into(), b.into());
+        // Retain a narrow margin so a broken contour at the edge is visible.
+        let x = left.saturating_sub(8).max(monitor[0]);
+        let y = top.saturating_sub(8).max(monitor[1]);
+        let width = right.saturating_add(9).min(monitor[2]).checked_sub(x)?;
+        let height = bottom.saturating_add(9).min(monitor[3]).checked_sub(y)?;
+        (width >= 96 && height >= 96 && width <= 4096 && height <= 4096)
+            .then_some([x, y, width, height])
     }
     pub(super) fn hint(
         self,
@@ -234,6 +260,14 @@ mod tests {
             frame_h: 960,
         };
         let c = Canvas::remember(example, w, layout, frame).unwrap();
+        let [x, y, width, height] = c.review_rect(w, frame, frame.monitor_rect).unwrap();
+        assert!(x >= 0 && y >= 0 && x + width <= 1280 && y + height <= 960);
+        assert!(width > 750 && width < 810 && height > 550 && height < 620);
+        assert!(
+            c.review_rect(WindowIdentity { pid: 9, ..w }, frame, frame.monitor_rect)
+                .is_none()
+        );
+        assert!(c.review_rect(w, frame, [-1280, 0, 0, 960]).is_none());
         assert!(
             c.hint(Some(w), Some(layout), frame)
                 .unwrap()

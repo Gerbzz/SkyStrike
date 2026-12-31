@@ -109,3 +109,24 @@ The Windows session fixture also tests a 1,420 ms hesitation after a dictation p
 The fixture takes the Guide transcript through the instant parser and production UTF-16 batching, sends WM_CHAR to a hidden EDIT control it owns, and checks the result character for character. This exercises the payload without claiming live microphone, application launch, focus, permissions, SendInput or Notepad integration. In History, **Edit** copies a request into an empty composer. Review it before sending. **Run again** still submits immediately.
 
 The local stage ledger records microphone interruptions, missing or filtered transcripts, skipped stale results, focus handoffs and plan error categories without adding transcript text, titles, screenshots or audio.
+
+## Timing selected-model Paint turns
+
+Use a blank Paint canvas with a freehand brush selected and check the requested model in the run inspector. In Drive, an eligible speech turn can reserve an empty isolated Codex process during recognition. It receives no user text or screen until the normal checks pass. Reuse requires matching executable, model, effort and vision mode. The claim expires after five seconds. This hides some process startup time and does not preload the hosted model.
+
+For each turn, compare submission, worker start or reuse, prompt written, first streamed text, first planned path, model reply, first stroke sent, review start and completion. The first stroke marker is a dispatch receipt at the end of a stroke. A preview, a successful send and a visually verified result are different events. A model mismatch, incomplete reply or interrupted worker must never authorize the preview. No wall-clock deadline should change the chosen model. Timeouts must report failure.
+
+The model can provide a half outline with `sym`, add small shaded details with `ink` and reflect paired details with `mirror`. Each expands to ordinary bounded strokes. The subject, points and style come from the model. The verifier can inspect the fitted region at higher resolution while the local difference check keeps the full frame. A changed target or layout invalidates the crop.
+
+To reproduce the offline checks on Windows, from the repository root run the following in PowerShell.
+
+```powershell
+cargo test --locked -p skystrike-core --lib -- illustration_checks
+cargo test --locked -p skystrike-providers --lib -- offline_planner_streams_before_exit --nocapture
+cargo test --locked -p skystrike-ui --lib -- selected_sol_rejects only_closed_strokes sketch_layers draft_preview
+$env:SKYSTRIKE_TEST_CURVES = "1"
+cargo test --locked -p skystrike-win --lib -- drawing_receiver --ignored --nocapture --test-threads=1
+Remove-Item Env:SKYSTRIKE_TEST_CURVES
+```
+
+The receiver compares every original waypoint and the actual Windows messages in a hidden test window. The scripted curves took 1,678 ms before and 783 ms after the change in a paired debug run. Both checked 4,765 positions for 29 strokes. This excludes model calls, real Paint, desktop input injection, recognition and final review. The provider fixture uses a synthetic startup delay. Neither test establishes a live 200–500 ms response or evaluates artistic quality.

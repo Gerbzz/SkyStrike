@@ -27,6 +27,7 @@ pub(super) fn click_bound(
 #[derive(Default)]
 pub(super) struct Flow {
     pub(super) sketch: Option<sketch_layers::Canvas>,
+    pub(super) first_stroke_sent: bool,
     pub(super) hud_at_submit: Option<(isize, WindowIdentity)>,
     pub(super) local_follow: bool,
     pub(super) probe: Option<click_review::EarlyProbe>,

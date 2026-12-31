@@ -574,7 +574,8 @@ impl SketchBounds {
         let mut words = line.split_ascii_whitespace();
         let verb = words.next().unwrap_or_default();
         let form = words.next().unwrap_or_default();
-        if !matches!(verb, "loop" | "curve" | "stroke" | "oval") || !matches!(form, "same" | "fit")
+        if !matches!(verb, "loop" | "curve" | "stroke" | "oval" | "sym" | "ink")
+            || !matches!(form, "same" | "fit")
         {
             return Ok(line.into());
         }
@@ -591,7 +592,7 @@ impl SketchBounds {
                     return Err(invalid());
                 };
                 // Older fit plans can also use comma-separated point pairs.
-                if s.contains([',', ';']) && verb != "oval" {
+                if s.contains([',', ';']) && matches!(verb, "loop" | "curve" | "stroke") {
                     self.0 = None;
                     return Ok(line.into());
                 }
@@ -606,7 +607,35 @@ impl SketchBounds {
             self.0.ok_or_else(invalid)?
         };
         let [l, t, r, b] = bounds;
-        if verb != "oval" {
+        if verb == "sym" {
+            // One contour, one pen-down. The model gives the centre-top,
+            // all left anchors, then the centre-bottom. Reflect only the
+            // interior anchors, in reverse, so neither join has a flat seam.
+            let half = parse_point_pairs(verb, &words.collect::<Vec<_>>().join(" "))?;
+            if !(3..=9).contains(&half.len())
+                || half[0].0 != 500
+                || half.last().unwrap().0 != 500
+                || half[0].1 >= half.last().unwrap().1
+                || half
+                    .iter()
+                    .any(|&(x, y)| !(0..=500).contains(&x) || !(0..=1000).contains(&y))
+                || half[1..half.len() - 1].iter().any(|p| p.0 == 500)
+                || half.windows(2).any(|p| p[0] == p[1])
+            {
+                return Err(invalid());
+            }
+            let mut outline = format!("loop fit {l} {t} {r} {b}");
+            for (x, y) in half.iter().copied().chain(
+                half[1..half.len() - 1]
+                    .iter()
+                    .rev()
+                    .map(|&(x, y)| (1000 - x, y)),
+            ) {
+                outline.push_str(&format!(" {x} {y}"));
+            }
+            return Ok(outline.into());
+        }
+        if !matches!(verb, "oval" | "ink") {
             if form == "fit" {
                 return Ok(line.into());
             }
@@ -638,6 +667,26 @@ impl SketchBounds {
         {
             return Err(invalid());
         }
+        if verb == "ink" {
+            // Small dark details with the already selected brush. Bounded
+            // scan lines are one ordinary stroke, not a flood-fill command.
+            if rx > 64 || ry > 64 || rx < 2 || ry < 2 {
+                return Err(invalid());
+            }
+            let rows = 30.min(2 * ry + 1);
+            let mut path = format!("stroke fit {l} {t} {r} {b}");
+            for i in 0..rows {
+                let h = 2.0 * i as f64 / (rows - 1) as f64 - 1.0;
+                let u = ((1.0 - h * h).sqrt() * rx as f64).round() as i32;
+                let v = y + (h * ry as f64).round() as i32;
+                let dx = if i % 2 == 0 { u } else { -u };
+                path.push_str(&format!(" {} {v}", x - dx));
+                if dx != 0 {
+                    path.push_str(&format!(" {} {v}", x + dx));
+                }
+            }
+            return Ok(path.into());
+        }
         let mut shape = format!("loop fit {l} {t} {r} {b}");
         for i in 0..12 {
             let theta = std::f64::consts::TAU * (i as f64 / 12.0);
@@ -646,6 +695,61 @@ impl SketchBounds {
             shape.push_str(&format!(" {px} {py}"));
         }
         Ok(shape.into())
+    }
+}
+
+#[cfg(test)]
+mod illustration_checks {
+    use super::*;
+    #[test]
+    fn compact_contours_and_ink_preserve_the_selected_models_geometry() {
+        let compact = "<actions>\nsym fit 0 0 1000 1000 500 100 300 130 250 400 500 480\nink same 420 280 24 30\nmirror\n</actions>";
+        let long = compact
+            .replace(
+                "sym fit 0 0 1000 1000 500 100 300 130 250 400 500 480",
+                "loop fit 0 0 1000 1000 500 100 300 130 250 400 500 480 750 400 700 130",
+            )
+            .replace("mirror", "ink same 580 280 24 30");
+        let parse =
+            |s: &str| parse_planner_response_in_space(s, CoordinateSpace::Norm1000, 1001, 1001);
+        let PlannerResponse::Actions(cmds) = parse(compact).unwrap() else {
+            panic!()
+        };
+        assert_eq!(cmds.len(), 3);
+        let PlannerResponse::Actions(explicit) = parse(&long).unwrap() else {
+            panic!()
+        };
+        assert_eq!(cmds[0], explicit[0]);
+        let ActionCommand::Stroke { points: p } = &cmds[1] else {
+            panic!()
+        };
+        let ActionCommand::Stroke { points: q } = &cmds[2] else {
+            panic!()
+        };
+        assert!((40..=64).contains(&p.len()));
+        for (&(x, y), &(u, v)) in p.iter().zip(q) {
+            assert!((396..=444).contains(&x) && (250..=310).contains(&y));
+            assert_eq!((x + u, y), (1000, v));
+        }
+        for n in 0..=compact.len() {
+            let mut parser = IncrementalActionParser::new(CoordinateSpace::Norm1000, 1001, 1001);
+            let mut streamed = parser.push_delta(&compact[..n]);
+            streamed.extend(parser.push_delta(&compact[n..]));
+            assert_eq!(streamed, cmds);
+        }
+        for bad in [
+            "sym fit 0 0 1000 1000 500 3 600 4 500 7",
+            "sym fit 0 0 1000 1000 500 1 300 2 490 3",
+            "ink fit 0 0 1000 1000 500 500 70 20",
+            "ink fit 0 0 1000 1000 980 500 40 20",
+            "ink same 200 300 4 5",
+            "ink fit 0 0 1000 1000 200 200 4 4 click 1 2",
+        ] {
+            assert!(
+                parse(&format!("<actions>{bad}</actions>")).is_err(),
+                "{bad}"
+            );
+        }
     }
 }
 
