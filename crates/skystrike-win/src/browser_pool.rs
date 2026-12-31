@@ -51,7 +51,7 @@ use skystrike_core::ledger::json_codec::sha256_hex;
 #[path = "verified_download.rs"]
 mod verified_download;
 use skystrike_core::os_browser_cmds::{browser_url, clean_name};
-pub use verified_download::download_verified;
+pub use verified_download::{download_verified, download_with_check};
 
 /// Default maximum concurrent browser sessions retained in [`BrowserSessionPool`].
 pub const DEFAULT_MAX_SESSIONS: usize = 8;
@@ -786,6 +786,7 @@ pub async fn probe_cdp_json_version(
         stream.write_all(req.as_bytes()).await?;
         stream.flush().await?;
 
+        let mut declared_end = None;
         let mut buf = Vec::with_capacity(2048);
         let mut chunk = [0u8; 1024];
         loop {
@@ -795,10 +796,56 @@ pub async fn probe_cdp_json_version(
             }
             buf.extend_from_slice(&chunk[..n]);
             if buf.len() > 64 * 1024 {
-                break;
+                return Err(BrowserPoolError::Io(std::io::ErrorKind::InvalidData.into()));
+            }
+            // Chromium's discovery endpoint may keep HTTP/1.1 open, even when
+            // the client asked for close. Finish at the exact declared length.
+            if let Some(end) = buf.windows(4).position(|s| s == b"\r\n\r\n") {
+                let headers = std::str::from_utf8(&buf[..end])
+                    .map_err(|_| std::io::ErrorKind::InvalidData)
+                    .map_err(std::io::Error::from)?;
+                let mut length = None;
+                for line in headers.lines().skip(1) {
+                    if let Some((key, val)) = line.split_once(':') {
+                        if key.eq_ignore_ascii_case("transfer-encoding") {
+                            return Err(BrowserPoolError::Io(
+                                std::io::ErrorKind::InvalidData.into(),
+                            ));
+                        }
+                        if key.eq_ignore_ascii_case("content-length") {
+                            let n = val
+                                .trim()
+                                .parse::<usize>()
+                                .ok()
+                                .filter(|n| *n <= 64 * 1024)
+                                .ok_or_else(|| {
+                                    std::io::Error::from(std::io::ErrorKind::InvalidData)
+                                })?;
+                            if length.replace(n).is_some() {
+                                return Err(BrowserPoolError::Io(
+                                    std::io::ErrorKind::InvalidData.into(),
+                                ));
+                            }
+                        }
+                    }
+                }
+                if let Some(n) = length {
+                    declared_end = Some(end + 4 + n);
+                    if buf.len() > end + 4 + n {
+                        return Err(BrowserPoolError::Io(std::io::ErrorKind::InvalidData.into()));
+                    }
+                    if buf.len() == end + 4 + n {
+                        break;
+                    }
+                }
             }
         }
 
+        if declared_end.is_some_and(|n| n != buf.len()) {
+            return Err(BrowserPoolError::Io(
+                std::io::ErrorKind::UnexpectedEof.into(),
+            ));
+        }
         parse_http_json_version(&buf, port)
     };
 
@@ -1978,6 +2025,46 @@ impl BrowserSession {
             output: value,
             rejection: None,
         })
+    }
+
+    /// Semantic read, including rendered controls above and below the viewport.
+    /// The isolated world and pinned origin are checked again on each observation.
+    pub async fn outline(&self, query: &str) -> Result<Vec<Value>, BrowserPoolError> {
+        let tab = self.active_tab()?;
+        let raw = self
+            .eval_isolated(
+                tab,
+                include_str!("outline.js"),
+                vec![
+                    json!(tab.origin),
+                    json!(query.chars().take(128).collect::<String>()),
+                ],
+            )
+            .await?;
+        let rows = raw
+            .as_array()
+            .ok_or_else(|| BrowserError::new(BrowserErrorCode::Changed))?;
+        let mut seen = std::collections::HashSet::new();
+        let mut left = 2200usize;
+        let mut out = Vec::new();
+        for row in rows.iter().take(32) {
+            let Some(label) = row["label"].as_str() else {
+                continue;
+            };
+            if label.len() > left
+                || !seen.insert(label)
+                || label.chars().any(char::is_control)
+                || skystrike_core::memory_store::contains_sensitive_memory(label)
+            {
+                continue;
+            }
+            left -= label.len();
+            out.push(json!([row["role"], label, row["where"], row["screens"]]));
+            if out.len() >= 18 {
+                break;
+            }
+        }
+        Ok(out)
     }
 
     async fn eval_isolated(
@@ -3240,6 +3327,97 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "Launches an ephemeral headless Chromium with synthetic page only"]
+    async fn isolated_page_outline_scroll_and_recheck() {
+        let browser = BrowserProcessLauncher::launch(BrowserLaunchConfig {
+            extra_args: vec![
+                "--host-resolver-rules=MAP * ~NOTFOUND".into(),
+                "--no-proxy-server".into(),
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let v = browser.cdp_version();
+        let c = WsCdpClient::connect(&v.web_socket_debugger_url)
+            .await
+            .unwrap();
+        let t = c
+            .send_command("Target.createTarget", json!({"url":"about:blank"}))
+            .await
+            .unwrap();
+        let id = TabId(t["targetId"].as_str().unwrap().to_string());
+        let factory = Arc::new(WsTabCdpFactory::new(v.port));
+        let tab = factory.open_tab_cdp(&id.0).await.unwrap();
+        tab.send_command("Runtime.evaluate",json!({"expression":r#"document.body.innerHTML='<button>Export project</button><input type=password value=hidden><p hidden>Private</p><main style="height:4000px">Notes</main>';scrollTo(0,1800)"#})).await.unwrap();
+        let mut s = BrowserSession::new(
+            SessionId("fixture".into()),
+            "https://example.org",
+            c,
+            factory,
+            1,
+        )
+        .unwrap();
+        // A blank page has a null origin. Bind just this in-memory fixture directly
+        // to its private tab so a real HTTPS site is never contacted.
+        s.tabs.insert(
+            id.clone(),
+            ActiveTab {
+                id: id.clone(),
+                origin: "null".into(),
+                current_url: "about:blank".into(),
+                title: String::new(),
+                policy: s.policy.clone(),
+                cdp: tab,
+                created_epoch_ms: now_epoch_ms(),
+            },
+        );
+        s.active_tab_id = Some(id.clone());
+        let rows = s.outline("export").await.unwrap();
+        assert_eq!(rows[0][2], "above");
+        assert!(!json!(rows).to_string().contains("Private"));
+        assert!(!json!(rows).to_string().contains("hidden"));
+        assert_eq!(
+            s.scroll_to_text("Export project").await.unwrap()["found"],
+            true
+        );
+        assert_eq!(s.outline("export").await.unwrap()[0][2], "visible");
+        s.tabs.get_mut(&id).unwrap().origin = "https://example.org".into();
+        assert!(s.outline("export").await.is_err());
+        browser.terminate();
+    }
+
+    #[tokio::test]
+    async fn probe_completes_before_chromium_closes_the_socket() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0; 1024];
+            let _ = sock.read(&mut buf).await.unwrap();
+            let body = format!(
+                r#"{{"webSocketDebuggerUrl":"ws://127.0.0.1:{port}/devtools/browser/test"}}"#
+            );
+            sock.write_all(
+                format!("HTTP/1.1 200 OK\r\ncontent-length: {}\r\n\r\n", body.len()).as_bytes(),
+            )
+            .await
+            .unwrap();
+            tokio::task::yield_now().await;
+            sock.write_all(body.as_bytes()).await.unwrap();
+            let _ = sock.read(&mut buf).await;
+        });
+        assert_eq!(
+            probe_cdp_json_version(port, Duration::from_millis(500))
+                .await
+                .unwrap()
+                .port,
+            port
+        );
+        server.await.unwrap();
     }
 
     #[tokio::test]

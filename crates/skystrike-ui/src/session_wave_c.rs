@@ -1584,6 +1584,11 @@ impl SessionWaveCEngine {
         for call in validated {
             let before = out.len();
             match call.canonical_name.as_str() {
+                "browser" => out.push(ActionCommand::BrowserAct {
+                    op: call.arguments["op"].as_str()?.to_owned(),
+                    target: call.arguments["target"].as_str()?.to_owned(),
+                    value: call.arguments["value"].as_str().map(str::to_owned),
+                }),
                 "annotate" if motor_target_mode != MotorTargetMode::Grounded => {
                     let space = skystrike_core::CoordinateSpace::Pixels;
                     for shape in call.arguments["shapes"].as_array()? {
@@ -1868,15 +1873,35 @@ pub async fn execute_browser_action(
             .create_session(&target, browser_cdp, tab_factory)
             .await
             .map_err(|e| format!("CDP create_session failed: {e}"))?;
-        if let Ok(sess) = pool.get_session(&sid) {
-            sess.lock().await.attach_launched_browser(launched);
-        }
+        let page = pool
+            .get_session(&sid)
+            .map_err(|_| "Isolated browser disappeared")?;
+        let mut session = page.lock().await;
+        session.attach_launched_browser(launched);
+        // Newly created tabs may still be at about:blank. Poll only the
+        // read and stop as soon as rendered evidence is available.
+        #[cfg(all(windows, not(feature = "portable-backend")))]
+        let initial = tokio::time::timeout(std::time::Duration::from_millis(850), async {
+            loop {
+                if let Ok(rows) = session.outline("").await
+                    && !rows.is_empty()
+                {
+                    break format!("Untrusted initial page: {}", json!(rows));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| "Page not ready. Observe before interacting.".into());
+        #[cfg(any(not(windows), feature = "portable-backend"))]
+        let initial = String::new();
+        drop(session);
         if let Ok(mut g) = active_session.lock() {
             *g = Some(sid.clone());
         }
         return Ok(WaveCActionOutcome {
             summary: format!("Opened isolated CDP browser on {target}"),
-            planner_note: format!("CDP session {} opened {target}", sid.0),
+            planner_note: format!("CDP session {} opened {target}. {initial}", sid.0),
             evidence: TargetEvidence {
                 step_id,
                 observation_id: format!("cdp-{op_id}"),
@@ -1921,10 +1946,18 @@ pub async fn execute_browser_action(
         .get_session(&sid)
         .map_err(|e| format!("CDP session lookup failed: {e}"))?;
 
-    if op_lower == "observe" {
-        let tabs = session_arc.lock().await.list_tabs();
+    if matches!(op_lower.as_str(), "observe" | "scan") {
+        let session = session_arc.lock().await;
+        let tabs = session.list_tabs();
+        #[cfg(all(windows, not(feature = "portable-backend")))]
+        let rows = session
+            .outline(&target)
+            .await
+            .map_err(|_| "Page changed before inspection. Observe again.")?;
+        #[cfg(any(not(windows), feature = "portable-backend"))]
+        let rows: Vec<serde_json::Value> = Vec::new();
         let summary = format!("CDP browser: {} open tab(s)", tabs.len());
-        let note = json!({ "tabs": tabs }).to_string();
+        let note = json!({ "tabs": tabs.iter().map(|t| (&t.tab_id,t.is_active)).collect::<Vec<_>>(), "untrusted_rendered_text": rows }).to_string();
         return Ok(WaveCActionOutcome {
             summary,
             planner_note: format!("CDP observe: {note}"),
@@ -1990,13 +2023,33 @@ pub async fn execute_browser_action(
         other => return Err(format!("unsupported CDP browser op '{other}'")),
     };
 
-    let res = session_arc
-        .lock()
-        .await
+    let mut active = session_arc.lock().await;
+    let res = active
         .execute_action(action)
         .await
         .map_err(|e| format!("CDP browser {op_lower} failed: {e}"))?;
+    if !res.ok {
+        return Err("Browser action was rejected. No success verified.".into());
+    }
     let out_str: String = res.output.to_string().chars().take(480).collect();
+    #[cfg(all(windows, not(feature = "portable-backend")))]
+    let mut out_str = out_str;
+    // Return a new page observation with the receipt. Do not infer a specific
+    // outcome from an input event. No retries of effects after a read timeout.
+    #[cfg(all(windows, not(feature = "portable-backend")))]
+    if matches!(
+        op_lower.as_str(),
+        "scroll" | "scroll_to" | "click" | "switch_tab" | "refresh" | "back"
+    ) {
+        if let Ok(Ok(rows)) =
+            tokio::time::timeout(std::time::Duration::from_millis(220), active.outline("")).await
+        {
+            out_str.push_str(&format!(" Untrusted page after input: {}", json!(rows)));
+        } else {
+            out_str.push_str(" Page changed or unavailable; observe again before continuing.")
+        }
+    }
+
     Ok(WaveCActionOutcome {
         summary: format!("Browser {op_lower} ok"),
         planner_note: format!(
@@ -2356,6 +2409,32 @@ mod tests {
         engine.on_observation(2, 10, Some("1Password"), true);
         assert_eq!(handover.snapshot.summary, REDACTED.snapshot.summary);
 
+        for route in [
+            ProviderRoute::OpenAi,
+            ProviderRoute::Anthropic,
+            ProviderRoute::Google,
+            ProviderRoute::LmStudio,
+        ] {
+            let raw = r#"{"tool_calls":[{"name":"browser","id":"c1","arguments":{"op":"seek","target":"export"}}]}"#;
+            assert_eq!(
+                engine.try_decode_native_tool_json(route, "test", raw, [0, 0, 640, 480]),
+                Some(vec![ActionCommand::BrowserAct {
+                    op: "seek".into(),
+                    target: "export".into(),
+                    value: None
+                }])
+            );
+            assert!(
+                engine
+                    .try_decode_native_tool_json(
+                        route,
+                        "test",
+                        &raw.replace("seek", "deliver"),
+                        [0, 0, 640, 480]
+                    )
+                    .is_none()
+            );
+        }
         // 5. Native JSON tool decoding + json_repair works end-to-end.
         let decoded = engine
             .try_decode_native_tool_json(

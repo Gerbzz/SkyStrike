@@ -25,6 +25,7 @@ pub mod connect;
 pub mod context_privacy;
 pub mod desktop_backend;
 pub mod file_ops;
+pub mod handoff;
 pub mod hold;
 pub mod i18n;
 pub mod instant;

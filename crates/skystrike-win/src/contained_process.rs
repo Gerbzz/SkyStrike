@@ -393,11 +393,20 @@ impl ContainedCommand {
         self
     }
 
+    fn inherited_env(
+        vars: impl Iterator<Item = (OsString, OsString)>,
+    ) -> BTreeMap<OsString, OsString> {
+        // Windows can add hidden drive-directory entries (=C:, =D:) and
+        // other shell bookkeeping. They are not caller-settable variables.
+        vars.filter(|(k, _)| !k.is_empty() && !k.to_string_lossy().contains('='))
+            .collect()
+    }
+
     fn effective_env(&self) -> BTreeMap<OsString, OsString> {
         let mut map = if self.clear_env {
             BTreeMap::new()
         } else {
-            std::env::vars_os().collect()
+            Self::inherited_env(std::env::vars_os())
         };
         for (k, v) in &self.envs {
             map.insert(k.clone(), v.clone());
@@ -1196,6 +1205,23 @@ mod tests {
         assert_eq!(resolved.path().parent(), Some(sys32.as_path()));
         assert!(resolved.path().is_file());
         assert!(TrustedExe::resolve_system32("definitely_not_a_system_tool_xyz.exe").is_err());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn inherited_hidden_entries_do_not_prevent_child_startup() {
+        let mut env = ContainedCommand::inherited_env(
+            [
+                ("=C:".into(), "path".into()),
+                ("=ExitCode".into(), "0".into()),
+                ("PATH".into(), "x".into()),
+            ]
+            .into_iter(),
+        );
+        assert_eq!(env.len(), 1);
+        assert!(build_unicode_env_block(&env).is_ok());
+        env.insert("bad=override".into(), "value".into());
+        assert!(build_unicode_env_block(&env).is_err());
     }
 
     #[cfg(windows)]

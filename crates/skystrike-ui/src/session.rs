@@ -2524,6 +2524,7 @@ struct Loaded {
     silero: Option<SileroNeuralVad>,
 }
 enum Event {
+    Reflex(u64, FrameTicket, crate::reflex::Query, Option<(i32, i32)>),
     DesktopAttempt(
         u64,
         ProviderRoute,
@@ -3157,7 +3158,12 @@ struct QueuedTask {
     displayed: Option<BadgeTarget>,
 }
 
+#[path = "session_tools.rs"]
+mod tools;
 struct Session {
+    seek: Option<(crate::scout::Search, String, Instant)>,
+    review_file: Option<tools::FileReview>,
+    approved_file: Option<tools::FileReview>,
     s: LiveSessionSnapshot,
     live: bool,
     _antigravity_guard: WarmAntigravityGuard,
@@ -3319,6 +3325,9 @@ impl Session {
             turn_task_tier: TaskTier::FastUi,
             last_cmd_was_type: false,
             auto_scroll_task: None,
+            seek: None,
+            review_file: None,
+            approved_file: None,
             local_lookup: None,
             pending_deictic_target: None,
             work_verified_ok: false,
@@ -6070,6 +6079,10 @@ impl Session {
                             None,
                         );
                         self.append(message);
+                        if self.seek.is_some() && matches!(cmd, ActionCommand::Scroll { .. }) {
+                            self.request_search_view();
+                            return;
+                        }
                         let consecutive_canvas_stroke = self.live
                             && self.s.mode == AgentMode::Drive
                             && matches!(
@@ -6517,6 +6530,78 @@ impl Session {
             }
             Event::PartialLiveHeard(utt_gen, Ok(output)) if utt_gen == self.audio.utterance_gen => {
                 let _ = self.try_dispatch_live_leading_clause(&output);
+            }
+            Event::Reflex(id, ticket, q, point) if id == self.turn && self.s.busy => {
+                self.task = None;
+                if self.hooks.is_aborted()
+                    || self.hooks.turn_cancel_gen() != self.turn_cancel_gen
+                    || self.hooks.physical_takeover_detected()
+                    || self.s.mode != AgentMode::Drive
+                    || self.s.safe_check
+                    || self.foreground_protection_state().1
+                    || self.s.private_target.is_some()
+                    || !ticket.current(self.audio.frame_generation, self.origin)
+                    || capture_foreground_window(std::process::id())
+                        .as_ref()
+                        .map(target_id)
+                        != self.origin
+                {
+                    self.cancel_turn(DRIFT);
+                    return;
+                }
+                let Some((x, y)) = point.filter(|&(x, y)| {
+                    !point_on_own_process(x, y) && point_on_target(x, y, self.origin)
+                }) else {
+                    self.finish(
+                        "No unique shape in the active window. No click sent.".into(),
+                        true,
+                    );
+                    return;
+                };
+                self.s.turn_log[0].latency.fast_path = true;
+                self.s.turn_log[0].path_summary = "Local visual search".into();
+                if q.click {
+                    self.desktop.poll(&mut self.s);
+                    self.original_elements = self.s.latest_ui_elements.clone();
+                    let mut controls =
+                        self.original_elements.iter().enumerate().filter(|(_, e)| {
+                            let [l, t, r, b] = e.bounds;
+                            let (cx, cy) = e.center();
+                            (l..r).contains(&x)
+                                && (t..b).contains(&y)
+                                && cx.abs_diff(x) <= 6
+                                && cy.abs_diff(y) <= 6
+                                && matches!(
+                                    e.control_type.as_str(),
+                                    "Button" | "Hyperlink" | "CheckBox" | "RadioButton"
+                                )
+                        });
+                    if let Some((i, _)) = controls.next()
+                        && controls.next().is_none()
+                        && resolve_numbered_target(i + 1, &self.original_elements).is_some()
+                    {
+                        self.plan
+                            .push_back(ActionCommand::ClickElement { id: i + 1 });
+                        self.advance();
+                        return;
+                    }
+                }
+                let ann = OverlayAnnotation::strike_circle(
+                    format!("shape-{id}"),
+                    x as f32,
+                    y as f32,
+                    36.,
+                );
+                self.s.pending_annotations = vec![ann.clone()];
+                self.show_timed_annotations(vec![ann], DEFAULT_ANNOTATION_DURATION_S);
+                self.finish(
+                    if q.click {
+                        "Marked it. I couldn't verify a clickable control.".into()
+                    } else {
+                        "Marked it.".into()
+                    },
+                    true,
+                );
             }
             Event::PreCapturedVision(ticket, cap) => {
                 if ticket.generation == self.audio.frame_generation {
@@ -7308,6 +7393,16 @@ impl Session {
                 self.audio.vad_silence_ms = self.audio.vad_silence_ms.saturating_add(chunk_ms);
             }
         }
+        if vad_active
+            && chunk_voiced
+            && self
+                .audio
+                .pre_captured_vision
+                .as_ref()
+                .is_some_and(|(ticket, _, _)| ticket.started.elapsed() > Duration::from_millis(460))
+        {
+            self.maybe_pre_capture_vision();
+        }
         for signal in signals {
             match signal {
                 VadSignal::SpeechStart => {
@@ -7905,6 +8000,11 @@ impl Session {
                         format!("Verified {app} is active")
                     });
                 }
+                if self.seek.is_some() {
+                    self.desktop.refreshing = None;
+                    self.observe_search_view();
+                    return true;
+                }
                 // Numbered controls remain bound to what the planner saw. A fresh
                 // capture may reorder them or show an entirely different window.
                 self.advance();
@@ -8078,6 +8178,9 @@ impl Session {
     }
     fn cancel_turn(&mut self, message: &str) {
         self.discard_speech_frame();
+        self.seek = None;
+        self.review_file = None;
+        self.approved_file = None;
         self.local_lookup = None;
         self.pending_deictic_target = None;
         if self.s.busy {
@@ -8518,6 +8621,23 @@ impl Session {
             return;
         }
         self.pending_deictic_target = None;
+        if self.live
+            && self.s.mode == AgentMode::Drive
+            && self
+                .instant
+                .active_app
+                .as_deref()
+                .is_some_and(skystrike_core::instant::is_browser_app)
+            && let Some(target) = crate::scout::local(text)
+        {
+            self.plan.push_back(ActionCommand::BrowserAct {
+                op: "seek".into(),
+                target,
+                value: None,
+            });
+            self.advance();
+            return;
+        }
         let instant = match_instant(text, &self.instant);
         if instant.is_none() && is_cursor_click(text) {
             self.finish("Cursor position unavailable. No click sent.".into(), false);
@@ -8563,7 +8683,7 @@ impl Session {
         if let Some(cmd) = instant {
             self.s.turn_log[0].latency.fast_path = true;
             self.plan.push_back(cmd);
-        } else if self.try_dispatch_instant_ui_target(text) {
+        } else if self.start_visual_search(text) || self.try_dispatch_instant_ui_target(text) {
             return;
         } else if let Some(plan) = parse_direct_commands(text) {
             self.s.turn_log[0].path_summary = "Direct local command".into();
@@ -8606,6 +8726,112 @@ impl Session {
             + 1;
         resolve_numbered_target(id, &self.s.latest_ui_elements)?;
         Some(ActionCommand::ClickElement { id })
+    }
+
+    fn start_visual_search(&mut self, text: &str) -> bool {
+        let Some(q) = crate::reflex::Query::parse(text) else {
+            return false;
+        };
+        let Some(target) = self.origin else {
+            return false;
+        };
+        if !self.live
+            || self.s.mode != AgentMode::Drive
+            || self.s.private_target.is_some()
+            || self.s.safe_check
+            || self.attached.is_some()
+            || self.foreground_protection_state().1
+        {
+            return false;
+        }
+        let Ok(rt) = tokio::runtime::Handle::try_current() else {
+            return false;
+        };
+        let generation = self.audio.frame_generation;
+        let prior = self
+            .audio
+            .pre_captured_vision
+            .take()
+            .filter(|(t, _, _)| t.current(generation, Some(target)));
+        let (id, tx, hooks, cancel) = (
+            self.turn,
+            self.events.clone(),
+            self.hooks.clone(),
+            self.turn_cancel_gen,
+        );
+        self.s.status_message = "Locating shape locally…".into();
+        // UIA and the GPU initialize independently. Only a fresh, stable control may be actuated.
+        self.desktop.request(target.hwnd);
+        self.task = Some(
+            rt.spawn(async move {
+                static DEVICE: tokio::sync::OnceCell<tokio::sync::Mutex<crate::reflex::Detector>> =
+                    tokio::sync::OnceCell::const_new();
+                let device = DEVICE
+                    .get_or_init(|| async {
+                        tokio::sync::Mutex::new(crate::reflex::Detector::warm().await)
+                    })
+                    .await;
+                let run = tokio::task::spawn_blocking(move || {
+                    let mut detector = device.blocking_lock();
+                    let infer = |detector: &mut crate::reflex::Detector,
+                                 cap: &DesktopVisionCapture| {
+                        if cap.frame.secure_desktop_active || cap.frame.is_private_mode {
+                            return None;
+                        }
+                        let img = image::load_from_memory(&cap.frame.jpeg_bytes)
+                            .ok()?
+                            .to_rgb8();
+                        let (x, y) = detector.locate(&img, id, q)?;
+                        Some(
+                            VisionGeometry::from_capture(cap)
+                                .map_frame_px_to_screen(x as i32, y as i32),
+                        )
+                    };
+                    if let Some((t, cap, _)) = prior
+                        && t.current(generation, Some(target))
+                    {
+                        let _ = infer(&mut detector, &cap);
+                    }
+                    let ticket = FrameTicket {
+                        generation,
+                        target,
+                        started: Instant::now(),
+                    };
+                    let result = (|| {
+                        if hooks.is_aborted()
+                            || hooks.turn_cancel_gen() != cancel
+                            || capture_foreground_window(std::process::id())
+                                .as_ref()
+                                .map(target_id)
+                                != Some(target)
+                        {
+                            return None;
+                        }
+                        let (cap, _) = capture_desktop_vision_with_fingerprint(
+                            primary_or_cursor_monitor_rect(),
+                            1280,
+                            76,
+                        )
+                        .ok()?;
+                        infer(&mut detector, &cap)
+                    })();
+                    detector.forget();
+                    (ticket, result)
+                })
+                .await;
+                let (ticket, point) = run.unwrap_or((
+                    FrameTicket {
+                        generation,
+                        target,
+                        started: Instant::now(),
+                    },
+                    None,
+                ));
+                let _ = tx.send(Event::Reflex(id, ticket, q, point));
+            })
+            .abort_handle(),
+        );
+        true
     }
 
     fn try_dispatch_instant_ui_target(&mut self, text: &str) -> bool {
@@ -8747,16 +8973,17 @@ impl Session {
             ActionCommand::BrowserAct { op, target, .. } => {
                 let cursor = current_cursor_pos().unwrap_or((0, 0));
                 match op.trim().to_ascii_lowercase().as_str() {
-                    "open" | "new_tab" => PolicyAction::OpenUrl {
+                    "open" | "new_tab" | "download" => PolicyAction::OpenUrl {
                         url: target.clone(),
                     },
                     "click" => PolicyAction::Click { at: cursor },
                     "type" | "select" => PolicyAction::Text,
-                    "scroll" | "scroll_to" => PolicyAction::Scroll { at: cursor },
+                    "scroll" | "scroll_to" | "seek" => PolicyAction::Scroll { at: cursor },
                     "back" | "refresh" | "switch_tab" | "close_tab" | "close" => {
                         PolicyAction::FocusWindow
                     }
-                    "observe" | "options" => PolicyAction::ReadOnly,
+                    "observe" | "options" | "scan" => PolicyAction::ReadOnly,
+                    "deliver" => PolicyAction::Text,
                     _ => PolicyAction::Click { at: cursor },
                 }
             }
@@ -9231,7 +9458,35 @@ impl Session {
                 format!("{title} ({})", t.process_name)
             }
         });
-        let prior_steps = self.round_steps.clone();
+        // Keep receipts, but expire superseded untrusted page excerpts so the
+        // request does not keep sending every page on every follow-up.
+        let prior_steps: Vec<_> = self
+            .round_steps
+            .iter()
+            .enumerate()
+            .map(|(i, entry)| {
+                if i + 2 < self.round_steps.len() {
+                    for marker in [
+                        " Untrusted page after input:",
+                        " Untrusted initial page:",
+                        " Untrusted page labels only:",
+                        "CDP observe:",
+                    ] {
+                        if let Some((head, _)) = entry.split_once(marker) {
+                            return format!("{head} [older page observation omitted]");
+                        }
+                    }
+                }
+                entry.clone()
+            })
+            .collect();
+        let tools_hint = tools::shared_tools(
+            text,
+            self.instant
+                .active_app
+                .as_deref()
+                .is_some_and(skystrike_core::instant::is_browser_app),
+        );
         let request_text = text.to_owned();
         let history: Vec<_> = self
             .history
@@ -9293,10 +9548,20 @@ impl Session {
         } else {
             None
         };
+        // A clean previous plan can reserve an isolated worker while tools are
+        // running. Only supply the next prompt after receipts and policy checks.
+        let standby = self
+            .reviewer_standby
+            .take()
+            .filter(|_| {
+                capture_live_vision
+                    && self.s.active_model.route == Some(ProviderRoute::ChatGptCodex)
+                    && !self.foreground_protection_state().1
+            })
+            .or_else(|| self.stage_codex(capture_live_vision));
         self.reset_stream_state();
         self.discard_speech_frame();
         let provider_client = self.provider_client.clone();
-        let standby = self.stage_codex(capture_live_vision);
         let (id, tx) = (self.turn, self.events.clone());
         self.task = Some(
             tokio::spawn(async move {
@@ -9489,6 +9754,7 @@ impl Session {
                         format!("{base}{desktop_context}{diff_notes}")
                     }
                 });
+                let ui_controls=format!("{ui_controls}{tools_hint}");
                 let mut prompt = format!("User request: {request_text}");
                 if round > 1 && !prior_steps.is_empty() {
                     prompt.push_str(&format!(
@@ -9920,6 +10186,9 @@ impl Session {
         self.discard_speech_frame();
         self.clear_draft();
         self.reviewer_standby = None;
+        self.seek = None;
+        self.review_file = None;
+        self.approved_file = None;
         self.local_lookup = None;
         self.settle_attached(false);
         self.desktop_replay = Default::default();
@@ -10204,6 +10473,87 @@ impl Session {
                 self.show_timed_annotations(vec![ann], DEFAULT_ANNOTATION_DURATION_S);
             }
             _ => {}
+        }
+    }
+
+    fn request_search_view(&mut self) {
+        self.desktop.refreshing = self.origin.and_then(|w| self.desktop.request(w.hwnd));
+        if self.desktop.refreshing.is_none() {
+            self.cancel_turn(NO_WINDOW)
+        } else {
+            self.s.status_message = "Scanning the current page…".into()
+        }
+    }
+    fn observe_search_view(&mut self) {
+        use crate::scout::Step;
+        let Some((mut search, title, start)) = self.seek.take() else {
+            return;
+        };
+        if !self.s.busy
+            || self.s.mode != AgentMode::Drive
+            || self.s.safe_check
+            || self.s.private_target.is_some()
+            || self.hooks.is_aborted()
+            || self.hooks.physical_takeover_detected()
+            || self.hooks.turn_cancel_gen() != self.turn_cancel_gen
+            || self.foreground_protection_state().1
+            || start.elapsed() > Duration::from_secs(6)
+            || self
+                .desktop
+                .target
+                .as_ref()
+                .is_none_or(|t| t.title != title || Some(target_id(t)) != self.origin)
+            || capture_foreground_window(std::process::id())
+                .as_ref()
+                .map(target_id)
+                != self.origin
+        {
+            self.cancel_turn(DRIFT);
+            return;
+        }
+        let step = search.observe(&self.s.latest_ui_elements);
+        self.original_elements = self.s.latest_ui_elements.clone();
+        match step {
+            Step::End { found, note } => {
+                self.run_evidence(
+                    self.turn,
+                    if found {
+                        "Located matching text".into()
+                    } else {
+                        "Search stopped without a visible match".into()
+                    },
+                    !found,
+                );
+                if self.model_turn {
+                    self.round_steps.push(note);
+                    self.round_mutated = true;
+                    self.advance()
+                } else {
+                    self.s.turn_log[0].latency.fast_path = true;
+                    self.finish(
+                        if found {
+                            "Found it on this page.".into()
+                        } else {
+                            "No visible match in the area I could read.".into()
+                        },
+                        true,
+                    )
+                }
+            }
+            Step::Refresh => {
+                self.seek = Some((search, title, start));
+                self.request_search_view();
+            }
+            Step::Scroll(dy) => {
+                self.seek = Some((search, title, start));
+                self.plan.push_back(ActionCommand::Scroll {
+                    x: None,
+                    y: None,
+                    dx: 0,
+                    dy,
+                });
+                self.advance();
+            }
         }
     }
 
@@ -10537,6 +10887,42 @@ impl Session {
                 self.plan.pop_front();
                 continue;
             }
+            if let BrowserAct { op, target, .. } = &cmd
+                && op == "seek"
+            {
+                if self.plan.len() != 1
+                    || self.attached.is_some()
+                    || !self.live
+                    || self.s.safe_check
+                    || self.s.mode != AgentMode::Drive
+                    || self.s.private_target.is_some()
+                    || self.foreground_protection_state().1
+                    || !matches!(decision, SafetyDecision::Allow)
+                {
+                    self.cancel_turn(
+                        "Page search requires a separate Drive step in the active browser.",
+                    );
+                    return;
+                }
+                let Some(window) = self.desktop.target.as_ref().filter(|t| {
+                    Some(target_id(t)) == self.origin
+                        && skystrike_core::instant::is_browser_app(&t.process_name)
+                }) else {
+                    self.cancel_turn(NO_WINDOW);
+                    return;
+                };
+                let Some(search) = crate::scout::Search::new(target) else {
+                    self.cancel_turn("Use a short search phrase.");
+                    return;
+                };
+                self.seek = Some((search, window.title.clone(), Instant::now()));
+                if self.model_turn && self.reviewer_standby.is_none() {
+                    self.reviewer_standby = self.stage_codex(true);
+                }
+                self.plan.clear();
+                self.request_search_view();
+                return;
+            }
             if let Zoom { x, y, w, h } = &cmd {
                 let vision = self
                     .last_vision
@@ -10663,6 +11049,45 @@ impl Session {
                         "Attached action requires manual review. No input sent.".into(),
                         false,
                     );
+                    return;
+                }
+                if tools::file_action(&cmd) {
+                    if !self.live
+                        || self.s.safe_check
+                        || self.s.mode != AgentMode::Drive
+                        || self.s.private_target.is_some()
+                        || self.foreground_protection_state().1
+                    {
+                        self.cancel_turn("File transfer needs a live, unrestricted Drive session.");
+                        return;
+                    }
+                    let review = match tools::FileReview::prepare(&cmd) {
+                        Ok(r) => r,
+                        Err(reason) => {
+                            self.cancel_turn(reason);
+                            return;
+                        }
+                    };
+                    let prompt = self
+                        .desktop
+                        .gate
+                        .arm_pending_confirmation(
+                            cmd,
+                            review.label.clone(),
+                            reason,
+                            self.hooks.f8_approval_seq(),
+                        )
+                        .map(|p| Confirmation {
+                            prompt_id: p.id,
+                            application: None,
+                            target_summary: p.target_summary.clone(),
+                            reason: p.reason.clone(),
+                            is_typing: false,
+                        })
+                        .filter(|c| c.fits_overlay(crate::overlay::virtual_desktop_bounds().2))
+                        .ok_or("Full file review does not fit. No file created.");
+                    self.review_file = Some(review);
+                    self.request_confirmation(prompt, baselines);
                     return;
                 }
                 let f8 = self.hooks.f8_approval_seq();
@@ -10985,6 +11410,16 @@ impl Session {
             self.cancel_turn(DRIFT);
             return;
         }
+        if tools::file_action(&p.action) {
+            self.approved_file = self
+                .review_file
+                .take()
+                .filter(|r| r.command == p.action && self.plan.front() == Some(&p.action));
+            if self.approved_file.is_none() {
+                self.cancel_turn(DRIFT);
+                return;
+            }
+        }
         let approved = safety::is_coordinate_gesture(&p.action).then_some(p.targets);
         self.execute(p.action, baselines, approved);
     }
@@ -11141,6 +11576,26 @@ impl Session {
             );
             return;
         }
+        // Overlap setup, never effects: the reserved isolated child has neither
+        // a screenshot nor a request. Its next input depends on the actual receipt.
+        if self.model_turn
+            && self.s.mode == AgentMode::Drive
+            && self.reviewer_standby.is_none()
+            && self.s.active_model.route == Some(ProviderRoute::ChatGptCodex)
+            && self.round < MAX_AGENT_ROUNDS
+            && self.plan.len() == 1
+            && matches!(
+                cmd,
+                ActionCommand::BrowserAct { .. }
+                    | ActionCommand::Scroll { .. }
+                    | ActionCommand::ClickElement { .. }
+                    | ActionCommand::LaunchApp { .. }
+                    | ActionCommand::Click { .. }
+                    | ActionCommand::FocusWindow { .. }
+            )
+        {
+            self.reviewer_standby = self.stage_codex(true);
+        }
         let expected_window_title = match &cmd {
             ActionCommand::ExpectWindow { title, .. } | ActionCommand::FocusWindow { title } => {
                 Some(title.as_str())
@@ -11186,6 +11641,42 @@ impl Session {
                     );
                 }
                 ActionCommand::BrowserAct { op, target, value } => {
+                    if matches!(
+                        op.trim().to_ascii_lowercase().as_str(),
+                        "download" | "deliver"
+                    ) {
+                        let Some(review) = self
+                            .approved_file
+                            .take()
+                            .filter(|r| self.plan.front() == Some(&r.command))
+                        else {
+                            self.cancel_turn("No physical approval for file handoff.");
+                            return;
+                        };
+                        if self.s.mode != AgentMode::Drive
+                            || self.s.safe_check
+                            || self.foreground_protection_state().1
+                            || self.attached.is_some()
+                        {
+                            self.cancel_turn(DRIFT);
+                            return;
+                        }
+                        let generation = self.turn_cancel_gen;
+                        self.task = Some(
+                            tokio::spawn(async move {
+                                let res = review
+                                    .run(step_id, || {
+                                        !hooks.is_aborted()
+                                            && !hooks.physical_takeover_detected()
+                                            && hooks.turn_cancel_gen() == generation
+                                    })
+                                    .await;
+                                let _ = tx.send(Event::WaveCExecuted(id, res));
+                            })
+                            .abort_handle(),
+                        );
+                        return;
+                    }
                     let pool = Arc::clone(&self.wave_c.browser_pool);
                     let active = Arc::clone(&self.wave_c.active_browser_session);
                     let op_id = self.wave_c.next_op_id("cdp");
@@ -14279,6 +14770,76 @@ mod tests {
         }
     }
 
+    #[test]
+    fn discovery_reaches_typed_and_native_model_session_and_file_review_is_mandatory() {
+        for (route, reply) in [
+            (
+                ProviderRoute::ChatGptCodex,
+                "<actions>browser seek \"export\"</actions>",
+            ),
+            (
+                ProviderRoute::OpenAi,
+                r#"{"tool_calls":[{"id":"one","name":"browser","arguments":{"op":"seek","target":"export"}}]}"#,
+            ),
+            (
+                ProviderRoute::Anthropic,
+                r#"{"tool_calls":[{"id":"two","name":"browser","arguments":{"op":"seek","target":"export"}}]}"#,
+            ),
+            (
+                ProviderRoute::Google,
+                r#"{"tool_calls":[{"id":"three","name":"browser","arguments":{"op":"seek","target":"export"}}]}"#,
+            ),
+        ] {
+            let mut s = actor();
+            s.s.mode = AgentMode::DryRun;
+            s.s.settings.active_model = verified(route);
+            s.submit("say test", "Typed", 0.);
+            s.s.turn_log[0].action_summary.clear();
+            s.s.thinking_summary = Some("planning".into());
+            s.s.busy = true;
+            s.event(Event::Planned(
+                s.turn,
+                Ok(StreamCompletionResult {
+                    text: reply.into(),
+                    completed_cleanly: true,
+                    latency_ms: 1,
+                    served_model: s.s.active_model.model_id.clone(),
+                }),
+            ));
+            let row = &s.s.turn_log[0];
+            assert_eq!(row.commands_executed, 0);
+            assert!(
+                row.action_summary.contains("seek") && row.action_summary.contains("export"),
+                "{route:?}: {}",
+                row.action_summary
+            );
+            let file =
+                parse_action_line("browser deliver \"example.json\" \"Project/example.json\"")
+                    .unwrap();
+            assert!(tools::file_action(&file));
+            for permission in [
+                safety::PermissionMode::Turbo,
+                safety::PermissionMode::Auto,
+                safety::PermissionMode::RequestReview,
+            ] {
+                assert!(matches!(
+                    s.desktop.gate.evaluate_in_app(
+                        AgentMode::Drive,
+                        permission,
+                        &file,
+                        &[],
+                        None,
+                        None
+                    ),
+                    SafetyDecision::RequireConfirm { .. }
+                ));
+            }
+            assert!(matches!(
+                s.desktop.gate.evaluate(AgentMode::Guide, &file),
+                SafetyDecision::Block { .. }
+            ));
+        }
+    }
     #[test]
     fn truncated_streams_and_mixed_prose_do_not_run_embedded_actions() {
         let mut session = actor();

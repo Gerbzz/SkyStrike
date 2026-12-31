@@ -98,7 +98,7 @@ fn patterns() -> &'static InstantPatterns {
                 r"(?i)^(?:(search\s+youtube\s+for|youtube)|(google|search\s+google\s+for|look\s+up|search\s+the\s+web\s+for))\s+(.+)$",
             ),
             open_cmd: rx(
-                r"(?i)^(?:open(?:\s+up)?|launch|switch\s+to|focus(?:\s+on)?|bring\s+up|abrir|ouvrir|[oö]ffnen)\s+(?:the\s+|my\s+)?([a-z0-9 ._'&/-]{1,60})$",
+                r"(?i)^(?:open(?:\s+up)?|launch|pull\s+up|fire\s+up|start\s+up|switch\s+to|focus(?:\s+on)?|bring\s+up|abrir|ouvrir|[oö]ffnen)\s+(?:the\s+|my\s+)?([a-z0-9 ._'&/-]{1,60})$",
             ),
             close_app_cmd: rx(
                 r"(?i)^(?:close(?:\s+out(?:\s+of)?)?|exit(?:\s+out(?:\s+of)?)?|quit)\s+(?:the\s+|my\s+)?([a-z0-9 ._'&-]{2,48})$",
@@ -126,6 +126,9 @@ pub fn warmup_instant_grammar() {
     let _ = patterns();
 }
 
+pub fn is_browser_app(name: &str) -> bool {
+    is_browser(Some(name))
+}
 fn is_browser(app: Option<&str>) -> bool {
     let Some(name) = app else {
         return false;
@@ -633,6 +636,21 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         });
     }
 
+    if is_browser(ctx.active_app.as_deref()) {
+        let normalized = clean.to_ascii_lowercase();
+        let combo = match normalized.as_str() {
+            "take me back a tab" | "go back one tab" | "one tab left" => "ctrl+shift+tab",
+            "take me forward a tab" | "go forward one tab" | "one tab right" => "ctrl+tab",
+            "go back a page" | "take me back a page" => "alt+left",
+            "go forward a page" | "take me forward a page" => "alt+right",
+            _ => "",
+        };
+        if !combo.is_empty() {
+            return Some(ActionCommand::Press {
+                combo: combo.to_string(),
+            });
+        }
+    }
     if pats.undo.is_match(&clean) {
         return Some(ActionCommand::Press {
             combo: "ctrl+z".into(),
@@ -2403,6 +2421,9 @@ mod tests {
             ("launch chrome", "chrome"),
             ("open up chrome", "chrome"),
             ("open discord", "discord:"),
+            ("Could you pull up Discord?", "discord:"),
+            ("fire up calculator", "calc"),
+            ("start up Spotify", "spotify:"),
             ("open Discord App", "discord:"),
             (
                 "Hey Sky Strike, can you open up the Dis Cord application for me?",

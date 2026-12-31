@@ -1433,6 +1433,10 @@ pub fn parse_action_line_in_space(
                     | "select"
                     | "scroll"
                     | "scroll_to"
+                    | "scan"
+                    | "seek"
+                    | "download"
+                    | "deliver"
                     | "back"
                     | "refresh"
                     | "options"
@@ -1458,7 +1462,13 @@ pub fn parse_action_line_in_space(
                     let dy = parse_i32("browser", &unquote(&tokens[2]))?;
                     (format!("{dx},{dy}"), None)
                 }
-                "type" | "select" => {
+                "download" | "deliver" if tokens.len() != 3 => {
+                    return Err(DslError::InvalidArgs(
+                        "browser".into(),
+                        "Expected exactly two quoted arguments".into(),
+                    ));
+                }
+                "type" | "select" | "download" | "deliver" => {
                     if tokens.len() < 3 {
                         return Err(DslError::InvalidArgs(
                             "browser".into(),

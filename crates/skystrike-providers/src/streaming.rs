@@ -622,6 +622,7 @@ impl StreamingProviderClient {
                 d["name"].as_str(),
                 Some(
                     "click"
+                        | "browser"
                         | "text"
                         | "key"
                         | "wait"
@@ -2308,6 +2309,7 @@ mod tests {
                 http.contains("\"max_tokens\":1024")
                     && http.contains("\"tools\":")
                     && http.contains("\"click\"")
+                    && http.contains("\"browser\"")
                     && http.contains("\"stream\":false")
             );
             if served == "other" {

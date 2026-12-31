@@ -17,6 +17,8 @@ pub mod overlay_guard;
 pub mod palette;
 #[cfg(any(not(windows), feature = "portable-backend"))]
 pub mod portable_backend;
+pub mod reflex;
+mod scout;
 pub mod session;
 pub mod session_wave_c;
 pub mod snapshot;

@@ -877,6 +877,12 @@ pub fn desktop_tool_declarations(
 
     let mut tools = vec![
         func(
+            "browser",
+            "Standalone step. seek searches current window by keywords. open starts an isolated browser. scan, scroll_to and click use that isolated page. download takes a public URL and known SHA-256. deliver takes a Downloads data filename and new Documents subpath. File changes require user review.",
+            json!({"op":{"type":"string","enum":["seek","open","scan","scroll_to","click","download","deliver"]},"target":{"type":"string","minLength":1},"value":{"type":"string"}}),
+            &["op", "target"],
+        ),
+        func(
             "finish",
             "End the task with status completed or blocked and a concise summary. Must be called standalone.",
             json!({
@@ -1419,6 +1425,31 @@ fn validate_single_call(
 
     // Enforce tool-specific invariants.
     match canonical {
+        "browser" => {
+            let op = obj.get("op").and_then(Value::as_str).unwrap_or_default();
+            let valid = |s: &Value| {
+                s.as_str().is_some_and(|s| {
+                    !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
+                })
+            };
+            let extra = matches!(op, "download" | "deliver");
+            if batch_len != 1
+                || !matches!(
+                    op,
+                    "open" | "scan" | "scroll_to" | "click" | "seek" | "download" | "deliver"
+                )
+                || !obj.get("target").is_some_and(valid)
+                || match obj.get("value") {
+                    Some(v) => !extra || !valid(v),
+                    None => extra,
+                }
+            {
+                return Err(SingleCallError {
+                    code: INVALID_TOOL_ARGS_CODE,
+                    message: "Use one browser operation with the correct arguments.".into(),
+                });
+            }
+        }
         "annotate" => {
             let Some(shapes) = obj.get("shapes").and_then(Value::as_array) else {
                 return Err(SingleCallError {

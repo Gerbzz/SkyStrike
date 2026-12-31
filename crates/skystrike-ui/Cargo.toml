@@ -9,6 +9,7 @@ rust-version.workspace = true
 [features]
 default = []
 portable-backend = []
+full-renderers = ["eframe/wgpu"]
 
 [dependencies]
 cosmic-text = "0.16"
@@ -32,6 +33,7 @@ tracing.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 skystrike-win.workspace = true
+wgpu = { workspace = true, features = ["dx12"] }
 windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
@@ -40,3 +42,13 @@ windows = { workspace = true, features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+# Retain native GPU compute and the existing separate Glow/OpenGL fallback.
+[target.'cfg(target_os = "macos")'.dependencies]
+wgpu = { workspace = true, features = ["metal"] }
+
+[target.'cfg(all(not(windows), not(target_os = "macos")))'.dependencies]
+wgpu = { workspace = true, features = ["vulkan"] }
+
+[dev-dependencies]
+base64.workspace = true

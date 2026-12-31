@@ -20,6 +20,17 @@ fn public(a: std::net::Ipv4Addr) -> bool {
         )
 }
 pub async fn download_verified(url: &str, dest: &Path, sha: &str) -> Result<u64> {
+    download_with_check(url, dest, sha, || true).await
+}
+pub async fn download_with_check(
+    url: &str,
+    dest: &Path,
+    sha: &str,
+    authorized: impl Fn() -> bool,
+) -> Result<u64> {
+    if !authorized() {
+        return Err(BAD.into());
+    }
     let url = browser_url(url).ok_or(BAD)?;
     let origin = url_origin(&url).ok_or(BAD)?;
     let host = &origin[8..];
@@ -82,7 +93,7 @@ pub async fn download_verified(url: &str, dest: &Path, sha: &str) -> Result<u64>
         page.send_command("Page.navigate", json!({"url":url}))
             .await
             .map_err(|_| BAD)?;
-        let r = receive(&mut events, &url, &folder, dest, sha).await;
+        let r = receive(authorized, &mut events, &url, &folder, dest, sha).await;
         page.detach();
         r
     })
@@ -91,6 +102,7 @@ pub async fn download_verified(url: &str, dest: &Path, sha: &str) -> Result<u64>
     res.map_err(|_| "Download timed out")?
 }
 async fn receive(
+    authorized: impl Fn() -> bool,
     rx: &mut tokio::sync::broadcast::Receiver<Value>,
     url: &str,
     folder: &Path,
@@ -180,9 +192,10 @@ async fn receive(
         TransferBroker::new(dest)
             .and_then(|broker| {
                 broker.publish(folder, &entries, || {
-                    r.sha256
-                        .as_deref()
-                        .is_some_and(|s| s.eq_ignore_ascii_case(sha))
+                    authorized()
+                        && r.sha256
+                            .as_deref()
+                            .is_some_and(|s| s.eq_ignore_ascii_case(sha))
                 })
             })
             .map_err(|_| "Cannot publish. Inspect the transfer receipt before trying again.")?;
@@ -224,7 +237,14 @@ async fn cdp_socket_events_publish_only_the_digest_bound_file() {
     let dest = root.join("final");
     let n = tokio::time::timeout(
         Duration::from_secs(2),
-        receive(&mut rx, url, &root, &dest, &sha256_hex(b"verified")),
+        receive(
+            || true,
+            &mut rx,
+            url,
+            &root,
+            &dest,
+            &sha256_hex(b"verified"),
+        ),
     )
     .await
     .unwrap()
