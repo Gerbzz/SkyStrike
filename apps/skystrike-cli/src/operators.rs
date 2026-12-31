@@ -637,6 +637,10 @@ fn service(action: Service) -> Output {
         now()
     );
     let mut bootstrap = skyproto::pipe::OverlappedPipeServer::create(&endpoint).map_err(err)?;
+    #[cfg(windows)]
+    let mut child =
+        ::skystrike_win::contained_process::DesktopHost::start(&endpoint).map_err(err)?;
+    #[cfg(not(windows))]
     let mut child = std::process::Command::new(binary)
         .env("SKYSTRIKE_BOOTSTRAP_PIPE", &endpoint)
         .stdin(std::process::Stdio::null())

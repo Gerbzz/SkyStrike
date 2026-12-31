@@ -568,6 +568,9 @@ impl ContainedProcess {
 }
 
 #[cfg(windows)]
+pub use win_proc::DesktopHost;
+
+#[cfg(windows)]
 mod win_proc {
     use super::*;
     use std::ffi::c_void;
@@ -597,6 +600,92 @@ mod win_proc {
         WaitForSingleObject,
     };
     use windows::core::{PCWSTR, PWSTR};
+
+    /// Long-lived SkyStrike UI companion. Unlike a disposable tool process,
+    /// it may outlive the service command. In particular it must never keep
+    /// a PowerShell capture pipe or supervisor lock alive in the child.
+    pub struct DesktopHost {
+        pid: u32,
+        process: OwnedHandle,
+    }
+    impl DesktopHost {
+        pub fn start(bootstrap: &str) -> Result<Self, ContainedProcessError> {
+            use windows::Win32::System::Threading::STARTUPINFOW;
+            let binary = std::env::current_exe()?.with_file_name("skystrike.exe");
+            crate::private_fs::Win32SecurityOps::reject_reparse_point(&binary)
+                .map_err(|e| ContainedProcessError::UntrustedExecutable(e.to_string()))?;
+            let mut cmd = build_windows_command_line(binary.as_os_str(), &[])?;
+            let exe: Vec<u16> = binary
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut variables: BTreeMap<OsString, OsString> = std::env::vars_os()
+                .filter(|(k, _)| {
+                    !k.to_string_lossy()
+                        .eq_ignore_ascii_case("SKYSTRIKE_BOOTSTRAP_PIPE")
+                        && !k.to_string_lossy().starts_with('=')
+                })
+                .collect();
+            variables.insert("SKYSTRIKE_BOOTSTRAP_PIPE".into(), bootstrap.into());
+            let env = build_unicode_env_block(&variables)?;
+            let startup = STARTUPINFOW {
+                cb: std::mem::size_of::<STARTUPINFOW>() as u32,
+                ..Default::default()
+            };
+            let mut info = PROCESS_INFORMATION::default();
+            // All UTF-16 buffers outlive creation. Explicit application path,
+            // no shell, no handle inheritance, no inherited console streams.
+            unsafe {
+                CreateProcessW(
+                    PCWSTR(exe.as_ptr()),
+                    Some(PWSTR(cmd.as_mut_ptr())),
+                    None,
+                    None,
+                    false,
+                    CREATE_UNICODE_ENVIRONMENT | CREATE_NO_WINDOW,
+                    Some(env.as_ptr().cast()),
+                    PCWSTR::null(),
+                    &startup,
+                    &mut info,
+                )
+            }
+            .map_err(|e| ContainedProcessError::SpawnFailed(e.to_string()))?;
+            // Both handles are uniquely owned on success. Only the process
+            // handle needs to survive for the optional supervisor wait.
+            unsafe {
+                let _ = CloseHandle(info.hThread);
+            }
+            Ok(Self {
+                pid: info.dwProcessId,
+                process: unsafe { OwnedHandle::from_raw_handle(info.hProcess.0) },
+            })
+        }
+        pub fn id(&self) -> u32 {
+            self.pid
+        }
+        fn wait_ms(&self, timeout: u32) -> io::Result<Option<std::process::ExitStatus>> {
+            use std::os::windows::process::ExitStatusExt;
+            let h = HANDLE(self.process.as_raw_handle());
+            // Self holds the live handle for the entire wait and status query.
+            match unsafe { WaitForSingleObject(h, timeout) } {
+                WAIT_TIMEOUT => Ok(None),
+                WAIT_OBJECT_0 => {
+                    let mut code = 0;
+                    unsafe { GetExitCodeProcess(h, &mut code) }.map_err(io::Error::other)?;
+                    Ok(Some(std::process::ExitStatus::from_raw(code)))
+                }
+                _ => Err(io::Error::last_os_error()),
+            }
+        }
+        pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+            self.wait_ms(0)
+        }
+        pub fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+            self.wait_ms(u32::MAX)?
+                .ok_or_else(|| io::Error::other("Unexpected supervisor timeout"))
+        }
+    }
 
     #[link(name = "kernel32")]
     unsafe extern "system" {
