@@ -120,6 +120,25 @@ impl SkyProtoQuicSession {
         Ok(true)
     }
 
+    pub async fn send_cursor_shape(
+        &self,
+        seq: u32,
+        qpc_us: u64,
+        cursor: &crate::tiles::CursorShape,
+    ) -> Result<(), ProtoError> {
+        self.send_visual_frame(FrameFlags::CURSOR, seq, qpc_us, 0, &cursor.encode()?)
+            .await
+    }
+    pub async fn send_fence(
+        &self,
+        seq: u32,
+        qpc_us: u64,
+        fence: &crate::tiles::FenceMessage,
+    ) -> Result<(), ProtoError> {
+        self.send_visual_frame(FrameFlags::FENCE, seq, qpc_us, 0, &fence.encode()?)
+            .await
+    }
+
     /// Lane 2 (UIA): sends compact Postcard binary UIA DOM delta bytes on a dedicated uni-stream.
     pub async fn send_uia_frame(
         &self,
@@ -493,8 +512,12 @@ mod tests {
         let server_task = tokio::spawn(async move {
             let incoming = server_ep.accept().await.unwrap();
             let conn = incoming.await.unwrap();
-            let uni = conn.accept_uni().await.unwrap();
-            SkyProtoQuicSession::recv_uni_frame(uni).await.unwrap()
+            let mut received = Vec::new();
+            for _ in 0..4 {
+                let uni = conn.accept_uni().await.unwrap();
+                received.push(SkyProtoQuicSession::recv_uni_frame(uni).await.unwrap());
+            }
+            received.into_iter()
         });
 
         let mut tls_client = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
@@ -522,11 +545,58 @@ mod tests {
             .await
             .unwrap();
 
-        let (hdr, body) = server_task.await.unwrap();
+        use crate::tiles::*;
+        let packet = packetize_compressed_tiles(
+            &vec![13; 128 * 64 * 4],
+            128,
+            64,
+            &[DirtyRect {
+                x: 0,
+                y: 0,
+                w: 8,
+                h: 8,
+            }],
+            &[],
+            0.6,
+        )
+        .unwrap();
+        assert!(
+            session
+                .send_tile_update(100, 123457, &packet)
+                .await
+                .unwrap()
+        );
+        let cursor =
+            CursorShape::new(2, 2, 0, 0, CursorPixelFormat::Bgra8, vec![21; 16], true).unwrap();
+        session
+            .send_cursor_shape(101, 123458, &cursor)
+            .await
+            .unwrap();
+        let fence = FenceMessage::request(FenceFlags::BLOCK_BEFORE, b"sync".to_vec()).unwrap();
+        session.send_fence(102, 123459, &fence).await.unwrap();
+        let mut frames = tokio::time::timeout(std::time::Duration::from_secs(4), server_task)
+            .await
+            .unwrap()
+            .unwrap();
+        let (hdr, body) = frames.next().unwrap();
         assert_eq!(hdr.lane().unwrap(), Lane::Uia);
         assert_eq!(hdr.seq_num(), 99);
         assert_eq!(hdr.meta(), 7);
         assert_eq!(body, b"uia-delta-bytes");
+        let (hdr, body) = frames.next().unwrap();
+        assert_eq!(hdr.seq_num(), 100);
+        assert!(hdr.flags_typed().contains(FrameFlags::DELTA));
+        let mut frame = vec![0; 128 * 64 * 4];
+        apply_tile_packet(&mut frame, 128, 64, &decode_tile_packet(&body).unwrap()).unwrap();
+        assert_eq!(frame[0], 13);
+        let (hdr, body) = frames.next().unwrap();
+        assert_eq!(hdr.seq_num(), 101);
+        assert!(hdr.flags_typed().contains(FrameFlags::CURSOR));
+        assert_eq!(CursorShape::decode(&body).unwrap(), cursor);
+        let (hdr, body) = frames.next().unwrap();
+        assert_eq!(hdr.seq_num(), 102);
+        assert!(hdr.flags_typed().contains(FrameFlags::FENCE));
+        assert_eq!(FenceMessage::decode(&body).unwrap(), fence);
 
         client_ep.wait_idle().await;
     }

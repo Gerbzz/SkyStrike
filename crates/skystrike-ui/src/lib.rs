@@ -4,9 +4,14 @@
 //! and cross-OS / Win32 per-monitor `tiny-skia` click-through overlay.
 
 mod action_journal;
+mod attached_overlay;
 pub mod buddy;
+mod connections;
+mod controller_plan;
 pub mod draw_layer;
 pub mod hud;
+mod inspector;
+mod operator_tasks;
 pub mod overlay;
 pub mod overlay_guard;
 pub mod palette;

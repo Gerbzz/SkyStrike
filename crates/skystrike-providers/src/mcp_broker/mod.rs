@@ -278,6 +278,14 @@ pub(crate) fn atomic_write_private(path: &Path, bytes: &[u8]) -> Result<(), Prov
     Ok(())
 }
 
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub struct Connections {
+    #[serde(flatten)]
+    pub registry: McpRegistry,
+    #[serde(default)]
+    pub oauth_tokens: std::collections::BTreeMap<String, CredentialRef>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

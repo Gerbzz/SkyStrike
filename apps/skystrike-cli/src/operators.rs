@@ -178,13 +178,7 @@ async fn login(
         .map_err(err)
 }
 
-#[derive(Default, serde::Serialize, serde::Deserialize)]
-struct Connections {
-    #[serde(flatten)]
-    registry: McpRegistry,
-    #[serde(default)]
-    oauth_tokens: std::collections::BTreeMap<String, CredentialRef>,
-}
+use skystrike_providers::mcp_broker::Connections;
 
 async fn search(
     registry: &McpRegistry,
@@ -369,7 +363,13 @@ pub enum Command {
         action: Task,
     },
     /// Open the interactive operator console attached to the live host.
-    Tui,
+    Tui {
+        /// Print one plain dashboard frame and exit.
+        #[arg(long)]
+        once: bool,
+        #[arg(long,value_parser=["text","json"])]
+        output_format: Option<String>,
+    },
     /// Query or operate the current local SkyStrike host.
     Services {
         #[command(subcommand)]
@@ -383,6 +383,8 @@ pub enum Command {
 }
 #[derive(Debug, Subcommand)]
 pub enum Service {
+    /// Preview the native per-user install and removal steps without changing autostart.
+    Plan,
     Status,
     Start,
     Stop,
@@ -438,13 +440,87 @@ pub enum Task {
         id: String,
     },
 }
-fn ipc(request: ControlRequest) -> Result<ControlResponse, String> {
+pub(super) fn ipc(request: ControlRequest) -> Result<ControlResponse, String> {
     OverlappedPipeClient::connect(DEFAULT_ATTACH_PIPE_NAME)
         .map_err(err)?
         .exchange(&request, 2000)
         .map_err(err)
 }
+pub fn health() -> Value {
+    match ipc(ControlRequest::Health) {
+        Ok(ControlResponse::Health {
+            pid,
+            state,
+            mode,
+            permission,
+            protected,
+            voice_ready,
+            route,
+            model_configured,
+            verified,
+            actions,
+            turns,
+            latency_ms,
+        }) => {
+            json!({"pid":pid,"health":state,"mode":mode,"permission":permission,"protected":protected,"voice_ready":voice_ready,
+            "route":route,"model_configured":model_configured,"model_verified":verified,"recent_actions":actions,"recent_turns":turns,"latency_ms":latency_ms})
+        }
+        _ => json!({"health":"unavailable"}),
+    }
+}
+pub fn model_evidence(route: super::ProviderRoute) -> Value {
+    use super::ProviderRoute::*;
+    let saved = super::saved_model();
+    let selected = saved.route == Some(route);
+    let installed = match route {
+        AntigravityCli => {
+            Some(skystrike_providers::antigravity::find_antigravity_binary().is_some())
+        }
+        ChatGptCodex => Some(std::env::var_os("PATH").is_some_and(|path| {
+            std::env::split_paths(&path)
+                .filter(|p| p.is_absolute())
+                .any(|dir| {
+                    ["codex.exe", "codex.cmd", "codex"]
+                        .iter()
+                        .any(|n| dir.join(n).is_file())
+                })
+        })),
+        GeminiCli => Some(super::find_gemini_binary().is_some()),
+        ClaudeCode => Some(super::find_claude_binary().is_some()),
+        _ => None,
+    };
+    let host = health();
+    let verified = host["route"] == route.id() && host["model_verified"] == true;
+    let credential = if route.is_subscription() || route.is_local() {
+        None
+    } else {
+        let scope = super::CredentialScope::new(
+            route,
+            selected.then_some(saved.base_url.as_deref()).flatten(),
+            selected.then_some(saved.model_id.as_deref()).flatten(),
+        );
+        scope.map(|s| {
+            s.read()
+                .map(zeroize::Zeroizing::new)
+                .is_some_and(|v| !v.is_empty())
+        })
+    };
+    json!({"route":route.id(),"installed":installed,"credential_present":credential,"configured":selected&&saved.model_id.is_some(),
+        "runtime_identity_verified":verified,"selected":selected,"inference":false,"quota_checked":false})
+}
 fn service(action: Service) -> Output {
+    if matches!(action, Service::Plan) {
+        use skystrike_core::os_service::{
+            NativeServiceBackend, ServiceBackend, ServiceSpec, UninstallMode,
+        };
+        let backend = NativeServiceBackend::current();
+        let mut spec = ServiceSpec::new("skystrike", std::env::current_exe().map_err(err)?);
+        spec.args = vec!["daemon".into(), "run".into()];
+        return Ok(
+            json!({"executed":false,"install":backend.plan_install(&spec).map_err(err)?,
+            "remove":backend.plan_uninstall("skystrike",UninstallMode::SelfRemovalSafe).map_err(err)?}),
+        );
+    }
     if matches!(action, Service::Logs) {
         let (dir, _g) = storage("host-events")?;
         return Ok(
@@ -455,9 +531,12 @@ fn service(action: Service) -> Output {
     if matches!(action, Service::Status) {
         return match status {
             Ok(ControlResponse::StatusReport { state, paused }) => {
-                Ok(json!({"state":state,"paused":paused}))
+                let mut detail = health();
+                detail["state"] = json!(state);
+                detail["paused"] = json!(paused);
+                Ok(detail)
             }
-            Err(_) => Ok(json!({"state":"unavailable"})),
+            Err(_) => Ok(json!({"state":"unavailable","health":"unavailable"})),
             _ => Err("Unexpected response".into()),
         };
     }
@@ -528,13 +607,40 @@ fn service(action: Service) -> Output {
             "skystrike"
         });
     Win32SecurityOps::reject_reparse_point(&binary).map_err(err)?;
+    let endpoint = format!(
+        r"\\.\pipe\skystrike-bootstrap-{}-{}",
+        std::process::id(),
+        now()
+    );
+    let mut bootstrap = skyproto::pipe::OverlappedPipeServer::create(&endpoint).map_err(err)?;
     let mut child = std::process::Command::new(binary)
+        .env("SKYSTRIKE_BOOTSTRAP_PIPE", &endpoint)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
         .map_err(err)?;
     let pid = child.id();
+    // This private server handle is non-inheritable. The child reconnects by name,
+    // acknowledges its own PID, and must also answer on the normal attach channel.
+    bootstrap
+        .wait_for_client(8000)
+        .map_err(|_| "Desktop bootstrap timed out")?;
+    let hello = bootstrap.read_message(1000).map_err(err)?;
+    if hello.len() < 5
+        || u32::from_le_bytes(hello[..4].try_into().unwrap()) as usize != hello.len() - 4
+        || !matches!(skyproto::pipe::decode_control_request(&hello[4..]),Ok(ControlRequest::CheckAccess{host_pid,drive:false}) if host_pid==pid)
+    {
+        return Err("Unexpected child identity during startup".into());
+    }
+    bootstrap
+        .write_message(
+            &skyproto::pipe::encode_control_response(&ControlResponse::Pong { pid })
+                .map_err(err)?,
+            1000,
+        )
+        .map_err(err)?;
+    drop(bootstrap);
     for _ in 0..60 {
         if child.try_wait().map_err(err)?.is_some() {
             return Err("Host exited during startup".into());
@@ -543,7 +649,16 @@ fn service(action: Service) -> Output {
         {
             writeln!(out, "{}", json!({"time":now(),"event":"started","pid":pid})).map_err(err)?;
             if matches!(action, Service::Run) {
-                return Ok(json!({"exit":child.wait().map_err(err)?.code()}));
+                // Never hold the lifecycle lock while a supervisor waits on the child.
+                drop(_g);
+                let exit = child.wait().map_err(err)?;
+                writeln!(
+                    out,
+                    "{}",
+                    json!({"time":now(),"event":"exited","pid":pid,"code":exit.code()})
+                )
+                .map_err(err)?;
+                return Ok(json!({"exit":exit.code()}));
             }
             return Ok(json!({"running":true,"pid":pid}));
         }
@@ -551,25 +666,25 @@ fn service(action: Service) -> Output {
     }
     Err("Could not verify the new host. Check SkyStrike before retrying.".into())
 }
-pub fn run(command: Command) -> Output {
+pub fn run(command: Command, json_mode: bool) -> Output {
     match command {
         Command::Daemon { action } | Command::Services { action } => service(action),
         Command::Task { action } => task(action),
-        Command::Tui => {
-            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
-                return Err("Interactive terminal required. Try attach --once /status".into());
+        Command::Tui {
+            once,
+            output_format,
+        } => {
+            let structured = json_mode || output_format.as_deref() == Some("json");
+            if once && structured {
+                return Ok(health());
             }
-            let result = super::run_attach(
-                &super::AttachCliOptions {
-                    endpoint: Some(DEFAULT_ATTACH_PIPE_NAME.into()),
-                    ..Default::default()
-                },
-                false,
-            );
-            if result != super::ExitStatusCode::Ok {
-                return Err("Host unavailable".into());
+            if structured
+                || (!once && (!std::io::stdin().is_terminal() || !std::io::stdout().is_terminal()))
+            {
+                return Err("Interactive terminal required. Try tui --once --json".into());
             }
-            Ok(json!({"detached":true}))
+            super::dashboard::run(once)?;
+            Ok(Value::Null)
         }
     }
 }
@@ -626,6 +741,36 @@ fn task(action: Task) -> Output {
         | Task::Review { id } => id.clone(),
     };
     let row = store.get_task(&id).cloned().ok_or("Unknown task")?;
+    if row.status == TaskStatus::Running
+        && matches!(
+            action,
+            Task::Pause { .. }
+                | Task::Stop { .. }
+                | Task::Inject { .. }
+                | Task::Respond { .. }
+                | Task::Feedback { .. }
+        )
+    {
+        let pause = !matches!(action, Task::Stop { .. });
+        drop((store, _guard));
+        if !matches!(ipc(ControlRequest::InterruptTask{id:id.clone(),pause})?,ControlResponse::StatusReport{state,..} if state=="interrupt_requested")
+        {
+            return Err("Task is no longer running on this host".into());
+        }
+        for _ in 0..60 {
+            std::thread::sleep(Duration::from_millis(25));
+            if let Ok(status) = task(Task::Status { id: id.clone() })
+                && status["status"] == if pause { "paused" } else { "stopped" }
+            {
+                return if matches!(action, Task::Pause { .. } | Task::Stop { .. }) {
+                    Ok(status)
+                } else {
+                    task(action)
+                };
+            }
+        }
+        return Err("Interruption requested. Check task status before retrying.".into());
+    }
     let (status, query, reason) = match action {
         Task::Events { after, .. } => return Ok(json!(store.events_after(&id, after))),
         Task::Status { .. } | Task::Result { .. } => {

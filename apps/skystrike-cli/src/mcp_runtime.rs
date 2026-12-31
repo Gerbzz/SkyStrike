@@ -1126,10 +1126,43 @@ impl McpBackend for LiveMcpBackend {
         &self,
         params: &OverlayAnnotateParams,
     ) -> Result<OverlayAnnotateResult, StrikeError> {
+        let bounds = self.current_bounds();
         let mut g = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let cleared = params.shapes.is_empty();
-        if !cleared {
+        if params
+            .base_revision
+            .is_some_and(|revision| revision != g.scene_revision)
+        {
+            return Err(StrikeError::PolicyRefused {
+                category: "overlay".into(),
+                reason: "Scene changed. Observe again.".into(),
+            });
+        }
+        if let Some((pipe, host_pid)) = &self.attachment {
             self.check_host()?;
+            let batch = serde_json::to_vec(&(bounds, &params.shapes)).map_err(|_| {
+                StrikeError::PolicyRefused {
+                    category: "overlay".into(),
+                    reason: "Invalid overlay batch".into(),
+                }
+            })?;
+            let reply =
+                skyproto::pipe::OverlappedPipeClient::connect(pipe).and_then(|mut client| {
+                    client.exchange(
+                        &ControlRequest::Annotate {
+                            host_pid: *host_pid,
+                            batch,
+                        },
+                        500,
+                    )
+                });
+            if !matches!(reply,Ok(ControlResponse::StatusReport{state,paused:false}) if state=="overlay_queued")
+            {
+                return Err(StrikeError::PolicyRefused {
+                    category: "overlay".into(),
+                    reason: "The attached host did not accept this overlay.".into(),
+                });
+            }
         }
         g.overlay_shapes = params.shapes.clone();
         g.scene_revision = g.scene_revision.saturating_add(1);

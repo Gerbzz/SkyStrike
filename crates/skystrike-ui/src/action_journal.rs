@@ -1,5 +1,4 @@
 use skystrike_core::{
-    ActionCommand,
     authority::ExecutionEpoch,
     ledger::{
         ActionLedger, ActionRecord,
@@ -70,7 +69,7 @@ impl Journal {
         turn: u64,
         seq: u64,
         epoch: ExecutionEpoch,
-        cmd: &ActionCommand,
+        cmd: &impl serde::Serialize,
     ) -> Result<(), ()> {
         if self.failed || self.pending.is_some() {
             return Err(());
@@ -138,7 +137,7 @@ mod tests {
             1,
             1,
             ExecutionEpoch(2),
-            &ActionCommand::Type {
+            &skystrike_core::ActionCommand::Type {
                 text: "redacted-fixture".into(),
             },
         )

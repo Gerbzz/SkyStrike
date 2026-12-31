@@ -294,6 +294,7 @@ pub struct SessionWaveCEngine {
     pub compat_table: RoleCompatibilityTable,
     pub game_motor: Arc<Mutex<GameMotorScheduler<SessionGameMotorSink>>>,
     pub plan_lifecycle: PlanLifecycle,
+    pub skills: skystrike_core::task_dag::SkillLibrary,
     pub assessor: Assessor,
     pub step_records: BTreeMap<String, StepEvidenceRecord>,
     pub step_results: Vec<StepResult>,
@@ -429,6 +430,7 @@ impl SessionWaveCEngine {
             compat_table,
             game_motor,
             plan_lifecycle: PlanLifecycle::new(DEFAULT_MAX_PLAN_STEPS),
+            skills: crate::controller_plan::selected_skills(live),
             assessor: Assessor::new(),
             step_records: BTreeMap::new(),
             step_results: Vec::new(),
@@ -1027,6 +1029,11 @@ impl SessionWaveCEngine {
                 StepProfile::ComputerUse
             };
             let mut step = PlanStep::new(&id, profile, desc.clone());
+            let assigned = self.skills.skills_for(profile);
+            step.skill_ids = assigned.into_iter().map(|s| s.name.clone()).collect();
+            self.skills
+                .check_assignment(&step.skill_ids, profile)
+                .map_err(|e| e.to_string())?;
             // Keep sequential ComputerUse steps ordered while allowing disjoint Terminal/Browser
             // steps to schedule concurrently via ResourceLockSet.
             if profile == StepProfile::ComputerUse
@@ -1040,7 +1047,8 @@ impl SessionWaveCEngine {
             dag_steps.push(step);
         }
 
-        let dag = TaskDag::new(dag_steps, DEFAULT_MAX_PLAN_STEPS).map_err(|e| e.to_string())?;
+        let dag = TaskDag::new_with_skills(dag_steps, DEFAULT_MAX_PLAN_STEPS, &self.skills)
+            .map_err(|e| e.to_string())?;
         let step_count = dag.steps().len();
         let reqs = if steps.is_empty() {
             vec![turn_request.to_owned()]
@@ -1747,6 +1755,22 @@ pub async fn execute_browser_action(
     step_id: String,
 ) -> Result<WaveCActionOutcome, String> {
     let op_lower = op.to_ascii_lowercase();
+    if op_lower == "sessions" {
+        let count = pool.list_session_ids().len();
+        return Ok(WaveCActionOutcome {
+            summary: format!("{count} isolated browser sessions"),
+            planner_note: format!("Isolated CDP pool contains {count} sessions"),
+            evidence: TargetEvidence {
+                step_id,
+                observation_id: format!("cdp-{op_id}"),
+                tool_name: "browser_observe".into(),
+                artifact_paths: Vec::new(),
+                artifacts_verified_on_disk: true,
+            },
+            async_op: None,
+            resolved_click: None,
+        });
+    }
     if op_lower == "open" {
         let launched = BrowserProcessLauncher::launch(BrowserLaunchConfig::default())
             .await

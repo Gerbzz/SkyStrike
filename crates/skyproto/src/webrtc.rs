@@ -104,6 +104,7 @@ pub struct SkyProtoWebRtcSession {
     ctrl_cid: Option<ChannelId>,
     connected: bool,
     ctrl_open: bool,
+    video_gate: crate::tiles::AnnexBStreamGate,
 }
 
 impl SkyProtoWebRtcSession {
@@ -150,6 +151,7 @@ impl SkyProtoWebRtcSession {
                 ctrl_cid: Some(ctrl_cid),
                 connected: false,
                 ctrl_open: false,
+                video_gate: crate::tiles::AnnexBStreamGate::new(),
             },
             offer_sdp,
             pending,
@@ -186,6 +188,7 @@ impl SkyProtoWebRtcSession {
                 ctrl_cid: Some(ctrl_cid),
                 connected: false,
                 ctrl_open: false,
+                video_gate: crate::tiles::AnnexBStreamGate::new(),
             },
             answer_sdp,
         ))
@@ -459,11 +462,15 @@ impl SkyProtoWebRtcSession {
                                 });
                             }
                             Codec::H264 => {
-                                events.push(WebRtcMediaEvent::VideoH264Frame {
-                                    pt,
-                                    rtp_time_90k: rtp_time,
-                                    data: media.data.to_vec(),
-                                });
+                                if let crate::tiles::GateDecision::Emit(data) =
+                                    self.video_gate.admit(&media.data)
+                                {
+                                    events.push(WebRtcMediaEvent::VideoH264Frame {
+                                        pt,
+                                        rtp_time_90k: rtp_time,
+                                        data,
+                                    });
+                                }
                             }
                             _ => {}
                         }
@@ -549,9 +556,13 @@ pub fn run_webrtc_loopback_selftest() -> Result<WebRtcLoopbackReport, ProtoError
         &mut expected_uia_wire,
     )?;
 
-    // Dummy valid Opus TOC+payload and H.264 Annex-B IDR NAL unit.
+    // Opus probe and an offline encoded 32x32 black YUV420p H.264 frame (SPS, PPS, IDR).
     let sample_opus = [0xF8u8, 0x11, 0x22, 0x33, 0x44, 0x55];
-    let sample_h264_idr = [0x00u8, 0x00, 0x00, 0x01, 0x65, 0x88, 0x84, 0x21, 0xA0];
+    let sample_h264_idr = [
+        0, 0, 0, 1, 103, 66, 192, 10, 217, 9, 108, 4, 64, 0, 0, 3, 0, 64, 0, 0, 3, 0, 131, 196,
+        137, 146, 0, 0, 0, 1, 104, 203, 131, 203, 32, 0, 0, 1, 101, 136, 132, 5, 127, 255, 255, 15,
+        69, 0, 1, 66, 223, 39, 93, 120,
+    ];
     let mut rtp_audio_ts = 0u64;
     let mut rtp_video_ts = 0u64;
 
@@ -581,7 +592,15 @@ pub fn run_webrtc_loopback_selftest() -> Result<WebRtcLoopbackReport, ProtoError
                 WebRtcMediaEvent::AudioOpusFrame { data, .. } if data == sample_opus => {
                     opus_frames_received += 1;
                 }
-                WebRtcMediaEvent::VideoH264Frame { data, .. } if data == sample_h264_idr => {
+                WebRtcMediaEvent::VideoH264Frame { data, .. }
+                    if {
+                        let report = crate::tiles::probe_h264_access_unit(&data);
+                        report.valid_real_frame
+                            && report.has_idr
+                            && report.has_pps
+                            && report.has_sps
+                    } =>
+                {
                     h264_frames_received += 1;
                 }
                 _ => {}

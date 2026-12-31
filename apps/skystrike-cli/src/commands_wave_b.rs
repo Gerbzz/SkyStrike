@@ -674,7 +674,18 @@ pub fn build_doctor_report(vault_dir: Option<&Path>) -> (Value, ExitStatusCode) 
     };
 
     // Outbound MCP broker + BM25 catalog + CliModelProxy redaction self-check.
-    let empty_registry = McpRegistry::default();
+    let registry_path = default_vault_dir()
+        .with_file_name("connections")
+        .join("mcp.json");
+    let registered = if registry_path.exists() {
+        super::read_verified_release_bytes(&registry_path)
+            .ok()
+            .and_then(|buf| serde_json::from_slice::<McpRegistry>(&buf).ok())
+            .filter(|r| r.validate_all().is_ok())
+            .map(|r| r.servers.len())
+    } else {
+        Some(0)
+    };
     let catalog = LocalMcpCatalog::default();
     let redaction_probe =
         redact_string("Authorization: Bearer sk-live-secret-token-1234567890", &[]);
@@ -730,7 +741,7 @@ pub fn build_doctor_report(vault_dir: Option<&Path>) -> (Value, ExitStatusCode) 
         },
         "outbound_mcp_and_vault": {
             "vault": vault_section,
-            "registered_servers": empty_registry.public_projection().len(),
+            "registered_servers": registered,
             "bm25_search_meta_tool": SEARCH_MCP_TOOLS_NAME,
             "catalog_tool_count": catalog.tool_count(),
             "oauth_pkce_s256": is_oauth_loopback_host("127.0.0.1"),

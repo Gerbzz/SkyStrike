@@ -297,6 +297,31 @@ pub fn check_uipi_for_hwnd(target_hwnd: Option<isize>) -> Option<UipiCheckResult
     }
 }
 
+/// Process token status for the local diagnostic command.
+#[cfg(windows)]
+pub fn current_app_container() -> Option<bool> {
+    use windows::Win32::{
+        Foundation::{CloseHandle, HANDLE},
+        Security::{GetTokenInformation, TOKEN_QUERY, TokenIsAppContainer},
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    let mut token = HANDLE::default();
+    let mut flag = 0u32;
+    let mut size = 0;
+    unsafe {
+        OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token).ok()?;
+        let result = GetTokenInformation(
+            token,
+            TokenIsAppContainer,
+            Some((&raw mut flag).cast()),
+            4,
+            &mut size,
+        );
+        let _ = CloseHandle(token);
+        result.ok()?;
+    }
+    (size == 4).then_some(flag != 0)
+}
 /// Checks `TokenIntegrityLevel` on the current process vs `hwnd` so elevated/admin windows
 /// report UIPI blocks cleanly before `SendInput` silently drops input.
 pub fn check_uipi_integrity(hwnd_raw: isize) -> Result<UipiCheckResult, String> {

@@ -1837,6 +1837,7 @@ struct DxgiState {
     width: u32,
     height: u32,
     hdr_lut: Option<crate::hdr::SdrLookup>,
+    move_count: usize,
     move_buf: Vec<windows::Win32::Graphics::Dxgi::DXGI_OUTDUPL_MOVE_RECT>,
     dirty_buf: Vec<windows::Win32::Foundation::RECT>,
     dirty_rects_raw: Vec<[i32; 4]>,
@@ -1928,6 +1929,62 @@ impl DxgiScreenCapture {
         self.force_next_frame = true;
         let _ = self.capture_once()?;
         Ok(self.latest_bgra().map(|(w, h, buf)| (w, h, buf.to_vec())))
+    }
+
+    /// Encode a fresh, sparse DXGI update relative to the caller's last
+    /// acknowledged frame. Missing, stale, protected or mismatched baselines
+    /// require a new keyframe. Never transmit a speculative CopyRect.
+    #[cfg(windows)]
+    pub fn capture_verified_tile_delta(
+        &mut self,
+        baseline: &[u8],
+    ) -> Result<Option<skyproto::tiles::TilePacket>, String> {
+        use skyproto::tiles::*;
+        self.force_next_frame = true;
+        let CaptureStatus::Frame { .. } = self.capture_once()? else {
+            return Ok(None);
+        };
+        let Some((w, h, bgra)) = self.latest_bgra() else {
+            return Ok(None);
+        };
+        let Some(state) = self.state.as_ref() else {
+            return Ok(None);
+        };
+        if baseline.len() != bgra.len() || !state.frame_redactions.is_empty() || baseline == bgra {
+            return Ok(None);
+        }
+        let moves = state.move_buf[..state.move_count]
+            .iter()
+            .map(|m| {
+                let r = m.DestinationRect;
+                CopyRectOp {
+                    src_x: m.SourcePoint.x,
+                    src_y: m.SourcePoint.y,
+                    dst_x: r.left,
+                    dst_y: r.top,
+                    width: r.right.saturating_sub(r.left).max(0) as u32,
+                    height: r.bottom.saturating_sub(r.top).max(0) as u32,
+                }
+            })
+            .collect::<Vec<_>>();
+        let dirty = state
+            .dirty_rects_raw
+            .iter()
+            .map(|[x, y, right, bottom]| DirtyRect {
+                x: *x,
+                y: *y,
+                w: right.saturating_sub(*x),
+                h: bottom.saturating_sub(*y),
+            })
+            .collect::<Vec<_>>();
+        let packet = packetize_compressed_tiles(bgra, w, h, &dirty, &moves, 0.6)
+            .map_err(|e| e.to_string())?;
+        if packet.full_frame_fallback {
+            return Ok(None);
+        }
+        let mut check = baseline.to_vec();
+        apply_tile_packet(&mut check, w, h, &packet).map_err(|e| e.to_string())?;
+        Ok((check == bgra).then_some(packet))
     }
 
     /// Captures a lightweight `240×108` visual drift baseline patch centered around `(x, y)`,
@@ -2056,6 +2113,7 @@ impl DxgiScreenCapture {
                 width: (bounds.right - bounds.left).max(0) as u32,
                 height: (bounds.bottom - bounds.top).max(0) as u32,
                 hdr_lut,
+                move_count: 0,
                 move_buf: Vec::new(),
                 dirty_buf: Vec::new(),
                 dirty_rects_raw: Vec::new(),
@@ -2172,6 +2230,7 @@ impl DxgiScreenCapture {
                 }
             }
 
+            state.move_count = move_rect_count.min(state.move_buf.len());
             if !should_emit_frame(
                 &state.dirty_rects_raw,
                 move_rect_count,

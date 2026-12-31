@@ -242,6 +242,9 @@ impl AttachSession {
                         .exchange(&req, *timeout_ms)
                         .map_err(|e| format!("IPC control exchange on '{endpoint}' failed: {e}"))?;
                     let (state, paused, detail) = match resp {
+                        ControlResponse::Health { .. } => {
+                            return Err("Unexpected host health reply".into());
+                        }
                         ControlResponse::StatusReport { state, paused } => (
                             state.clone(),
                             paused,
@@ -924,6 +927,10 @@ fn host_service_backend_kind() -> ServiceBackendKind {
 
 /// Builds the Wave D section included in `skystrike-cli doctor --json`.
 pub fn wave_d_doctor_section() -> Value {
+    use skystrike_core::desktop_backend::{
+        AtSpiReadiness, DisplayProbe, WaylandReachability, X11Reachability,
+    };
+    let display = DisplayProbe::probe_current();
     let platform = PlatformKind::host_default();
     let tray_backend = match platform {
         PlatformKind::Windows => "win32_shell_notify_icon",
@@ -935,6 +942,18 @@ pub fn wave_d_doctor_section() -> Value {
     json!({
         "platform": platform.as_str(),
         "os_service_backend": host_service_backend_kind(),
+        "display_probe":{
+           "platform":display.platform.as_str(),
+           "windows_native_runtime":cfg!(all(windows,not(feature="portable-backend"))),
+           "x11_local":matches!(display.x11,X11Reachability::ReachableLocal{..}),
+           "wayland_local":matches!(display.wayland,WaylandReachability::Reachable{..}),
+           "at_spi_ready":matches!(display.at_spi,AtSpiReadiness::Ready{..}),
+           "capture_environment":display.can_capture,
+           "input_environment":display.can_inject_input,
+           "wayland_opt_in":display.wayland_virtual_input_opt_in,
+           "warning_count":display.warnings.len(),
+           "remediation":display.remediation
+        },
         "tray_backend": tray_backend,
         "i18n_locale_count": Locale::ALL.len(),
         "i18n_locales": Locale::ALL.iter().map(|l| l.bcp47()).collect::<Vec<_>>(),

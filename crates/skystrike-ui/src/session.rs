@@ -188,6 +188,8 @@ pub struct UserSettings {
     pub local_endpoints: HashMap<ProviderRoute, String>,
     pub saved_workflows: Vec<SavedWorkflow>,
     pub mcp_servers: Vec<McpServerConfig>,
+    pub parallel_checks: bool,
+    pub palette_aliases: std::collections::BTreeMap<String, String>,
     #[serde(default)]
     pub boundaries: BoundariesConfig,
 }
@@ -226,6 +228,8 @@ impl Default for UserSettings {
             local_endpoints: HashMap::new(),
             saved_workflows: Vec::new(),
             mcp_servers: Vec::new(),
+            parallel_checks: false,
+            palette_aliases: Default::default(),
             boundaries: BoundariesConfig::default(),
         }
     }
@@ -617,6 +621,9 @@ pub enum LiveSessionCommand {
     FeedTestAudioChunk(Vec<i16>),
     SubmitTextTurn(String),
     ReviewDraft(Option<(String, String)>),
+    AttachedOverlay(Vec<OverlayAnnotation>, std::time::Instant),
+    InterruptTask(String, bool),
+    RunReviewed(String, String, AgentMode, PermissionMode),
     BadgesDisplayed(Option<u64>),
     ClickBadge(BadgeTarget),
     SetTheme(ThemeChoice),
@@ -692,9 +699,14 @@ pub enum LiveSessionCommand {
         steps: Vec<BoundWorkflowStep>,
     },
     AddMcpServer(McpServerConfig),
+    SyncMcpRegistry {
+        export: Option<String>,
+        import: Option<String>,
+    },
     RemoveMcpServer(String),
     InspectMcpServer(String),
     SaveMemoryNote(String),
+    ParallelChecks(bool),
     SetTopBarPos(Option<[i32; 2]>),
     Shutdown,
 }
@@ -733,6 +745,14 @@ fn review_literal(raw: &str) -> Result<String, &'static str> {
     }
     out.push('"');
     Ok(out)
+}
+
+/// Direct dispatch is reserved for short drafts with an unambiguous,
+/// fully visible one-line representation. The composer accepts longer drafts.
+pub(crate) fn reviewable_draft(text: &str) -> bool {
+    !text.trim().is_empty()
+        && text.len() <= 160
+        && text.bytes().all(|b| b.is_ascii_graphic() || b == b' ')
 }
 
 impl Confirmation {
@@ -856,6 +876,7 @@ pub struct LiveSessionSnapshot {
     pub configured_routes: Vec<ProviderRoute>,
     pub provider_notice: Option<String>,
     pub operator_draft: Option<(String, String)>,
+    pub operator_running: Option<String>,
     pub auto_detecting_provider: bool,
     pub codex_available: bool,
     pub show_numbers: bool,
@@ -864,6 +885,7 @@ pub struct LiveSessionSnapshot {
     pub turn_log: VecDeque<SessionTurnRecord>,
     pub latency: TurnLatencyMetrics,
     pub pending_annotations: Vec<OverlayAnnotation>,
+    pub(crate) overlay_enabled: bool,
     pub latest_ui_elements: Vec<UiElement>,
     pub numbers: NumbersIndex,
     pub target_window_summary: Option<String>,
@@ -880,6 +902,8 @@ pub struct LiveSessionSnapshot {
     pub webrtc_selftest_summary: Option<String>,
     pub last_workflow_status: Option<String>,
     pub mcp_discovered_tools: HashMap<String, Vec<McpToolInfo>>,
+    pub shared_mcp: Vec<(String, String)>,
+    pub shared_notice: Option<String>,
     pub mcp_server_status: HashMap<String, String>,
     pub mcp_inspecting: Option<String>,
     pub session_cost_display: String,
@@ -1025,12 +1049,14 @@ impl LiveSessionSnapshot {
             configured_routes: vec![],
             provider_notice: None,
             operator_draft: None,
+            operator_running: None,
             auto_detecting_provider: live,
             codex_available: false,
             last_transcript: String::new(),
             turn_log: VecDeque::new(),
             latency: TurnLatencyMetrics::default(),
             pending_annotations: vec![],
+            overlay_enabled: false,
             latest_ui_elements: Vec::new(),
             numbers: NumbersIndex::default(),
             target_window_summary: None,
@@ -1048,6 +1074,8 @@ impl LiveSessionSnapshot {
             last_workflow_status: None,
             mcp_discovered_tools: HashMap::new(),
             mcp_server_status: HashMap::new(),
+            shared_mcp: Vec::new(),
+            shared_notice: None,
             mcp_inspecting: None,
             session_cost_display: "$0.000000".into(),
             status_message: "Ready".into(),
@@ -1095,7 +1123,115 @@ impl LiveSessionSnapshot {
     }
 }
 
-type SharedSnapshot = Arc<parking_lot::Mutex<LiveSessionSnapshot>>;
+/// Whole snapshots are swapped, never mutated under a render-thread guard.
+type SharedSnapshot = Arc<tokio::sync::watch::Sender<Arc<LiveSessionSnapshot>>>;
+fn live_snapshot(s: LiveSessionSnapshot) -> SharedSnapshot {
+    Arc::new(tokio::sync::watch::channel(Arc::new(s)).0)
+}
+
+#[derive(Clone)]
+struct SessionTx {
+    urgent: mpsc::UnboundedSender<LiveSessionCommand>,
+    ordered: mpsc::UnboundedSender<(u64, LiveSessionCommand)>,
+    background: mpsc::Sender<LiveSessionCommand>,
+    fence: Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
+    intercept: Option<mpsc::UnboundedSender<LiveSessionCommand>>,
+}
+struct SessionRx {
+    urgent: mpsc::UnboundedReceiver<LiveSessionCommand>,
+    ordered: mpsc::UnboundedReceiver<(u64, LiveSessionCommand)>,
+    background: mpsc::Receiver<LiveSessionCommand>,
+    fence: Arc<std::sync::atomic::AtomicU64>,
+}
+fn session_channel() -> (SessionTx, SessionRx) {
+    let (u, urgent) = mpsc::unbounded_channel();
+    let (o, ordered) = mpsc::unbounded_channel();
+    let (b, background) = mpsc::channel(16);
+    let fence = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    (
+        SessionTx {
+            urgent: u,
+            ordered: o,
+            background: b,
+            fence: fence.clone(),
+            #[cfg(test)]
+            intercept: None,
+        },
+        SessionRx {
+            urgent,
+            ordered,
+            background,
+            fence,
+        },
+    )
+}
+impl SessionTx {
+    fn send(&self, cmd: LiveSessionCommand) -> Result<(), ()> {
+        use LiveSessionCommand::*;
+        #[cfg(test)]
+        if let Some(t) = &self.intercept {
+            return t.send(cmd).map_err(|_| ());
+        }
+        match cmd {
+            StopAll | Shutdown => {
+                self.fence.fetch_add(1, Ordering::AcqRel);
+                self.urgent.send(cmd).map_err(|_| ())
+            }
+            InterruptTask(..) | CancelPendingConfirmation | ConfirmationUndisplayable(_) => {
+                self.urgent.send(cmd).map_err(|_| ())
+            }
+            RefreshCatalog | RefreshDiscoveredModels => {
+                self.background.try_send(cmd).map_err(|_| ())
+            }
+            _ => self
+                .ordered
+                .send((self.fence.load(Ordering::Acquire), cmd))
+                .map_err(|_| ()),
+        }
+    }
+}
+impl SessionRx {
+    async fn recv(&mut self) -> Option<LiveSessionCommand> {
+        use LiveSessionCommand::*;
+        loop {
+            tokio::select! {
+                biased;
+                Some(cmd)=self.urgent.recv()=>return Some(cmd),
+                Some((epoch,cmd))=self.ordered.recv()=>{
+                    if epoch!=self.fence.load(Ordering::Acquire) && matches!(cmd,
+                        AttachedOverlay(..) | RunReviewed(..) | SubmitTextTurn(_)|ClickBadge(_)|RunWorkflow{..}|ApprovePendingConfirmation|
+                        SetListening(true)|SetPttPressed(true)|FeedTestAudioChunk(_)|PreviewVoice(_)|SpeakTest(_)
+                    ) {continue;}
+                    return Some(cmd)
+                }
+                Some(cmd)=self.background.recv()=>return Some(cmd),
+                else=>return None
+            }
+        }
+    }
+}
+#[cfg(test)]
+#[tokio::test]
+async fn stop_preempts_refresh_and_cannot_rearm_queued_input() {
+    let (tx, mut rx) = session_channel();
+    for _ in 0..16 {
+        tx.send(LiveSessionCommand::RefreshCatalog).unwrap();
+    }
+    assert!(tx.send(LiveSessionCommand::RefreshCatalog).is_err());
+    tx.send(LiveSessionCommand::SubmitTextTurn("old".into()))
+        .unwrap();
+    tx.send(LiveSessionCommand::StopAll).unwrap();
+    tx.send(LiveSessionCommand::SubmitTextTurn("new".into()))
+        .unwrap();
+    assert!(matches!(rx.recv().await, Some(LiveSessionCommand::StopAll)));
+    assert!(matches!(rx.recv().await,Some(LiveSessionCommand::SubmitTextTurn(t)) if t=="new"));
+    assert!(matches!(
+        rx.recv().await,
+        Some(LiveSessionCommand::RefreshCatalog)
+    ));
+}
+
 type Repaint = Arc<parking_lot::Mutex<Option<egui::Context>>>;
 type SharedOverlay = Arc<parking_lot::Mutex<Option<Arc<OverlaySession>>>>;
 type SharedOverlayEffects = Arc<parking_lot::Mutex<VecDeque<OverlayEffect>>>;
@@ -1243,7 +1379,7 @@ struct Shutdown {
 
 pub struct LiveSessionHandle {
     shutdown: Arc<parking_lot::Mutex<Shutdown>>,
-    tx: mpsc::UnboundedSender<LiveSessionCommand>,
+    tx: SessionTx,
     snapshot: SharedSnapshot,
     runtime_rx: crate::snapshot::SnapshotSubscriber,
     repaint: Repaint,
@@ -1287,9 +1423,9 @@ fn project_runtime_snapshot(
 /// on Linux/macOS). Exits cleanly once `shutdown.deadline` is set or `/stop`/`Shutdown` arrives.
 fn spawn_attach_control_listener(
     pipe_name: String,
-    tx: mpsc::UnboundedSender<LiveSessionCommand>,
+    tx: SessionTx,
     safety_hooks: Arc<SafetyHookState>,
-    snapshot: Arc<parking_lot::Mutex<LiveSessionSnapshot>>,
+    snapshot: SharedSnapshot,
     shutdown: Arc<parking_lot::Mutex<Shutdown>>,
 ) -> Option<std::thread::JoinHandle<()>> {
     std::thread::Builder::new()
@@ -1347,7 +1483,7 @@ fn spawn_attach_control_listener(
                             paused = false;
                             stopped = false;
                             safety_hooks.clear_emergency_stop_latch();
-                            let state_str = if snapshot.lock().busy {
+                            let state_str = if snapshot.borrow().clone().busy {
                                 "working"
                             } else {
                                 "running"
@@ -1376,8 +1512,84 @@ fn spawn_attach_control_listener(
                             )
                         }
 
+                        ControlRequest::InterruptTask { id, pause } => {
+                            let current = snapshot.borrow().clone();
+                            if current.operator_running.as_deref() == Some(&id)
+                                && current.busy
+                                && tx
+                                    .send(LiveSessionCommand::InterruptTask(id, pause))
+                                    .is_ok()
+                            {
+                                (
+                                    ControlResponse::StatusReport {
+                                        state: "interrupt_requested".into(),
+                                        paused: false,
+                                    },
+                                    false,
+                                    false,
+                                )
+                            } else {
+                                (
+                                    ControlResponse::Error("Task is not active".into()),
+                                    false,
+                                    false,
+                                )
+                            }
+                        }
+                        ControlRequest::Health => {
+                            let s = snapshot.borrow().clone();
+                            let protected = s.private_target.is_some()
+                                || s.mode == AgentMode::Background
+                                || safety_hooks.physical_takeover_detected();
+                            let state = if stopped {
+                                "stopped"
+                            } else if paused || safety_hooks.is_aborted() {
+                                "paused"
+                            } else if protected {
+                                "protected"
+                            } else if s.pending_confirmation.is_some() {
+                                "review"
+                            } else if s.busy {
+                                "working"
+                            } else {
+                                "ready"
+                            };
+                            (
+                                ControlResponse::Health {
+                                    pid: std::process::id(),
+                                    state: state.into(),
+                                    mode: format!("{:?}", s.mode),
+                                    permission: format!("{:?}", s.permission),
+                                    protected,
+                                    voice_ready: s.voice_setup.is_ready(),
+                                    route: s.active_model.route.map(|r| r.id().to_string()),
+                                    model_configured: s.active_model.model_id.is_some(),
+                                    verified: s.active_model.is_verified(),
+                                    turns: if protected {
+                                        0
+                                    } else {
+                                        s.turn_log.len() as u64
+                                    },
+                                    actions: if protected {
+                                        0
+                                    } else {
+                                        s.turn_log
+                                            .iter()
+                                            .map(|row| row.commands_executed as u64)
+                                            .sum()
+                                    },
+                                    latency_ms: if protected {
+                                        0
+                                    } else {
+                                        s.latency.e2e_ms as u64
+                                    },
+                                },
+                                false,
+                                false,
+                            )
+                        }
                         ControlRequest::CheckAccess { host_pid, drive } => {
-                            let s = snapshot.lock();
+                            let s = snapshot.borrow().clone();
                             let available = host_pid == std::process::id()
                                 && !paused
                                 && !stopped
@@ -1404,10 +1616,51 @@ fn spawn_attach_control_listener(
                                 false,
                             )
                         }
+                        ControlRequest::Annotate { host_pid, batch } => {
+                            let s = snapshot.borrow().clone();
+                            let ok = host_pid == std::process::id()
+                                && !paused
+                                && !stopped
+                                && s.overlay_enabled
+                                && !s.busy
+                                && !s.listening
+                                && !s.safe_check
+                                && s.pending_confirmation.is_none()
+                                && s.private_target.is_none()
+                                && !safety_hooks.is_aborted()
+                                && !safety_hooks.physical_takeover_detected()
+                                && s.mode != AgentMode::Background
+                                && s.settings.boundaries == BoundariesConfig::default()
+                                && crate::attached_overlay::decode(
+                                    &batch,
+                                    crate::overlay::virtual_desktop_bounds(),
+                                )
+                                .is_some_and(|a| {
+                                    tx.send(LiveSessionCommand::AttachedOverlay(
+                                        a,
+                                        Instant::now() + Duration::from_millis(250),
+                                    ))
+                                    .is_ok()
+                                });
+                            (
+                                if ok {
+                                    ControlResponse::StatusReport {
+                                        state: "overlay_queued".into(),
+                                        paused: false,
+                                    }
+                                } else {
+                                    ControlResponse::Error(
+                                        "Overlay disabled, protected, or invalid".into(),
+                                    )
+                                },
+                                false,
+                                false,
+                            )
+                        }
                         ControlRequest::ReviewDraft { id, text } => {
                             let accepted = !paused
                                 && !stopped
-                                && !snapshot.lock().busy
+                                && !snapshot.borrow().clone().busy
                                 && !id.is_empty()
                                 && id.len() <= 64
                                 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
@@ -1436,7 +1689,7 @@ fn spawn_attach_control_listener(
                                 "stopped"
                             } else if paused {
                                 "paused"
-                            } else if snapshot.lock().busy {
+                            } else if snapshot.borrow().clone().busy {
                                 "working"
                             } else {
                                 "running"
@@ -1498,8 +1751,8 @@ impl LiveSessionHandle {
         live: bool,
         auto_setup: bool,
     ) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let snapshot = Arc::new(parking_lot::Mutex::new(state.clone()));
+        let (tx, rx) = session_channel();
+        let snapshot = live_snapshot(state.clone());
         let (runtime_pub, runtime_rx) =
             crate::snapshot::SnapshotPublisher::new(project_runtime_snapshot(&state, 1));
         let runtime_pub = Arc::new(runtime_pub);
@@ -1517,6 +1770,22 @@ impl LiveSessionHandle {
         let shutdown = Arc::new(parking_lot::Mutex::new(Shutdown::default()));
         let shared = shutdown.clone();
         if live && !cfg!(test) {
+            if let Ok(endpoint) = std::env::var("SKYSTRIKE_BOOTSTRAP_PIPE")
+                && let Some(tag) = endpoint.strip_prefix(r"\\.\pipe\skystrike-bootstrap-")
+                && tag.len() <= 48
+                && tag.bytes().all(|b| b.is_ascii_digit() || b == b'-')
+            {
+                use skyproto::pipe::{ControlRequest, OverlappedPipeClient};
+                if let Ok(mut client) = OverlappedPipeClient::connect(&endpoint) {
+                    let _ = client.exchange(
+                        &ControlRequest::CheckAccess {
+                            host_pid: std::process::id(),
+                            drive: false,
+                        },
+                        1000,
+                    );
+                }
+            }
             spawn_attach_control_listener(
                 skyproto::pipe::DEFAULT_ATTACH_PIPE_NAME.to_owned(),
                 tx.clone(),
@@ -1579,7 +1848,7 @@ impl LiveSessionHandle {
                         Err(e) => {
                             state.status_message = format!("Session failed to start: {e}");
                             runtime_out.publish(project_runtime_snapshot(&state, 0));
-                            *out.lock() = state;
+                            out.send_replace(Arc::new(state));
                             if let Some(ctx) = ctx.lock().as_ref() {
                                 ctx.request_repaint();
                             }
@@ -1626,7 +1895,7 @@ impl LiveSessionHandle {
     /// Drop companion and timed screen-drawing arrows/circles/boxes in real time.
     pub fn attach_overlay(&self, overlay: Arc<OverlaySession>) {
         let (style, top_bar_pos) = {
-            let snap = self.snapshot.lock();
+            let snap = self.snapshot.borrow().clone();
             (
                 snap.settings.cursor_style,
                 snap.settings.top_bar_pos.map(|[x, y]| (x, y)),
@@ -1661,7 +1930,10 @@ impl LiveSessionHandle {
         let _ = self.tx.send(cmd);
     }
     pub fn snapshot(&self) -> LiveSessionSnapshot {
-        self.snapshot.lock().clone()
+        (*self.snapshot_arc()).clone()
+    }
+    pub fn snapshot_arc(&self) -> Arc<LiveSessionSnapshot> {
+        self.snapshot.borrow().clone()
     }
     #[cfg(test)]
     pub(crate) fn start_isolated_actor(
@@ -1669,8 +1941,8 @@ impl LiveSessionHandle {
         state: LiveSessionSnapshot,
         settings_path: Option<PathBuf>,
     ) -> Self {
-        let (tx, rx) = mpsc::unbounded_channel();
-        let snapshot = Arc::new(parking_lot::Mutex::new(state.clone()));
+        let (tx, rx) = session_channel();
+        let snapshot = live_snapshot(state.clone());
         let (runtime_pub, runtime_rx) =
             crate::snapshot::SnapshotPublisher::new(project_runtime_snapshot(&state, 1));
         let runtime_pub = Arc::new(runtime_pub);
@@ -1728,7 +2000,7 @@ impl LiveSessionHandle {
     ) -> mpsc::UnboundedReceiver<LiveSessionCommand> {
         assert!(self.worker.is_none());
         let (tx, rx) = mpsc::unbounded_channel();
-        self.tx = tx;
+        self.tx.intercept = Some(tx);
         rx
     }
     pub fn safety_hooks(&self) -> &Arc<SafetyHookState> {
@@ -2091,6 +2363,7 @@ enum Event {
     WorkVerified(u64, Result<String, String>),
     Executed(u64, Result<Option<LaunchReceipt>, WinError>),
     WaveCExecuted(u64, Result<WaveCActionOutcome, String>),
+    ParallelExecuted(u64, Vec<Result<WaveCActionOutcome, String>>),
     SetupProgress(u64, VoiceSetupState, u64),
     Loaded(u64, Result<Box<Loaded>, String>),
     MicOpened(u64, Result<WasapiCaptureStream, String>),
@@ -2738,6 +3011,7 @@ struct Session {
     auto_scroll_task: Option<AbortHandle>,
     pending_deictic_target: Option<(Instant, UiElement, Option<WindowIdentity>)>,
     work_verified_ok: bool,
+    operator_run: Option<crate::operator_tasks::Run>,
     verify_attempts: u8,
     pending_done_summary: Option<String>,
     last_verifier_feedback: Option<String>,
@@ -2748,6 +3022,7 @@ struct Session {
     no_change_streak: u8,
     turn_max_diff_pct: f32,
     round_steps: Vec<String>,
+    desktop_replay: skystrike_providers::desktop_replay::DesktopReplay,
     last_vision: Option<VisionGeometry>,
     stream_parser: Option<IncrementalActionParser>,
     streamed_action_count: usize,
@@ -2847,6 +3122,7 @@ impl Session {
             auto_scroll_task: None,
             pending_deictic_target: None,
             work_verified_ok: false,
+            operator_run: None,
             verify_attempts: 0,
             pending_done_summary: None,
             last_verifier_feedback: None,
@@ -2857,6 +3133,7 @@ impl Session {
             no_change_streak: 0,
             turn_max_diff_pct: 0.0,
             round_steps: Vec::new(),
+            desktop_replay: Default::default(),
             last_vision: None,
             stream_parser: None,
             streamed_action_count: 0,
@@ -3393,7 +3670,7 @@ impl Session {
 
     async fn run(
         &mut self,
-        mut commands: mpsc::UnboundedReceiver<LiveSessionCommand>,
+        mut commands: SessionRx,
         out: SharedSnapshot,
         runtime_out: Option<Arc<crate::snapshot::SnapshotPublisher>>,
         ctx: Repaint,
@@ -3401,6 +3678,17 @@ impl Session {
         shutdown: &parking_lot::Mutex<Shutdown>,
     ) {
         let mut saved = self.s.settings.clone();
+        if self.live
+            && let Some(settings) = self.settings_path.as_ref()
+        {
+            crate::operator_tasks::recover(&settings.with_file_name("operator-tasks"));
+        }
+        if self.live {
+            self.command(LiveSessionCommand::SyncMcpRegistry {
+                export: None,
+                import: None,
+            });
+        }
         self.bind_mode();
         self.persist_policy();
         // Keep the living Drop companion persistently alive in Idle mode whenever the overlay is enabled.
@@ -3458,7 +3746,7 @@ impl Session {
                     }
                     publisher.publish(runtime);
                 }
-                *out.lock() = self.s.clone();
+                out.send_replace(Arc::new(self.s.clone()));
                 if let Some(c) = ctx.lock().as_ref() {
                     c.request_repaint();
                 }
@@ -3639,6 +3927,7 @@ impl Session {
         self.invalidate_probe();
         self.s.provider_notice = None;
         if !same_model(&model, &self.s.active_model) {
+            self.desktop_replay = Default::default();
             if self.s.busy {
                 self.cancel_turn("Model changed");
             }
@@ -3810,8 +4099,75 @@ impl Session {
         use LiveSessionCommand::*;
         match cmd {
             Shutdown | StopAll => self.stop("Stopped. Input and playback cancelled."),
+            AttachedOverlay(shapes, expires) => {
+                if Instant::now() <= expires
+                    && self.s.overlay_enabled
+                    && self.s.private_target.is_none()
+                    && !self.s.busy
+                    && !self.s.listening
+                    && !self.s.safe_check
+                    && !self.foreground_protection_state().1
+                    && self.s.mode != AgentMode::Background
+                    && self.s.settings.boundaries == BoundariesConfig::default()
+                    && self.s.pending_confirmation.is_none()
+                    && !self.hooks.is_aborted()
+                    && !self.hooks.physical_takeover_detected()
+                {
+                    if shapes.is_empty() {
+                        self.clear_annotations()
+                    } else {
+                        self.show_timed_annotations(shapes, DEFAULT_ANNOTATION_DURATION_S)
+                    }
+                }
+            }
             ReviewDraft(value) => {
                 self.s.operator_draft = value;
+            }
+            InterruptTask(id, pause) => {
+                if self.s.operator_running.as_ref() == Some(&id) {
+                    self.settle_operator(if pause{skystrike_core::ledger::TaskStatus::Paused}else{skystrike_core::ledger::TaskStatus::Stopped},"User interrupted the reviewed turn. Check for partial effects before resuming.");
+                    self.stop("Task interrupted");
+                }
+            }
+            RunReviewed(id, text, mode, permission) => {
+                if self.s.operator_draft.as_ref() != Some(&(id.clone(), text.clone()))
+                    || self.s.mode != mode
+                    || self.s.permission != permission
+                    || self.s.busy
+                    || self.s.listening
+                    || self.s.private_target.is_some()
+                    || self.s.pending_confirmation.is_some()
+                    || self.hooks.is_aborted()
+                    || self.hooks.physical_takeover_detected()
+                    || self.s.safe_check
+                    || self.operator_run.is_some()
+                    || !reviewable_draft(&text)
+                {
+                    return;
+                }
+                let Some(path) = self.settings_path.as_ref() else {
+                    return;
+                };
+                let Ok(run) = crate::operator_tasks::Run::claim(
+                    path.with_file_name("operator-tasks"),
+                    &id,
+                    &text,
+                ) else {
+                    self.s.status_message =
+                        "The task changed or was withdrawn. Request another review.".into();
+                    self.s.operator_draft = None;
+                    return;
+                };
+                self.s.operator_draft = None;
+                self.s.operator_running = Some(id);
+                self.operator_run = Some(run);
+                self.submit(&text, "Typed", 0.);
+                if !self.s.busy && self.operator_run.is_some() {
+                    self.settle_operator(
+                        skystrike_core::ledger::TaskStatus::Failed,
+                        "No turn accepted",
+                    );
+                }
             }
             SubmitTextTurn(text) => self.submit(&text, "Typed", 0.),
             BadgesDisplayed(generation) => self.s.badges_displayed(generation),
@@ -4441,6 +4797,44 @@ impl Session {
                 }
             }
             RunWorkflow { name, steps } => self.run_workflow(&name, steps),
+            SyncMcpRegistry { export, import } => {
+                let Some(path) = self.settings_path.as_ref() else {
+                    return;
+                };
+                let dir = path.with_file_name("connections");
+                let result = (|| {
+                    if let Some(name) = export {
+                        let server = self
+                            .s
+                            .settings
+                            .mcp_servers
+                            .iter()
+                            .find(|s| s.name == name)
+                            .ok_or("Unknown local server")?;
+                        crate::connections::export(&dir, server)?;
+                    } else if let Some(name) = import {
+                        if self
+                            .s
+                            .settings
+                            .mcp_servers
+                            .iter()
+                            .any(|s| s.name.eq_ignore_ascii_case(&name))
+                        {
+                            return Err("Local server already exists");
+                        }
+                        let server = crate::connections::import(&dir, &name)?;
+                        self.s.settings.mcp_servers.push(server);
+                    }
+                    crate::connections::list(&dir)
+                })();
+                match result {
+                    Ok(rows) => {
+                        self.s.shared_mcp = rows;
+                        self.s.shared_notice = None;
+                    }
+                    Err(e) => self.s.shared_notice = Some(e.to_string()),
+                }
+            }
             AddMcpServer(mut server) => {
                 server.name = server.name.trim().to_string();
                 server.command = server.command.trim().to_string();
@@ -4513,6 +4907,7 @@ impl Session {
                     let _ = tx.send(Event::McpInspected(server_name, res));
                 });
             }
+            ParallelChecks(enabled) => self.s.settings.parallel_checks = enabled,
             SaveMemoryNote(note) => match self.wave_c.save_memory_note(&note) {
                 Ok(saved) => {
                     self.s.status_message = format!(
@@ -5247,6 +5642,69 @@ impl Session {
                         self.finish(format!("Could not send input: {e}"), false)
                     }
                     Err(e) => self.finish(format!("Could not send input: {e}"), false),
+                }
+            }
+            Event::ParallelExecuted(id, results) if id == self.turn && self.s.busy => {
+                self.task = None;
+                if self.hooks.is_aborted()
+                    || self.hooks.physical_takeover_detected()
+                    || self.hooks.turn_cancel_gen() != self.turn_cancel_gen
+                {
+                    self.desktop
+                        .release_active_dispatch(Err("Aborted controller checks"));
+                    self.tick();
+                    return;
+                }
+                let mut failed = results.len() != 2;
+                for item in results {
+                    let Some(cmd) = self.plan.pop_front() else {
+                        failed = true;
+                        break;
+                    };
+                    let ok = item.as_ref().is_ok_and(|out| {
+                        out.async_op
+                            .as_ref()
+                            .is_none_or(|op| op.exit_code == Some(0))
+                    });
+                    self.wave_c.record_action_history(
+                        self.turn,
+                        &cmd,
+                        None,
+                        self.started.elapsed().as_millis() as u64,
+                        if ok {
+                            HistoryDisposition::Executed
+                        } else {
+                            HistoryDisposition::Failed
+                        },
+                        false,
+                        false,
+                    );
+                    failed |= !ok;
+                    if let Ok(out) = item {
+                        self.s.turn_log[0].commands_executed += 1;
+                        self.round_steps.push(out.planner_note.clone());
+                        self.wave_c.record_step_evidence(
+                            &out.evidence.step_id,
+                            &out.evidence.tool_name,
+                            &out.summary,
+                            out.async_op,
+                        );
+                        self.append(out.summary);
+                    }
+                }
+                self.round_mutated = true;
+                self.turn_ever_mutated = true;
+                if failed {
+                    self.desktop
+                        .release_active_dispatch(Err("Incomplete controller batch"));
+                    self.finish(
+                        "A parallel check failed. Dependent actions stopped.".into(),
+                        false,
+                    );
+                } else {
+                    self.desktop
+                        .release_active_dispatch(Ok("parallel checks dispatched"));
+                    self.advance();
                 }
             }
             Event::WaveCExecuted(id, result) if id == self.turn && self.s.busy => {
@@ -6086,6 +6544,7 @@ impl Session {
         self.s.active_plan_steps.clear();
         self.s.verifying_summary = None;
         self.round_steps.clear();
+        self.desktop_replay = Default::default();
         self.last_vision = None;
         self.reset_stream_state();
         self.replies.clear();
@@ -7023,7 +7482,19 @@ impl Session {
         }
     }
 
+    fn settle_operator(&mut self, status: skystrike_core::ledger::TaskStatus, summary: &str) {
+        self.s.operator_running = None;
+        if let Some(run) = self.operator_run.take()
+            && run.finish(status, summary).is_err()
+        {
+            tracing::error!("Task outcome not persisted. Do not repeat until reviewed");
+        }
+    }
     fn cancel_turn(&mut self, message: &str) {
+        self.settle_operator(
+            skystrike_core::ledger::TaskStatus::Interrupted,
+            "Turn interrupted. Check for partial effects.",
+        );
         self.instant.last_scroll = None;
         self.wave_c.emergency_relinquish();
         self.clear_task_queue();
@@ -7138,6 +7609,7 @@ impl Session {
         self.s.active_plan_steps.clear();
         self.s.verifying_summary = None;
         self.round_steps.clear();
+        self.desktop_replay = Default::default();
         self.last_vision = None;
         self.reset_stream_state();
         self.replies.clear();
@@ -7358,6 +7830,7 @@ impl Session {
         self.s.active_plan_steps.clear();
         self.s.verifying_summary = None;
         self.round_steps.clear();
+        self.desktop_replay = Default::default();
         self.last_vision = None;
         self.reset_stream_state();
         self.replies.clear();
@@ -8090,9 +8563,15 @@ impl Session {
         let no_change_streak = self.no_change_streak;
         self.wave_c.sync_active_brain_route(route, &name);
         let native_motor = self.wave_c.native_motor_mode();
+        if round <= 1 {
+            self.desktop_replay = Default::default();
+        }
+        let replay = self.desktop_replay.clone();
+        let dispatched = self.s.turn_log[0].commands_executed as u32;
         let plan_summary = format_plan_steps_summary(&self.s.active_plan_steps);
         let verifier_feedback = self.last_verifier_feedback.clone();
         let brain_memory_snippet = self.wave_c.brain_memory_snippet(self.s.mode);
+        let skill_notes = crate::controller_plan::hooks(&self.wave_c, false);
         let projected_context = self.wave_c.projected_context_summary(self.s.mode);
         let step_ledger_summary = self.wave_c.compact_step_ledger_summary();
         let session_meter = Arc::clone(&self.wave_c.session_meter);
@@ -8120,7 +8599,7 @@ impl Session {
         self.task = Some(
             tokio::spawn(async move {
                 let client = (!route.is_subscription()).then(|| {
-                    StreamingProviderClient::new().with_reasoning_effort(model.reasoning_effort)
+                    StreamingProviderClient::new().with_reasoning_effort(model.reasoning_effort).with_desktop_replay(replay.clone(),dispatched)
                 });
                 use skystrike_providers::input_rail::{InputRailConfig,InputRailGuard};
                 let permitted=match rail_config {
@@ -8273,6 +8752,7 @@ impl Session {
                 if let Some(ref plan_str) = plan_summary {
                     diff_notes.push_str(&format!("\n{plan_str}"));
                 }
+                if !skill_notes.is_empty(){diff_notes.push_str(&skill_notes);}
                 if let Some(ref mem) = brain_memory_snippet {
                     diff_notes.push_str(&format!(
                         "\nProfile memory (non-authoritative reference only): {mem}"
@@ -8323,6 +8803,7 @@ impl Session {
                     prompt.push_str(&format!("\nForeground app: {app}"));
                 }
                 prompt.push_str(&ui_controls);
+                let replay_bytes=replay.request_bytes();
                 let mut meter_guard = match SessionWaveCEngine::begin_metered_attempt(
                     &session_meter,
                     route,
@@ -8461,7 +8942,7 @@ impl Session {
                 };
                 let settled_micro_usd = if let Ok(ref reply) = result {
                     meter_guard.observe_usage(MeterUsage {
-                        input_tokens: (prompt.len() / 4) as u64,
+                        input_tokens: ((prompt.len()+replay_bytes) / 4) as u64,
                         output_tokens: (reply.text.len() / 4) as u64,
                         ..MeterUsage::default()
                     });
@@ -8522,6 +9003,7 @@ impl Session {
         let locality = model.effective_locality();
         let previous_origin = model.remote_origin.clone();
         let plan_summary = format_plan_steps_summary(&self.s.active_plan_steps);
+        let verification_hooks = crate::controller_plan::hooks(&self.wave_c, true);
         let baseline_fp = self.turn_baseline_fp.clone();
         let monitor_override = self.capture_monitor_override;
         let target_hwnd = self.origin.map(|w| w.hwnd);
@@ -8581,6 +9063,7 @@ impl Session {
                     body.push_str(&desktop_ctx);
                 }
 
+                body.push_str(&verification_hooks);
                 let full_critic_prompt = format!("{VISUAL_VERIFIER_PROMPT}\n\n{body}");
 
                 if vision.is_none(){let _=tx.send(Event::WorkVerified(id,Err("No current frame".into())));return;}
@@ -8682,6 +9165,42 @@ impl Session {
         self.sync_caption_banner();
     }
     fn finish(&mut self, message: String, speak: bool) {
+        self.desktop_replay = Default::default();
+        if self.operator_run.is_some() {
+            use skystrike_core::ledger::TaskStatus;
+            let (status, summary) = if self.work_verified_ok {
+                (
+                    TaskStatus::Succeeded,
+                    "Independent verification and assessment passed",
+                )
+            } else if self.s.mode == AgentMode::DryRun {
+                (
+                    TaskStatus::AwaitingInput,
+                    "Preview only. No desktop action executed.",
+                )
+            } else if self.s.mode == AgentMode::Guide {
+                (
+                    TaskStatus::AwaitingInput,
+                    "Guide response only. No desktop action executed.",
+                )
+            } else if self
+                .s
+                .turn_log
+                .front()
+                .is_some_and(|t| t.commands_executed > 0)
+            {
+                (
+                    TaskStatus::AwaitingInput,
+                    "Input dispatched. Review the visible outcome before repeating.",
+                )
+            } else {
+                (
+                    TaskStatus::AwaitingInput,
+                    "Turn ended without confirmed completion.",
+                )
+            };
+            self.settle_operator(status, summary);
+        }
         self.hooks.set_driving(false);
         self.desktop.driving = false;
         self.desktop.release_active_dispatch(Ok("turn_finished"));
@@ -9678,6 +10197,27 @@ impl Session {
             self.cancel_turn("The target or safety policy changed. Please repeat the command.");
             return;
         }
+        // Only parallelize explicitly requested, disjoint read operations. Actions
+        // requiring review always continue through the one-command approval path.
+        let parallel = if self.s.settings.parallel_checks
+            && self.s.mode == AgentMode::Drive
+            && approved.is_none()
+            && self.plan.front() == Some(&cmd)
+            && !self.hooks.is_aborted()
+            && !self.hooks.physical_takeover_detected()
+        {
+            self.plan
+                .get(1)
+                .and_then(|next| crate::controller_plan::ready(&self.wave_c, &self.s, &cmd, next))
+                .filter(|_| {
+                    [&cmd, &self.plan[1]].into_iter().all(|action| {
+                        matches!(self.action_policy(action), SafetyDecision::Allow)
+                            && matches!(self.boundary_check(action, true), BoundaryDecision::Allow)
+                    })
+                })
+        } else {
+            None
+        };
         let mode = self.s.mode;
         let private = mode == AgentMode::Background;
         let target = if independent(&cmd) && !private {
@@ -9691,11 +10231,12 @@ impl Session {
         let action_seq = self.desktop.dispatch_action_seq;
         let idem_key = format!("turn:{id}:step:{action_seq}");
         let now = Instant::now();
-        match self
-            .desktop
-            .idempotency
-            .reserve_canonical("desktop_act", &idem_key, &cmd, now)
-        {
+        match self.desktop.idempotency.reserve_canonical(
+            "desktop_act",
+            &idem_key,
+            &(&cmd, &parallel),
+            now,
+        ) {
             Ok(IdempotencyOutcome::New { reservation_id }) => {
                 if self
                     .desktop
@@ -9722,6 +10263,10 @@ impl Session {
             }
         }
         let mut write_keys = vec![ResourceKey::desktop_primary()];
+        if parallel.is_some() {
+            write_keys.push(ResourceKey::Browser("isolated".into()));
+            write_keys.push(ResourceKey::Process(std::process::id()));
+        }
         if let Some(win) = target {
             write_keys.push(ResourceKey::Window(win.hwnd as u64));
         }
@@ -9747,10 +10292,28 @@ impl Session {
         if self
             .desktop
             .journal
-            .begin(id, u64::from(action_seq), lease.epoch, &cmd)
+            .begin(id, u64::from(action_seq), lease.epoch, &(&cmd, &parallel))
             .is_err()
         {
             self.cancel_turn("Cannot reserve the private action log. Close any second SkyStrike session and try again.");
+            return;
+        }
+        if let Some(pair) = parallel {
+            let run = crate::controller_plan::run_pair(&mut self.wave_c, pair);
+            let generation = self.turn_cancel_gen;
+            self.task = Some(
+                tokio::spawn(async move {
+                    if hooks.is_aborted()
+                        || hooks.physical_takeover_detected()
+                        || hooks.turn_cancel_gen() != generation
+                    {
+                        let _ = tx.send(Event::ParallelExecuted(id, vec![]));
+                        return;
+                    }
+                    let _ = tx.send(Event::ParallelExecuted(id, run.await));
+                })
+                .abort_handle(),
+            );
             return;
         }
         let expected_window_title = match &cmd {
@@ -11830,7 +12393,7 @@ mod tests {
             model_id: "custom-model-123".into(),
             base_url: None,
         };
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = session_channel();
         tx.send(LiveSessionCommand::AddCustomModel(pin.clone()))
             .unwrap();
         tx.send(LiveSessionCommand::PickModel {
@@ -11838,8 +12401,8 @@ mod tests {
             disclosed_destination: None,
         })
         .unwrap();
-        tx.send(LiveSessionCommand::Shutdown).unwrap();
-        let out = Arc::new(parking_lot::Mutex::new(session.s.clone()));
+        drop(tx);
+        let out = live_snapshot(session.s.clone());
         session
             .run(
                 rx,
@@ -13263,7 +13826,9 @@ mod tests {
                 let id = review.prompt_id;
                 assert!(!review.fits_overlay(1280));
                 let mut app = SkyStrikeApp::new(HudLaunchConfig::default());
-                *app.headless_session().snapshot.lock() = session.s.clone();
+                app.headless_session()
+                    .snapshot
+                    .send_replace(Arc::new(session.s.clone()));
                 let mut commands = app.headless_session().capture_headless_commands();
                 let ctx = egui::Context::default();
                 crate::theme::apply_studio_visuals(&ctx);
@@ -13452,7 +14017,9 @@ mod tests {
             enable_native_overlay: false,
             ..Default::default()
         });
-        *app.headless_session().snapshot.lock() = session.s.clone();
+        app.headless_session()
+            .snapshot
+            .send_replace(Arc::new(session.s.clone()));
         let mut commands = app.headless_session().capture_headless_commands();
         let ctx = egui::Context::default();
         crate::theme::apply_studio_visuals(&ctx);
@@ -13603,13 +14170,13 @@ mod tests {
         }
         let mut session = actor();
         session.s.mode = AgentMode::Drive;
-        let (tx, rx) = mpsc::unbounded_channel();
+        let (tx, rx) = session_channel();
         let (runtime_pub, runtime_rx) =
             crate::snapshot::SnapshotPublisher::new(project_runtime_snapshot(&session.s, 1));
         let runtime_pub = Arc::new(runtime_pub);
         let handle = LiveSessionHandle {
             tx,
-            snapshot: Arc::new(parking_lot::Mutex::new(session.s.clone())),
+            snapshot: live_snapshot(session.s.clone()),
             runtime_rx,
             repaint: Repaint::default(),
             overlay: SharedOverlay::default(),
@@ -16801,6 +17368,150 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn reviewed_draft_respects_mode_and_runs_exactly_once_in_preview() {
+        use skystrike_core::ledger::{TaskStatus, TaskStore};
+        for text in ["", "ab\ncd", "abc\u{202e}", &"a".repeat(161)] {
+            assert!(!reviewable_draft(text));
+        }
+        let p = std::env::temp_dir().join(format!(
+            "sky-operator-turn-{}-{}",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let dir = p.join("operator-tasks");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::File::create_new(dir.join("operator.lock")).unwrap();
+        let mut store = TaskStore::open(&dir).unwrap();
+        let row = store
+            .create_task("review", "scroll down", "sequential", 1)
+            .unwrap();
+        store
+            .edit_draft(
+                "review",
+                row.revision,
+                None,
+                TaskStatus::AwaitingInput,
+                "test",
+                2,
+            )
+            .unwrap();
+        drop(store);
+        let mut a = actor();
+        a.s.mode = AgentMode::DryRun;
+        a.settings_path = Some(p.join("settings.json"));
+        let run = |mode| {
+            LiveSessionCommand::RunReviewed(
+                "review".into(),
+                "scroll down".into(),
+                mode,
+                PermissionMode::RequestReview,
+            )
+        };
+        a.s.permission = PermissionMode::RequestReview;
+        a.command(LiveSessionCommand::ReviewDraft(Some((
+            "review".into(),
+            "scroll down".into(),
+        ))));
+        a.command(run(AgentMode::Drive));
+        assert!(a.s.turn_log.is_empty());
+        a.command(run(AgentMode::DryRun));
+        a.command(run(AgentMode::DryRun));
+        assert_eq!(a.s.turn_log.len(), 1);
+        assert_eq!(a.s.turn_log[0].commands_executed, 0);
+        assert!(a.operator_run.is_none());
+        let db = TaskStore::open(&dir).unwrap();
+        let record = db.get_task("review").unwrap();
+        assert_eq!(record.status, TaskStatus::AwaitingInput);
+        assert_eq!(
+            record.final_summary.as_deref(),
+            Some("Preview only. No desktop action executed.")
+        );
+        drop(db);
+        std::fs::remove_dir_all(p).unwrap();
+    }
+
+    #[cfg(all(windows, not(feature = "portable-backend")))]
+    #[test]
+    fn actor_parallel_read_checks_obey_policy_and_capture_both_receipts() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let mut session = Session::new(
+                LiveSessionSnapshot::new(
+                    default_models_root(),
+                    Some(AgentMode::Drive),
+                    None,
+                    false,
+                ),
+                SafetyHookState::new(),
+                None,
+            );
+            session.s.tts_muted = true;
+            session.s.permission = PermissionMode::Turbo;
+            session.s.busy = true;
+            session.turn = 88;
+            session.begin_turn_authority(GrantOwner::Tui);
+            session.s.turn_log.push_front(SessionTurnRecord {
+                id: 88,
+                transcript: "terminal echo".into(),
+                action_summary: String::new(),
+                path_summary: "test".into(),
+                commands_executed: 0,
+                latency: TurnLatencyMetrics::default(),
+                spoken_reply: None,
+                speech: SpeechState::Muted,
+                served_model: None,
+                attribution_line: String::new(),
+            });
+
+            session.command(LiveSessionCommand::ParallelChecks(true));
+            let steps = vec![
+                "terminal location".to_owned(),
+                "browser session count".to_owned(),
+            ];
+            session
+                .wave_c
+                .activate_plan_dag(&steps, "independent checks")
+                .unwrap();
+            session.s.active_plan_steps = steps
+                .into_iter()
+                .map(|label| PlanStepProgress {
+                    label,
+                    completed: false,
+                })
+                .collect();
+            let a = ActionCommand::TerminalExec {
+                command: "pwd".into(),
+            };
+            let b = ActionCommand::BrowserAct {
+                op: "sessions".into(),
+                target: String::new(),
+                value: None,
+            };
+            session.plan.extend([a.clone(), b]);
+            session.s.permission = PermissionMode::RequestReview;
+            assert!(!matches!(session.action_policy(&a), SafetyDecision::Allow));
+            session.s.permission = PermissionMode::Turbo;
+            assert!(matches!(session.action_policy(&a), SafetyDecision::Allow));
+            session.execute(a, [None, None], None);
+            let event = tokio::time::timeout(Duration::from_secs(30), session.rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let Event::ParallelExecuted(88, results) = &event else {
+                panic!("missing parallel receipt")
+            };
+            assert_eq!(results.len(), 2);
+            assert!(results.iter().all(Result::is_ok));
+            session.event(event);
+            assert_eq!(session.s.turn_log[0].commands_executed, 2);
+            assert!(session.plan.is_empty());
+        });
+    }
+
     #[test]
     fn wave_c_session_executes_conpty_terminal_and_grounds_uia_target_live() {
         let rt = tokio::runtime::Builder::new_current_thread()
@@ -17378,14 +18089,14 @@ mod tests {
         };
 
         let pipe_name = control_pipe_name(std::process::id().wrapping_add(0x4000));
-        let (tx, mut rx) = mpsc::unbounded_channel();
+        let (tx, mut rx) = session_channel();
         let hooks = SafetyHookState::new();
-        let snap = Arc::new(parking_lot::Mutex::new(LiveSessionSnapshot::new(
+        let snap = live_snapshot(LiveSessionSnapshot::new(
             default_models_root(),
             Some(AgentMode::DryRun),
             None,
             false,
-        )));
+        ));
         let shutdown = Arc::new(parking_lot::Mutex::new(Shutdown::default()));
         let handle = spawn_attach_control_listener(
             pipe_name.clone(),
@@ -17451,6 +18162,6 @@ mod tests {
         shutdown.lock().deadline = Some(Instant::now());
         handle.join().unwrap();
         assert!(shutdown.lock().close_requested);
-        assert!(rx.try_recv().is_ok());
+        assert!(rx.urgent.try_recv().is_ok());
     }
 }

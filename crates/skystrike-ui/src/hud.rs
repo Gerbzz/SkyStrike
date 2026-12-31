@@ -682,6 +682,16 @@ fn build_hud_command_palette() -> CommandPalette {
         PaletteCommand::new("settings.workflows", "Workflows & MCP", "Settings")
             .with_subtitle("Manage saved workflows and MCP tool servers")
             .with_keywords(["tools", "mcp", "automation"]),
+        PaletteCommand::new("settings.start", "Quick start", "Diagnostics").with_keywords([
+            "walkthrough",
+            "help",
+            "voice",
+            "guide",
+        ]),
+        PaletteCommand::new("settings.runs", "Run inspector", "Diagnostics"),
+        PaletteCommand::new("settings.fleet", "Target grid", "Diagnostics")
+            .with_keywords(["fleet", "servers"]),
+        PaletteCommand::new("settings.config", "Configuration sources", "Diagnostics"),
         PaletteCommand::new("settings.diagnostics", "Diagnostics", "Settings")
             .with_subtitle("Inspect SkyProto health, WebRTC loopback, and live telemetry")
             .with_keywords(["skyproto", "doctor", "telemetry"]),
@@ -723,7 +733,11 @@ fn palette_action_for_id(id: &str) -> Option<PaletteAction> {
         "settings.providers" => Some(PaletteAction::SwitchView(StudioView::Providers)),
         "settings.safety" => Some(PaletteAction::SwitchView(StudioView::Safety)),
         "settings.workflows" => Some(PaletteAction::SwitchView(StudioView::Workflows)),
-        "settings.diagnostics" => Some(PaletteAction::SwitchView(StudioView::SkyProto)),
+        "settings.start"
+        | "settings.config"
+        | "settings.runs"
+        | "settings.fleet"
+        | "settings.diagnostics" => Some(PaletteAction::SwitchView(StudioView::SkyProto)),
         "screen.numbers" => Some(PaletteAction::ToggleNumbers),
         "theme.dark" => Some(PaletteAction::SetTheme(ThemeChoice::Dark)),
         "theme.light" => Some(PaletteAction::SetTheme(ThemeChoice::Light)),
@@ -865,8 +879,10 @@ pub struct SkyStrikeApp {
     brand_tex: Option<TextureHandle>,
     pwds_tex: Option<TextureHandle>,
     about_open: bool,
+    inspector: crate::inspector::Inspector,
     command_palette: CommandPalette,
     user_aliases: UserAliasTable,
+    alias_review: Option<crate::palette::ConfirmModal>,
     palette_open: bool,
     palette_query: String,
     palette_last_query: String,
@@ -915,6 +931,20 @@ impl SkyStrikeApp {
             vec![]
         };
         let overlay_enabled = config.enable_native_overlay && live;
+        state.overlay_enabled =
+            overlay_enabled && cfg!(all(windows, not(feature = "portable-backend")));
+        let mut user_aliases = UserAliasTable::new();
+        for (key, value) in &state.settings.palette_aliases {
+            if value.len() <= 4096 {
+                let _ = user_aliases.register(crate::palette::UserAlias {
+                    trigger: key.clone(),
+                    expansion: value.clone(),
+                    description: String::new(),
+                    origin: crate::palette::AliasOrigin::LocalUserConfig,
+                    requires_confirmation: true,
+                });
+            }
+        }
         let overlay = OverlaySession::start_virtual(overlay_enabled);
         let initial_cursor_style = state.cursor_style;
         if overlay_enabled {
@@ -1051,8 +1081,10 @@ impl SkyStrikeApp {
             brand_tex: None,
             pwds_tex: None,
             about_open: false,
+            inspector: Default::default(),
             command_palette: build_hud_command_palette(),
-            user_aliases: UserAliasTable::new(),
+            user_aliases,
+            alias_review: None,
             palette_open: false,
             palette_query: String::new(),
             palette_last_query: String::new(),
@@ -1624,8 +1656,35 @@ impl eframe::App for SkyStrikeApp {
         self.handle_shortcuts(&ctx);
 
         self.latest_runtime_snapshot = self.runtime_sub.latest_and_mark_seen();
-        let snap = self.session.snapshot();
+        let snap = self.session.snapshot_arc();
         self.poll_tray(&ctx, &snap);
+        if let Some(mut modal) = self.alias_review.take()
+            && !snap.busy
+            && snap.operator_draft.is_none()
+            && snap.pending_confirmation.is_none()
+            && self.composer_input.is_empty()
+        {
+            use crate::palette::{ConfirmDecision, ConfirmFocus};
+            let mut choice = ConfirmDecision::Pending;
+            egui::Modal::new(egui::Id::new("alias-review")).show(&ctx,|ui|{
+                ui.set_max_width(380.);
+                ui.heading(&modal.title);
+                ui.label(&modal.detail);
+                ui.weak("Review and send from the workspace. Use arrow keys and Enter, or Escape to cancel.");
+                for key in [Key::Escape, Key::ArrowLeft,Key::ArrowRight,Key::Enter] {
+                    if ui.input_mut(|i|i.consume_key(Modifiers::NONE,key)){choice=modal.handle_key(key);break;}
+                }
+                ui.horizontal(|ui|{
+                    if ui.selectable_label(modal.focus==ConfirmFocus::Cancel,"Cancel").clicked(){choice=ConfirmDecision::Cancelled;}
+                    if ui.selectable_label(modal.focus==ConfirmFocus::Confirm,"Load draft").clicked(){choice=ConfirmDecision::Confirmed;}
+                });
+            });
+            match choice {
+                ConfirmDecision::Pending => self.alias_review = Some(modal),
+                ConfirmDecision::Confirmed => self.composer_input = modal.detail,
+                ConfirmDecision::Cancelled => (),
+            }
+        }
         if let Some((id, text)) = &snap.operator_draft
             && !snap.busy
             && !snap.listening
@@ -1636,8 +1695,15 @@ impl eframe::App for SkyStrikeApp {
                 .resizable(true)
                 .show(&ctx, |ui| {
                     ui.label(format!("Draft {id}"));
-                    ui.label(text);
-                    ui.label("Load this draft, then review the current mode before sending.");
+                    let can_send = if crate::session::reviewable_draft(text) {
+                        let response = ui.add(egui::Label::new(egui::RichText::new(text).monospace()).wrap());
+                        ui.clip_rect().contains_rect(response.rect)
+                    } else {
+                        ui.weak("Load the complete draft into the composer to review and edit it.");
+                        false
+                    };
+                    ui.label(format!("Review before sending · {:?} · {:?}",snap.mode,snap.permission));
+                    ui.weak("Send once uses the current session, model and normal approval rules. Loading a copy leaves this task pending.");
                     ui.horizontal(|ui| {
                         if ui
                             .add_enabled(
@@ -1648,6 +1714,9 @@ impl eframe::App for SkyStrikeApp {
                         {
                             self.composer_input = text.clone();
                             self.session.send(LiveSessionCommand::ReviewDraft(None));
+                        }
+                        if ui.add_enabled(can_send,egui::Button::new("Send once")).clicked(){
+                            self.session.send(LiveSessionCommand::RunReviewed(id.clone(),text.clone(),snap.mode,snap.permission));
                         }
                         if ui.button("Dismiss").clicked() {
                             self.session.send(LiveSessionCommand::ReviewDraft(None));
@@ -5731,11 +5800,20 @@ impl SkyStrikeApp {
                                 self.render_mcp_view(ui, p, snap);
                                 ui.add_space(12.0);
                                 self.render_profile_memory(ui, p, snap);
+                                let mut checks=snap.settings.parallel_checks;
+                                if ui.checkbox(&mut checks,"Allow independent terminal and browser read checks in parallel").changed(){
+                                    self.session.send(LiveSessionCommand::ParallelChecks(checks));
+                                }
                             }
                             StudioView::SkyProto | StudioView::UiaPrefetch => {
-                                self.render_skyproto_view(ui, p, snap);
-                                ui.add_space(12.0);
-                                self.render_uia_view(ui, p, snap);
+                                if !self
+                                    .inspector
+                                    .render(ui, snap, &self.latest_runtime_snapshot)
+                                {
+                                    self.render_skyproto_view(ui, p, snap);
+                                    ui.add_space(12.0);
+                                    self.render_uia_view(ui, p, snap);
+                                }
                             }
                             StudioView::Workspace => {}
                         }
@@ -6293,6 +6371,12 @@ impl SkyStrikeApp {
                             self.session
                                 .send(LiveSessionCommand::InspectMcpServer(server.name.clone()));
                         }
+                        if quiet_pill_button(ui, p, "Share with CLI", false).clicked() {
+                            self.session.send(LiveSessionCommand::SyncMcpRegistry {
+                                export: Some(server.name.clone()),
+                                import: None,
+                            });
+                        }
                         if quiet_pill_button(ui, p, "Remove", false).clicked() {
                             self.session
                                 .send(LiveSessionCommand::RemoveMcpServer(server.name.clone()));
@@ -6328,6 +6412,34 @@ impl SkyStrikeApp {
                         }
                     }
                 }
+            }
+            ui.separator();
+            ui.horizontal_wrapped(|ui| {
+                ui.strong("Shared CLI registry");
+                if ui.button("Refresh registry").clicked() {
+                    self.session.send(LiveSessionCommand::SyncMcpRegistry {
+                        export: None,
+                        import: None,
+                    });
+                }
+            });
+            ui.weak(
+                "Import copies a local stdio configuration. Discovery only runs when requested.",
+            );
+            if let Some(message) = &s.shared_notice {
+                ui.label(message);
+            }
+            for (name, kind) in &s.shared_mcp {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(name);
+                    ui.weak(kind);
+                    if kind == "Stdio" && ui.button("Import copy").clicked() {
+                        self.session.send(LiveSessionCommand::SyncMcpRegistry {
+                            export: None,
+                            import: Some(name.clone()),
+                        });
+                    }
+                });
             }
         });
     }
@@ -6663,7 +6775,17 @@ impl SkyStrikeApp {
                 PaletteActivation::Execute { command_id } => {
                     if let Some(action) = palette_action_for_id(&command_id) {
                         match action {
-                            PaletteAction::SwitchView(v) => self.view = v,
+                            PaletteAction::SwitchView(v) => {
+                                use crate::inspector::Section;
+                                self.inspector.section = match command_id.as_str() {
+                                    "settings.start" => Section::Start,
+                                    "settings.runs" => Section::Runs,
+                                    "settings.fleet" => Section::Fleet,
+                                    "settings.config" => Section::Settings,
+                                    _ => Section::Health,
+                                };
+                                self.view = v;
+                            }
                             PaletteAction::SetTheme(t) => self.set_theme(t),
                             PaletteAction::ToggleListening => self.toggle_listening(snap.listening),
                             PaletteAction::ToggleNumbers => self.toggle_overlay(),
@@ -6702,8 +6824,13 @@ impl SkyStrikeApp {
                         format!("{expansion} {trailing_args}")
                     };
                     self.view = StudioView::Workspace;
-                    self.session
-                        .send(LiveSessionCommand::SubmitTextTurn(prompt));
+                    // A local shortcut fills an editable draft, never authorizes input.
+                    if self.composer_input.is_empty() {
+                        self.alias_review = Some(crate::palette::ConfirmModal::open(
+                            "Load shortcut draft",
+                            prompt,
+                        ));
+                    }
                 }
             }
         }

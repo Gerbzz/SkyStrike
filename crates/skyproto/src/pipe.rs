@@ -36,16 +36,48 @@ pub enum ControlRequest {
         id: String,
         text: String,
     },
+    Health,
+    InterruptTask {
+        id: String,
+        pause: bool,
+    },
+    /// Validated, display-only annotations for a specific attached HUD.
+    Annotate {
+        host_pid: u32,
+        batch: Vec<u8>,
+    },
 }
 
 /// Control responses returned by the `--uia-worker`, host controller, or sidecar.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ControlResponse {
-    Pong { pid: u32 },
-    SnapshotReady { generation: u64, node_count: u32 },
+    Pong {
+        pid: u32,
+    },
+    SnapshotReady {
+        generation: u64,
+        node_count: u32,
+    },
     AckShutdown,
-    StatusReport { state: String, paused: bool },
+    StatusReport {
+        state: String,
+        paused: bool,
+    },
     Error(String),
+    Health {
+        pid: u32,
+        state: String,
+        mode: String,
+        permission: String,
+        protected: bool,
+        voice_ready: bool,
+        route: Option<String>,
+        model_configured: bool,
+        verified: bool,
+        actions: u64,
+        turns: u64,
+        latency_ms: u64,
+    },
 }
 
 pub fn encode_control_request(req: &ControlRequest) -> Result<Vec<u8>, ProtoError> {

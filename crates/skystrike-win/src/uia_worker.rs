@@ -2269,7 +2269,11 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
                         let _ = server.write_message(&msg, 1_100);
                         break;
                     }
-                    ControlRequest::ReviewDraft { .. } | ControlRequest::CheckAccess { .. } => {
+                    ControlRequest::Health
+                    | ControlRequest::InterruptTask { .. }
+                    | ControlRequest::ReviewDraft { .. }
+                    | ControlRequest::Annotate { .. }
+                    | ControlRequest::CheckAccess { .. } => {
                         break;
                     }
                     ControlRequest::Pause

@@ -36,6 +36,8 @@ pub const DEFAULT_COMPACT_THRESHOLD_BYTES: usize = 64 * 1024;
 impl FrameFlags {
     /// Synchronization fence barrier carried in `SkyProtoFrameHeader::flags` (`bit 4`).
     pub const FENCE: Self = Self(1 << 4);
+    /// A standalone cursor sprite, never part of the framebuffer baseline.
+    pub const CURSOR: Self = Self(1 << 5);
 }
 
 /// Fine-grained barrier flags carried inside a [`FenceMessage`] payload

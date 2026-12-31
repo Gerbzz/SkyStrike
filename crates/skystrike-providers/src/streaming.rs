@@ -139,6 +139,7 @@ pub fn gemini_live_audio_chunk(pcm16_le: &[u8]) -> Value {
 /// Shared keep-alive clients. Never redirect a prompt, screenshot or API key.
 #[derive(Clone)]
 pub struct StreamingProviderClient {
+    replay: Option<(crate::desktop_replay::DesktopReplay, u32)>,
     effort: Option<crate::ReasoningEffort>,
     // Local connections bypass system proxies.
     direct_remote: Arc<OnceLock<Result<reqwest::Client, String>>>,
@@ -154,10 +155,20 @@ impl Default for StreamingProviderClient {
 impl StreamingProviderClient {
     pub fn new() -> Self {
         Self {
+            replay: None,
             effort: None,
             direct_remote: Arc::default(),
             direct_local: Arc::default(),
         }
+    }
+
+    pub fn with_desktop_replay(
+        mut self,
+        replay: crate::desktop_replay::DesktopReplay,
+        action_count: u32,
+    ) -> Self {
+        self.replay = Some((replay, action_count));
+        self
     }
 
     pub fn with_reasoning_effort(mut self, effort: crate::ReasoningEffort) -> Self {
@@ -221,6 +232,9 @@ impl StreamingProviderClient {
             }
             (ProviderRoute::Ollama, true) if !base.ends_with("/v1") => {
                 format!("{base}/v1/chat/completions")
+            }
+            (ProviderRoute::OpenAi, true) if body.is_some_and(|v| v.get("input").is_some()) => {
+                format!("{base}/responses")
             }
             (ProviderRoute::Anthropic, true) => format!("{base}/messages"),
             (_, true) => format!("{base}/chat/completions"),
@@ -543,7 +557,10 @@ impl StreamingProviderClient {
         let dialect = if route == ProviderRoute::Ollama {
             ProviderWireDialect::OpenAiChat
         } else {
-            ProviderWireDialect::from_route(route, false)
+            ProviderWireDialect::from_route(
+                route,
+                route == ProviderRoute::OpenAi && base_url.is_none(),
+            )
         };
         let mut compat = ModelCompatibility::detect(dialect, model);
         let mut declarations = desktop_tool_declarations(motor, ToolSchemaProfile::Compact, false);
@@ -567,14 +584,50 @@ impl StreamingProviderClient {
             "{system}\nPrefer the supplied native functions for matching desktop actions. Function coordinates are fractions in [0,1]. Use a standalone finish call for completion. Never mix functions and markup."
         );
         let google = route == ProviderRoute::Google;
-        let mut body = if google {
-            google_generate_content_body(model, &system, history, user, image, self.effort)?
+        let mut body = if dialect == ProviderWireDialect::OpenAiResponses {
+            if history
+                .iter()
+                .any(|m| !matches!(m.role.as_str(), "assistant" | "user"))
+            {
+                return Err(ProviderError::Config("Invalid history role".into()));
+            }
+            let mut input = history
+                .iter()
+                .map(|m| json!({"role":m.role,"content":m.content}))
+                .collect::<Vec<_>>();
+            input.push(json!({"role":"user","content":[{"type":"input_text","text":user},{"type":"input_image","image_url":image.data_url()}]}));
+            let mut b = json!({"model":model,"instructions":system,"input":input,"max_output_tokens":1024,"stream":false});
+            NativeToolCodec::configure_replay_request(
+                dialect,
+                &mut b,
+                self.effort
+                    .filter(|_| route.supports_effort(model))
+                    .map(crate::native_tools::EffortLevel::from_router_effort),
+            );
+            b
+        } else if google {
+            let mut b =
+                google_generate_content_body(model, &system, history, user, image, self.effort)?;
+            b["generationConfig"]["maxOutputTokens"] = json!(1024);
+            b
         } else {
             let mut b =
                 chat_body_with_vision(route, model, &system, history, user, Some(image), false)?;
+            // Connection probes use tiny output caps. Tool arguments must arrive complete.
+            if matches!(route, ProviderRoute::OpenAi | ProviderRoute::AzureOpenAi)
+                && route.supports_effort(model)
+            {
+                b.as_object_mut().unwrap().remove("max_tokens");
+                b["max_completion_tokens"] = json!(1024);
+            } else {
+                b["max_tokens"] = json!(1024);
+            }
             self.apply_effort(&mut b, route, model);
             b
         };
+        if let Some((replay, count)) = &self.replay {
+            replay.apply(route, base_url, model, dialect, &mut body, *count);
+        }
         let mut corrected = false;
         loop {
             body["tools"] = NativeToolCodec::encode_tools(dialect, &declarations, &compat, false);
@@ -619,7 +672,10 @@ impl StreamingProviderClient {
             let clean = matches!(
                 turn.finish_kind,
                 Some(FinishKind::Complete | FinishKind::ToolCalls)
-            ) && payload.get("error").is_none();
+            ) && payload.get("error").is_none_or(Value::is_null);
+            if clean && let Some((replay, count)) = &self.replay {
+                replay.remember(route, base_url, model, dialect, &turn, *count)?;
+            }
             let text = if !clean {
                 String::new()
             } else if !turn.calls.is_empty() {
@@ -2046,7 +2102,8 @@ mod tests {
                 .await;
             let http = request.await.unwrap();
             assert!(
-                http.contains("\"tools\":")
+                http.contains("\"max_tokens\":1024")
+                    && http.contains("\"tools\":")
                     && http.contains("\"click\"")
                     && http.contains("\"stream\":false")
             );

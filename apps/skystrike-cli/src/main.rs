@@ -1,6 +1,7 @@
 mod commands_wave_b;
 mod commands_wave_c;
 mod commands_wave_d;
+mod dashboard;
 mod exit_code;
 mod mcp_runtime;
 mod operators;
@@ -274,6 +275,9 @@ enum Command {
     Tools,
     /// Run live Wave A/B/C diagnostics across OS/DXGI/UIPI/MCP/ConPTY/CDP/Vault/ModelProxy/Grounder/Guardrail with typed exit codes.
     Doctor {
+        /// Check configured identity evidence and local permissions without inference.
+        #[arg(long)]
+        auth: bool,
         /// Override vault directory for live DPAPI probe.
         #[arg(long)]
         vault_dir: Option<PathBuf>,
@@ -330,8 +334,11 @@ enum ProviderCommand {
     /// Send only a fixed, short verification prompt to the named provider.
     Test {
         route: String,
+        /// Probe transport only, without a prompt, account token or inference.
         #[arg(long)]
-        model: String,
+        transport_only: bool,
+        #[arg(long, required_unless_present = "transport_only")]
+        model: Option<String>,
     },
 }
 
@@ -1447,9 +1454,24 @@ fn run_e2e_verify(
     // The first 16 ms Desktop Duplication interval may be idle. Only retry an
     // empty interval, never turn a driver error or an absent frame into success.
     let frame_deadline = Instant::now() + std::time::Duration::from_millis(500);
+    let mut delta_status = "No baseline";
     let (frame_ready, frame_status) = loop {
         match dxgi_capture.capture_bgra_frame() {
-            Ok(Some(_)) => break (true, "Frame acquired".to_owned()),
+            Ok(Some(_baseline)) => {
+                #[cfg(all(windows, not(feature = "portable-backend")))]
+                {
+                    delta_status = match dxgi_capture.capture_verified_tile_delta(&_baseline.2) {
+                        Ok(Some(_)) => "Lossless delta verified",
+                        Ok(None) => "Static or fresh keyframe required",
+                        Err(_) => "Delta capture unavailable",
+                    };
+                }
+                #[cfg(any(not(windows), feature = "portable-backend"))]
+                {
+                    delta_status = "Native DXGI unavailable";
+                }
+                break (true, "Frame acquired".to_owned());
+            }
             Ok(None) if Instant::now() < frame_deadline => continue,
             Ok(None) => break (false, "No frame within 500 ms".to_owned()),
             Err(error) => break (false, error),
@@ -1498,6 +1520,7 @@ fn run_e2e_verify(
             "gpu_count": gpus.len(),
             "dxgi_frame_captured": frame_ready,
             "dxgi_status": frame_status,
+            "tile_verification":delta_status,
             "uia_shared_memory_open": uia_sup_ok,
             "uipi_target_hwnd":target,
             "uipi_allowed":uipi.as_ref().map(|result|result.allowed),
@@ -1546,14 +1569,45 @@ fn main() {
     let cli = Cli::parse();
     match cli.command {
         Command::Supply(action) => print_result(supply::run(action)),
-        Command::Operator(action) => print_result(operators::run(action)),
+        Command::Operator(action) => {
+            let result = operators::run(action, cli.json);
+            if result != Ok(serde_json::Value::Null) {
+                print_result(result);
+            }
+        }
         Command::Provider {
-            action: ProviderCommand::Test { route, model },
+            action:
+                ProviderCommand::Test {
+                    route,
+                    model,
+                    transport_only,
+                },
         } => {
             let Some(route) = ProviderRoute::ALL.iter().copied().find(|r| r.id() == route) else {
                 eprintln!("Unknown provider ID");
                 ExitStatusCode::Usage.exit()
             };
+            if transport_only {
+                let cfg = saved_model();
+                let value = if route.is_subscription() {
+                    operators::model_evidence(route)
+                } else {
+                    let base = (cfg.route == Some(route))
+                        .then_some(cfg.base_url.as_deref())
+                        .flatten();
+                    tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(skystrike_providers::diagnostics::probe(route, base))
+                };
+                println!("{value}");
+                if value["reachable"] != true && value["installed"] != true {
+                    ExitStatusCode::Unavailable.exit();
+                }
+                return;
+            }
+            let model = model.unwrap_or_default();
             if model.trim().is_empty() || route == ProviderRoute::AntigravityCli {
                 eprintln!("This route requires a model identity check from the app.");
                 ExitStatusCode::Config.exit()
@@ -2158,7 +2212,26 @@ fn main() {
                 code.exit();
             }
         }
-        Command::Doctor { vault_dir } => {
+        Command::Doctor { vault_dir, auth } => {
+            if auth {
+                let (mut report, status) =
+                    commands_wave_b::build_doctor_report(vault_dir.as_deref());
+                let cfg = saved_model();
+                report["auth"] = cfg
+                    .route
+                    .map(operators::model_evidence)
+                    .unwrap_or_else(|| json!({"selected":false,"inference":false}));
+                report["host"] = operators::health();
+                #[cfg(all(windows, not(feature = "portable-backend")))]
+                {
+                    report["app_container"] = json!(skystrike_win::input::current_app_container());
+                }
+                println!("{report}");
+                if status != ExitStatusCode::Ok {
+                    status.exit();
+                }
+                return;
+            }
             let code = run_doctor(vault_dir.as_deref(), cli.json);
             if code != ExitStatusCode::Ok {
                 code.exit();
