@@ -13,8 +13,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(any(not(windows), feature = "portable-backend"))]
 use crate::portable_backend as skystrike_win;
 use serde_json::{Value, json};
-#[cfg(windows)]
-use skyproto::pipe::OverlappedPipeClient;
 use skyproto::pipe::{ControlRequest, ControlResponse};
 use skyproto::security::validate_pipe_endpoint;
 use skystrike_core::authority::{ExecutionEpoch, StrikeError, SurfaceBindingRef};
@@ -273,16 +271,15 @@ impl LiveMcpBackend {
     // process, private target, pause, or mode downgrade must stop the detached worker.
     fn check_host(&self) -> Result<(), StrikeError> {
         if let Some((pipe, host_pid)) = &self.attachment {
-            let allowed =
-                skyproto::pipe::OverlappedPipeClient::connect(pipe).and_then(|mut client| {
-                    client.exchange(
-                        &ControlRequest::CheckAccess {
-                            host_pid: *host_pid,
-                            drive: self.mode == AgentMode::Drive,
-                        },
-                        500,
-                    )
-                });
+            let allowed = crate::operators::connect_host(pipe).and_then(|mut client| {
+                client.exchange(
+                    &ControlRequest::CheckAccess {
+                        host_pid: *host_pid,
+                        drive: self.mode == AgentMode::Drive,
+                    },
+                    500,
+                )
+            });
             if !matches!(allowed,Ok(ControlResponse::Pong{pid}) if pid==*host_pid) {
                 self.safety.abort_with(AbortReason::StopRequested);
                 self.hold_gen.fetch_add(1, Ordering::AcqRel);
@@ -1146,16 +1143,15 @@ impl McpBackend for LiveMcpBackend {
                     reason: "Invalid overlay batch".into(),
                 }
             })?;
-            let reply =
-                skyproto::pipe::OverlappedPipeClient::connect(pipe).and_then(|mut client| {
-                    client.exchange(
-                        &ControlRequest::Annotate {
-                            host_pid: *host_pid,
-                            batch,
-                        },
-                        500,
-                    )
-                });
+            let reply = crate::operators::connect_host(pipe).and_then(|mut client| {
+                client.exchange(
+                    &ControlRequest::Annotate {
+                        host_pid: *host_pid,
+                        batch,
+                    },
+                    500,
+                )
+            });
             if !matches!(reply,Ok(ControlResponse::StatusReport{state,paused:false}) if state=="overlay_queued")
             {
                 return Err(StrikeError::PolicyRefused {
@@ -1797,7 +1793,7 @@ pub fn verify_attach_only_pipe(
 
     #[cfg(windows)]
     {
-        let mut client = OverlappedPipeClient::connect(pipe).map_err(|e| {
+        let mut client = crate::operators::connect_host(pipe).map_err(|e| {
             (
                 ExitStatusCode::Unavailable,
                 format!("failed to attach to live SkyStrike host pipe '{pipe}': {e}"),

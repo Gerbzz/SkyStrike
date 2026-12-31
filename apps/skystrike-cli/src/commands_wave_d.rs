@@ -184,7 +184,7 @@ impl AttachSession {
             {
                 let _ = validate_pipe_endpoint;
             }
-            let client = OverlappedPipeClient::connect(&pipe)
+            let client = crate::operators::connect_host(&pipe)
                 .map_err(|e| format!("failed to attach to '{pipe}': {e}"))?;
             Ok(Self {
                 transport: AttachTransport::Pipe {
@@ -198,7 +198,7 @@ impl AttachSession {
             // Auto-attach to a running SkyStrike desktop GUI control listener when present;
             // fall back cleanly to local deterministic session control if no GUI is running.
             let default_pipe = DEFAULT_ATTACH_PIPE_NAME.to_owned();
-            if let Ok(client) = OverlappedPipeClient::connect(&default_pipe) {
+            if let Ok(client) = crate::operators::connect_host(&default_pipe) {
                 return Ok(Self {
                     transport: AttachTransport::Pipe {
                         endpoint: default_pipe,

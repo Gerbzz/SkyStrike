@@ -440,14 +440,31 @@ pub enum Task {
         id: String,
     },
 }
+/// Windows has one owner-checked instance of the control pipe. A previous
+/// client can still be draining while a new one arrives. Retry only the open,
+/// before any bytes could have reached the server. Never resend a request.
+pub(super) fn connect_host(pipe: &str) -> Result<OverlappedPipeClient, skyproto::ProtoError> {
+    let mut opened = OverlappedPipeClient::connect(pipe);
+    for delay in [2, 4, 8, 16, 32] {
+        if opened.is_ok() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(delay));
+        opened = OverlappedPipeClient::connect(pipe);
+    }
+    opened
+}
 pub(super) fn ipc(request: ControlRequest) -> Result<ControlResponse, String> {
-    OverlappedPipeClient::connect(DEFAULT_ATTACH_PIPE_NAME)
+    connect_host(DEFAULT_ATTACH_PIPE_NAME)
         .map_err(err)?
         .exchange(&request, 2000)
         .map_err(err)
 }
 pub fn health() -> Value {
-    match ipc(ControlRequest::Health) {
+    health_value(ipc(ControlRequest::Health))
+}
+fn health_value(reply: Result<ControlResponse, String>) -> Value {
+    match reply {
         Ok(ControlResponse::Health {
             pid,
             state,
@@ -508,6 +525,22 @@ pub fn model_evidence(route: super::ProviderRoute) -> Value {
     json!({"route":route.id(),"installed":installed,"credential_present":credential,"configured":selected&&saved.model_id.is_some(),
         "runtime_identity_verified":verified,"selected":selected,"inference":false,"quota_checked":false})
 }
+fn service_status(pipe: &str) -> Output {
+    let Ok(mut channel) = connect_host(pipe) else {
+        return Ok(json!({"state":"unavailable","health":"unavailable"}));
+    };
+    match channel.exchange(&ControlRequest::Status, 2000) {
+        Ok(ControlResponse::StatusReport { state, paused }) => {
+            let mut detail =
+                health_value(channel.exchange(&ControlRequest::Health, 2000).map_err(err));
+            detail["state"] = json!(state);
+            detail["paused"] = json!(paused);
+            Ok(detail)
+        }
+        Err(_) => Ok(json!({"state":"unavailable","health":"unavailable"})),
+        _ => Err("Unexpected response".into()),
+    }
+}
 fn service(action: Service) -> Output {
     if matches!(action, Service::Plan) {
         use skystrike_core::os_service::{
@@ -527,19 +560,10 @@ fn service(action: Service) -> Output {
             json!({"events":std::fs::read_to_string(dir.join("events.jsonl")).unwrap_or_default().lines().rev().take(100).filter_map(|l|serde_json::from_str::<Value>(l).ok()).collect::<Vec<_>>()}),
         );
     }
-    let status = ipc(ControlRequest::Status);
     if matches!(action, Service::Status) {
-        return match status {
-            Ok(ControlResponse::StatusReport { state, paused }) => {
-                let mut detail = health();
-                detail["state"] = json!(state);
-                detail["paused"] = json!(paused);
-                Ok(detail)
-            }
-            Err(_) => Ok(json!({"state":"unavailable","health":"unavailable"})),
-            _ => Err("Unexpected response".into()),
-        };
+        return service_status(DEFAULT_ATTACH_PIPE_NAME);
     }
+    let status = ipc(ControlRequest::Status);
     let (dir, _g) = storage("host-events")?;
     let log = dir.join("events.jsonl");
     Win32SecurityOps::reject_reparse_point(&log).map_err(err)?;
@@ -552,7 +576,7 @@ fn service(action: Service) -> Output {
         if !matches!(status,Ok(ControlResponse::StatusReport{ref state,..}) if state!="working") {
             return Err("Host busy or unreachable".into());
         }
-        let mut channel = OverlappedPipeClient::connect(DEFAULT_ATTACH_PIPE_NAME).map_err(err)?;
+        let mut channel = connect_host(DEFAULT_ATTACH_PIPE_NAME).map_err(err)?;
         #[cfg(all(windows, not(feature = "portable-backend")))]
         let process = {
             let ControlResponse::Pong { pid } =
@@ -821,4 +845,51 @@ fn task(action: Task) -> Output {
         .edit_draft(&id, row.revision, query, status, reason, now())
         .map_err(err)?;
     Ok(json!({"id":id,"status":updated.status,"revision":updated.revision,"executed":false}))
+}
+
+#[cfg(windows)]
+#[test]
+fn health_and_status_share_one_verified_pipe_connection() {
+    use skyproto::pipe::{OverlappedPipeServer, decode_control_request, encode_control_response};
+    let pipe = format!(r"\\.\pipe\skystrike-health-{}", std::process::id());
+    let mut server = OverlappedPipeServer::create(&pipe).unwrap();
+    let client = std::thread::spawn(move || service_status(&pipe).unwrap());
+    server.wait_for_client(2000).unwrap();
+    for (expected, reply) in [
+        (
+            ControlRequest::Status,
+            ControlResponse::StatusReport {
+                state: "running".into(),
+                paused: false,
+            },
+        ),
+        (
+            ControlRequest::Health,
+            ControlResponse::Health {
+                pid: 1234,
+                state: "ready".into(),
+                mode: "Guide".into(),
+                permission: "RequestReview".into(),
+                protected: false,
+                voice_ready: false,
+                route: None,
+                model_configured: false,
+                verified: false,
+                turns: 0,
+                actions: 0,
+                latency_ms: 0,
+            },
+        ),
+    ] {
+        let m = server.read_message(2000).unwrap();
+        assert_eq!(decode_control_request(&m[4..]).unwrap(), expected);
+        server
+            .write_message(&encode_control_response(&reply).unwrap(), 2000)
+            .unwrap();
+    }
+    let status = client.join().unwrap();
+    assert_eq!(status["pid"], 1234);
+    assert_eq!(status["state"], "running");
+    assert_eq!(status["health"], "ready");
+    server.disconnect();
 }
