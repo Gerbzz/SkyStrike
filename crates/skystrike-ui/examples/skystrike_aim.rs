@@ -288,7 +288,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     // Start the compositor subscription after resetting the trial. The clock
     // includes subscription and the initial JPEG as well as subsequent redraws.
-    js(tab, "startTrial()").await?;
+    // The reset changes the target. Do not subscribe while Chromium can
+    // still deliver the warm-up surface as its initial compositor frame.
+    // Both animation callbacks count against the first measured hit.
+    js(tab, "new Promise(resolve=>{startTrial();requestAnimationFrame(()=>requestAnimationFrame(()=>resolve(true)))})").await?;
     let mut after = Instant::now();
     let mut frames = if std::env::var_os("SKYSTRIKE_BENCH_SNAPSHOT").is_none() {
         TabFrames::start(dedicated.clone()).await.ok()
@@ -300,15 +303,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut reused = 0;
     let mut changed = 0;
     let mut report = Value::Null;
-    for _ in 0..30 {
+    let mut previous: Option<std::sync::Arc<CompositorFrame>> = None;
+    let mut duplicates = 0;
+    for attempt in 1..=30 {
         let now = Instant::now();
         let fresh = if let Some(feed) = frames.as_mut() {
-            feed.next_after(after).await
+            // Arrival time alone cannot tell a repeated frame from a new
+            // target. Reject duplicate images before asking for another click.
+            let mut candidate = None;
+            for _ in 0..2 {
+                let Some(frame) = feed.next_after(after).await else {
+                    break;
+                };
+                if previous
+                    .as_ref()
+                    .is_some_and(|last| last.jpeg_base64 == frame.jpeg_base64)
+                {
+                    duplicates += 1;
+                    continue;
+                }
+                candidate = Some(frame);
+                break;
+            }
+            candidate
         } else {
             None
         };
         let jpeg = if let Some(f) = fresh {
             streamed += 1;
+            previous = Some(f.clone());
             base64::engine::general_purpose::STANDARD.decode(&f.jpeg_base64)?
         } else {
             if let Some(old) = frames.take() {
@@ -356,9 +379,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             p
         };
         let action = Instant::now();
-        after = Instant::now();
         click(tab, x, y).await?;
         report = js(tab, "receipt()").await?;
+        // Exclude frames delivered before this action and redraw completed.
+        after = Instant::now();
+        if report["n"].as_u64() != Some(attempt) || report["bad"].as_u64() != Some(0) {
+            eprintln!(
+                "Attempt {attempt} unconfirmed. Accepted {} missed {}. No retry.",
+                report["n"], report["bad"]
+            );
+            break;
+        }
         stages[0] += (decode - now).as_secs_f64();
         stages[1] += (action - decode).as_secs_f64();
         stages[2] += action.elapsed().as_secs_f64();
@@ -366,7 +397,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(feed) = frames {
         feed.stop().await?;
     }
-    println!("Fresh compositor frames {streamed}/30");
+    println!("Fresh compositor frames {streamed}/30, duplicate frames rejected {duplicates}");
     let mut times: Vec<f64> = serde_json::from_value(report["delta"].clone())?;
     let n = times.len();
     let misses = report["bad"].as_u64().ok_or("No receipt")?;
@@ -384,7 +415,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "local CPU"
         },
         report["elapsed"],
-        stages.map(|v| v * 1000. / 30.)
+        stages.map(|v| v * 1000. / (n as u64 + misses).max(1) as f64)
     );
     if n != 30 || misses != 0 {
         return Err("Receiver missed a target".into());
