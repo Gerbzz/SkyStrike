@@ -2859,6 +2859,8 @@ struct PendingObservation {
 struct Desktop {
     pending_observation: Option<PendingObservation>,
     click_anchor: Option<click_review::Anchor>,
+    // No synthetic UIA control for a pixel-only click.
+    unanchored: Option<(WindowIdentity, (i32, i32))>,
     reviewed_click: Option<click_review::Anchor>,
     supervisor: Option<UiaPrefetchSupervisor>,
     tracker: ForegroundWindowTracker,
@@ -2991,6 +2993,7 @@ impl Desktop {
             supervisor,
             pending_observation: None,
             click_anchor: None,
+            unanchored: None,
             reviewed_click: None,
             tracker: ForegroundWindowTracker::for_current_process(),
             target: None,
@@ -5507,6 +5510,7 @@ impl Session {
             }
             Event::VisionCaptured(id, geom, fp, is_zoom_crop) if id == self.turn => {
                 self.stage(TurnStage::FrameCaptured);
+                self.check_frame(geom, is_zoom_crop);
                 self.last_vision = Some(geom);
                 let (fg_app, protected) = self.foreground_protection_state();
                 self.wave_c.on_observation(
@@ -5608,6 +5612,7 @@ impl Session {
                 if self.s.active_model.route != Some(ProviderRoute::GeminiCli)
                     && self.s.mode != AgentMode::DryRun
                     && !self.streamed_actions_locked
+                    && !self.checking_click()
                     && (!self.live || self.last_vision.is_some())
                 {
                     if self.stream_parser.is_none() {
@@ -5885,6 +5890,10 @@ impl Session {
                                 self.accept_model_plan(commands);
                             }
                             Ok(PlannerResponse::Prose(note)) => {
+                                if self.checking_click() {
+                                    self.stop_unconfirmed_click("I checked the screen again but couldn't confirm a safe next action.".into());
+                                    return;
+                                }
                                 if !note.contains('?')
                                     && ![
                                         "unable", "cannot", "can't", "couldn't", "blocked",
@@ -6245,6 +6254,15 @@ impl Session {
                             self.flow.opening = Some(Instant::now());
                             self.s.status_message = "Waiting for the visible browser…".into();
                             self.append(message);
+                            return;
+                        }
+                        if let Some((window, point)) = self.desktop.unanchored.take()
+                            && matches!(observed, Some(1 | 2))
+                        {
+                            if self.review_pixel_click(window, point) {
+                                let goal = self.turn_request.clone();
+                                self.plan_with_model(&goal);
+                            }
                             return;
                         }
                         if let Some(status) = observed.filter(|s| {
@@ -8383,7 +8401,8 @@ impl Session {
                 if let Some(a) = p.review.as_mut()
                     && a.page()
                     && !a.reacted
-                    && a.started.elapsed() < Duration::from_millis(950)
+                    && a.started.elapsed()
+                        < Duration::from_millis(if self.can_recheck(p.target) { 250 } else { 950 })
                 {
                     let d = skystrike_core::verifier::SemanticDiff::between(
                         &self.original_elements,
@@ -8717,6 +8736,7 @@ impl Session {
     fn cancel_turn(&mut self, message: &str) {
         self.flow = Default::default();
         self.desktop.reviewed_click = None;
+        self.desktop.unanchored = None;
         self.desktop.click_anchor = None;
         self.desktop.pending_observation = None;
         self.discard_speech_frame();
@@ -10041,7 +10061,15 @@ impl Session {
             format!("Requested {} / {name}", provider_name(route)),
             false,
         );
-        let focused_sketch = self.live
+        let rechecking = self.checking_click();
+        if rechecking && !self.recheck_context_ok() {
+            self.stop_unconfirmed_click(
+                "The target or model changed before the second look.".into(),
+            );
+            return;
+        }
+        let focused_sketch = !rechecking
+            && self.live
             && self.s.mode == AgentMode::Drive
             && !self.s.settings.grounded_targets
             && self.s.private_target.is_none()
@@ -10117,12 +10145,14 @@ impl Session {
                 entry.clone()
             })
             .collect();
-        let geometry_hint = if focused_sketch {
+        let geometry_hint = if focused_sketch || rechecking {
             ""
         } else {
             tools::geometry_hint(text, self.instant.active_app.as_deref())
         };
-        let tools_hint = if focused_sketch {
+        let tools_hint = if rechecking {
+            "\nThe previous click may already have taken effect. Inspect this new screen for the original goal. Return exactly one action. Choose a different, clearly visible next control with click_el #N or click X Y only if justified, or scroll vertically by 1 to 5 ticks for discovery. If uncertain, use ask with one short question. Never repeat the previous action, use keyboard shortcuts, assume success, or emit done."
+        } else if focused_sketch {
             ""
         } else {
             tools::shared_tools(
@@ -10165,6 +10195,7 @@ impl Session {
             None
         };
         let frame_layout = self.flow.geometry;
+        let recheck_frame = if rechecking { self.last_vision } else { None };
         let frame_owner = if capture_live_vision && self.s.mode == AgentMode::Drive {
             self.origin
         } else {
@@ -10346,7 +10377,8 @@ impl Session {
                     .as_ref()
                     .map(|cap| VisionAttachment::from_captured(&cap.frame))
                     .filter(VisionAttachment::is_valid);
-                if !still_bound() || (reviewed_window.is_some() && vision.is_none()) {
+                if !still_bound() || (reviewed_window.is_some() && vision.is_none())
+                   || recheck_frame.is_some_and(|old|is_zoom_crop || captured.as_ref().map(VisionGeometry::from_capture)!=Some(old)) {
                     let _=tx.send(Event::ReviewTargetLost(id));return;
                 }
                 let monitor_rect = captured.as_ref().map(|cap| cap.monitor_rect);
@@ -10896,6 +10928,9 @@ impl Session {
         } else {
             TurnStage::Ended
         });
+        if self.checking_click() || self.proposed_after_click() {
+            self.clear_task_queue();
+        }
         self.flow = Default::default();
         self.discard_speech_frame();
         self.clear_draft();
@@ -10950,6 +10985,7 @@ impl Session {
         self.desktop.launch = None;
         self.desktop.click_anchor = None;
         self.desktop.reviewed_click = None;
+        self.desktop.unanchored = None;
         self.desktop.click_observation = None;
         if self
             .desktop
@@ -11411,7 +11447,16 @@ impl Session {
                 return;
             }
             let elements = &self.s.latest_ui_elements;
-            let decision = self.action_policy(&cmd);
+            let mut decision = self.action_policy(&cmd);
+            if self.proposed_after_click()
+                && matches!(decision, SafetyDecision::Allow)
+                && matches!(cmd, Click { .. } | ClickElement { .. })
+            {
+                decision=SafetyDecision::RequireConfirm {
+                    tier:safety::RiskTier::Tier2High,
+                    reason:"The last click was inconclusive. Confirm a different target only if it is safe to continue.".into()
+                };
+            }
             let element = target_element(&cmd, elements);
             let needs_element = matches!(
                 cmd,
@@ -12230,6 +12275,7 @@ impl Session {
             }
         }
         let approved = safety::is_coordinate_gesture(&p.action).then_some(p.targets);
+        self.mark_recheck_approval(&p.action);
         self.execute(p.action, baselines, approved);
     }
 
@@ -12245,6 +12291,12 @@ impl Session {
         }
         if !self.attached_valid() {
             self.cancel_turn("Attached action expired or target changed");
+            return;
+        }
+        if !self.guard_next_step(&cmd) {
+            self.stop_unconfirmed_click(
+                "I stopped before repeating the click or acting on a changed target.".into(),
+            );
             return;
         }
         if let Some(anchor) = self.desktop.reviewed_click.as_ref() {
@@ -12669,6 +12721,38 @@ impl Session {
         .then(|| injector.click_progress());
         self.desktop.click_anchor = if approved.is_none() && click_borrow_target.is_some() {
             self.click_anchor(&cmd)
+        } else {
+            None
+        };
+        self.desktop.unanchored = if self.desktop.click_anchor.is_none()
+            && approved.is_none()
+            && self.model_turn
+            && self.flow.recheck.is_none()
+            && layout.is_some()
+        {
+            click_borrow_target.and_then(|(x, y, b, n)| {
+                (b == MouseButton::Left
+                    && n == 1
+                    && !elements.iter().any(|e| {
+                        let [l, t, r, b] = e.bounds;
+                        (l..r).contains(&x)
+                            && (t..b).contains(&y)
+                            && (e.is_password
+                                || !e.is_enabled
+                                || !matches!(
+                                    e.control_type.as_str(),
+                                    "Window"
+                                        | "Pane"
+                                        | "Group"
+                                        | "Document"
+                                        | "Custom"
+                                        | "Canvas"
+                                        | "Image"
+                                        | "Text"
+                                ))
+                    }))
+                .then_some((self.origin?, (x, y)))
+            })
         } else {
             None
         };

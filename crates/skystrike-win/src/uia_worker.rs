@@ -475,6 +475,57 @@ pub fn foreground_hud() -> Option<isize> {
     }
 }
 
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandoffOwner {
+    Hud,
+    Target,
+    Vacant,
+    Other,
+}
+
+/// Windows can briefly report no foreground window while two input queues
+/// change owners. Only tolerate this after our own successful activation.
+/// A third owner or a cancelled turn is final. Never request focus twice.
+#[cfg(any(windows, test))]
+fn handoff(
+    active: impl Fn() -> bool,
+    mut owner: impl FnMut() -> HandoffOwner,
+    activate: impl FnOnce() -> bool,
+    verify: impl FnOnce() -> bool,
+    mut pause: impl FnMut() -> bool,
+) -> Result<(), &'static str> {
+    use HandoffOwner::*;
+    if !active() {
+        return Err("Control was interrupted before the focus change.");
+    }
+    let requested = match owner() {
+        Target => false,
+        Hud => activate(),
+        Other | Vacant => return Err("The original SkyStrike window no longer owns focus."),
+    };
+    loop {
+        if !active() {
+            return Err("Control was interrupted during the focus change.");
+        }
+        match owner() {
+            Target => {
+                return if verify() && active() && owner() == Target {
+                    Ok(())
+                } else {
+                    Err("The original window, layout or permission changed.")
+                };
+            }
+            Other => return Err("Another window took focus."),
+            Hud | Vacant if !requested => return Err("Windows did not grant focus to the target."),
+            Hud | Vacant if !pause() => {
+                return Err("The original window did not regain focus in time.");
+            }
+            Hud | Vacant => {}
+        }
+    }
+}
+
 /// Yield only our own foreground to the specific still-visible window tracked at
 /// submission. Never restore minimized apps or fight another foreground owner.
 #[cfg(windows)]
@@ -483,18 +534,32 @@ pub fn yield_hud(
     target: skystrike_core::WindowIdentity,
     active: impl Fn() -> bool,
 ) -> bool {
+    yield_hud_checked(hud, target, active).is_ok()
+}
+
+/// As above, with a non-sensitive diagnostic for the session inspector.
+#[cfg(windows)]
+pub fn yield_hud_checked(
+    hud: isize,
+    target: skystrike_core::WindowIdentity,
+    active: impl Fn() -> bool,
+) -> Result<(), &'static str> {
     use windows::Win32::{
         Foundation::HWND,
         Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute},
-        UI::WindowsAndMessaging::{GetForegroundWindow, IsWindowVisible, SetForegroundWindow},
+        UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible, SetForegroundWindow,
+        },
     };
     let hwnd = HWND(target.hwnd as _);
     let Some(layout) = crate::input::placement(target.hwnd) else {
-        return false;
+        return Err("The original window has no usable layout or is minimized.");
     };
     unsafe {
         let mut cloaked = 0u32;
-        if target.pid == std::process::id()
+        if hud == 0
+            || target.hwnd == hud
+            || target.pid == std::process::id()
             || target.creation_time_100ns == 0
             || !IsWindowVisible(hwnd).as_bool()
             || DwmGetWindowAttribute(
@@ -506,34 +571,52 @@ pub fn yield_hud(
             .is_err()
             || cloaked != 0
             || !same_window(target)
-            || !active()
-            || foreground_hud() != Some(hud)
         {
-            return false;
+            return Err("The original target is no longer visible or its identity changed.");
         }
-        if !SetForegroundWindow(hwnd).as_bool() {
-            return false;
-        }
-        // Windows can defer activation across input queues. Wait briefly only
-        // while our original HUD still owns focus. Never issue a second request.
-        for _ in 0..8 {
-            if !active() {
-                return false;
-            }
-            let current = GetForegroundWindow();
-            if current == hwnd {
-                return crate::input::placement(target.hwnd) == Some(layout)
+        let deadline = Instant::now() + Duration::from_millis(80);
+        handoff(
+            &active,
+            || {
+                let current = GetForegroundWindow();
+                let mut pid = 0;
+                if current.is_invalid() {
+                    HandoffOwner::Vacant
+                } else if current == hwnd {
+                    HandoffOwner::Target
+                } else if current.0 as isize == hud
+                    && GetWindowThreadProcessId(current, Some(&mut pid)) != 0
+                    && pid == std::process::id()
+                {
+                    HandoffOwner::Hud
+                } else {
+                    HandoffOwner::Other
+                }
+            },
+            || active() && foreground_hud() == Some(hud) && SetForegroundWindow(hwnd).as_bool(),
+            || {
+                crate::input::placement(target.hwnd) == Some(layout)
                     && capture_foreground_window(std::process::id()).is_some_and(|t| {
                         (t.hwnd, t.pid, t.creation_time_100ns)
                             == (target.hwnd, target.pid, target.creation_time_100ns)
-                    });
-            }
-            if current.0 as isize != hud {
-                return false;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(4));
-        }
-        false
+                            && !skystrike_core::region_guard::is_password_manager_app(
+                                &t.process_name,
+                            )
+                            && !crate::capture::is_password_manager_window(
+                                &t.process_name,
+                                &t.title,
+                            )
+                    })
+            },
+            || {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining.is_zero() {
+                    return false;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(4)));
+                true
+            },
+        )
     }
 }
 
@@ -2488,6 +2571,69 @@ pub fn run_uia_worker_loop(pipe_name: &str, shm_name: &str) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_handoff_accepts_only_the_verified_original_without_reactivation() {
+        use HandoffOwner::*;
+        for (owners, accepted, valid, expected, requests) in [
+            (vec![Target, Target, Target], false, true, true, 0),
+            (vec![Target, Target, Target], false, false, false, 0),
+            (vec![Target, Target, Other], false, true, false, 0),
+            (vec![Hud, Target, Target], false, true, true, 1),
+            (vec![Hud, Target, Target], true, false, false, 1),
+            (
+                vec![Hud, Hud, Vacant, Vacant, Target, Target],
+                true,
+                true,
+                true,
+                1,
+            ),
+            (vec![Hud, Vacant, Other, Target], true, true, false, 1),
+            (vec![Hud, Hud, Target], false, true, false, 1),
+            (vec![Other, Target], true, true, false, 0),
+            (vec![Vacant, Target], true, true, false, 0),
+        ] {
+            let mut count = 0;
+            let mut observed = owners.iter().copied();
+            let result = handoff(
+                || true,
+                || observed.next().expect("bounded foreground samples"),
+                || {
+                    count += 1;
+                    accepted
+                },
+                || valid,
+                || true,
+            );
+            assert_eq!(result.is_ok(), expected, "{owners:?}");
+            assert_eq!(count, requests, "{owners:?}");
+        }
+    }
+
+    #[test]
+    fn hud_handoff_stops_during_activation_or_at_deadline() {
+        use std::cell::Cell;
+        for interrupted in [false, true] {
+            let mut calls = 0;
+            let waits = Cell::new(0);
+            let result = handoff(
+                || !interrupted || waits.get() < 2,
+                || HandoffOwner::Hud,
+                || {
+                    calls += 1;
+                    true
+                },
+                || panic!("target never returned"),
+                || {
+                    waits.set(waits.get() + 1);
+                    waits.get() < 4
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(calls, 1);
+            assert_eq!(waits.get(), if interrupted { 2 } else { 4 });
+        }
+    }
 
     /// Exercise the real Job Object, named pipe, COM traversal and staging mapping.
     /// Only the test's own hidden HWND is passed to the worker.

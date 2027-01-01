@@ -209,6 +209,351 @@ fn page_fixture() -> Session {
     s
 }
 
+// Synthetic session only. Drive the same verifier used by the actor, without
+// starting a provider process, reading the desktop or sending OS input.
+pub(super) fn quiet_button() -> Session {
+    let mut s = page_fixture();
+    let model = ActiveModelConfig {
+        route: Some(ProviderRoute::ChatGptCodex),
+        model_id: Some("gpt-6.2-sol".into()),
+        served_model: Some("gpt-6.2-sol".into()),
+        locality: ModelLocality::Cloud,
+        verification: Verification::Verified {
+            latency_ms: 42,
+            verified_at_epoch_s: now_epoch_ms() / 1000,
+        },
+        ..Default::default()
+    };
+    s.s.settings.cloud_consent_destinations = vec![destination(&model)];
+    s.s.settings.active_model = model;
+    s.last_vision = Some(VisionGeometry {
+        monitor_rect: [0, 0, 1024, 768],
+        frame_w: 1024,
+        frame_h: 768,
+    });
+    s.turn_request = "Find the preview after opening the export panel".into();
+    s.turn_ever_mutated = true;
+    s.round_mutated = true;
+    s.pending_done_summary = Some("unearned success".into());
+    assert!(s.enqueue_task("say do not run", "Typed", 0., None));
+    s.uncertain_click(1, "sent".into());
+    assert!(s.s.busy && s.plan.is_empty());
+    s
+}
+
+#[test]
+fn quiet_button_rechecks_original_goal_once_without_replay() {
+    let mut s = quiet_button();
+    let goal = s.turn_request.clone();
+    let selected = s.s.active_model.clone();
+    let window = s.origin;
+    assert!(review(&mut s, now_epoch_ms() + 1));
+    assert!(s.flow.recheck.is_some() && s.s.busy);
+    assert_eq!(s.round, 2);
+    assert_eq!(s.origin, window);
+    assert_eq!(s.turn_request, goal);
+    assert_eq!(s.s.active_model, selected);
+    assert!(s.checking_click() && s.recheck_context_ok());
+    assert!(!s.quiet_review(window.unwrap(), (14, 12), None));
+    assert_eq!(s.round, 2);
+    assert!(s.task_queue.is_empty() && s.s.queued_tasks.is_empty());
+    assert!(s.plan.is_empty() && s.pending_done_summary.is_none());
+    assert!(!s.work_verified_ok && !s.round_mutated);
+    assert_eq!(s.s.turn_log[0].commands_executed, 1);
+    assert!(s.click_anchor(&click()).is_none());
+    assert!(
+        !s.round_steps
+            .iter()
+            .any(|step| step.contains("private-test-string") || step.contains("unearned success"))
+    );
+    s.cancel_turn("Stop");
+    assert!(s.flow.recheck.is_none() && s.plan.is_empty() && !s.s.busy);
+}
+
+#[test]
+fn selected_model_and_authority_must_still_match_after_the_fresh_frame() {
+    for case in ["model", "consent", "takeover", "expired", "window"] {
+        let mut s = quiet_button();
+        let frame = s.last_vision.unwrap();
+        assert!(review(&mut s, now_epoch_ms() + 1));
+        s.event(Event::VisionCaptured(s.turn, frame, None, false));
+        assert!(s.recheck_context_ok());
+        match case {
+            "model" => {
+                let m = &mut s.s.settings.active_model;
+                m.model_id = Some("gpt-6.1-terra".into());
+                m.served_model = m.model_id.clone();
+                assert!(m.is_verified());
+                assert!(s.s.allows(&s.s.active_model));
+            }
+            "consent" => s.s.settings.cloud_consent_destinations.clear(),
+            "takeover" => {
+                s.hooks.set_driving(true);
+                assert!(s.hooks.record_physical_input());
+            }
+            "expired" => s.release_turn_authority(),
+            "window" => s.desktop.target.as_mut().unwrap().creation_time_100ns += 1,
+            _ => unreachable!(),
+        }
+        assert!(!s.recheck_context_ok(), "{case}");
+        assert!(!s.guard_next_step(&click()), "{case}");
+        assert_eq!(s.s.turn_log[0].commands_executed, 1);
+    }
+}
+
+#[test]
+fn quiet_click_recheck_requires_fresh_same_target_and_authority() {
+    for case in [
+        "stale",
+        "window",
+        "process",
+        "recycled",
+        "control",
+        "moved",
+        "password",
+        "disabled",
+        "ambiguous",
+        "guide",
+        "privacy",
+        "expired",
+        "takeover",
+        "stop",
+        "missing frame",
+        "unverified",
+        "no consent",
+        "no goal",
+        "round limit",
+    ] {
+        let mut s = quiet_button();
+        let mut stamp = now_epoch_ms() + 1;
+        match case {
+            "stale" => stamp = 0,
+            "window" => s.desktop.target.as_mut().unwrap().hwnd += 1,
+            "process" => s.desktop.target.as_mut().unwrap().pid += 1,
+            "recycled" => s.desktop.target.as_mut().unwrap().creation_time_100ns += 1,
+            "control" => s.s.latest_ui_elements[0].runtime_id.push(7),
+            "moved" => s.s.latest_ui_elements[0].bounds[0] += 1,
+            "password" => s.s.latest_ui_elements[0].is_password = true,
+            "disabled" => s.s.latest_ui_elements[0].is_enabled = false,
+            "ambiguous" => {
+                s.s.latest_ui_elements
+                    .push(s.s.latest_ui_elements[0].clone())
+            }
+            "guide" => s.s.mode = AgentMode::Guide,
+            "privacy" => s.s.private_target = Some("private.exe".into()),
+            "expired" => s.release_turn_authority(),
+            "takeover" => {
+                s.hooks.set_driving(true);
+                assert!(s.hooks.record_physical_input());
+            }
+            "stop" => s.hooks.abort_with(AbortReason::StopRequested),
+            "missing frame" => s.last_vision = None,
+            "unverified" => s.s.settings.active_model.reset_verification(),
+            "no consent" => s.s.settings.cloud_consent_destinations.clear(),
+            "no goal" => s.turn_request.clear(),
+            "round limit" => s.round = MAX_AGENT_ROUNDS,
+            _ => unreachable!(),
+        }
+        assert!(!review(&mut s, stamp), "{case}");
+        assert!(
+            !s.s.busy && s.flow.recheck.is_none() && !s.work_verified_ok,
+            "{case}"
+        );
+        assert!(s.task_queue.is_empty() && s.plan.is_empty(), "{case}");
+        assert_eq!(s.s.turn_log[0].commands_executed, 1, "{case}");
+    }
+}
+
+#[test]
+fn quiet_click_requires_complete_diff_and_post_action_receipt() {
+    for case in [
+        "missing diff",
+        "no receipt",
+        "focus",
+        "unreliable",
+        "cancelled",
+    ] {
+        let mut s = quiet_button();
+        let anchor = s
+            .desktop
+            .pending_observation
+            .take()
+            .unwrap()
+            .review
+            .unwrap();
+        let (mut diff, mut receipt) = s.wave_c.observe_post_action_verifier(
+            s.desktop.target.as_ref().map(target_window_info).as_ref(),
+            Some((&s.s.latest_ui_elements, now_epoch_ms() + 1)),
+        );
+        assert!(matches!(
+            receipt,
+            Some(VerificationReceipt::AppliedUnverified {
+                progress_observed: false,
+                ..
+            })
+        ));
+        assert_eq!(diff.as_ref().unwrap().status, DiffStatus::Complete);
+        match case {
+            "missing diff" => diff = None,
+            "no receipt" => receipt = None,
+            "focus" => diff.as_mut().unwrap().focus_changed = true,
+            "unreliable" => diff.as_mut().unwrap().status = DiffStatus::Unreliable,
+            "cancelled" => {
+                receipt = Some(VerificationReceipt::Cancelled {
+                    job_id: "test".into(),
+                    reason: "cancelled".into(),
+                })
+            }
+            _ => unreachable!(),
+        }
+        assert!(
+            !s.settle_click_review(anchor, diff.as_ref(), receipt.as_ref()),
+            "{case}"
+        );
+        assert!(
+            !s.s.busy && s.flow.recheck.is_none() && !s.work_verified_ok,
+            "{case}"
+        );
+        assert!(s.task_queue.is_empty() && s.plan.is_empty(), "{case}");
+        assert_eq!(s.s.turn_log[0].commands_executed, 1, "{case}");
+    }
+}
+
+#[test]
+fn quiet_recheck_needs_a_new_full_frame_bound_to_this_turn() {
+    for case in ["missing", "other turn", "zoom", "resized", "moved", "fresh"] {
+        let mut s = quiet_button();
+        let mut frame = s.last_vision.unwrap();
+        assert!(review(&mut s, now_epoch_ms() + 1));
+        let mut turn = s.turn;
+        match case {
+            "missing" | "fresh" | "zoom" => (),
+            "other turn" => turn += 1,
+            "resized" => frame.frame_w -= 1,
+            "moved" => {
+                frame.monitor_rect[0] -= 20;
+                frame.monitor_rect[2] -= 20;
+            }
+            _ => unreachable!(),
+        }
+        if case != "missing" {
+            s.event(Event::VisionCaptured(turn, frame, None, case == "zoom"));
+        }
+        // A clarification can pass the observation gate without ever asking
+        // the OS to dispatch a command. Stale replies must be discarded.
+        let question = "Which preview is intended?";
+        s.accept_model_plan(vec![ActionCommand::AskUser {
+            question: question.into(),
+        }]);
+        assert_eq!(
+            s.s.turn_log[0].action_summary.contains(question),
+            case == "fresh",
+            "{case}"
+        );
+        assert!(!s.s.busy && !s.work_verified_ok && s.plan.is_empty());
+        assert_eq!(s.s.turn_log[0].commands_executed, 1);
+    }
+}
+
+#[test]
+fn quiet_recheck_distinguishes_new_controls_and_bounds_observation_scrolls() {
+    let mut s = quiet_button();
+    let frame = s.last_vision.unwrap();
+    assert!(review(&mut s, now_epoch_ms() + 1));
+    s.event(Event::VisionCaptured(s.turn, frame, None, false));
+    let scroll = |x, dx, dy| ActionCommand::Scroll { x, y: None, dx, dy };
+    for dy in [-5, -1, 1, 5] {
+        assert!(s.distinct_proposal(&scroll(None, 0, dy)));
+    }
+    for cmd in [
+        scroll(None, 0, 0),
+        scroll(None, 0, 6),
+        scroll(None, 0, -6),
+        scroll(None, 1, 1),
+        scroll(Some(99), 0, 1),
+        click(),
+        ActionCommand::ClickElement { id: 1 },
+    ] {
+        assert!(!s.distinct_proposal(&cmd), "{cmd:?}");
+    }
+    let mut preview = control(12);
+    preview.control_type = "Button".into();
+    preview.name = "Preview".into();
+    preview.is_checked = None;
+    let (x, y) = preview.center();
+    let by_id = ActionCommand::ClickElement { id: 2 };
+    let by_point = ActionCommand::Click {
+        x,
+        y,
+        button: MouseButton::Left,
+        count: 1,
+    };
+    for case in [
+        "new",
+        "moved export",
+        "same identity",
+        "disabled",
+        "private",
+        "near",
+    ] {
+        let mut next = preview.clone();
+        match case {
+            "new" => (),
+            "moved export" => next.name = "Export".into(),
+            "same identity" => next.runtime_id = s.s.latest_ui_elements[0].runtime_id.clone(),
+            "disabled" => next.is_enabled = false,
+            "private" => next.is_password = true,
+            "near" => next.bounds = [30, 10, 39, 30],
+            _ => unreachable!(),
+        }
+        s.s.latest_ui_elements.push(next);
+        for proposal in [&by_id, &by_point] {
+            assert_eq!(
+                s.distinct_proposal(proposal),
+                case == "new",
+                "{case} {proposal:?}"
+            );
+        }
+        s.s.latest_ui_elements.pop();
+    }
+    assert!(s.plan.is_empty() && !s.proposed_after_click());
+    assert_eq!(s.s.turn_log[0].commands_executed, 1);
+}
+
+#[test]
+fn quiet_click_recheck_rejects_repeated_activation_and_claimed_success() {
+    for response in [
+        click(),
+        ActionCommand::DoubleClick { x: 15, y: 14 },
+        ActionCommand::ClickElement { id: 1 },
+        ActionCommand::InvokeElement {
+            name: "Export".into(),
+        },
+        ActionCommand::Press {
+            combo: "enter".into(),
+        },
+        ActionCommand::Done {
+            summary: "unearned success".into(),
+        },
+    ] {
+        let mut s = quiet_button();
+        let frame = s.last_vision.unwrap();
+        assert!(review(&mut s, now_epoch_ms() + 1));
+        s.event(Event::VisionCaptured(s.turn, frame, None, false));
+        assert!(s.flow.recheck.is_some());
+        s.accept_model_plan(vec![response.clone()]);
+        assert!(
+            !s.s.busy && s.plan.is_empty() && !s.work_verified_ok,
+            "{response:?}"
+        );
+        assert!(
+            s.flow.recheck.is_none() && s.task_queue.is_empty(),
+            "{response:?}"
+        );
+        assert_eq!(s.s.turn_log[0].commands_executed, 1, "{response:?}");
+    }
+}
+
 #[test]
 fn stable_button_with_changed_page_discards_stale_tail_and_replans_once() {
     let mut s = page_fixture();
@@ -612,7 +957,7 @@ fn browser_wait_requires_one_label() {
 
 #[test]
 fn hud_handoff_once_requires_unmodified_explicit_drive_target() {
-    for case in 0..10 {
+    for case in 0..12 {
         let mut s = fixture();
         let expected = s.origin.unwrap();
         s.round = 0;
@@ -623,7 +968,7 @@ fn hud_handoff_once_requires_unmodified_explicit_drive_target() {
         s.model_turn = false;
         s.record_voice_dispatch("test request");
         match case {
-            0 | 1 => (),
+            0 | 1 | 11 => (),
             2 => s.desktop.target.as_mut().unwrap().creation_time_100ns += 1,
             3 => s.origin.as_mut().unwrap().pid += 1,
             4 => s.s.mode = AgentMode::Guide,
@@ -631,16 +976,21 @@ fn hud_handoff_once_requires_unmodified_explicit_drive_target() {
             6 => s.round = 2,
             7 => s.s.turn_log[0].commands_executed = 1,
             8 => s.s.private_target = Some("test".into()),
-            _ => s.turn_ever_mutated = true,
+            9 => s.turn_ever_mutated = true,
+            10 => s.release_turn_authority(),
+            _ => unreachable!(),
         }
         let mut count = 0;
-        let ok = s.handoff_once(|hud, id, _| {
+        let ok = s.handoff_once(|hud, id, session| {
             count += 1;
             assert_eq!(hud, 90);
             assert_eq!(id, expected);
-            case == 0
+            if case == 11 {
+                session.release_turn_authority();
+            }
+            case == 0 || case == 11
         });
-        assert_eq!(count, usize::from(case < 2), "case {case}");
+        assert_eq!(count, usize::from(case < 2 || case == 11), "case {case}");
         assert_eq!(ok, case == 0);
         assert!(s.handoff_once(|_, _, _| panic!("must not retry")));
         if !ok {

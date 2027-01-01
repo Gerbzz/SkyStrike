@@ -40,6 +40,7 @@ pub(super) struct Flow {
     pub(super) prompted: bool,
     pub(super) action_pending: bool,
     pub(super) last_click: Option<click_review::Anchor>,
+    pub(super) recheck: Option<click_review::Recheck>,
 }
 
 pub(super) fn visible_destination(text: &str) -> bool {
@@ -154,16 +155,29 @@ impl Session {
                 .front()
                 .is_some_and(|r| r.commands_executed == 0)
             && !self.hooks.is_aborted()
+            && !self.hooks.emergency_stop_latched()
             && !self.hooks.physical_takeover_detected()
             && self.hooks.turn_cancel_gen() == self.turn_cancel_gen
             && self.desktop.emergency_seq == self.hooks.emergency_stop_seq()
+            && self
+                .active_grant
+                .as_ref()
+                .is_some_and(|g| self.authority.verify_lease(g, Instant::now()).is_ok())
             && !self.foreground_protection_state().1
     }
     pub(super) fn prepare_foreground(&mut self) -> bool {
         self.handoff_once(|hud, expected, session| {
             #[cfg(all(windows, not(feature = "portable-backend")))]
             {
-                skystrike_win::uia_worker::yield_hud(hud, expected, || session.handoff_active())
+                match skystrike_win::uia_worker::yield_hud_checked(hud, expected, || {
+                    session.handoff_active()
+                }) {
+                    Ok(()) => true,
+                    Err(reason) => {
+                        session.run_evidence(session.turn, reason.to_owned(), true);
+                        false
+                    }
+                }
             }
             #[cfg(any(not(windows), feature = "portable-backend"))]
             {
@@ -174,20 +188,36 @@ impl Session {
     }
     pub(super) fn handoff_once(
         &mut self,
-        activate: impl FnOnce(isize, WindowIdentity, &Session) -> bool,
+        activate: impl FnOnce(isize, WindowIdentity, &mut Session) -> bool,
     ) -> bool {
         let Some((hud, expected)) = self.flow.hud_at_submit.take() else {
             return true;
         };
         self.discard_speech_frame();
-        if self.origin == Some(expected)
-            && self.desktop.target.as_ref().map(target_id) == Some(expected)
-            && self.handoff_active()
-            && activate(hud, expected, self)
-            && self.handoff_active()
+        if self.origin != Some(expected)
+            || self.desktop.target.as_ref().map(target_id) != Some(expected)
         {
-            self.stage(TurnStage::HudRestored);
-            return true;
+            self.run_evidence(
+                self.turn,
+                "The original target changed before the HUD released focus.".into(),
+                true,
+            );
+        } else if !self.handoff_active() {
+            self.run_evidence(
+                self.turn,
+                "The turn no longer allows a focus change.".into(),
+                true,
+            );
+        } else if activate(hud, expected, self) {
+            if self.handoff_active() {
+                self.stage(TurnStage::HudRestored);
+                return true;
+            }
+            self.run_evidence(
+                self.turn,
+                "Control ended while the HUD was releasing focus.".into(),
+                true,
+            );
         }
         self.stage(TurnStage::HudBlocked);
         self.report_focus_loss();

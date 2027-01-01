@@ -719,6 +719,11 @@ pub enum TurnStage {
     LayoutChanged,
     Redraw,
     Unconfirmed,
+    ClickRecheck,
+    ClickResumed,
+    ClickNoAnchor,
+    ClickNoSnapshot,
+    ClickNoFrame,
     Completed,
     Ended,
 }

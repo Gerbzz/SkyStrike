@@ -1,6 +1,9 @@
 //! A quiet or animated click region is inconclusive. Only evidence from the
 //! bound window can justify another observation. Never replay a stale tail.
 use super::*;
+#[path = "click_recheck.rs"]
+mod recheck;
+pub(super) use recheck::Recheck;
 #[cfg(test)]
 #[path = "click_review_tests.rs"]
 mod tests;
@@ -310,6 +313,10 @@ pub(super) fn outline<'a>(commands: impl ExactSizeIterator<Item = &'a ActionComm
 
 impl Session {
     pub(super) fn accept_model_plan(&mut self, mut commands: Vec<ActionCommand>) {
+        if self.checking_click() {
+            self.accept_recheck(commands);
+            return;
+        }
         if self.attached.is_none()
             && !self.s.settings.grounded_targets
             && self.s.private_target.is_none()
@@ -453,6 +460,13 @@ impl Session {
             );
             return;
         }
+        self.stage(if status == 0 {
+            TurnStage::ClickNoFrame
+        } else if self.desktop.pending_observation.is_none() {
+            TurnStage::ClickNoSnapshot
+        } else {
+            TurnStage::ClickNoAnchor
+        });
         self.stop_unconfirmed_click(message);
     }
     pub(super) fn stop_unconfirmed_click(&mut self, message: String) {
@@ -515,6 +529,33 @@ impl Session {
                 || page
                 || diff.is_some_and(|d| anchor.changed(&self.s.latest_ui_elements, d)))
         {
+            // A quiet page is inconclusive. Only re-open the original goal
+            // after a valid post-dispatch snapshot of the same control.
+            if anchor.page
+                && !anchor.reacted
+                && matches!(receipt, Some(VerificationReceipt::AppliedUnverified { .. }))
+                && diff.is_some_and(|d| d.status == DiffStatus::Complete && !d.focus_changed)
+                && self
+                    .s
+                    .latest_ui_elements
+                    .iter()
+                    .filter(|e| e.runtime_id == anchor.control.runtime_id)
+                    .count()
+                    == 1
+                && self
+                    .s
+                    .latest_ui_elements
+                    .iter()
+                    .any(|e| same_plan_element(&anchor.control, e))
+                && self.quiet_review(
+                    anchor.window,
+                    anchor.control.center(),
+                    Some(anchor.control.clone()),
+                )
+            {
+                self.flow.last_click = self.desktop.reviewed_click.replace(anchor);
+                return true;
+            }
             self.stop_unconfirmed_click(
                 "Click dispatched · no confirmed change to the same control. Stopped here.".into(),
             );
