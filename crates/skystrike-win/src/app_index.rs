@@ -177,41 +177,93 @@ impl AppIndex {
         })
     }
 
-    fn resolve_entry_index(&self, query: &str) -> Option<usize> {
-        let query_variants = build_query_variants(query)?;
-
-        let mut best: Option<(u16, usize)> = None;
-
+    fn ranked_entries(&self, query: &str) -> Option<[(u16, usize); 2]> {
+        let variants = build_query_variants(query)?;
+        let mut top = [(0, usize::MAX); 2];
         for (idx, candidate) in self.entries.iter().enumerate() {
-            let mut best_for_candidate = 0u16;
-            for (norm_q, q_tokens, penalty) in &query_variants {
-                let raw_score = score_candidate(norm_q, q_tokens, candidate);
-                let adjusted = raw_score.saturating_sub(*penalty);
-                if adjusted > best_for_candidate {
-                    best_for_candidate = adjusted;
+            let mut score = 0;
+            for (name, tokens, penalty) in &variants {
+                score =
+                    score.max(score_candidate(name, tokens, candidate).saturating_sub(*penalty));
+                // Spoken publisher names can be absent from a Windows inbox entry.
+                // Never throw away arbitrary qualifiers or fuzzy-match a shell.
+                if candidate.source_priority == PRIORITY_INBOX
+                    && matches!(
+                        candidate.exe_stem.as_deref(),
+                        Some("mspaint" | "notepad" | "calc" | "explorer" | "taskmgr")
+                    )
+                    && let Some(rest) = [
+                        "microsoft windows ",
+                        "microsoft ",
+                        "windows ",
+                        "ms ",
+                        "m s ",
+                        "micro soft ",
+                    ]
+                    .into_iter()
+                    .find_map(|p| name.strip_prefix(p))
+                    && !rest.is_empty()
+                {
+                    let exact = rest == candidate.norm_name
+                        || rest.replace(' ', "") == candidate.norm_name.replace(' ', "");
+                    if exact {
+                        score = score.max(990);
+                    } else if !rest.contains(' ')
+                        && score_word_typo(
+                            &rest.chars().collect::<Vec<_>>(),
+                            &candidate.norm_name,
+                            true,
+                        )
+                        .is_some()
+                    {
+                        score = score.max(625);
+                    }
                 }
             }
-
-            if best_for_candidate < MIN_CONFIDENCE_SCORE {
+            if score < MIN_CONFIDENCE_SCORE {
                 continue;
             }
-
-            let replace = match best {
-                None => true,
-                Some((best_score, best_idx)) => is_better_match(
-                    best_for_candidate,
-                    candidate,
-                    best_score,
-                    &self.entries[best_idx],
-                ),
+            let better = |(previous, i)| {
+                i == usize::MAX || is_better_match(score, candidate, previous, &self.entries[i])
             };
-
-            if replace {
-                best = Some((best_for_candidate, idx));
+            if better(top[0]) {
+                top[1] = top[0];
+                top[0] = (score, idx);
+            } else if better(top[1]) {
+                top[1] = (score, idx);
             }
         }
+        (top[0].0 > 0).then_some(top)
+    }
 
-        best.map(|(_, idx)| idx)
+    fn resolve_entry_index(&self, query: &str) -> Option<usize> {
+        self.ranked_entries(query).map(|pair| pair[0].1)
+    }
+
+    // An approximate result is not a license to pick among similar installed apps.
+    #[cfg(any(windows, test))]
+    fn choice(&self, query: &str) -> Option<(String, String)> {
+        let [(score, a), (second, b)] = self.ranked_entries(query)?;
+        if second == 0 || score >= 960 || score - second > 25 {
+            return None;
+        }
+        let a = &self.entries[a];
+        let b = &self.entries[b];
+        if a.norm_name == b.norm_name || (a.exe_stem.is_some() && a.exe_stem == b.exe_stem) {
+            return None;
+        }
+        let variant = |entry: &IndexedApp| {
+            entry.tokens.last().is_some_and(|s| {
+                matches!(
+                    s.as_str(),
+                    "launcher" | "canary" | "beta" | "nightly" | "updater" | "uninstaller"
+                )
+            })
+        };
+        if !variant(a) && variant(b) {
+            return None;
+        }
+        Some((a.display_name.clone(), b.display_name.clone()))
     }
 
     fn resolve_with_lnk_state(&self, query: &str) -> Option<(ResolvedLaunch, bool)> {
@@ -1381,9 +1433,117 @@ pub fn resolve_launch_target(query: &str) -> Option<ResolvedLaunch> {
     )
 }
 
+/// Validate the logical name against the same catalog used for launching.
+/// Resolve before crossing the shell boundary. Unresolved phrases must not
+/// turn into a raw file, a search, or a second shell attempt.
+#[cfg(windows)]
+pub(crate) fn lookup_for_launch(query: &str) -> Result<Option<ResolvedLaunch>, String> {
+    use skystrike_core::{
+        ActionCommand,
+        safety::{RiskTier, classify_risk},
+    };
+    let hit = resolve_launch_target(query);
+    let idx = global_cache().read().unwrap_or_else(|e| e.into_inner());
+    if let Some((a, b)) = idx.index.choice(query) {
+        return Err(format!(
+            "Which app did you mean, {a} or {b}? Say the full app name."
+        ));
+    }
+    if let Some(app) = &hit {
+        let tier = |target: &str| {
+            classify_risk(&ActionCommand::LaunchApp {
+                target: target.to_owned(),
+            })
+            .0
+        };
+        if tier(query) == RiskTier::Tier1Low
+            && (tier(&app.launch_target) != RiskTier::Tier1Low
+                || app
+                    .exe_stem
+                    .as_deref()
+                    .is_some_and(|s| tier(s) != RiskTier::Tier1Low))
+        {
+            return Err("This match requires permission. Use the exact executable name.".into());
+        }
+    } else if query.contains(char::is_whitespace) {
+        return Err(format!(
+            "No installed app matched “{query}”. Try the name shown in Start."
+        ));
+    }
+    Ok(hit)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn publisher_qualifiers_transpositions_and_ambiguous_choices() {
+        let index = synthetic_index();
+        for name in [
+            "Microsoft Paint",
+            "Windows Paint",
+            "M S Paint",
+            "Microsoft Paitn",
+            "MS Paint app",
+            "Microsoft Note Pad",
+            "Microsoft Calculator",
+        ] {
+            let app = index
+                .resolve(name)
+                .unwrap_or_else(|| panic!("missed {name}"));
+            let expected = if name.contains("Note") {
+                "notepad.exe"
+            } else if name.contains("Calculator") {
+                "calc.exe"
+            } else {
+                "mspaint.exe"
+            };
+            assert_eq!(app.launch_target, expected, "{name}");
+        }
+        assert!(index.resolve("Microsoft Paitn && calc").is_none());
+        assert!(index.resolve("Microsoft Paint and open a file").is_none());
+        let many = AppIndex::from_entries(vec![
+            IndexedApp::new("Sketch Pro", "sketchpro.exe", Some("sketchpro".into()), 30),
+            IndexedApp::new("Sketch Max", "sketchmax.exe", Some("sketchmax".into()), 30),
+        ]);
+        assert!(many.choice("sketch").is_some());
+        assert!(many.choice("sketch pro").is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn paint_request_resolves_to_installed_executable_without_launching() {
+        use skystrike_core::{
+            ActionCommand,
+            instant::{InstantContext, match_instant},
+        };
+        warmup_app_index();
+        for phrase in [
+            "Open Microsoft Paint.",
+            "Can you open up MS Paint?",
+            "Launch Windows Paint",
+            "Open Microsoft Paitn",
+            "Start Paint",
+        ] {
+            let start = Instant::now();
+            let Some(ActionCommand::LaunchApp { target }) =
+                match_instant(phrase, &InstantContext::default())
+            else {
+                panic!("not a launch {phrase}")
+            };
+            let app = lookup_for_launch(&target)
+                .unwrap()
+                .expect("installed paint");
+            assert_eq!(app.exe_stem.as_deref(), Some("mspaint"), "{phrase}");
+            println!(
+                "{phrase} resolved to mspaint, elapsed {:?}",
+                start.elapsed()
+            );
+        }
+        assert!(lookup_for_launch("Completely missing zzzzqxd app").is_err());
+        assert!(lookup_for_launch("Command Prompt").is_err());
+    }
 
     fn synthetic_index() -> AppIndex {
         let mut entries = vec![

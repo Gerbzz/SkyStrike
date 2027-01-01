@@ -15,6 +15,7 @@ pub mod mixer;
 pub mod models;
 pub mod neural_vad;
 pub mod packetizer;
+pub mod playback;
 pub mod smart_turn;
 pub mod supervise;
 pub mod tts;

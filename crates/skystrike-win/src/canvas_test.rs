@@ -309,7 +309,7 @@ fn wheel_receiver() {
     let original = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, receive as *const () as isize) };
     assert_ne!(original, 0);
     HITS.with_borrow_mut(Vec::clear);
-    let expected = [-120, -36, -36, -36, 120, 36, 36, 36];
+    let expected = [-120, -120, -120, -36, -36, -36, 120, 120, 120, 36, 36, 36];
     for delta in expected {
         let input = super::mouse_event(MOUSEEVENTF_WHEEL, delta as u32);
         let mouse = unsafe { input.Anonymous.mi };

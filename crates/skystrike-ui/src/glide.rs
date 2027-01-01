@@ -28,7 +28,7 @@ impl Session {
         self.glide = Some(Glide {
             started: now,
             next: now,
-            period: Duration::from_millis(period.clamp(16, 250) as u64),
+            period: Duration::from_millis(period.clamp(16, 2000) as u64),
             delta: delta.clamp(-120, 120),
             ticks: 0,
         });
@@ -63,9 +63,6 @@ impl Session {
 
     pub(super) fn poll_glide(&mut self, now: Instant) -> bool {
         let Some(run) = &self.glide else { return false };
-        if now < run.next {
-            return false;
-        }
         if now.duration_since(run.started) >= Duration::from_secs(90) {
             self.cancel_turn("Stopped after 90 seconds. Say scroll again to continue.");
             return true;
@@ -98,6 +95,10 @@ impl Session {
             self.stage(TurnStage::ScrollBlocked);
             self.cancel_turn("Stopped scrolling. The target or permission changed.");
             return true;
+        }
+        // Check cancellation and window drift even between steps. Never sleep in the actor.
+        if now < run.next {
+            return false;
         }
         if self.live
             && let Some(w) = self.origin

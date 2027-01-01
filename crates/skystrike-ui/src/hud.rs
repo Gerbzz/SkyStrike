@@ -5408,6 +5408,19 @@ impl SkyStrikeApp {
                 }
             }
         });
+        #[cfg(windows)]
+        if s.listening {
+            let line = if s.playback_reference {
+                "Playback filter on · Local speaker reference"
+            } else {
+                "Playback filter unavailable · Use headphones or push-to-talk"
+            };
+            ui.label(
+                RichText::new(line)
+                    .font(font_body(12.0))
+                    .color(p.text_secondary),
+            );
+        }
         if !s.voice_setup.is_ready() {
             ui.add(
                 egui::Label::new(

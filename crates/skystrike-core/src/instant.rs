@@ -171,7 +171,14 @@ fn canonical_launch_target(lower: &str) -> Option<&'static str> {
         "microsoft edge" | "ms edge" | "msedge" | "edge" => Some("msedge"),
         "mozilla firefox" | "firefox" => Some("firefox"),
         "discord" | "dis cord" => Some("discord:"),
-        "windows notepad" | "note pad" => Some("notepad"),
+        "windows notepad" | "microsoft notepad" | "note pad" => Some("notepad"),
+        "microsoft paint"
+        | "microsoft windows paint"
+        | "windows paint"
+        | "ms paint"
+        | "m s paint"
+        | "micro soft paint"
+        | "microsoftpaint" => Some("mspaint"),
         "spotify" => Some("spotify:"),
         "file explorer" | "windows explorer" | "explorer" => Some("explorer"),
         "terminal" | "windows terminal" | "wt" => Some("wt"),
@@ -654,6 +661,7 @@ pub fn desktop_scroll(text: &str, ctx: &InstantContext) -> Option<ActionCommand>
         r"(?: (?:back )?(up|down))?",
         r"(?: (?:here|(?:in|on) (?:this|the) (?:page|web ?page|window|screen|tab|document)))?",
         r"(?:,? (slowly|slow|smoothly|gently|fast|faster|quickly|continuously|constantly|nonstop|non-stop))?",
+        r"(?:,? (?:a little at a time|a bit at a time|bit by bit|in steps|in increments|step by step|a little bit at a time))?",
         r"(?:,? (?:until|till|til) i (?:say|tell you to|ask you to) stop)?$"
     )).expect("valid desktop scroll pattern"));
     let caps = try_captures(glide, s)?;
@@ -664,14 +672,16 @@ pub fn desktop_scroll(text: &str, ctx: &InstantContext) -> Option<ActionCommand>
         None if s.starts_with("keep ") || s.starts_with("continue ") => recent?,
         _ => return None,
     };
-    let speed = match group(3).or(group(1)) {
-        Some("slow" | "slowly" | "gently") => 16,
-        Some("fast" | "faster" | "quickly") => 72,
-        _ => 36,
+    // Full wheel detents separated by a reading pause. Speed controls
+    // the interval, so no partial wheel input accumulates during the pause.
+    let interval_ms = match group(3).or(group(1)) {
+        Some("slow" | "slowly" | "gently") => 1400,
+        Some("fast" | "faster" | "quickly") => 450,
+        _ => 800,
     };
     Some(ActionCommand::AutoScroll {
-        dy_per_tick: sign * speed,
-        interval_ms: 30,
+        dy_per_tick: sign * NOTCH_DELTA,
+        interval_ms,
     })
 }
 
@@ -1397,6 +1407,24 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         }
     }
 
+    // Bare “start” is also a task verb. Only consume it for a recognized app name.
+    if let Some(name) = clean.to_ascii_lowercase().strip_prefix("start ") {
+        let name = name
+            .strip_prefix("the ")
+            .or_else(|| name.strip_prefix("my "))
+            .unwrap_or(name);
+        let name = name.strip_suffix(" app").unwrap_or(name);
+        if let Some(target) = match name {
+            "paint" | "mspaint" => Some("mspaint"),
+            "notepad" => Some("notepad"),
+            "blender" => Some("blender"),
+            _ => canonical_launch_target(name),
+        } {
+            return Some(ActionCommand::LaunchApp {
+                target: target.into(),
+            });
+        }
+    }
     if let Some(caps) = try_captures(&pats.open_cmd, &clean) {
         let raw_target = clean[caps.get_group(1)?.range()].trim();
         let target = strip_suffix_ascii_ci(
@@ -4115,6 +4143,8 @@ mod tests {
             "keep scrolling down",
             "Scroll down, until I say stop.",
             "continuously scroll down on this page",
+            "Scroll down a little bit at a time until I say stop",
+            "Scroll down in steps",
             "start scrolling down",
             "scroll the page down",
             "I want you to scroll down continuously until I tell you to stop",
@@ -4124,8 +4154,8 @@ mod tests {
                 matches!(
                     desktop_scroll(t, &ctx),
                     Some(ActionCommand::AutoScroll {
-                        dy_per_tick: -36,
-                        ..
+                        dy_per_tick: -120,
+                        interval_ms: 800
                     })
                 ),
                 "{t}"
@@ -4152,8 +4182,8 @@ mod tests {
         assert!(matches!(
             desktop_scroll("scroll up slowly", &ctx),
             Some(ActionCommand::AutoScroll {
-                dy_per_tick: 16,
-                ..
+                dy_per_tick: 120,
+                interval_ms: 1400
             })
         ));
         assert!(matches!(
@@ -4172,8 +4202,8 @@ mod tests {
         assert!(matches!(
             desktop_scroll("keep going", &recent),
             Some(ActionCommand::AutoScroll {
-                dy_per_tick: -36,
-                ..
+                dy_per_tick: -120,
+                interval_ms: 800
             })
         ));
         recent.now_secs = 25.;

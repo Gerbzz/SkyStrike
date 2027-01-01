@@ -8,6 +8,9 @@ use tokio::sync::mpsc;
 
 use crate::VoiceError;
 use crate::echo::PlaybackMatch;
+#[cfg(windows)]
+#[path = "render_reference.rs"]
+mod render_reference;
 
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -21,6 +24,8 @@ use windows::Win32::{
 pub struct AudioStop {
     stopped: AtomicBool,
     #[cfg(windows)]
+    playback_reference: AtomicBool,
+    #[cfg(windows)]
     wake: Result<OwnedHandle, VoiceError>,
     #[cfg(windows)]
     started: AtomicBool,
@@ -30,6 +35,8 @@ impl Default for AudioStop {
     fn default() -> Self {
         Self {
             stopped: AtomicBool::new(false),
+            #[cfg(windows)]
+            playback_reference: AtomicBool::new(false),
             // Publish the manual-reset event with the token. A simultaneous
             // signal and startup can never both miss the cancellation.
             #[cfg(windows)]
@@ -1278,6 +1285,16 @@ pub struct WasapiCaptureStream {
 }
 
 impl WasapiCaptureStream {
+    pub fn playback_reference_active(&self) -> bool {
+        #[cfg(windows)]
+        {
+            self.stop.playback_reference.load(Ordering::Acquire)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
+    }
     /// Starts capturing the default microphone into an unbounded channel of `16 kHz` mono PCM16 chunks.
     pub fn start(tx: mpsc::UnboundedSender<Vec<i16>>) -> Result<Self, VoiceError> {
         Self::start_on_endpoint(tx, None)
@@ -1363,7 +1380,9 @@ impl WasapiCaptureStream {
                         // Pre-allocate ~50 ms of mono scratch space to avoid per-packet heap churn.
                         let mut mono_mix = Vec::with_capacity((mix_rate as usize / 20).max(512));
 
+                        let mut speaker_guard = render_reference::SpeakerGuard::new();
                         'capture: while !stop_worker.is_stopped() {
+                            speaker_guard.refresh(&stop_worker);
                             let mut processed_any = false;
                             loop {
                                 let Ok(pkt_frames) = capture.GetNextPacketSize() else {
@@ -1388,7 +1407,7 @@ impl WasapiCaptureStream {
                                 {
                                     break 'capture;
                                 }
-                                if num_frames > 0 {
+                                let mic_packet = if num_frames > 0 {
                                     let is_silent = (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32))
                                         != 0
                                         || data_ptr.is_null();
@@ -1456,14 +1475,19 @@ impl WasapiCaptureStream {
                                             }
                                         }
                                     };
-                                    let mono_16k = resampler.push(mono_slice);
-                                    if !mono_16k.is_empty() && tx.send(mono_16k).is_err() {
-                                        let _ = capture.ReleaseBuffer(num_frames);
-                                        let _ = client.Stop();
-                                        return;
-                                    }
+                                    Some(resampler.push(mono_slice))
+                                } else {
+                                    None
+                                };
+                                // Release the device packet before doing any echo analysis.
+                                if capture.ReleaseBuffer(num_frames).is_err()
+                                    || stop_worker.is_stopped()
+                                {
+                                    break 'capture;
                                 }
-                                if capture.ReleaseBuffer(num_frames).is_err() {
+                                if let Some(pcm) = mic_packet
+                                    && !speaker_guard.submit(&tx, pcm)
+                                {
                                     break 'capture;
                                 }
                             }

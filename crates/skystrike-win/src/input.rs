@@ -3894,7 +3894,7 @@ impl WinInputInjector {
             use windows::core::{HSTRING, PCWSTR, w};
 
             let resolved = if !Path::new(&clean).is_file() && !clean.contains(':') {
-                crate::app_index::resolve_launch_target(&clean)
+                crate::app_index::lookup_for_launch(&clean)?
             } else {
                 installed_alias(&clean, crate::app_index::resolve_launch_target)
             };

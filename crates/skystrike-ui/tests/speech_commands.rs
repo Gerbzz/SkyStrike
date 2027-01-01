@@ -433,3 +433,114 @@ fn spoken_browser_selection_with_parakeet() {
         }
     }
 }
+
+#[test]
+#[ignore = "Needs local Parakeet V3, Silero and two Windows TTS voices. In-memory audio only."]
+fn speaker_reference_conflicting_commands() {
+    use skystrike_voice::{
+        neural_vad::{HybridVoiceDetector, SileroNeuralVad},
+        playback::{FRAME, PlaybackRejector},
+        tts::enumerate_tts_voices,
+        vad::VadSignal,
+    };
+    let root = std::path::PathBuf::from(std::env::var_os("SKYSTRIKE_SPEECH_TEST_MODELS").unwrap());
+    ensure_ort_initialized(&root, AcceleratorMode::Auto).unwrap();
+    let mut rec = LocalMultiEngineRecognizer::new(SpeechEngineConfig {
+        models_root: root.clone(),
+        engine: SpeechEngineKind::ParakeetV3,
+        ..Default::default()
+    });
+    rec.warmup_active_engine().unwrap();
+    let voices = enumerate_tts_voices()
+        .into_iter()
+        .filter(|v| v.language.starts_with("en-") && !v.id.starts_with("kitten:"))
+        .take(2)
+        .collect::<Vec<_>>();
+    assert_eq!(voices.len(), 2);
+    let speech = |voice: usize, phrase: &str| {
+        let (hz, raw) = synthesize_text_to_pcm16(phrase, Some(&voices[voice].id)).unwrap();
+        resample_mono_i16(&raw, hz, 16_000)
+    };
+    let mut speaker = vec![0i16; 8000];
+    speaker.extend(speech(0, "Open Notepad. Scroll down. Open Notepad."));
+    speaker.extend(vec![0; 40_000]);
+    let mut vad = HybridVoiceDetector::for_commands();
+    vad.attach_silero(SileroNeuralVad::load(&root.join("vad/silero_vad_v4.onnx"), 0.45).unwrap());
+    // A real negative control, two direct paths and a more reverberant
+    // speaker with colored output and two delayed reflections.
+    for (intent, delay, room, enabled) in [
+        ("", 127, false, false),
+        ("", 127, false, true),
+        ("", 1903, false, true),
+        ("Open Microsoft Paint.", 463, false, true),
+        ("Stop.", 1363, false, true),
+        ("Scroll up.", 539, false, true),
+        ("", 1545, true, true),
+        ("Stop.", 841, true, true),
+        ("Scroll up.", 712, true, true),
+    ] {
+        vad.reset();
+        let mut other = vec![0; 16_000];
+        if !intent.is_empty() {
+            other.extend(speech(1, intent));
+        }
+        let mut gate = PlaybackRejector::default();
+        let mut recognized = vec![];
+        let mut seed = 2027u32;
+        let mut peak = std::time::Duration::ZERO;
+        for (frame, pcm) in speaker.as_chunks::<FRAME>().0.iter().enumerate() {
+            gate.reference(pcm);
+            let mut mic = [0i16; FRAME];
+            for (n, v) in mic.iter_mut().enumerate() {
+                let i = frame * FRAME + n;
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let at = |lag| i.checked_sub(lag).map_or(0, |s| speaker[s] as i32);
+                let leak = if room {
+                    at(delay) / 4 + at(delay + 1) / 10 + at(delay + 89) / 12 - at(delay + 209) / 16
+                } else {
+                    at(delay) * 4 / 10 + at(delay + 3) / 16 + at(delay + 112) / 24
+                };
+                *v = (leak + other.get(i).copied().unwrap_or(0) as i32 / 2 + (seed >> 26) as i32
+                    - 32)
+                    .clamp(-32768, 32767) as i16;
+            }
+            let before = std::time::Instant::now();
+            if enabled {
+                gate.filter(&mut mic);
+            }
+            peak = peak.max(before.elapsed());
+            for event in vad.feed(&mic) {
+                if let VadSignal::SpeechEnd { pcm } = event {
+                    let out = rec.transcribe_command(&pcm).unwrap();
+                    if !out.text.trim().is_empty() {
+                        recognized.push(out.text);
+                    }
+                }
+            }
+        }
+        println!(
+            "speaker mix enabled {enabled} room {room} phrase {intent:?} delay {delay}, decoded {recognized:?}, maximum filter time {peak:?}"
+        );
+        if !enabled {
+            assert!(
+                recognized
+                    .iter()
+                    .any(|s| s.to_ascii_lowercase().contains("notepad")),
+                "control never reached recognition"
+            );
+            continue;
+        }
+        if intent.is_empty() {
+            assert!(recognized.is_empty());
+            continue;
+        }
+        assert_eq!(recognized.len(), 1);
+        let ctx = InstantContext::default();
+        if intent == "Stop." {
+            assert!(is_stop_command(&recognized[0]));
+        } else {
+            let expected = match_instant(intent, &ctx).unwrap();
+            assert_eq!(match_instant(&recognized[0], &ctx), Some(expected));
+        }
+    }
+}

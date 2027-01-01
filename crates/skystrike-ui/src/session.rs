@@ -869,6 +869,7 @@ pub struct LiveSessionSnapshot {
     review_needed: bool,
     pub settings: UserSettings,
     pub listening: bool,
+    pub(crate) playback_reference: bool,
     pub live_stream_enabled: bool,
     pub live_stream_available: bool,
     pub live_stream_connected: bool,
@@ -1060,6 +1061,7 @@ impl LiveSessionSnapshot {
             .or_else(|| available_voices.first().map(|v| v.id.clone()));
         Self {
             listening: false,
+            playback_reference: false,
             live_stream_enabled: settings.live_stream_enabled,
             live_stream_available: false,
             live_stream_connected: false,
@@ -4172,6 +4174,7 @@ impl Session {
                 Some(event) = self.rx.recv() => self.event(event),
                 pcm = self.audio.pcm.recv(), if self.audio.mic.is_some() => match pcm {
                     Some(pcm) => {
+                        self.s.playback_reference=self.audio.mic.as_ref().is_some_and(WasapiCaptureStream::playback_reference_active);
                         self.audio.mic_last_packet=Some(Instant::now());
                         self.audio.mic_attempt=0;
                         self.audio_chunk(pcm);
@@ -6418,7 +6421,21 @@ impl Session {
                     }
                     Err(WinError::Os(e)) => {
                         self.stage(TurnStage::InputRejected);
-                        self.finish(format!("Could not send input: {e}"), false)
+                        if e.starts_with("Which app did you mean")
+                            || e.starts_with("No installed app matched")
+                        {
+                            self.spoken_reply_override = Some(
+                                if e.starts_with("Which") {
+                                    "I found two apps. Which one did you mean?"
+                                } else {
+                                    "I couldn’t match the app name. Try the name shown in Start."
+                                }
+                                .into(),
+                            );
+                            self.finish(e, true);
+                        } else {
+                            self.finish(format!("Could not send input: {e}"), false)
+                        }
                     }
                     Err(e) => self.finish(format!("Could not send input: {e}"), false),
                 }
@@ -7250,6 +7267,7 @@ impl Session {
         self.audio.held_pcm.clear();
         self.audio.last_voice_dispatch = None;
         self.s.listening = false;
+        self.s.playback_reference = false;
         self.s.ptt_pressed = false;
         self.s.vad_speech_active = false;
         self.s.vu_level_rms = 0.;
@@ -15144,14 +15162,17 @@ mod tests {
                 .contains("stop")
         );
         assert_eq!(a.desktop.wheel_fixture.as_deref(), Some(&[-120][..]));
-        let later = Instant::now() + Duration::from_secs(1);
+        let now = Instant::now();
+        let later = now + Duration::from_secs(1);
+        a.poll_glide(now + Duration::from_millis(600));
+        assert_eq!(a.desktop.wheel_fixture.as_deref(), Some(&[-120][..]));
         a.poll_glide(later);
         a.poll_glide(later);
-        assert_eq!(a.desktop.wheel_fixture.as_deref(), Some(&[-120, -36][..]));
+        assert_eq!(a.desktop.wheel_fixture.as_deref(), Some(&[-120, -120][..]));
         a.heard(wheel_voice("Hey SkyStrike, scroll up until I say stop."));
         assert_eq!(
             a.desktop.wheel_fixture.as_deref(),
-            Some(&[-120, -36, 120][..])
+            Some(&[-120, -120, 120][..])
         );
         assert!(a.task_queue.is_empty() && a.s.busy);
         a.heard(wheel_voice("No, no, stop scrolling."));
@@ -15160,7 +15181,7 @@ mod tests {
         assert!(!a.poll_glide(later));
         assert_eq!(
             a.desktop.wheel_fixture.as_deref(),
-            Some(&[-120, -36, 120][..])
+            Some(&[-120, -120, 120][..])
         );
         assert_eq!(a.s.active_model.model_id, model);
         a.heard(wheel_voice("Scroll down."));
@@ -15327,15 +15348,30 @@ mod tests {
             wave
         };
         let stop = sample("Stop.");
-        for phrase in [
-            "Scroll down.",
-            "Can you scroll down?",
-            "Scroll down until I say stop.",
+        // Keep playback running through both the initial utterance and
+        // the interruption. Any "up" wheel, early stop or queued launch fails.
+        let speaker = skystrike_voice::tts::enumerate_tts_voices()
+            .into_iter()
+            .filter(|v| v.language.starts_with("en-") && !v.id.starts_with("kitten:"))
+            .nth(1)
+            .expect("needs a second English voice");
+        let (hz, raw) = synthesize_text_to_pcm16(
+            "Scroll up. Open Notepad. Scroll up. Scroll up. Open Notepad. Scroll up.",
+            Some(&speaker.id),
+        )
+        .unwrap();
+        let playback = resample_mono_i16(&raw, hz, 16_000);
+        for (phrase, with_playback) in [
+            ("Scroll down.", false),
+            ("Can you scroll down?", false),
+            ("Scroll down until I say stop.", false),
+            ("Scroll down.", true),
         ] {
+            let mut gate = skystrike_voice::playback::PlaybackRejector::default();
             let mut pcm = vec![0; 8000];
             pcm.extend(sample(phrase));
             let finish = pcm.len().div_ceil(320);
-            pcm.resize((finish + 44) * 320, 0);
+            pcm.resize((finish + 113) * 320, 0);
             pcm.extend(&stop);
             let end_stop = pcm.len().div_ceil(320);
             pcm.resize((end_stop + 60) * 320, 0);
@@ -15346,6 +15382,9 @@ mod tests {
             let mut latest = 0;
             let mut checkpoint = None;
             let mut ticks = 0;
+            let mut held = 0;
+            let mut sent = None::<Instant>;
+            let mut gaps = Vec::new();
             let start = Instant::now();
             tab.send_command(
                 "Runtime.evaluate",
@@ -15362,7 +15401,27 @@ mod tests {
                 if n + 1 == end_stop {
                     stopped = Some(Instant::now());
                 }
-                a.audio_chunk(frame.to_vec());
+                let mut microphone = frame.to_vec();
+                if with_playback {
+                    let offset = n * 320;
+                    let render = |i: usize| {
+                        i.checked_sub(960)
+                            .and_then(|p| playback.get(p))
+                            .copied()
+                            .unwrap_or(0)
+                    };
+                    let reference: [i16; 320] = std::array::from_fn(|i| render(offset + i + 320));
+                    gate.reference(&reference);
+                    for (i, sample) in microphone.iter_mut().enumerate() {
+                        let delayed = |lag| (offset + i).checked_sub(lag).map_or(0, render);
+                        *sample = (*sample / 2).saturating_add(
+                            delayed(712) / 4 + delayed(713) / 10 + delayed(801) / 12
+                                - delayed(921) / 16,
+                        );
+                    }
+                    gate.filter(&mut microphone);
+                }
+                a.audio_chunk(microphone);
                 if let Ok(text) = a.audio.stop_rx.try_recv() {
                     assert!(is_stop_command(&text));
                     a.spoken_or_typed_stop("Stopped by voice");
@@ -15373,7 +15432,15 @@ mod tests {
                 }
                 a.tick();
                 for dy in a.desktop.wheel_fixture.as_mut().unwrap().drain(..) {
-                    assert!(halted.is_none() && dy < 0);
+                    assert!(halted.is_none());
+                    assert_eq!(dy, -120);
+                    if let Some(previous) = sent.replace(Instant::now()) {
+                        let gap = previous.elapsed().as_millis();
+                        assert!(gap >= 780, "step too early {gap}");
+                        gaps.push(gap);
+                        assert!(held >= 12, "page did not pause between steps");
+                    }
+                    held = 0;
                     ticks += 1;
                     tab.send_command("Input.dispatchMouseEvent",json!({"type":"mouseWheel","x":250,"y":200,"deltaX":0,"deltaY":-(dy as f64)*100./120.})).await.unwrap();
                 }
@@ -15386,6 +15453,10 @@ mod tests {
                         .await
                         .unwrap();
                     latest = result["result"]["value"].as_i64().unwrap();
+                    if sent.is_some_and(|t| t.elapsed() >= Duration::from_millis(300)) {
+                        assert_eq!(latest, ticks * 100, "unexpected scroll drift");
+                        held += 1;
+                    }
                     if latest > 0 && first.is_none() {
                         first = Some(ended.expect("started before voice ended").elapsed());
                     }
@@ -15399,14 +15470,14 @@ mod tests {
                 }
             }
             println!(
-                "{phrase:?} last voiced block to scroll offset {first:?}, stop {halted:?}, ticks {ticks}, moved {latest}px, transcript {:?}",
+                "{phrase:?} playback {with_playback} last voiced block to scroll offset {first:?}, stop {halted:?}, ticks {ticks}, intervals {gaps:?} ms, moved {latest}px, transcript {:?}",
                 a.s.turn_log.front().map(|r| &r.transcript)
             );
             assert!(
                 first.is_some()
                     && halted.is_some()
-                    && ticks >= 5
-                    && latest >= 200
+                    && ticks >= 3
+                    && latest == ticks * 100
                     && checkpoint.is_some()
             );
             assert!(a.s.listening && !a.s.busy && a.glide.is_none() && !a.model_turn);
