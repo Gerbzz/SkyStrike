@@ -2891,6 +2891,8 @@ impl SkyStrikeApp {
                             thinking.clone()
                         };
                         (p.accent, label)
+                    } else if let Some(status) = s.scroll_status {
+                        (p.accent, status.to_owned())
                     } else if s.busy {
                         (p.accent, "Working...".to_string())
                     } else if s.speaking {

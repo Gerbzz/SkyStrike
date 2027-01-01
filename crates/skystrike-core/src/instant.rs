@@ -340,6 +340,16 @@ pub fn is_stop_command(text: &str) -> bool {
 // Spoken interruptions often arrive punctuated or repeated. Match a *whole*
 // interruption, never a substring of dictation, a title, or a longer instruction.
 fn stop_utterance(clean: &str, pats: &InstantPatterns) -> bool {
+    if matches!(
+        clean.to_ascii_lowercase().as_str(),
+        "stop scrolling down"
+            | "stop scrolling up"
+            | "stop the scroll"
+            | "pause the scroll"
+            | "stop the scrolling"
+    ) {
+        return true;
+    }
     if pats.stop.is_match(clean) {
         return true;
     }
@@ -612,6 +622,57 @@ pub fn page_edge_key(clean: &str) -> Option<&'static str> {
         return None;
     }
     Some(if up { "home" } else { "end" })
+}
+
+/// Direct desktop navigation. A short request can start a cancellable stream.
+/// Embedded plan steps, CLI commands, and page/amount requests stay finite.
+pub fn desktop_scroll(text: &str, ctx: &InstantContext) -> Option<ActionCommand> {
+    let clean = clean_command(text).to_ascii_lowercase();
+    let s = scroll_intent(&clean);
+    let recent = ctx.last_scroll.and_then(|(ts, dx, dy)| {
+        (dx == 0 && dy != 0 && (0.0..REPEAT_WINDOW_SECS).contains(&(ctx.now_secs - ts)))
+            .then_some(dy.signum())
+    });
+    if matches!(
+        s,
+        "scroll a little more" | "scroll a bit more" | "a little more" | "a bit more"
+    ) {
+        return Some(ActionCommand::Scroll {
+            x: None,
+            y: None,
+            dx: 0,
+            dy: recent? * 200,
+        });
+    }
+    // Anchor every word. No substring matching, named targets, negation,
+    // quoted text, or conditional instructions such as "until you see X".
+    static GLIDE: OnceLock<Regex> = OnceLock::new();
+    let glide = GLIDE.get_or_init(|| Regex::new(concat!(
+        r"^(?:(slowly|slow|smoothly|gently|fast|faster|quickly|continuously|constantly|nonstop) )?",
+        r"(?:(?:keep |start |continue |keep on |auto[ -]|smooth[ -])?scroll(?:ing)?|keep going)",
+        r"(?: (?:this|the) (?:page|web ?page|screen|list|window|document))?",
+        r"(?: (?:back )?(up|down))?",
+        r"(?: (?:here|(?:in|on) (?:this|the) (?:page|web ?page|window|screen|tab|document)))?",
+        r"(?:,? (slowly|slow|smoothly|gently|fast|faster|quickly|continuously|constantly|nonstop|non-stop))?",
+        r"(?:,? (?:until|till|til) i (?:say|tell you to|ask you to) stop)?$"
+    )).expect("valid desktop scroll pattern"));
+    let caps = try_captures(glide, s)?;
+    let group = |i| caps.get_group(i).map(|sp| &s[sp.range()]);
+    let sign = match group(2) {
+        Some("down") => -1,
+        Some("up") => 1,
+        None if s.starts_with("keep ") || s.starts_with("continue ") => recent?,
+        _ => return None,
+    };
+    let speed = match group(3).or(group(1)) {
+        Some("slow" | "slowly" | "gently") => 16,
+        Some("fast" | "faster" | "quickly") => 72,
+        _ => 36,
+    };
+    Some(ActionCommand::AutoScroll {
+        dy_per_tick: sign * speed,
+        interval_ms: 30,
+    })
 }
 
 fn spoken_wheel_request(raw: &str) -> Option<String> {
@@ -4044,5 +4105,78 @@ mod tests {
             detect_busy_preemption("open chrome", Some("mspaint.exe")),
             None
         );
+    }
+    #[test]
+    fn direct_glide_is_a_whole_instruction_only() {
+        let ctx = InstantContext::default();
+        for t in [
+            "Scroll down.",
+            "Hey SkyStrike, can you scroll down?",
+            "keep scrolling down",
+            "Scroll down, until I say stop.",
+            "continuously scroll down on this page",
+            "start scrolling down",
+            "scroll the page down",
+            "I want you to scroll down continuously until I tell you to stop",
+        ] {
+            assert!(!is_stop_command(t), "{t}");
+            assert!(
+                matches!(
+                    desktop_scroll(t, &ctx),
+                    Some(ActionCommand::AutoScroll {
+                        dy_per_tick: -36,
+                        ..
+                    })
+                ),
+                "{t}"
+            );
+        }
+        for t in [
+            "Don't scroll down",
+            "scroll down and click",
+            "scroll down until you see it",
+            "scroll down once",
+            "scroll down two pages",
+            "scroll down all the way to the bottom",
+            "scroll down more",
+            "stop scrolling",
+            "type scroll down",
+            "keep going",
+            "scroll up in gmail",
+            "a little more",
+            "scroll down a bit",
+            "scroll up then stop",
+        ] {
+            assert!(desktop_scroll(t, &ctx).is_none(), "{t}");
+        }
+        assert!(matches!(
+            desktop_scroll("scroll up slowly", &ctx),
+            Some(ActionCommand::AutoScroll {
+                dy_per_tick: 16,
+                ..
+            })
+        ));
+        assert!(matches!(
+            match_instant("scroll down once", &ctx),
+            Some(ActionCommand::Scroll { dy: -120, .. })
+        ));
+        let mut recent = InstantContext {
+            now_secs: 24.99,
+            last_scroll: Some((10.0, 0, -360)),
+            ..ctx
+        };
+        assert!(matches!(
+            desktop_scroll("scroll a little more", &recent),
+            Some(ActionCommand::Scroll { dy: -200, .. })
+        ));
+        assert!(matches!(
+            desktop_scroll("keep going", &recent),
+            Some(ActionCommand::AutoScroll {
+                dy_per_tick: -36,
+                ..
+            })
+        ));
+        recent.now_secs = 25.;
+        assert!(desktop_scroll("keep going", &recent).is_none());
     }
 }

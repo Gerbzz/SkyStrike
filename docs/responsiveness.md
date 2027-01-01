@@ -158,9 +158,24 @@ cargo test --locked -p skystrike-win --lib -- launch_alias_requires launch_recei
 cargo test --locked -p skystrike-ui --lib -- compound_paint_preserves model_strokes_can completed_sketch_routes recheck_normalizes quiet_recheck
 ```
 
-### Browser scroll distance and page edges
+### Hands-free scrolling and page edges
 
-In Drive with a browser focused, “scroll down” requests five wheel detents and “scroll down more” requests eight. “Scroll down a little” still requests two, and an explicit count keeps its meaning. Windows settings, the browser and the page determine the distance in pixels. “Scroll down all the way to the bottom” uses End, and “scroll up to the top” uses Home. The focused control receives the key. An editor, embedded view or nested scroll area can consume it. Infinite feeds can load more content after reaching the current bottom.
+In the Drive HUD, say or type “scroll down” or “scroll up” to keep moving. Say “stop” or press Esc twice to interrupt. A spoken stop keeps an already active local listening session available for another command. The keyboard emergency stop ends the session. A new direction replaces the old motion. Changing the foreground window, taking over the mouse or keyboard, losing the input grant, or reaching 90 seconds stops the stream. Continuous scrolling requires a foreground target and unrestricted scrolling. For one wheel step say “scroll down once”. Use “scroll down a little” for two detents, “scroll down more” for eight or give an explicit count.
+
+Only a standalone Drive request starts the new behavior. A plain scroll inside a larger instruction, a CLI action and the dry-run parser retain their finite distance. Browser scrolling depends on Windows settings, the browser and the page. “Scroll down all the way to the bottom” uses End, and “scroll up to the top” uses Home. The focused control receives the key. An editor, embedded view or nested scroll area can consume it. Infinite feeds can load more content after reaching the current bottom.
+
+This Rust implementation follows [OpenSky 0.9.22](https://github.com/saadkamal/opensky/tree/10218b181f298fb1124752bade9632bced9e9e14) in the following areas.
+
+| Upstream behavior | SkyStrike path |
+| --- | --- |
+| [Short pause and bounded speculative recognition](https://github.com/saadkamal/opensky/blob/10218b181f298fb1124752bade9632bced9e9e14/app/speech.js#L412-L424) | The existing 120 ms preview and 260 ms shortcut endpoint now allow a second preview after a short hesitation. A slow or unfinished preview suppresses that retry. The complete transcript remains available for longer tasks. |
+| [Short follow-ups](https://github.com/saadkamal/opensky/blob/10218b181f298fb1124752bade9632bced9e9e14/app/commands.js#L253-L290) | The early transcript can inspect the previous successful direct scroll. The final request consumes it. “Scroll a little more” needs the same window and a recent vertical direction. A model click, search, cancellation or rejected movement supplies no direction. |
+| [Direct action routing](https://github.com/saadkamal/opensky/blob/10218b181f298fb1124752bade9632bced9e9e14/app/main.js#L4448-L4471) | Complete navigation commands go through the Rust session’s local policy gate. OpenSky's ordinary one-shot scroll is extended here with a session-owned, cancellable stream. No model is selected or changed by scrolling. |
+| [Response timing](https://github.com/saadkamal/opensky/blob/10218b181f298fb1124752bade9632bced9e9e14/docs/fast-voice.md) | The local test times the final audible block of synthesized speech to the first changed Chromium scroll offset. It separately checks Stop and stable offset. This excludes microphone capture, actual foreground wheel injection and display presentation. |
+
+The first wheel event uses a full 120-unit detent. Subsequent deltas are bounded and paced with no catch-up queue. The native injector rechecks foreground identity, process creation time, cursor hit, secure desktop and privilege on each tick. Telemetry records `scroll_started`, `scroll_stopped` and `scroll_blocked` without saving utterances or screen data. A successful wheel send alone cannot tell whether the page moved.
+
+To repeat the combined test on Windows, set `SKYSTRIKE_SPEECH_TEST_MODELS` to the local speech model directory and run `cargo test --locked -p skystrike-ui --lib -- glide_ --include-ignored --nocapture --test-threads=1`. This uses a fixed test target and sends wheel deltas only to a temporary headless Chromium tab. The separate `wheel_receiver` test sends tagged wheel payloads as messages to an invisible Win32 test control. It never calls global SendInput.
 
 The voice and typed paths recognize complete page-navigation requests before searching visible labels. Searching for a named destination such as “scroll down to comments” still uses the bounded search. Mixed, conditional or conflicting requests are excluded from the page-edge shortcut. Model-planned textual wheel values of one to twenty ticks per axis are translated to Windows wheel units once before policy checks. The existing native tool conversion and the five-tick limit for click recovery are unchanged.
 

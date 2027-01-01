@@ -125,7 +125,7 @@ use skystrike_win::{
     input::{
         LaunchReceipt, LaunchResolution, WinInputInjector, enumerate_monitors_and_windows,
         primary_or_cursor_monitor_rect, resolve_element_by_name, resolve_focus_window,
-        resolve_monitor_rect_for_request, resolve_named_window, send_smooth_scroll_tick,
+        resolve_monitor_rect_for_request, resolve_named_window,
     },
     uia_worker::{
         BoundPrivateWindow, ForegroundTarget, ForegroundWindowTracker, UiaPrefetchSupervisor,
@@ -930,6 +930,7 @@ pub struct LiveSessionSnapshot {
     pub(crate) draft_paths: Arc<Vec<Vec<(i32, i32)>>>,
     pub(crate) draft_size: (u32, u32),
     pub busy: bool,
+    pub(crate) scroll_status: Option<&'static str>,
     pub queued_tasks: Vec<String>,
     pub active_plan_steps: Vec<PlanStepProgress>,
     pub verifying_summary: Option<String>,
@@ -1136,6 +1137,7 @@ impl LiveSessionSnapshot {
             draft_paths: Arc::default(),
             draft_size: (1, 1),
             busy: false,
+            scroll_status: None,
             queued_tasks: Vec::new(),
             active_plan_steps: Vec::new(),
             verifying_summary: None,
@@ -2669,7 +2671,8 @@ struct Audio {
     early_stt_gen: u64,
     early_stt_in_flight: bool,
     early_stt_result: Option<(u64, TranscriptionOutput)>,
-    early_stt_fired_for_utterance: bool,
+    early_previews: u8,
+    slow_preview: bool,
     partial_live_fired_for_utterance: bool,
     live_dispatched_clause: Option<(String, ActionCommand)>,
     pending_heard_live_clause: Option<(u64, ActionCommand)>,
@@ -2756,7 +2759,8 @@ impl Audio {
             early_stt_gen: 0,
             early_stt_in_flight: false,
             early_stt_result: None,
-            early_stt_fired_for_utterance: false,
+            early_previews: 0,
+            slow_preview: false,
             partial_live_fired_for_utterance: false,
             live_dispatched_clause: None,
             pending_heard_live_clause: None,
@@ -2783,7 +2787,8 @@ impl Audio {
         self.early_stt_gen = self.early_stt_gen.wrapping_add(1);
         self.early_stt_in_flight = false;
         self.early_stt_result = None;
-        self.early_stt_fired_for_utterance = false;
+        self.early_previews = 0;
+        self.slow_preview = false;
         self.partial_live_fired_for_utterance = false;
         self.live_dispatched_clause = None;
         self.shortcut_pause_reached_gen = None;
@@ -2795,6 +2800,7 @@ impl Audio {
         self.endpoint_checked = false;
         self.settled_len = None;
         self.early_stt_gen = self.early_stt_gen.wrapping_add(1);
+        self.slow_preview |= self.early_stt_in_flight;
         self.early_stt_in_flight = false;
         self.early_stt_result = None;
         self.shortcut_pause_reached_gen = None;
@@ -2862,6 +2868,8 @@ struct PendingObservation {
     request: SnapshotRequest,
 }
 struct Desktop {
+    #[cfg(test)]
+    wheel_fixture: Option<Vec<i32>>,
     pending_observation: Option<PendingObservation>,
     click_anchor: Option<click_review::Anchor>,
     // No synthetic UIA control for a pixel-only click.
@@ -3004,6 +3012,8 @@ impl Desktop {
             })
             .flatten();
         Self {
+            #[cfg(test)]
+            wheel_fixture: None,
             supervisor,
             pending_observation: None,
             click_anchor: None,
@@ -3114,6 +3124,11 @@ impl Desktop {
 
     fn poll(&mut self, s: &mut LiveSessionSnapshot) -> bool {
         self.last_poll = Instant::now();
+        #[cfg(test)]
+        if self.wheel_fixture.is_some() {
+            assert!(self.supervisor.is_none());
+            return false;
+        }
         let target = if s.private_target.is_some() || s.mode == AgentMode::Background {
             self.bound
                 .as_ref()
@@ -3253,6 +3268,8 @@ struct QueuedTask {
     displayed: Option<BadgeTarget>,
 }
 
+#[path = "glide.rs"]
+mod glide;
 #[path = "session_tools.rs"]
 mod tools;
 struct Session {
@@ -3302,7 +3319,7 @@ struct Session {
     turn_ever_mutated: bool,
     turn_task_tier: TaskTier,
     last_cmd_was_type: bool,
-    auto_scroll_task: Option<AbortHandle>,
+    glide: Option<glide::Glide>,
     local_lookup: Option<(u64, SnapshotRequest)>,
     pending_deictic_target: Option<(Instant, UiElement, Option<WindowIdentity>)>,
     work_verified_ok: bool,
@@ -3422,7 +3439,7 @@ impl Session {
             turn_ever_mutated: false,
             turn_task_tier: TaskTier::FastUi,
             last_cmd_was_type: false,
-            auto_scroll_task: None,
+            glide: None,
             seek: None,
             review_file: None,
             approved_file: None,
@@ -3491,7 +3508,7 @@ impl Session {
             return false;
         }
         if is_stop_command(text) {
-            self.stop("Stopped");
+            self.spoken_or_typed_stop("Stopped");
             return false;
         }
         let norm = normalize_voice_dedup_key(text);
@@ -3771,12 +3788,7 @@ impl Session {
                 }
                 if is_stop_command(trimmed) {
                     self.s.last_transcript = trimmed.to_owned();
-                    if !self.s.busy && self.stop_auto_scroll() {
-                        self.s.status_message = "Stopped scrolling.".into();
-                        self.sync_caption_banner();
-                    } else {
-                        self.stop("Stopped by voice");
-                    }
+                    self.spoken_or_typed_stop("Stopped by voice");
                     return;
                 }
                 self.s.last_transcript = trimmed.to_owned();
@@ -4133,6 +4145,9 @@ impl Session {
                         runtime.action_phase =
                             Some(skystrike_core::i18n::ActionPhase::from_action_command(cmd));
                     }
+                    if self.glide.is_some() {
+                        runtime.action_phase = Some(skystrike_core::i18n::ActionPhase::Scrolling);
+                    }
                     publisher.publish(runtime);
                 }
                 out.send_replace(Arc::new(self.s.clone()));
@@ -4145,7 +4160,7 @@ impl Session {
                 biased;
                 Some(text) = self.audio.stop_rx.recv() => {
                     self.s.last_transcript = text;
-                    self.stop("Stopped by voice");
+                    self.spoken_or_typed_stop("Stopped by voice");
                 },
                 cmd = commands.recv() => match cmd {
                     None | Some(LiveSessionCommand::Shutdown) => break,
@@ -4647,7 +4662,9 @@ impl Session {
                     || private_target != self.s.private_target
                     || permission != self.s.permission
                 {
-                    self.stop_auto_scroll();
+                    if self.glide.is_some() {
+                        self.cancel_turn("Scroll settings changed.");
+                    }
                     self.instant.last_scroll = None;
                     self.s.status_message = match mode {
                         AgentMode::Guide => "Guide · View only. Desktop actions need Drive.",
@@ -6173,8 +6190,10 @@ impl Session {
                                 format!("Verified “{title}” closed")
                             }
                             ActionCommand::Scroll { dx, dy, .. } => {
-                                self.desktop.scroll_target = self.desktop.target.as_ref().map(target_id);
-                self.instant.last_scroll = Some((self.epoch.elapsed().as_secs_f64(), *dx, *dy));
+                                if !self.model_turn && self.attached.is_none() && self.operator_run.is_none() && self.seek.is_none() && self.s.turn_log[0].latency.fast_path {
+                                    self.desktop.scroll_target = self.desktop.target.as_ref().map(target_id);
+                                    self.instant.last_scroll = Some((self.epoch.elapsed().as_secs_f64(), *dx, *dy));
+                                }
                                 format!("Sent scroll to {app}")
                             },
                             ActionCommand::Type { .. } | ActionCommand::TypeElement { .. } => {
@@ -6805,6 +6824,7 @@ impl Session {
             Event::EarlyHeard(early_gen, result) if early_gen == self.audio.early_stt_gen => {
                 self.audio.early_stt_in_flight = false;
                 if let Ok(output) = result {
+                    self.audio.slow_preview |= output.stt_ms >= 300.;
                     if self.live
                         && !self.s.safe_check
                         && !self.s.ptt_pressed
@@ -7202,6 +7222,9 @@ impl Session {
     }
 
     fn close_mic(&mut self) {
+        if self.glide.is_some() && self.s.listening {
+            self.cancel_turn("Stopped scrolling. Microphone closed.");
+        }
         if self.s.listening {
             self.stage(TurnStage::MicrophoneClosed);
         }
@@ -7448,7 +7471,7 @@ impl Session {
         self.round_saw_ask_user = false;
         self.turn_ever_mutated = false;
         self.last_cmd_was_type = false;
-        self.stop_auto_scroll();
+        self.end_glide();
         self.work_verified_ok = false;
         self.verify_attempts = 0;
         self.pending_done_summary = None;
@@ -7573,12 +7596,7 @@ impl Session {
             self.audio.vad.reset();
             self.audio.reset_early_stt();
             self.s.last_transcript = text;
-            if !self.s.busy && self.stop_auto_scroll() {
-                self.s.status_message = "Stopped scrolling.".into();
-                self.sync_caption_banner();
-                return true;
-            }
-            self.stop("Stopped by voice");
+            self.spoken_or_typed_stop("Stopped by voice");
             return true;
         }
         if self
@@ -7590,7 +7608,9 @@ impl Session {
             return false;
         }
         self.refresh_instant_context();
-        let Some(cmd) = match_instant(&text, &self.instant) else {
+        let scroll = skystrike_core::instant::desktop_scroll(&text, &self.instant);
+        let exact_scroll = scroll.is_some();
+        let Some(cmd) = scroll.or_else(|| match_instant(&text, &self.instant)) else {
             return false;
         };
         if self.live
@@ -7605,7 +7625,8 @@ impl Session {
             return false;
         }
         if self.live
-            && (continuity::needs_final_audio(&text) || continuity::unfinished_clause(&text))
+            && ((!exact_scroll && continuity::needs_final_audio(&text))
+                || continuity::unfinished_clause(&text))
         {
             return false;
         }
@@ -7781,7 +7802,6 @@ impl Session {
                         // interrupted, without queueing useless 1 s decodes at idle.
                         && (self.s.busy
                             || self.s.speaking
-                            || self.auto_scroll_task.is_some()
                             || self.audio.final_decode.is_some()
                             || ((!self.live || self.s.mode != AgentMode::Drive)
                                 && self.audio.live_dispatched_clause.is_none()
@@ -7795,10 +7815,14 @@ impl Session {
                 VadSignal::EarlySttTrigger { pcm_so_far } => {
                     self.prepare_speech_worker();
                     if !self.s.safe_check && !self.s.ptt_pressed {
-                        if self.audio.early_stt_fired_for_utterance {
-                            self.audio.invalidate_early_stt_on_resume();
-                        } else if pcm_so_far.len() <= 16_000 * 6 {
-                            self.audio.early_stt_fired_for_utterance = true;
+                        // Re-arm once after a short hesitation. Avoid putting a second
+                        // speculative decode ahead of the final transcript on a slow CPU.
+                        if self.audio.early_previews == 0 && pcm_so_far.len() <= 16_000 * 6
+                            || self.audio.early_previews == 1
+                                && !self.audio.slow_preview
+                                && pcm_so_far.len() <= 16_000 * 3
+                        {
+                            self.audio.early_previews += 1;
                             self.audio.vad_silence_active = true;
                             self.audio.vad_silence_ms = self.audio.vad_silence_ms.max(120);
                             self.spawn_early_stt(pcm_so_far);
@@ -7969,13 +7993,7 @@ impl Session {
         }
         if is_stop_command(text) {
             self.s.last_transcript = text.into();
-            if !self.s.busy && self.stop_auto_scroll() {
-                self.s.status_message = "Stopped scrolling.".into();
-                self.sync_caption_banner();
-                return;
-            }
-            self.sync_caption_banner();
-            self.stop("Stopped by voice");
+            self.spoken_or_typed_stop("Stopped by voice");
             return;
         }
         if self
@@ -8428,6 +8446,9 @@ impl Session {
             }
             changed |= self.desktop.poll(&mut self.s);
         }
+        if self.glide.is_some() {
+            return self.poll_glide(Instant::now()) || changed;
+        }
         self.poll_early_probe();
         if self.flow.switched.is_some() {
             self.check_original();
@@ -8654,14 +8675,6 @@ impl Session {
         changed
     }
 
-    fn stop_auto_scroll(&mut self) -> bool {
-        if let Some(handle) = self.auto_scroll_task.take() {
-            handle.abort();
-            return true;
-        }
-        false
-    }
-
     fn stop(&mut self, message: &str) {
         self.interrupt_task(message, false);
     }
@@ -8671,7 +8684,7 @@ impl Session {
             self.close_mic();
         }
         self.wave_c.emergency_relinquish();
-        self.stop_auto_scroll();
+        self.end_glide();
         self.clear_task_queue();
         let revoked_epoch = self.authority.revoke();
         self.active_grant = None;
@@ -8816,6 +8829,7 @@ impl Session {
         }
     }
     fn cancel_turn(&mut self, message: &str) {
+        self.end_glide();
         self.flow = Default::default();
         self.desktop.reviewed_click = None;
         self.desktop.unanchored = None;
@@ -8939,7 +8953,7 @@ impl Session {
         self.round_saw_ask_user = false;
         self.turn_ever_mutated = false;
         self.last_cmd_was_type = false;
-        self.stop_auto_scroll();
+        self.end_glide();
         self.work_verified_ok = false;
         self.verify_attempts = 0;
         self.pending_done_summary = None;
@@ -9060,7 +9074,7 @@ impl Session {
             return;
         }
         if is_stop_command(text) {
-            self.stop("Stopped");
+            self.spoken_or_typed_stop("Stopped");
             return;
         }
         if self.hooks.emergency_stop_seq() != self.desktop.emergency_seq {
@@ -9099,6 +9113,20 @@ impl Session {
             self.s.status_message = notice;
             self.sync_caption_banner();
             return;
+        }
+        if self.glide.is_some() {
+            if text.eq_ignore_ascii_case("pause") {
+                self.spoken_or_typed_stop("Stopped");
+                return;
+            }
+            if self.hooks.is_aborted()
+                || self.hooks.physical_takeover_detected()
+                || self.hooks.turn_cancel_gen() != self.turn_cancel_gen
+            {
+                self.tick();
+                return;
+            }
+            self.cancel_turn("Replaced continuous scroll.");
         }
         let mut owned_text = text.to_owned();
         if self.s.busy && text.eq_ignore_ascii_case("pause") {
@@ -9195,7 +9223,7 @@ impl Session {
         self.round_saw_ask_user = false;
         self.turn_ever_mutated = false;
         self.last_cmd_was_type = false;
-        self.stop_auto_scroll();
+        self.end_glide();
         self.work_verified_ok = false;
         self.verify_attempts = 0;
         self.pending_done_summary = None;
@@ -9252,6 +9280,16 @@ impl Session {
         });
         self.s.turn_log.truncate(MAX_TURN_LOG);
         self.refresh_instant_context();
+        // Peek without consuming at a speech pause. A real turn consumes recall,
+        // including non-scroll actions and rejected requests. Never start a stream from a queued plan.
+        let navigation = (direct
+            && self.s.mode == AgentMode::Drive
+            && self.attached.is_none()
+            && self.operator_run.is_none())
+        .then(|| skystrike_core::instant::desktop_scroll(text, &self.instant))
+        .flatten();
+        let mut local_context = self.instant.clone();
+        self.instant.last_scroll = None;
         // Only the HUD that owned the foreground on an explicit new request can
         // yield focus, once. Later planner rounds and queued steps never refocus.
         self.flow.hud_at_submit = if direct
@@ -9340,7 +9378,10 @@ impl Session {
                 return;
             }
         }
-        let instant = match_instant(text, &self.instant);
+        if !direct {
+            local_context.last_scroll = None;
+        }
+        let instant = navigation.or_else(|| match_instant(text, &local_context));
         if instant.is_none() && is_cursor_click(text) {
             self.finish("Cursor position unavailable. No click sent.".into(), false);
             return;
@@ -9383,6 +9424,10 @@ impl Session {
             }
         };
         if let Some(cmd) = instant {
+            if !direct && matches!(cmd, ActionCommand::AutoScroll { .. }) {
+                self.cancel_turn("Give a new scroll command when ready.");
+                return;
+            }
             self.s.turn_log[0].latency.fast_path = true;
             self.plan.push_back(cmd);
         } else if self.start_visual_search(text) || self.try_dispatch_instant_ui_target(text) {
@@ -11026,6 +11071,7 @@ impl Session {
         self.sync_caption_banner();
     }
     fn finish(&mut self, message: String, speak: bool) {
+        self.end_glide();
         self.stage(if self.work_verified_ok {
             TurnStage::Completed
         } else {
@@ -11518,6 +11564,11 @@ impl Session {
                     && matches!(cmd, Drag { .. } | Stroke { .. }))
                     || (!self.model_turn && is_instant_zero_uia_shortcut(&cmd)));
             let needs_target = private || !independent(&cmd);
+            #[cfg(test)]
+            let needs_target = needs_target
+                && !(self.desktop.wheel_fixture.is_some()
+                    && !self.live
+                    && matches!(cmd, AutoScroll { .. }));
             if fresh.is_none()
                 && self.s.mode == AgentMode::Drive
                 && needs_target
@@ -11726,64 +11777,20 @@ impl Session {
                     self.plan.pop_front();
                     continue;
                 }
-                if self.live
-                    && (self
-                        .active_grant
-                        .as_ref()
-                        .is_none_or(|l| self.authority.verify_lease(l, Instant::now()).is_err())
-                        || !matches!(decision, SafetyDecision::Allow)
-                        || self.s.mode != AgentMode::Drive
-                        || self.origin.is_none()
-                        || !self.desktop.policy_gate.settings.blocked_regions.is_empty()
-                        || !matches!(self.boundary_check(&cmd, true), BoundaryDecision::Allow))
+                if self
+                    .active_grant
+                    .as_ref()
+                    .is_none_or(|l| self.authority.verify_lease(l, Instant::now()).is_err())
+                    || !matches!(decision, SafetyDecision::Allow)
+                    || self.s.mode != AgentMode::Drive
+                    || self.origin.is_none()
+                    || !self.desktop.policy_gate.settings.blocked_regions.is_empty()
+                    || !matches!(self.boundary_check(&cmd, true), BoundaryDecision::Allow)
                 {
                     self.cancel_turn("Continuous scrolling requires a stable Drive target and unrestricted scrolling. Try a single scroll.");
                     return;
                 }
-                let dy = *dy_per_tick;
-                let step_ms = (*interval_ms).clamp(16, 250) as u64;
-                let dir_word = if dy < 0 { "down" } else { "up" };
-                self.stop_auto_scroll();
-                if self.live
-                    && let Some(WindowIdentity { hwnd, .. }) = self.origin
-                {
-                    let hooks = self.hooks.clone();
-                    let cancel_gen = self.turn_cancel_gen;
-                    let handle = tokio::spawn(async move {
-                        let started = Instant::now();
-                        let mut first = true;
-                        let mut interval = tokio::time::interval(Duration::from_millis(step_ms));
-                        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                        loop {
-                            interval.tick().await;
-                            if started.elapsed() >= Duration::from_secs(90)
-                                || hooks.is_aborted()
-                                || hooks.physical_takeover_detected()
-                                || hooks.turn_cancel_gen() != cancel_gen
-                            {
-                                break;
-                            }
-                            let move_first = first;
-                            first = false;
-                            let ok = tokio::task::spawn_blocking(move || {
-                                send_smooth_scroll_tick(hwnd, dy, move_first).is_ok()
-                            })
-                            .await
-                            .unwrap_or(false);
-                            if !ok {
-                                break;
-                            }
-                        }
-                    })
-                    .abort_handle();
-                    self.auto_scroll_task = Some(handle);
-                }
-                self.s.turn_log[0].commands_executed += 1;
-                self.plan.pop_front();
-                self.finish(
-                    format!("Auto-scrolling {dir_word} · Say \"stop\" or Esc×2"),
-                    true,
-                );
+                self.begin_glide(*dy_per_tick, *interval_ms);
                 return;
             }
             if let SwitchMonitor { index } = &cmd {
@@ -13904,6 +13911,16 @@ pub(crate) fn desired_caption_banner(
         });
     }
 
+    if let Some(detail) = snap.scroll_status {
+        return Some(OverlayCaptionBanner {
+            header: skystrike_core::i18n::ActionPhase::Scrolling
+                .label(crate::text_measure::locale())
+                .to_owned(),
+            text: detail.into(),
+            queue_count,
+            active: true,
+        });
+    }
     if let Some(conf) = &snap.pending_confirmation {
         return Some(OverlayCaptionBanner {
             header: "Confirm (F8)".into(),
@@ -15078,6 +15095,323 @@ mod tests {
         let mut s = LiveSessionSnapshot::new(std::env::temp_dir(), None, None, false);
         s.tts_muted = true;
         Session::new(s, SafetyHookState::new(), None)
+    }
+
+    fn wheel_actor() -> Session {
+        let mut s = actor();
+        assert!(!s.live);
+        s.s.mode = AgentMode::Drive;
+        s.s.permission = PermissionMode::Auto;
+        s.s.listening = true;
+        s.s.ptt_mode = false;
+        s.desktop.wheel_fixture = Some(vec![]);
+        s.desktop.target = Some(ForegroundTarget {
+            hwnd: 100,
+            pid: 101,
+            creation_time_100ns: 102,
+            title: "wheel test".into(),
+            process_name: "chrome.exe".into(),
+        });
+        s
+    }
+
+    fn wheel_voice(text: &str) -> TranscriptionOutput {
+        TranscriptionOutput {
+            text: text.into(),
+            engine_used: SpeechEngineKind::ParakeetV3,
+            stt_ms: 38.,
+            accelerator_label: "CPU".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn glide_session_direction_change_then_stop_keeps_listening() {
+        let mut a = wheel_actor();
+        a.s.settings.active_model = verified(ProviderRoute::ClaudeCode);
+        let model = a.s.active_model.model_id.clone();
+        a.command(LiveSessionCommand::SubmitTextTurn("scroll down".into()));
+        assert!(
+            a.s.busy && a.active_grant.is_some() && a.glide.is_some(),
+            "{:?} {:?}",
+            a.s.status_message,
+            a.s.turn_log[0].action_summary
+        );
+        assert!(a.s.turn_log[0].latency.fast_path && !a.model_turn && a.task.is_none());
+        assert!(
+            desired_caption_banner(&a.s, false)
+                .unwrap()
+                .text
+                .contains("stop")
+        );
+        assert_eq!(a.desktop.wheel_fixture.as_deref(), Some(&[-120][..]));
+        let later = Instant::now() + Duration::from_secs(1);
+        a.poll_glide(later);
+        a.poll_glide(later);
+        assert_eq!(a.desktop.wheel_fixture.as_deref(), Some(&[-120, -36][..]));
+        a.heard(wheel_voice("Hey SkyStrike, scroll up until I say stop."));
+        assert_eq!(
+            a.desktop.wheel_fixture.as_deref(),
+            Some(&[-120, -36, 120][..])
+        );
+        assert!(a.task_queue.is_empty() && a.s.busy);
+        a.heard(wheel_voice("No, no, stop scrolling."));
+        assert!(!a.s.busy && a.active_grant.is_none() && a.glide.is_none());
+        assert!(a.s.listening && a.s.scroll_status.is_none());
+        assert!(!a.poll_glide(later));
+        assert_eq!(
+            a.desktop.wheel_fixture.as_deref(),
+            Some(&[-120, -36, 120][..])
+        );
+        assert_eq!(a.s.active_model.model_id, model);
+        a.heard(wheel_voice("Scroll down."));
+        assert!(a.glide.is_some());
+        a.command(LiveSessionCommand::SubmitTextTurn("stop".into()));
+        assert!(a.s.listening && a.glide.is_none() && !a.s.busy);
+    }
+    #[tokio::test]
+    async fn glide_session_aborts_before_another_tick() {
+        for fault in 0..7 {
+            let mut a = wheel_actor();
+            a.heard(wheel_voice("Can you scroll down?"));
+            assert!(a.glide.is_some(), "{:?}", a.s.status_message);
+            match fault {
+                0 => a.desktop.target.as_mut().unwrap().pid += 1,
+                1 => a.hooks.abort_with(AbortReason::StopRequested),
+                2 => a.release_turn_authority(),
+                3 => a.s.mode = AgentMode::Guide,
+                4 => a.close_mic(),
+                5 => a.s.hook_error = Some("offline".to_owned()),
+                _ => {}
+            }
+            a.poll_glide(Instant::now() + Duration::from_secs(if fault == 6 { 91 } else { 1 }));
+            assert!(a.glide.is_none() && !a.s.busy, "case {fault}");
+            assert_eq!(a.desktop.wheel_fixture.as_deref(), Some(&[-120][..]));
+        }
+    }
+
+    #[tokio::test]
+    async fn glide_session_early_shortcut_waits_for_quiet_then_stops_on_priority_signal() {
+        let mut a = wheel_actor();
+        for _ in 0..10 {
+            a.audio_chunk(vec![8000; 320]);
+        }
+        for _ in 0..6 {
+            a.audio_chunk(vec![0; 320]);
+        }
+        a.event(Event::EarlyHeard(
+            a.audio.early_stt_gen,
+            Ok(wheel_voice("Can you scroll down?")),
+        ));
+        for _ in 0..6 {
+            a.audio_chunk(vec![0; 320]);
+        }
+        assert!(a.desktop.wheel_fixture.as_ref().unwrap().is_empty());
+        a.audio_chunk(vec![0; 320]);
+        assert!(a.glide.is_some(), "{:?}", a.s.status_message);
+        a.hooks.abort_with(AbortReason::StopRequested);
+        a.spoken_or_typed_stop("Stopped by voice");
+        assert!(a.glide.is_none() && !a.s.busy && a.s.listening);
+        assert_eq!(a.desktop.wheel_fixture.as_deref(), Some(&[-120][..]));
+    }
+
+    #[tokio::test]
+    async fn glide_session_discards_the_old_prefix_and_limits_speculative_decodes() {
+        for ms in [38., 300.] {
+            let mut a = wheel_actor();
+            for _ in 0..10 {
+                a.audio_chunk(vec![8000; 320]);
+            }
+            for _ in 0..6 {
+                a.audio_chunk(vec![0; 320]);
+            }
+            let stale = a.audio.early_stt_gen;
+            let mut out = wheel_voice("Scroll down");
+            out.stt_ms = ms;
+            a.event(Event::EarlyHeard(stale, Ok(out)));
+            for _ in 0..10 {
+                a.audio_chunk(vec![8000; 320]);
+            }
+            for _ in 0..6 {
+                a.audio_chunk(vec![0; 320]);
+            }
+            a.event(Event::EarlyHeard(stale, Ok(wheel_voice("Scroll down"))));
+            assert!(a.audio.early_stt_result.is_none());
+            assert_eq!(a.audio.early_previews, if ms == 38. { 2 } else { 1 });
+            if ms == 38. {
+                a.event(Event::EarlyHeard(
+                    a.audio.early_stt_gen,
+                    Ok(wheel_voice("Scroll up")),
+                ));
+            }
+            for _ in 0..7 {
+                a.audio_chunk(vec![0; 320]);
+            }
+            let got = a.desktop.wheel_fixture.unwrap();
+            if ms == 38. {
+                assert_eq!(got, vec![120]);
+            } else {
+                assert!(got.is_empty());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn glide_session_context_is_consumed_and_bound_to_the_target() {
+        let mut a = wheel_actor();
+        a.s.mode = AgentMode::DryRun;
+        a.command(LiveSessionCommand::SubmitTextTurn(
+            "scroll down once".into(),
+        ));
+        assert!(a.instant.last_scroll.is_some());
+        a.command(LiveSessionCommand::SubmitTextTurn("press page up".into()));
+        assert!(a.instant.last_scroll.is_none());
+        a.command(LiveSessionCommand::SubmitTextTurn("scroll up once".into()));
+        assert!(a.instant.last_scroll.is_some());
+        a.desktop.target.as_mut().unwrap().creation_time_100ns += 1;
+        a.refresh_instant_context();
+        assert!(a.instant.last_scroll.is_none());
+        assert!(a.desktop.wheel_fixture.as_ref().unwrap().is_empty());
+    }
+
+    /// A real local recognizer drives the session actor. The only output sink
+    /// is the private headless tab. No microphone, OS input, provider, or HTTP.
+    #[cfg(all(windows, not(feature = "portable-backend")))]
+    #[tokio::test]
+    #[ignore = "Requires local Silero, Parakeet, Windows speech synthesis and Chromium"]
+    async fn glide_synthetic_voice_to_browser() {
+        use serde_json::json;
+        use skystrike_voice::tts::synthesize_text_to_pcm16;
+        use skystrike_win::{browser_cdp::CdpClient, browser_pool::*};
+        let root = PathBuf::from(std::env::var_os("SKYSTRIKE_SPEECH_TEST_MODELS").unwrap());
+        skystrike_voice::engine::ensure_ort_initialized(&root, AcceleratorMode::Auto).unwrap();
+        let mut r = LocalMultiEngineRecognizer::new(SpeechEngineConfig {
+            models_root: root.clone(),
+            engine: SpeechEngineKind::ParakeetV3,
+            ..Default::default()
+        });
+        assert_eq!(
+            r.warmup_active_engine().unwrap(),
+            SpeechEngineKind::ParakeetV3
+        );
+        let mut a = wheel_actor();
+        a.audio.recognizer = Arc::new(parking_lot::Mutex::new(r));
+        a.audio.vad.attach_silero(
+            SileroNeuralVad::load(&root.join("vad/silero_vad_v4.onnx"), 0.45).unwrap(),
+        );
+        let browser = BrowserProcessLauncher::launch(BrowserLaunchConfig {
+            extra_args: vec![
+                "--host-resolver-rules=MAP * ~NOTFOUND".into(),
+                "--no-proxy-server".into(),
+            ],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let v = browser.cdp_version();
+        let c = WsCdpClient::connect(&v.web_socket_debugger_url)
+            .await
+            .unwrap();
+        let id = c
+            .send_command("Target.createTarget", json!({"url":"about:blank"}))
+            .await
+            .unwrap();
+        let tab = WsTabCdpFactory::new(v.port)
+            .open_tab_cdp(id["targetId"].as_str().unwrap())
+            .await
+            .unwrap();
+        tab.send_command("Runtime.evaluate",json!({"expression":"document.body.style='height:50000px;background:repeating-linear-gradient(#fff,#000 250px)';window.hits=0;addEventListener('wheel',()=>++window.hits);scrollTo(0,0)"})).await.unwrap();
+        let sample = |text: &str| {
+            let (hz, raw) = synthesize_text_to_pcm16(text, None).unwrap();
+            let mut wave = resample_mono_i16(&raw, hz, 16_000);
+            wave.truncate(wave.iter().rposition(|s| s.unsigned_abs() > 60).unwrap() + 1);
+            wave
+        };
+        let stop = sample("Stop.");
+        for phrase in [
+            "Scroll down.",
+            "Can you scroll down?",
+            "Scroll down until I say stop.",
+        ] {
+            let mut pcm = vec![0; 8000];
+            pcm.extend(sample(phrase));
+            let finish = pcm.len().div_ceil(320);
+            pcm.resize((finish + 44) * 320, 0);
+            pcm.extend(&stop);
+            let end_stop = pcm.len().div_ceil(320);
+            pcm.resize((end_stop + 60) * 320, 0);
+            let mut first = None;
+            let mut halted = None;
+            let mut ended = None;
+            let mut stopped = None;
+            let mut latest = 0;
+            let mut checkpoint = None;
+            let mut ticks = 0;
+            let start = Instant::now();
+            tab.send_command(
+                "Runtime.evaluate",
+                json!({"expression":"scrollTo(0,0);window.hits=0"}),
+            )
+            .await
+            .unwrap();
+            for (n, frame) in pcm.chunks(320).enumerate() {
+                tokio::time::sleep_until((start + Duration::from_millis(n as u64 * 20)).into())
+                    .await;
+                if n + 1 == finish {
+                    ended = Some(Instant::now());
+                }
+                if n + 1 == end_stop {
+                    stopped = Some(Instant::now());
+                }
+                a.audio_chunk(frame.to_vec());
+                if let Ok(text) = a.audio.stop_rx.try_recv() {
+                    assert!(is_stop_command(&text));
+                    a.spoken_or_typed_stop("Stopped by voice");
+                    halted = Some(stopped.expect("early stop").elapsed());
+                }
+                while let Ok(event) = a.rx.try_recv() {
+                    a.event(event);
+                }
+                a.tick();
+                for dy in a.desktop.wheel_fixture.as_mut().unwrap().drain(..) {
+                    assert!(halted.is_none() && dy < 0);
+                    ticks += 1;
+                    tab.send_command("Input.dispatchMouseEvent",json!({"type":"mouseWheel","x":250,"y":200,"deltaX":0,"deltaY":-(dy as f64)*100./120.})).await.unwrap();
+                }
+                if ticks > 0 {
+                    let result = tab
+                        .send_command(
+                            "Runtime.evaluate",
+                            json!({"expression":"scrollY","returnByValue":true}),
+                        )
+                        .await
+                        .unwrap();
+                    latest = result["result"]["value"].as_i64().unwrap();
+                    if latest > 0 && first.is_none() {
+                        first = Some(ended.expect("started before voice ended").elapsed());
+                    }
+                    if stopped.is_some_and(|t| t.elapsed() > Duration::from_millis(850)) {
+                        assert_eq!(
+                            *checkpoint.get_or_insert(latest),
+                            latest,
+                            "page drift after stop"
+                        );
+                    }
+                }
+            }
+            println!(
+                "{phrase:?} last voiced block to scroll offset {first:?}, stop {halted:?}, ticks {ticks}, moved {latest}px, transcript {:?}",
+                a.s.turn_log.front().map(|r| &r.transcript)
+            );
+            assert!(
+                first.is_some()
+                    && halted.is_some()
+                    && ticks >= 5
+                    && latest >= 200
+                    && checkpoint.is_some()
+            );
+            assert!(a.s.listening && !a.s.busy && a.glide.is_none() && !a.model_turn);
+            assert!(a.s.turn_log[0].latency.fast_path);
+        }
     }
     fn verified(route: ProviderRoute) -> ActiveModelConfig {
         ActiveModelConfig {
@@ -19522,7 +19856,7 @@ mod tests {
         for _ in 0..6 {
             session.audio_chunk(silence.clone());
         }
-        assert!(session.audio.early_stt_fired_for_utterance);
+        assert_eq!(session.audio.early_previews, 1);
         assert!(session.audio.vad_silence_active);
         assert_eq!(session.audio.early_stt_gen, gen_after_start);
 

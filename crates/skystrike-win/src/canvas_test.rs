@@ -19,7 +19,10 @@ thread_local! {
  static HITS:RefCell<Vec<(u32,i32,i32)>>=const {RefCell::new(Vec::new())};
 }
 unsafe extern "system" fn receive(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    if matches!(msg, WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP) {
+    if msg == WM_MOUSEWHEEL {
+        HITS.with_borrow_mut(|hits| hits.push((msg, (wp.0 >> 16) as i16 as i32, 0)));
+        LRESULT(0)
+    } else if matches!(msg, WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_LBUTTONUP) {
         HITS.with_borrow_mut(|hits| hits.push((msg, (lp.0 & 65535) as i32, (lp.0 >> 16) as i32)));
         LRESULT(0)
     } else {
@@ -279,4 +282,53 @@ fn private_editor_receiver() {
         );
     }
     unsafe { DestroyWindow(hwnd).unwrap() };
+}
+
+#[test]
+#[ignore = "Uses an invisible Win32 receiver only. No OS input injection."]
+fn wheel_receiver() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_WHEEL;
+    let hwnd = unsafe {
+        CreateWindowExW(
+            WS_EX_NOACTIVATE,
+            w!("STATIC"),
+            w!("SkyStrike wheel test"),
+            WS_POPUP,
+            0,
+            0,
+            640,
+            400,
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap()
+    };
+    assert!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+    let original = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, receive as *const () as isize) };
+    assert_ne!(original, 0);
+    HITS.with_borrow_mut(Vec::clear);
+    let expected = [-120, -36, -36, -36, 120, 36, 36, 36];
+    for delta in expected {
+        let input = super::mouse_event(MOUSEEVENTF_WHEEL, delta as u32);
+        let mouse = unsafe { input.Anonymous.mi };
+        assert_eq!(mouse.dwFlags, MOUSEEVENTF_WHEEL);
+        assert_eq!(mouse.dwExtraInfo, super::SKYSTRIKE_EXTRA_INFO);
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_MOUSEWHEEL,
+                Some(WPARAM((mouse.mouseData << 16) as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+    }
+    unsafe {
+        SetWindowLongPtrW(hwnd, GWLP_WNDPROC, original);
+        DestroyWindow(hwnd).unwrap();
+    }
+    let got = HITS.with_borrow(|h| h.iter().map(|v| v.1).collect::<Vec<_>>());
+    assert_eq!(got, expected);
+    println!("Hidden WM_MOUSEWHEEL receiver saw {got:?}");
 }

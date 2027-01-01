@@ -1120,6 +1120,23 @@ pub mod input {
             Arc::clone(&self.click_progress)
         }
 
+        pub fn scroll_tick(&self, w: WindowIdentity, dy: i32, first: bool) -> Result<(), String> {
+            if self.safety.is_aborted()
+                || self.safety.is_user_takeover()
+                || self.generation != self.safety.turn_cancel_gen()
+                || super::uia_worker::capture_foreground_window(std::process::id()).is_none_or(
+                    |f| {
+                        f.hwnd != w.hwnd
+                            || f.pid != w.pid
+                            || f.creation_time_100ns != w.creation_time_100ns
+                    },
+                )
+            {
+                return Err("Scroll cancelled or window changed".into());
+            }
+            send_smooth_scroll_tick(w.hwnd, dy, first)
+        }
+
         pub fn with_window(self, _window: WindowIdentity) -> Self {
             self
         }

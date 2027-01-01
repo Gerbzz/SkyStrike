@@ -1858,6 +1858,33 @@ impl WinInputInjector {
         }
     }
 
+    /// One tick of a user-owned continuous scroll. Bind each wheel event to
+    /// the original process/window and recheck the point after pointer travel.
+    pub fn scroll_tick(&self, w: WindowIdentity, dy: i32, first: bool) -> Result<(), String> {
+        #[cfg(windows)]
+        {
+            use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_WHEEL;
+            let _pixels = crate::preflight::PhysicalPixels::enter().map_err(|e| e.to_string())?;
+            if !self.check_tab_window(w) {
+                return Err("Scroll target changed or inaccessible".into());
+            }
+            if first && self.check_cursor(w.hwnd, None).is_err() {
+                let (x, y) = window_center_point(w.hwnd).ok_or("Cannot locate scroll target")?;
+                self.check_point(w.hwnd, x, y)?;
+                self.move_pointer(w.hwnd, x, y)?;
+                self.check_cursor(w.hwnd, Some((x, y)))?;
+            } else {
+                self.check_cursor(w.hwnd, None)?;
+            }
+            send_exact(&[mouse_event(MOUSEEVENTF_WHEEL, dy as u32)])
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (w, dy, first);
+            Err("Input requires Windows".into())
+        }
+    }
+
     fn send_scroll(
         &self,
         hwnd: isize,
@@ -5006,49 +5033,6 @@ pub fn window_center_point(hwnd: isize) -> Option<(i32, i32)> {
         return None;
     }
     Some((rect.left + w / 2, rect.top + h / 2))
-}
-
-/// Dispatches a single smooth micro-wheel tick (`MOUSEEVENTF_WHEEL`) to foreground window `hwnd`.
-/// On the first tick (`move_cursor_if_outside == true`), if the cursor is outside `hwnd` or over
-/// SkyStrike's own window, moves the cursor once onto `hwnd`'s center so wheel events land cleanly.
-pub fn send_smooth_scroll_tick(
-    hwnd: isize,
-    dy: i32,
-    move_cursor_if_outside: bool,
-) -> Result<(), String> {
-    if dy == 0 {
-        return Ok(());
-    }
-    #[cfg(windows)]
-    {
-        use windows::Win32::Foundation::{HWND, RECT};
-        use windows::Win32::UI::Input::KeyboardAndMouse::MOUSEEVENTF_WHEEL;
-        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect};
-        if unsafe { GetForegroundWindow() } != HWND(hwnd as *mut _) {
-            return Err("Foreground window changed".into());
-        }
-        if move_cursor_if_outside {
-            let mut rect = RECT::default();
-            if unsafe { GetWindowRect(HWND(hwnd as *mut _), &mut rect) }.is_ok() {
-                let inside = crate::hooks::current_cursor_pos().is_some_and(|(cx, cy)| {
-                    cx >= rect.left
-                        && cx < rect.right
-                        && cy >= rect.top
-                        && cy < rect.bottom
-                        && !point_hits_own_process(cx, cy)
-                });
-                if !inside && let Some((cx, cy)) = window_center_point(hwnd) {
-                    send_exact(&[absolute_move(cx, cy)])?;
-                }
-            }
-        }
-        send_exact(&[mouse_event(MOUSEEVENTF_WHEEL, dy as u32)])
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (hwnd, dy, move_cursor_if_outside);
-        Err("Input requires Windows".into())
-    }
 }
 
 #[cfg(test)]

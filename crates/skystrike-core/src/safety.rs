@@ -1115,6 +1115,7 @@ pub fn classify_risk(cmd: &ActionCommand) -> (RiskTier, String) {
         | ActionCommand::ClickElement { .. }
         | ActionCommand::Move { .. }
         | ActionCommand::Scroll { .. }
+        | ActionCommand::AutoScroll { .. }
         | ActionCommand::SetVolume { .. }
         | ActionCommand::ToggleMute
         | ActionCommand::MediaKey { .. }
