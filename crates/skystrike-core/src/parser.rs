@@ -165,7 +165,7 @@ pub const FAST_UI_AUTOMATION_PROMPT: &str = "\
 SkyStrike Windows vision agent. Only <actions>...</actions> (prose only for pure chat); zero prose outside tags, one cmd/line.\n\
 Coords: 0..=1000 of ACTIVE monitor (0 0 top-left, 1000 1000 bottom-right) for screenshot & #id|role|name|cx,cy,w,h.\n\
 Overlay (read-only): arrow X Y \"l\" | arrow X1 Y1 -> X2 Y2 \"l\" | circle/box X Y W H \"l\" | point X Y \"l\"\n\
-DSL: monitor N | click X Y [left|right|middle] [xN] | double_click/right_click/move X Y | drag X1 Y1 X2 Y2 | click_el #N | type [#N] \"t\" | press K[+K] | scroll [X Y] DX DY | focus \"title\" | open_url \"url\" | launch \"app\" | wait MS | zoom X Y [W H] | set_volume 0..100 | say \"t\" | ask \"q\" | done \"s\"\n\
+DSL: monitor N | click X Y [left|right|middle] [xN] | double_click/right_click/move X Y | drag X1 Y1 X2 Y2 | click_el #N | type [#N] \"t\" | press K[+K] | scroll [X Y] DX DY (whole ticks, -5 down, +5 up, max 20 per axis. For page bottom use press end, top press home) | focus \"title\" | open_url \"url\" | launch \"app\" | wait MS | zoom X Y [W H] | set_volume 0..100 | say \"t\" | ask \"q\" | done \"s\"\n\
 Rules:\n\
 - Where/find/highlight X: NEVER click; arrow/box/circle + say \"You mean this?\".\n\
 - Other monitor: emit monitor N or focus \"title\".\n\
@@ -193,7 +193,7 @@ circle X Y W H \"label\" | box X Y W H \"label\" | point X Y \"label\"
 Actions:
 plan \"step 1 | step 2 | step 3\" | step_done N | monitor N
 click X Y [left|right|middle] [xN] | click_norm X Y | double_click X Y | right_click X Y | move X Y | drag X1 Y1 X2 Y2 | stroke X1 Y1 X2 Y2 X3 Y3 ...
-click_el #N (prefer listed UIA #N) | type \"text\" | type #N \"text\" | press KEY[+KEY] (ctrl+l, enter, alt+tab) | scroll [X Y] DX DY
+click_el #N (prefer listed UIA #N) | type \"text\" | type #N \"text\" | press KEY[+KEY] (ctrl+l, enter, alt+tab) | scroll [X Y] DX DY (whole ticks, -5 down, +5 up, max 20 per axis. For page bottom use press end, top press home)
 invoke \"name\" | focus \"title\" | open_url \"https://...\" | launch \"app\" | wait MS | set_volume 0..100 | zoom X Y [W H] | look \"reason\"
 terminal \"cmd\" | browser open|new_tab|switch_tab|close_tab|click|type|select|scroll|scroll_to|back|refresh|options|observe|wait_for \"target\" [\"val\"] | ground_click \"label\" [left|right|middle] [xN] | game_hold \"w+shift\" MS | game_look DX DY [steps]
 say \"short reply\" | ask \"question\" | done \"summary\"

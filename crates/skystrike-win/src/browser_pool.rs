@@ -3546,6 +3546,87 @@ mod tests {
             },
         );
         s.active_tab_id = Some(id.clone());
+        // Scroll intent is parsed by the production grammar. Deliver the same
+        // detents/keys to this private page via CDP, never the user's desktop.
+        let page = s.tabs.get(&id).unwrap().cdp.clone();
+        page.send_command("Runtime.evaluate", json!({"expression":"scrollTo(0,0)"}))
+            .await
+            .unwrap();
+        let ctx = skystrike_core::instant::InstantContext {
+            active_app: Some("chrome.exe".into()),
+            ..Default::default()
+        };
+        let mut before = 0;
+        let mut first = 0;
+        for (request, which) in [
+            ("Scroll down", 0),
+            ("Can you scroll down more?", 1),
+            ("I want to scroll down all the way to the bottom.", 2),
+            ("scroll up to the top", 3),
+        ] {
+            // Chrome can report the final scrollY before releasing its animated
+            // key scroll. Require a real scrollend before testing a reversal.
+            page.send_command("Runtime.evaluate",json!({"expression":"window.settled=false;addEventListener('scrollend',()=>{window.settled=true},{once:true})"})).await.unwrap();
+            let start = Instant::now();
+            let cmd = skystrike_core::instant::match_instant(request, &ctx).unwrap();
+            match cmd {
+                skystrike_core::ActionCommand::Press { combo } => {
+                    let (key, code) = match combo.as_str() {
+                        "end" => ("End", 35),
+                        "home" => ("Home", 36),
+                        _ => panic!("wrong key"),
+                    };
+                    for kind in ["rawKeyDown", "keyUp"] {
+                        page.send_command("Input.dispatchKeyEvent",json!({"type":kind,"key":key,"code":key,"windowsVirtualKeyCode":code,"nativeVirtualKeyCode":code})).await.unwrap();
+                    }
+                }
+                skystrike_core::ActionCommand::Scroll {
+                    dy,
+                    dx: 0,
+                    x: None,
+                    y: None,
+                } => {
+                    // Model a 100 CSS-pixel browser detent. Assert actual scrollY.
+                    assert_eq!(dy % 120, 0);
+                    page.send_command("Input.dispatchMouseEvent",json!({"type":"mouseWheel","x":250,"y":200,"deltaX":0,"deltaY":-dy/120*100})).await.unwrap();
+                }
+                _ => panic!("wrong command"),
+            }
+            loop {
+                let result=page.send_command("Runtime.evaluate",json!({"expression":"[scrollY,document.scrollingElement.scrollHeight-innerHeight,window.settled]","returnByValue":true})).await.unwrap();
+                let values = &result["result"]["value"];
+                let y = values[0].as_f64().unwrap().round() as i32;
+                let bottom = values[1].as_f64().unwrap().round() as i32;
+                let arrived = match which {
+                    0 => y >= 500,
+                    1 => y - before >= 800,
+                    2 => y == bottom && y > before,
+                    _ => y == 0,
+                };
+                if arrived && values[2].as_bool() == Some(true) {
+                    if which == 0 {
+                        first = y;
+                    }
+                    if which == 1 {
+                        assert!(y - before > first);
+                    }
+                    println!(
+                        "Browser intent {request:?} from {before} to {y}, bottom {bottom}, {:.1} ms",
+                        start.elapsed().as_secs_f64() * 1000.
+                    );
+                    before = y;
+                    break;
+                }
+                assert!(
+                    start.elapsed() < Duration::from_secs(3),
+                    "Incomplete {request} at {y} of {bottom}, sample {values}"
+                );
+                tokio::time::sleep(Duration::from_millis(12)).await;
+            }
+        }
+        page.send_command("Runtime.evaluate", json!({"expression":"scrollTo(0,1800)"}))
+            .await
+            .unwrap();
         let rows = s.outline("export").await.unwrap();
         assert_eq!(rows[0][2], "above");
         assert!(!json!(rows).to_string().contains("Private"));

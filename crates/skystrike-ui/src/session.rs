@@ -5868,6 +5868,7 @@ impl Session {
                         };
                         match parsed {
                             Ok(PlannerResponse::Actions(mut commands)) => {
+                                normalize_planner_scroll(&mut commands);
                                 if self.s.settings.grounded_targets
                                     && commands.iter().any(|c| {
                                         safety::is_coordinate_gesture(c)
@@ -14177,6 +14178,20 @@ fn target_element<'a>(cmd: &ActionCommand, elements: &'a [UiElement]) -> Option<
         _ => None,
     }
 }
+/// Only textual planner output uses ticks. Native tools have already converted
+/// them. Keep existing wheel-unit replies and explicit user DSL unchanged.
+fn normalize_planner_scroll(commands: &mut [ActionCommand]) {
+    for cmd in commands {
+        if let ActionCommand::Scroll { dx, dy, .. } = cmd {
+            for value in [dx, dy] {
+                if (1..=20).contains(&value.unsigned_abs()) {
+                    *value *= skystrike_core::instant::NOTCH_DELTA;
+                }
+            }
+        }
+    }
+}
+
 fn is_instant_zero_uia_shortcut(cmd: &ActionCommand) -> bool {
     match cmd {
         ActionCommand::Scroll {
@@ -15715,6 +15730,38 @@ mod tests {
     }
 
     #[test]
+    fn scroll_plans_and_direct_commands_use_one_consistent_wheel_scale() {
+        for (line, expected) in [
+            ("scroll 0 -5", -600),
+            ("scroll 10 20 0 3", 360),
+            ("scroll 0 -360", -360),
+            ("scroll down", -360),
+            ("scroll 0 -20", -2400),
+        ] {
+            let mut commands = [parse_action_line(line).unwrap()];
+            normalize_planner_scroll(&mut commands);
+            normalize_planner_scroll(&mut commands);
+            assert!(
+                matches!(commands[0],ActionCommand::Scroll{dy,..} if dy==expected),
+                "{line}"
+            );
+        }
+        for phrase in [
+            "Can you scroll down more?",
+            "I want to scroll down all the way to the bottom.",
+            "Scroll down to the bottom",
+        ] {
+            let cmd = match_instant(
+                &continuity::spoken_instruction(phrase),
+                &InstantContext::default(),
+            )
+            .unwrap();
+            assert!(is_instant_zero_uia_shortcut(&cmd), "{phrase}");
+            assert!(crate::scout::local(&skystrike_core::instant::clean_command(phrase)).is_none());
+        }
+    }
+
+    #[test]
     fn completed_sketch_routes_to_one_independent_review_without_skipping_requirements() {
         assert!(paint_sketch("draw a dog", Some("mspaint.exe")));
         assert!(paint_sketch(
@@ -15883,6 +15930,10 @@ mod tests {
                 "Hey SkyStrike. Can you scroll up?",
                 "scroll the page down three times",
                 "Scroll back up a bit",
+                "Can you scroll down more?",
+                "I want to scroll down all the way to the bottom.",
+                "Scroll down to the bottom",
+                "Scroll up to the very top of the page",
                 "Scroll down twice",
             ] {
                 session.command(LiveSessionCommand::SubmitTextTurn(utterance.into()));

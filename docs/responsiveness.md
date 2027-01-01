@@ -157,3 +157,18 @@ cargo test --locked -p skystrike-providers --lib -- offline_speech_ticket offlin
 cargo test --locked -p skystrike-win --lib -- launch_alias_requires launch_receipt_matches
 cargo test --locked -p skystrike-ui --lib -- compound_paint_preserves model_strokes_can completed_sketch_routes recheck_normalizes quiet_recheck
 ```
+
+### Browser scroll distance and page edges
+
+In Drive with a browser focused, “scroll down” requests five wheel detents and “scroll down more” requests eight. “Scroll down a little” still requests two, and an explicit count keeps its meaning. Windows settings, the browser and the page determine the distance in pixels. “Scroll down all the way to the bottom” uses End, and “scroll up to the top” uses Home. The focused control receives the key. An editor, embedded view or nested scroll area can consume it. Infinite feeds can load more content after reaching the current bottom.
+
+The voice and typed paths recognize complete page-navigation requests before searching visible labels. Searching for a named destination such as “scroll down to comments” still uses the bounded search. Mixed, conditional or conflicting requests are excluded from the page-edge shortcut. Model-planned textual wheel values of one to twenty ticks per axis are translated to Windows wheel units once before policy checks. The existing native tool conversion and the five-tick limit for click recovery are unchanged.
+
+To exercise both verification layers independently, use the local speech model directory configured above and run the following in PowerShell.
+
+```powershell
+cargo test --locked -p skystrike-ui --test speech_commands -- spoken_browser_navigation_with_parakeet --ignored --nocapture
+cargo test --locked -p skystrike-win --lib -- isolated_page_outline_scroll_and_recheck --ignored --nocapture
+```
+
+The audio test synthesizes four requests at two amplitudes and requires a single correct command for each clip. The browser fixture dispatches the parsed commands via Chromium on a disposable page. It uses 100 CSS pixels per wheel detent, measures the current scroll position, and waits for the browser to finish scrolling before sending a reversal. Neither test records the microphone or dispatches operating-system input.

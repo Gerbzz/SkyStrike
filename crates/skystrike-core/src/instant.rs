@@ -65,7 +65,7 @@ fn patterns() -> &'static InstantPatterns {
                 r"(?i)^(?:(?:slowly|gently|slightly|quickly|fast|smoothly|smooth|auto)\s+)?(?:(?:keep\s+|start\s+|auto[\s-]+|smooth[\s-]+)?scrolling|(?:auto[\s-]+|smooth[\s-]+)?scroll|desplazar|desplaza|faire\s+défiler|scrollen)\s+(?:way\s+|all\s+the\s+way\s+)?(up|down|left|right|arriba|abajo|haut|bas|hoch|runter)(?:\s+(?:(slowly|slow|gently|smoothly|smooth|continuously)|(slightly|a\s+tiny\s+bit|tiny\s+bit)|(a\s+(?:little(?:\s+bit)?|bit)|more)|(a\s+lot|a\s+bunch|fast|quickly|far|way\s+(?:down|up))|(?:by\s+)?(\d{1,3})(?:\s+(?:times|notches|steps|lines))?))?(?:\s+(?:on\s+(?:this|the)\s+(?:page|screen|window|tab)|in\s+(?:this|the)\s+(?:window|tab|app|page)|(?:in|on)\s+(?:my\s+|the\s+)?[a-z0-9._-]{2,28}|here))?$",
             ),
             scroll_edge: rx(
-                r"(?i)^(?:(?:scroll|go|jump|move)\s+(?:all\s+the\s+way\s+)?(?:to\s+(?:the\s+)?)?(top|bottom)(?:\s+of\s+(?:the\s+)?(?:page|screen|list|document))?|(?:scroll)\s+all\s+the\s+way\s+(up|down))$",
+                r"^(?:scroll|go|move|jump)(?: (?:the|this) (?:page|screen|list|document))? (?:(?:all the way )?(?:(up|down),? (?:all the way )?)?(?:to (?:the )?)?(?:very )?(top|bottom)(?: of (?:the |this )?(?:page|screen|list|document|website))?|all the way (?:back )?(up|down)|(up|down),? all the way)$",
             ),
             page_scroll: rx(
                 r"(?i)^(?:scroll|go|move)\s+(up|down)\s+(?:by\s+)?(?:(half)\s+(?:a\s+|of\s+a\s+)?|(a|one|two|three|four|five|\d{1,2})\s+(?:full\s+|whole\s+|entire\s+)?)(?:page|screen)s?$",
@@ -570,8 +570,53 @@ pub fn is_fast_shortcut_safe(text: &str, cmd: &ActionCommand) -> bool {
     }
 }
 
+// Match only complete page navigation. A named item, negation, or second
+// action must not become a keypress. Repeated clauses must agree on direction.
+fn scroll_intent(text: &str) -> &str {
+    for prefix in [
+        "i want you to ",
+        "i want to ",
+        "i need you to ",
+        "i need to ",
+        "let's ",
+    ] {
+        if let Some(verb) = text.strip_prefix(prefix) {
+            return verb;
+        }
+    }
+    text
+}
+
+pub fn page_edge_key(clean: &str) -> Option<&'static str> {
+    let lower = clean.to_ascii_lowercase();
+    let (previous, command) = if let Some((prev, next)) = lower.split_once(['?', '!', '.']) {
+        let direction = match prev.trim() {
+            "scroll down" | "scroll down more" => "down",
+            "scroll up" | "scroll up more" => "up",
+            _ => return None,
+        };
+        (Some(direction), next.trim())
+    } else {
+        (None, lower.as_str())
+    };
+    let command = scroll_intent(command);
+    let caps = try_captures(&patterns().scroll_edge, command)?;
+    let group = |i| caps.get_group(i).map(|p| &command[p.range()]);
+    let edge = group(2).or_else(|| group(3)).or_else(|| group(4))?;
+    let up = matches!(edge, "top" | "up");
+    if [previous, group(1)]
+        .into_iter()
+        .flatten()
+        .any(|dir| (dir == "up") != up)
+    {
+        return None;
+    }
+    Some(if up { "home" } else { "end" })
+}
+
 fn spoken_wheel_request(raw: &str) -> Option<String> {
     let lower = raw.to_ascii_lowercase();
+    let lower = scroll_intent(&lower);
     if !lower.starts_with("scroll ") && !lower.starts_with("go ") {
         return None;
     }
@@ -597,7 +642,10 @@ fn spoken_wheel_request(raw: &str) -> Option<String> {
         return None;
     }
     let amount = match tail {
-        [] | ["again"] | ["some", "more"] => "".into(),
+        [] | ["again"] => "".into(),
+        ["more"] | ["some", "more"] | ["even", "more"] | ["further"] | ["farther"] => {
+            " a lot".into()
+        }
         ["a", "bit" | "little"]
         | ["a", "little" | "bit", "more"]
         | ["a", "little", "bit", "more"]
@@ -695,18 +743,8 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         });
     }
 
-    if let Some(caps) = try_captures(&pats.scroll_edge, &clean) {
-        let dir = caps
-            .get_group(1)
-            .or_else(|| caps.get_group(2))
-            .map(|sp| clean[sp.range()].to_ascii_lowercase())?;
-        return Some(ActionCommand::Press {
-            combo: if matches!(dir.as_str(), "top" | "up") {
-                "home".into()
-            } else {
-                "end".into()
-            },
-        });
+    if let Some(key) = page_edge_key(&clean) {
+        return Some(ActionCommand::Press { combo: key.into() });
     }
 
     // Normalize only complete, bounded wheel requests. Leave named destinations,
@@ -762,6 +800,11 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
                 interval_ms: 33,
             });
         }
+        let default = if is_browser(ctx.active_app.as_deref()) {
+            5
+        } else {
+            DEFAULT_NOTCHES
+        };
         let notches = if caps.get_group(3).is_some() || leading_slight {
             1
         } else if caps.get_group(4).is_some() {
@@ -771,7 +814,7 @@ pub fn match_instant(text: &str, ctx: &InstantContext) -> Option<ActionCommand> 
         } else {
             caps.get_group(6)
                 .and_then(|sp| clean[sp.range()].parse::<i32>().ok())
-                .unwrap_or(DEFAULT_NOTCHES)
+                .unwrap_or(default)
                 .clamp(1, MAX_NOTCHES)
         };
         return Some(ActionCommand::Scroll {
@@ -3294,6 +3337,60 @@ mod tests {
             "scroll down in another app",
         ] {
             assert!(spoken_wheel_request(phrase).is_none(), "{phrase}");
+        }
+    }
+    #[test]
+    fn browser_scroll_extent_recognizes_whole_utterances() {
+        let ctx = InstantContext {
+            active_app: Some("chrome.exe".into()),
+            ..Default::default()
+        };
+        for (request, key) in [
+            ("scroll down to the bottom", "end"),
+            ("Can you scroll down all the way to the bottom?", "end"),
+            (
+                "I want to scroll down all the way to the bottom of this page.",
+                "end",
+            ),
+            ("Scroll the page all the way down", "end"),
+            ("scroll down, all the way", "end"),
+            ("Go all the way down to the very bottom", "end"),
+            ("Please scroll up to the top of the page", "home"),
+            ("Scroll all the way back up", "home"),
+            ("Scroll up all the way to the top", "home"),
+            (
+                "Can you scroll down more? I want to scroll down all the way to the bottom.",
+                "end",
+            ),
+        ] {
+            let cmd = ActionCommand::Press { combo: key.into() };
+            assert_eq!(match_instant(request, &ctx), Some(cmd.clone()), "{request}");
+            assert!(is_fast_shortcut_safe(request, &cmd));
+        }
+        for phrase in [
+            "scroll down to comments",
+            "scroll down to the bottom row",
+            "do not scroll to the bottom",
+            "scroll up to the bottom",
+            "scroll down and click save",
+            "scroll down until you find the bottom",
+            "scroll down more? I want to scroll up to the top",
+            "scroll to the bottom and send",
+        ] {
+            assert_eq!(match_instant(phrase, &ctx), None, "{phrase}");
+        }
+        for (phrase, dy) in [
+            ("scroll down", -600),
+            ("can you scroll down more?", -960),
+            ("scroll down some more", -960),
+            ("I want to scroll up", 600),
+            ("scroll down a little more", -240),
+            ("scroll down two notches", -240),
+        ] {
+            assert!(
+                matches!(match_instant(phrase,&ctx), Some(ActionCommand::Scroll{dy:y,..}) if y==dy),
+                "{phrase}"
+            );
         }
     }
     #[test]

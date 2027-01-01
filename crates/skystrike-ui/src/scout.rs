@@ -19,6 +19,9 @@ pub fn local(text: &str) -> Option<String> {
         .trim()
         .trim_end_matches(['.', '?', '!'])
         .to_ascii_lowercase();
+    if skystrike_core::instant::page_edge_key(&t).is_some() {
+        return None;
+    }
     for (start, prefix) in [
         ("scroll down until you see ", "down "),
         ("scroll up until you see ", "up "),
@@ -163,6 +166,12 @@ mod tests {
             Step::End { found: true, .. }
         ));
         assert!(local("scroll down to my settings and erase them").is_none());
+        assert!(local("scroll down to the bottom").is_none());
+        assert!(local("scroll up to the top of this page").is_none());
+        assert_eq!(
+            local("scroll down to comments").as_deref(),
+            Some("down comments")
+        );
         assert!(local("don't scroll up to help").is_none());
     }
     #[test]

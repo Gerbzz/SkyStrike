@@ -309,3 +309,71 @@ fn speech_with_background_noise() {
         "speech regression in noisy fixture"
     );
 }
+
+#[test]
+#[ignore = "Requires cached Parakeet, Silero and Windows offline speech synthesis"]
+fn spoken_browser_navigation_with_parakeet() {
+    use skystrike_voice::{
+        neural_vad::{HybridVoiceDetector, SileroNeuralVad},
+        vad::VadSignal,
+    };
+    let root = std::path::PathBuf::from(std::env::var_os("SKYSTRIKE_SPEECH_TEST_MODELS").unwrap());
+    ensure_ort_initialized(&root, AcceleratorMode::Auto).unwrap();
+    let mut rec = LocalMultiEngineRecognizer::new(SpeechEngineConfig {
+        models_root: root.clone(),
+        engine: SpeechEngineKind::ParakeetV3,
+        ..Default::default()
+    });
+    rec.warmup_active_engine().unwrap();
+    let mut vad = HybridVoiceDetector::for_commands();
+    vad.attach_silero(SileroNeuralVad::load(&root.join("vad/silero_vad_v4.onnx"), 0.45).unwrap());
+    let ctx = InstantContext {
+        active_app: Some("chrome.exe".into()),
+        ..Default::default()
+    };
+    let wheel = |dy| ActionCommand::Scroll {
+        x: None,
+        y: None,
+        dx: 0,
+        dy,
+    };
+    let key = |k: &str| ActionCommand::Press {
+        combo: k.to_owned(),
+    };
+    for (phrase, expected) in [
+        ("Scroll down.", wheel(-600)),
+        ("Can you scroll down more?", wheel(-960)),
+        (
+            "I want to scroll down all the way to the bottom.",
+            key("end"),
+        ),
+        ("Scroll up to the top of the page.", key("home")),
+    ] {
+        let (hz, raw) = synthesize_text_to_pcm16(phrase, None).unwrap();
+        let wave = resample_mono_i16(&raw, hz, 16_000);
+        for gain in [1, 10] {
+            vad.reset();
+            let mut audio = vec![0; 8000];
+            audio.extend(wave.iter().map(|s| s / gain));
+            audio.extend(vec![0; 32_000]);
+            let mut actions = vec![];
+            for frame in audio.chunks(320) {
+                for event in vad.feed(frame) {
+                    if let VadSignal::SpeechEnd { pcm } = event {
+                        let start = std::time::Instant::now();
+                        let out = rec.transcribe_command(&pcm).unwrap();
+                        assert_eq!(out.engine_used, SpeechEngineKind::ParakeetV3);
+                        let action = match_instant(spoken_shortcut(&out.text), &ctx);
+                        println!(
+                            "Synthetic {phrase:?} 1/{gain} -> {:?} -> {action:?}, decode and parse {} ms",
+                            out.text,
+                            start.elapsed().as_millis()
+                        );
+                        actions.push(action);
+                    }
+                }
+            }
+            assert_eq!(actions, [Some(expected.clone())], "{phrase} gain 1/{gain}");
+        }
+    }
+}
