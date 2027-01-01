@@ -317,6 +317,20 @@ impl Session {
             self.accept_recheck(commands);
             return;
         }
+        // A premature trailing done adds no artwork. Keep a valid batch
+        // of correction strokes and still require independent visual review.
+        if self.flow.paint.planning
+            && let Some((ActionCommand::Done { .. }, paths)) = commands.split_last()
+            && !paths.is_empty()
+            && paths
+                .iter()
+                .all(|a| matches!(a, ActionCommand::Stroke { .. }))
+        {
+            commands.pop();
+        }
+        if self.skip_empty_artwork(&commands) {
+            return;
+        }
         self.flow.illustration = self.model_illustration(&commands);
         if self.attached.is_none()
             && !self.s.settings.grounded_targets

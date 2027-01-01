@@ -26,6 +26,7 @@ pub(super) fn click_bound(
 
 #[derive(Default)]
 pub(super) struct Flow {
+    pub(super) paint: paint_task::Progress,
     #[cfg(all(windows, not(feature = "portable-backend")))]
     pub(super) browser: visible_browser::State,
     pub(super) sketch: Option<sketch_layers::Canvas>,

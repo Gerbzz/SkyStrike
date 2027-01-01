@@ -7,6 +7,8 @@ mod attached_dispatch;
 mod click_review;
 #[path = "continuity.rs"]
 mod continuity;
+#[path = "paint_task.rs"]
+mod paint_task;
 #[path = "sketch_layers.rs"]
 mod sketch_layers;
 #[cfg(all(windows, not(feature = "portable-backend")))]
@@ -5958,7 +5960,7 @@ impl Session {
                                     ]
                                     .iter()
                                     .any(|w| note.to_ascii_lowercase().contains(w))
-                                    && self.request_visible_action(false)
+                                    && (self.retry_sketch() || self.request_visible_action(false))
                                 {
                                     return;
                                 }
@@ -5995,7 +5997,9 @@ impl Session {
                                         }
                                         DslError::InvalidArgs(..) => TurnStage::InvalidArguments,
                                     });
-                                    self.invalid_batch("Invalid action plan. No input sent.");
+                                    if !self.retry_sketch() {
+                                        self.invalid_batch("Invalid action plan. No input sent.");
+                                    }
                                 }
                             }
                         }
@@ -6618,6 +6622,13 @@ impl Session {
                     self.tick();
                     return;
                 }
+                if self.flow.paint.planning && !self.paint_frame_current() {
+                    self.stage(TurnStage::TargetChanged);
+                    self.cancel_turn(
+                        "Paint moved or lost focus during review. No further input sent.",
+                    );
+                    return;
+                }
                 match result {
                     Ok(raw) => match parse_verifier_verdict(&raw) {
                         VerifierVerdict::Pass(summary) => {
@@ -6629,6 +6640,9 @@ impl Session {
                             );
                             match decision {
                                 AssessorDecision::Approved { .. } => {
+                                    if self.flow.first_stroke_sent {
+                                        self.stage(TurnStage::SketchVerified);
+                                    }
                                     self.work_verified_ok = true;
                                     for step in &mut self.s.active_plan_steps {
                                         step.completed = true;
@@ -8074,6 +8088,9 @@ impl Session {
             }
         }
         self.refresh_instant_context();
+        if self.unrelated_during_drawing(&effective_text) {
+            return;
+        }
         let is_repeatable_step = match_instant(&effective_text, &self.instant).is_some();
         if self.should_suppress_duplicate_voice(&effective_text, is_repeatable_step) {
             self.s.voice_feedback = VoiceFeedback::Duplicate;
@@ -10230,9 +10247,11 @@ impl Session {
                     .as_ref()
                     .map(|fg| fg.process_name.as_str()),
             );
+        self.flow.paint.planning = focused_sketch;
         let system_prompt = if focused_sketch {
             self.stage(TurnStage::SketchPlanner);
             if self.last_verifier_feedback.is_some() {
+                self.stage(TurnStage::SketchRepair);
                 PAINT_REPAIR_PROMPT
             } else {
                 PAINT_DRAWING_PROMPT
@@ -10312,7 +10331,17 @@ impl Session {
                     .is_some_and(skystrike_core::instant::is_browser_app),
             )
         };
-        let request_text = text.to_owned();
+        let sketch_progress = focused_sketch.then(|| {
+            paint_task::progress(
+                self.last_verifier_feedback.is_some(),
+                self.flow.paint.retry_used,
+            )
+        });
+        let request_text = if focused_sketch {
+            paint_task::goal(text).unwrap_or_else(|| text.to_owned())
+        } else {
+            text.to_owned()
+        };
         let history: Vec<_> = self
             .history
             .iter()
@@ -10618,7 +10647,7 @@ impl Session {
                 });
                 let ui_controls=format!("{ui_controls}{tools_hint}{geometry_hint}");
                 let mut prompt = format!("User request: {request_text}");
-                if !prior_steps.is_empty() {
+                if let Some(progress) = &sketch_progress {prompt.push('\n');prompt.push_str(progress);} else if !prior_steps.is_empty() {
                     prompt.push_str(&format!(
                         "\nActions and observations so far (round {round}/{MAX_AGENT_ROUNDS}): {}\nInspect the fresh screenshot and emit the next <actions> or done \"...\" if finished.",
                         prior_steps.join(" -> ")
@@ -13771,18 +13800,8 @@ fn drawing_request(request: &str) -> bool {
     drawing_goal(request, false)
 }
 fn drawing_goal(request: &str, paths_planned: bool) -> bool {
-    let lead = split_leading_live_clause(request, &InstantContext::default());
-    let goal = match lead.as_ref() {
-        Some((ActionCommand::LaunchApp { target }, rest))
-            if matches!(
-                target.to_ascii_lowercase().as_str(),
-                "paint" | "mspaint" | "mspaint.exe" | "ms paint" | "microsoft paint"
-            ) =>
-        {
-            rest.as_str()
-        }
-        Some(_) => return false,
-        None => request,
+    let Some(goal) = paint_task::goal(request) else {
+        return false;
     };
     let s = goal.to_ascii_lowercase();
     // A named destination must not be silently substituted by the current canvas.
@@ -19086,6 +19105,197 @@ mod tests {
         assert!(session.plan.is_empty() && session.task.is_none() && !session.s.busy);
         assert_eq!(session.s.turn_log[0].commands_executed, 1);
         assert!(session.s.status_message.contains(NO_WINDOW));
+    }
+
+    fn paint_review_fixture() -> Session {
+        let mut s = pending_triple_click();
+        assert!(!s.live);
+        s.plan.clear();
+        s.s.ptt_mode = false;
+        s.s.listening = true;
+        s.s.settings.active_model = verified(ProviderRoute::ChatGptCodex);
+        s.round = 2;
+        s.model_turn = true;
+        s.turn_request = "Open Paint, and draw a dog.".into();
+        s.s.turn_log[0].transcript = s.turn_request.clone();
+        s.s.turn_log[0].commands_executed = 26;
+        s.s.turn_log[0].action_summary = "Paint opened".into();
+        s.flow.paint.planning = true;
+        s.flow.first_stroke_sent = true;
+        s.flow.illustration = true;
+        let fg = ForegroundTarget {
+            hwnd: 11,
+            pid: 21,
+            creation_time_100ns: 1,
+            title: "Test canvas".into(),
+            process_name: "mspaint.exe".into(),
+        };
+        s.origin = Some(target_id(&fg));
+        s.desktop.target = Some(fg);
+        s.turn_ever_mutated = true;
+        s.round_mutated = true;
+        s.round_had_canvas_mutation = true;
+        s.last_vision = Some(VisionGeometry {
+            monitor_rect: [0, 0, 800, 600],
+            frame_w: 800,
+            frame_h: 600,
+        });
+        s.wave_c
+            .on_turn_start(s.turn, &s.turn_request, AgentMode::Drive);
+        s
+    }
+
+    #[test]
+    fn paint_goal_survives_a_sentence_boundary_and_verified_app_handoff() {
+        for phrase in [
+            "Open Paint, and draw a dog.",
+            "Open Microsoft Paint and draw a dog.",
+            "Open up Paint. Draw a dog.",
+            "Open Paint. And draw a dog.",
+            "Start Paint then draw a dog.",
+        ] {
+            let goal = paint_task::goal(phrase).unwrap();
+            assert_eq!(goal.to_lowercase(), "draw a dog.", "{phrase}");
+            assert!(paint_sketch(phrase, Some("mspaint.exe")), "{phrase}");
+            assert!(!paint_sketch(phrase, Some("blender.exe")));
+        }
+        assert!(!paint_sketch(
+            "Open Blender and draw a dog.",
+            Some("mspaint.exe")
+        ));
+        assert!(!paint_sketch(
+            "Open Paint then draw a dog and save it.",
+            Some("mspaint.exe")
+        ));
+        assert!(
+            split_leading_live_clause("Type Open Paint. Draw a dog.", &InstantContext::default())
+                .is_none()
+        );
+        assert!(
+            split_leading_live_clause(
+                "Open Paint. I am talking about a dog.",
+                &InstantContext::default()
+            )
+            .is_none()
+        );
+        assert!(!paint_task::progress(false, false).contains("if finished"));
+        assert!(paint_task::progress(true, true).contains("same fitted area"));
+    }
+
+    #[tokio::test]
+    async fn paint_review_survives_ambient_speech_and_uses_only_its_own_verdict() {
+        let mut s = paint_review_fixture();
+        // Model the receipt written by the real Event::Executed branch.
+        // The critic's PASS alone must never stand in for that receipt.
+        s.wave_c
+            .record_step_evidence("s1", "desktop_act", "Stroked canvas", None);
+        let original = s.turn;
+        let model = s.s.active_model.model_id.clone();
+        let goal = s.turn_request.clone();
+        s.s.verifying_summary = Some("Checking the canvas".into());
+        let task = tokio::spawn(std::future::pending::<()>());
+        s.task = Some(task.abort_handle());
+        s.heard(wheel_voice(
+            "The next part of this video is about the weather today.",
+        ));
+        assert!(s.s.busy && !task.is_finished() && s.task_queue.is_empty());
+        assert_eq!(s.turn, original);
+        assert_eq!(s.turn_request, goal);
+        assert_eq!(s.s.active_model.model_id, model);
+        s.event(Event::WorkVerified(original + 1, Ok("PASS: stale".into())));
+        assert!(!s.work_verified_ok && s.s.busy);
+        s.round = MAX_AGENT_ROUNDS;
+        s.event(Event::WorkVerified(
+            original,
+            Ok("PASS: the illustration is visible.".into()),
+        ));
+        assert!(
+            s.work_verified_ok && !s.s.busy,
+            "{:?}",
+            s.s.turn_log[0].action_summary
+        );
+        assert!(
+            s.s.turn_log[0]
+                .action_summary
+                .contains("illustration is visible")
+        );
+        task.abort();
+    }
+
+    #[test]
+    fn paint_review_cannot_replace_a_missing_action_receipt() {
+        let mut s = paint_review_fixture();
+        s.round = MAX_AGENT_ROUNDS;
+        s.s.verifying_summary = Some("Checking".into());
+        s.event(Event::WorkVerified(s.turn, Ok("PASS: a drawing".into())));
+        assert!(!s.work_verified_ok && !s.s.busy);
+        assert!(
+            s.s.turn_log[0]
+                .action_summary
+                .contains("Completion blocked")
+        );
+    }
+
+    #[test]
+    fn paint_review_does_not_certify_other_windows_or_displace_stop() {
+        let mut s = paint_review_fixture();
+        s.s.verifying_summary = Some("Checking".into());
+        s.desktop.target.as_mut().unwrap().pid += 1;
+        s.event(Event::WorkVerified(s.turn, Ok("PASS: finished.".into())));
+        assert!(!s.work_verified_ok && !s.s.busy && s.plan.is_empty());
+        let mut s = paint_review_fixture();
+        for phrase in [
+            "Stop.",
+            "No, no, no, stop!",
+            "Never mind, close Paint.",
+            "Please stop drawing.",
+            "SkyStrike, start over.",
+            "Open Notepad",
+            "Can you change the eyes?",
+            "Add a hat.",
+            "Queue open notepad",
+        ] {
+            assert!(!s.unrelated_during_drawing(phrase), "{phrase}");
+        }
+        s.s.ptt_mode = true;
+        assert!(!s.unrelated_during_drawing("a different command"));
+        s.s.ptt_mode = false;
+        s.heard(wheel_voice("No, no, no, stop!"));
+        assert!(!s.s.busy && s.plan.is_empty() && s.task_queue.is_empty());
+    }
+
+    #[test]
+    fn paint_repair_permits_new_strokes_but_never_a_second_launch_or_premature_done() {
+        for bad in [
+            "launch mspaint",
+            "done finished",
+            "press ctrl+a",
+            "click 200 200",
+        ] {
+            let mut s = paint_review_fixture();
+            s.last_verifier_feedback = Some("Add missing details".into());
+            s.flow.paint.retry_used = true;
+            assert!(
+                s.skip_empty_artwork(&[parse_action_line(bad).unwrap()]),
+                "{bad}"
+            );
+            assert!(!s.s.busy && s.plan.is_empty() && !s.work_verified_ok);
+        }
+        let mut s = paint_review_fixture();
+        s.last_verifier_feedback = Some("Add missing details".into());
+        let PlannerResponse::Actions(actions) = parse_planner_response_in_space("<actions>\ncurve fit 200 200 800 800 450 550 500 560 550 550\nink same 400 300 15 20\nmirror\n</actions>", CoordinateSpace::Norm1000, 800, 600).unwrap() else {panic!("expected artwork")};
+        assert_eq!(actions.len(), 3);
+        assert!(!s.skip_empty_artwork(&actions));
+        assert!(!s.skip_empty_artwork(&[parse_action_line("ask Which area is safe?").unwrap()]));
+        s.round = MAX_AGENT_ROUNDS;
+        s.verify_attempts = MAX_VERIFY_RETRIES - 1;
+        s.s.verifying_summary = Some("Checking".into());
+        s.event(Event::WorkVerified(
+            s.turn,
+            Ok("FAIL: still missing details".into()),
+        ));
+        assert!(!s.work_verified_ok && !s.s.busy && s.plan.is_empty());
+        assert!(s.s.turn_log[0].action_summary.contains("Incomplete"));
     }
 
     #[test]

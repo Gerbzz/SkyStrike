@@ -1539,7 +1539,43 @@ pub fn split_leading_live_clause(
         return None;
     }
 
-    let (leading, remainder) = body.char_indices().skip(1).find_map(|(idx, _)| {
+    let (leading, remainder) = body.char_indices().skip(1).find_map(|(idx, ch)| {
+        // Speech recognizers may insert a full stop between two imperatives.
+        // Do not split filenames, URLs, dictation or arbitrary trailing prose.
+        if matches!(ch, '.' | '!' | ';') && body[idx + 1..].starts_with(char::is_whitespace) {
+            let lead = body[..idx].trim();
+            let mut rem = body[idx + 1..].trim();
+            for link in ["and then ", "and ", "then "] {
+                if rem
+                    .get(..link.len())
+                    .is_some_and(|s| s.eq_ignore_ascii_case(link))
+                {
+                    rem = rem[link.len()..].trim_start();
+                    break;
+                }
+            }
+            if matches!(
+                rem.split_whitespace().next()?.to_ascii_lowercase().as_str(),
+                "draw"
+                    | "sketch"
+                    | "doodle"
+                    | "create"
+                    | "make"
+                    | "type"
+                    | "write"
+                    | "scroll"
+                    | "search"
+                    | "find"
+                    | "show"
+            ) && rem.split_whitespace().nth(1).is_some()
+                && matches!(
+                    match_instant(lead, ctx),
+                    Some(ActionCommand::LaunchApp { .. } | ActionCommand::FocusWindow { .. })
+                )
+            {
+                return Some((lead, rem));
+            }
+        }
         let delim = DELIMS.iter().find(|d| {
             body.get(idx..idx + d.len())
                 .is_some_and(|slice| slice.eq_ignore_ascii_case(d))

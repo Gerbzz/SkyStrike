@@ -544,3 +544,78 @@ fn speaker_reference_conflicting_commands() {
         }
     }
 }
+
+#[test]
+#[ignore = "Uses two local Windows voices and cached Parakeet and Silero models"]
+fn paint_spoken_handoff_with_a_pause() {
+    use skystrike_voice::{
+        neural_vad::{HybridVoiceDetector, SileroNeuralVad},
+        tts::enumerate_tts_voices,
+        vad::VadSignal,
+    };
+    let root = std::path::PathBuf::from(std::env::var_os("SKYSTRIKE_SPEECH_TEST_MODELS").unwrap());
+    ensure_ort_initialized(&root, AcceleratorMode::Auto).unwrap();
+    let mut rec = LocalMultiEngineRecognizer::new(SpeechEngineConfig {
+        models_root: root.clone(),
+        engine: SpeechEngineKind::ParakeetV3,
+        ..Default::default()
+    });
+    rec.warmup_active_engine().unwrap();
+    let voices = enumerate_tts_voices()
+        .into_iter()
+        .filter(|v| v.language.starts_with("en-") && !v.id.starts_with("kitten:"))
+        .take(2)
+        .collect::<Vec<_>>();
+    assert_eq!(voices.len(), 2);
+    for (voice_number, voice) in voices.iter().enumerate() {
+        let synth = |phrase: &str| {
+            let (hz, raw) = synthesize_text_to_pcm16(phrase, Some(&voice.id)).unwrap();
+            let s = resample_mono_i16(&raw, hz, 16_000);
+            let first = s.iter().position(|v| v.unsigned_abs() > 45).unwrap();
+            let last = s.iter().rposition(|v| v.unsigned_abs() > 45).unwrap();
+            s[first..=last].to_vec()
+        };
+        for pause in [0, 420] {
+            let mut vad = HybridVoiceDetector::for_commands();
+            vad.attach_silero(
+                SileroNeuralVad::load(&root.join("vad/silero_vad_v4.onnx"), 0.45).unwrap(),
+            );
+            let mut signal = vec![0; 8000];
+            if pause == 0 {
+                signal.extend(synth("Open Paint, and draw a dog."));
+            } else {
+                signal.extend(synth("Open Microsoft Paint."));
+                signal.extend(vec![0; pause * 16]);
+                signal.extend(synth("Draw a dog."));
+            }
+            signal.extend(vec![0; 40000]);
+            let mut phrases = vec![];
+            for chunk in signal.chunks(320) {
+                for e in vad.feed(chunk) {
+                    if let VadSignal::SpeechEnd { pcm } = e {
+                        phrases.push(rec.transcribe_command(&pcm).unwrap().text);
+                    }
+                }
+            }
+            println!("Synthetic speaker {voice_number}, pause {pause}ms -> {phrases:?}");
+            assert_eq!(phrases.len(), 1);
+            let Some((ActionCommand::LaunchApp { target }, tail)) =
+                skystrike_core::instant::split_leading_live_clause(
+                    &phrases[0],
+                    &InstantContext::default(),
+                )
+            else {
+                panic!("missing the Paint task in {phrases:?}");
+            };
+            assert!(matches!(
+                target.to_ascii_lowercase().as_str(),
+                "paint" | "mspaint"
+            ));
+            assert_eq!(
+                tail.trim_matches(|c: char| !c.is_alphanumeric())
+                    .to_ascii_lowercase(),
+                "draw a dog"
+            );
+        }
+    }
+}

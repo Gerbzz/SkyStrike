@@ -680,6 +680,10 @@ pub struct JsonlLedger {
 pub enum TurnStage {
     FrameCaptured,
     SketchPlanner,
+    SketchSpeechIgnored,
+    SketchRetry,
+    SketchRepair,
+    SketchVerified,
     WorkerStarted,
     WorkerReused,
     PromptWritten,

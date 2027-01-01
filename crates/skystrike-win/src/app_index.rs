@@ -1520,6 +1520,7 @@ mod tests {
         };
         warmup_app_index();
         for phrase in [
+            "Open Paint.",
             "Open Microsoft Paint.",
             "Can you open up MS Paint?",
             "Launch Windows Paint",
@@ -1540,6 +1541,29 @@ mod tests {
                 "{phrase} resolved to mspaint, elapsed {:?}",
                 start.elapsed()
             );
+        }
+        for phrase in [
+            "Open Paint, and draw a dog.",
+            "Open Microsoft Paint and draw a dog.",
+            "Open Paint. Draw a dog.",
+            "Open Paint. And draw a dog.",
+            "Open Paint then draw a dog.",
+        ] {
+            let (ActionCommand::LaunchApp { target }, rest) =
+                skystrike_core::instant::split_leading_live_clause(
+                    phrase,
+                    &InstantContext::default(),
+                )
+                .unwrap_or_else(|| panic!("lost compound goal {phrase}"))
+            else {
+                panic!("wrong first action {phrase}")
+            };
+            assert_eq!(rest.to_ascii_lowercase(), "draw a dog.", "{phrase}");
+            let app = lookup_for_launch(&target)
+                .unwrap()
+                .expect("installed paint");
+            assert_eq!(app.exe_stem.as_deref(), Some("mspaint"), "{phrase}");
+            println!("{phrase} -> mspaint + {rest}");
         }
         assert!(lookup_for_launch("Completely missing zzzzqxd app").is_err());
         assert!(lookup_for_launch("Command Prompt").is_err());
