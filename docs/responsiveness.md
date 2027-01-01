@@ -120,7 +120,7 @@ The local stage ledger records microphone interruptions, missing or filtered tra
 
 ## Timing selected-model Paint turns
 
-Use a blank Paint canvas with a freehand brush selected and check the requested model in the run inspector. In Drive, an eligible speech turn can reserve an empty isolated Codex process during recognition. It receives no user text or screen until the normal checks pass. Reuse requires matching executable, model, effort and vision mode. The claim expires after five seconds. This hides some process startup time and does not preload the hosted model.
+Use a blank Paint canvas with a freehand brush selected and check the requested model in the run inspector. In Drive, an eligible speech turn can reserve an empty isolated Codex process during recognition. It receives no user text or screen until the normal checks pass. Reuse requires matching executable, model, effort and vision mode. An unused worker expires after 15 seconds for speech and five seconds for other actions. Once claimed, startup has a three-second upper bound. A late launch does not start a competing worker. This hides some process startup time and does not preload the hosted model.
 
 For each turn, compare submission, worker start or reuse, prompt written, first streamed text, first planned path, model reply, first stroke sent, review start and completion. The first stroke marker is a dispatch receipt at the end of a stroke. A preview, a successful send and a visually verified result are different events. A model mismatch, incomplete reply or interrupted worker must never authorize the preview. No wall-clock deadline should change the chosen model. Timeouts must report failure.
 
@@ -138,3 +138,22 @@ Remove-Item Env:SKYSTRIKE_TEST_CURVES
 ```
 
 The receiver compares every original waypoint and the actual Windows messages in a hidden test window. The scripted curves took 1,678 ms before and 783 ms after the change in a paired debug run. Both checked 4,765 positions for 29 strokes. This excludes model calls, real Paint, desktop input injection, recognition and final review. The provider fixture uses a synthetic startup delay. Neither test establishes a live 200–500 ms response or evaluates artistic quality.
+
+### Launch, speech and click recovery
+
+The application catalog can resolve an exact display name to a different executable name. The second window check accepts that exact alias only with the original launch receipt, a new matching process, a unique new window and a matching foreground identity. An approximate search result cannot authorize an alternate executable for follow-up input. A launch without a Windows process handle ends promptly with a reason. After a verified handoff, the first model prompt includes that receipt and the original goal. Old pixels are discarded.
+
+The local stage ledger distinguishes waiting for a window, timeout, ambiguous or unproven launch, verified window, policy decisions, confirmation, model prose, a question, and deferred or reported completion. A reported completion is the model's assertion. Use subsequent verification events to judge the outcome.
+
+For stereo capture, a missing or phase-cancelled channel can be isolated before mixing. The Parakeet command path can adjust a very quiet, changing speech envelope. A blank result allows at most one additional local decode with the same recognizer if the audio qualifies. Existing nonempty transcripts are never replaced. Real microphone quality cannot be reconstructed from the stage ledger.
+
+After a click with uncertain results the same-window review accepts one bounded discovery scroll when the original control is known. One to five signed ticks and matching Windows wheel deltas use the same dispatch units. Repeated activation, mixed-axis scrolling and greater distances remain blocked. A stroke-only batch in the bound Paint window can proceed directly to an independent review when all checklist items are complete. The original goal, permission checks, selected model and verification requirements remain in force.
+
+Additional offline checks on Windows use the same speech model directory as above.
+
+```powershell
+cargo test --locked -p skystrike-voice --lib -- quiet_command_synthetic --ignored --nocapture
+cargo test --locked -p skystrike-providers --lib -- offline_speech_ticket offline_startup_claim --include-ignored --test-threads=1
+cargo test --locked -p skystrike-win --lib -- launch_alias_requires launch_receipt_matches
+cargo test --locked -p skystrike-ui --lib -- compound_paint_preserves model_strokes_can completed_sketch_routes recheck_normalizes quiet_recheck
+```

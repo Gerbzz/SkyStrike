@@ -317,6 +317,7 @@ impl Session {
             self.accept_recheck(commands);
             return;
         }
+        self.flow.illustration = self.model_illustration(&commands);
         if self.attached.is_none()
             && !self.s.settings.grounded_targets
             && self.s.private_target.is_none()

@@ -2950,7 +2950,11 @@ fn independent(cmd: &ActionCommand) -> bool {
     }
 }
 
-fn matches_transition(cmd: &ActionCommand, target: &ForegroundTarget) -> bool {
+fn matches_transition(
+    cmd: &ActionCommand,
+    target: &ForegroundTarget,
+    resolved: Option<&str>,
+) -> bool {
     match cmd {
         ActionCommand::LaunchApp { target: app } => {
             let stem = Path::new(app.trim().trim_matches('"').trim_end_matches(':'))
@@ -2961,7 +2965,12 @@ fn matches_transition(cmd: &ActionCommand, target: &ForegroundTarget) -> bool {
                 && Path::new(&target.process_name)
                     .file_stem()
                     .and_then(|s| s.to_str())
-                    .is_some_and(|name| name.eq_ignore_ascii_case(stem))
+                    .is_some_and(|name| {
+                        name.eq_ignore_ascii_case(stem)
+                            || resolved.is_some_and(|alias| {
+                                !alias.is_empty() && name.eq_ignore_ascii_case(alias)
+                            })
+                    })
         }
         ActionCommand::FocusWindow { title } => {
             !title.trim().is_empty()
@@ -3544,19 +3553,26 @@ impl Session {
             && self.s.listening
             && !self.s.busy
             && !self.s.safe_check
-            && self.speech_standby.is_none()
+            && self
+                .speech_standby
+                .as_ref()
+                .is_none_or(CodexStandby::is_expired)
             && self.live_bridge.is_none()
             && self.desktop.target.is_some()
             && self.s.mode == AgentMode::Drive
             && !self.hooks.is_aborted()
             && !self.hooks.physical_takeover_detected()
         {
-            self.speech_standby = self.stage_codex(true);
+            self.speech_standby = self.stage_codex_for(true, true);
         }
     }
 
     fn discard_speech_frame(&mut self) {
         self.speech_standby = None;
+        self.invalidate_speech_pixels();
+    }
+
+    fn invalidate_speech_pixels(&mut self) {
         self.audio.frame_generation = self.audio.frame_generation.wrapping_add(1);
         self.audio.pre_captured_vision = None;
         self.audio.pre_capture_in_flight = false;
@@ -3569,6 +3585,10 @@ impl Session {
     }
 
     fn stage_codex(&self, vision: bool) -> Option<CodexStandby> {
+        self.stage_codex_for(vision, false)
+    }
+
+    fn stage_codex_for(&self, vision: bool, speech: bool) -> Option<CodexStandby> {
         let model = &self.s.active_model;
         if !self.live
             || model.route != Some(ProviderRoute::ChatGptCodex)
@@ -3581,7 +3601,12 @@ impl Session {
         {
             return None;
         }
-        Some(CodexStandby::prepare(
+        let prepare = if speech {
+            CodexStandby::prepare_for_speech
+        } else {
+            CodexStandby::prepare
+        };
+        Some(prepare(
             find_codex_binary()?,
             model.model_id.clone()?,
             Some(model.reasoning_effort),
@@ -5867,7 +5892,8 @@ impl Session {
                                 }
                                 if route == ProviderRoute::ChatGptCodex
                                     && self.s.mode == AgentMode::Drive
-                                    && drawing_request(&self.turn_request)
+                                    && (drawing_request(&self.turn_request)
+                                        || self.model_illustration(&commands))
                                     && commands
                                         .iter()
                                         .filter(|c| matches!(c, ActionCommand::Stroke { .. }))
@@ -5890,6 +5916,7 @@ impl Session {
                                 self.accept_model_plan(commands);
                             }
                             Ok(PlannerResponse::Prose(note)) => {
+                                self.stage(TurnStage::ModelProse);
                                 if self.checking_click() {
                                     self.stop_unconfirmed_click("I checked the screen again but couldn't confirm a safe next action.".into());
                                     return;
@@ -6054,6 +6081,7 @@ impl Session {
                             } else if !matches!(cmd, ActionCommand::OpenUrl { .. }) {
                                 // ShellExecuteW supplies no browser identity. Only a verified
                                 // launch or focus can rebind subsequent input in this turn.
+                                self.stage(TurnStage::WindowWaiting);
                                 self.desktop.transition = Some((cmd, Instant::now()));
                                 self.s.status_message = "Waiting for the target window…".into();
                                 self.poll_transition();
@@ -8160,6 +8188,7 @@ impl Session {
             4
         };
         if since.elapsed() > Duration::from_secs(limit) {
+            self.stage(TurnStage::WindowTimeout);
             self.finish(
                 "Request dispatched. Could not verify the target window.".into(),
                 false,
@@ -8177,6 +8206,7 @@ impl Session {
         }
         let target = match resolution {
             LaunchResolution::UnprovenHandleless => {
+                self.stage(TurnStage::LaunchUnproven);
                 self.finish(
                     "Windows did not identify the launched process. Remaining commands cancelled. Select the intended window and issue a new command.".into(),
                     false,
@@ -8184,6 +8214,7 @@ impl Session {
                 return;
             }
             LaunchResolution::Ambiguous(reason) => {
+                self.stage(TurnStage::LaunchAmbiguous);
                 self.finish(reason, false);
                 return;
             }
@@ -8236,7 +8267,17 @@ impl Session {
             }
             _ => return LaunchResolution::Pending,
         };
-        if foreground.is_some_and(|t| target_id(t) == candidate && matches_transition(cmd, t)) {
+        if foreground.is_some_and(|t| {
+            target_id(t) == candidate
+                && matches_transition(
+                    cmd,
+                    t,
+                    self.desktop
+                        .launch
+                        .as_ref()
+                        .and_then(|r| r.resolved_exe_stem()),
+                )
+        }) {
             LaunchResolution::Verified(candidate)
         } else {
             LaunchResolution::Pending
@@ -8471,6 +8512,7 @@ impl Session {
                 // poll_transition checked the complete candidate set and foreground
                 // on this tick, including while waiting for the requested snapshot.
                 if let Some((cmd, _)) = self.desktop.transition.take() {
+                    self.stage(TurnStage::WindowVerified);
                     self.desktop.launch = None;
                     self.s.turn_log[0].commands_executed += 1;
                     let app = self.s.target_window_summary.as_deref().unwrap_or("window");
@@ -10151,7 +10193,7 @@ impl Session {
             tools::geometry_hint(text, self.instant.active_app.as_deref())
         };
         let tools_hint = if rechecking {
-            "\nThe previous click may already have taken effect. Inspect this new screen for the original goal. Return exactly one action. Choose a different, clearly visible next control with click_el #N or click X Y only if justified, or scroll vertically by 1 to 5 ticks for discovery. If uncertain, use ask with one short question. Never repeat the previous action, use keyboard shortcuts, assume success, or emit done."
+            "\nThe previous click may already have taken effect. Inspect this new screen for the original goal. Return exactly one action. Choose a different, clearly visible next control with click_el #N or click X Y only if justified, or scroll 0 DY for discovery (DY = -1 to -5 ticks down or 1 to 5 up). If uncertain, use ask with one short question. Never repeat the previous action, use keyboard shortcuts, assume success, or emit done."
         } else if focused_sketch {
             ""
         } else {
@@ -10248,7 +10290,7 @@ impl Session {
         let standby = self
             .reviewer_standby
             .take()
-            .or_else(|| self.speech_standby.take())
+            .or_else(|| self.speech_standby.take().filter(|w| !w.is_expired()))
             .filter(|_| {
                 capture_live_vision
                     && self.s.active_model.route == Some(ProviderRoute::ChatGptCodex)
@@ -10469,7 +10511,7 @@ impl Session {
                 });
                 let ui_controls=format!("{ui_controls}{tools_hint}{geometry_hint}");
                 let mut prompt = format!("User request: {request_text}");
-                if round > 1 && !prior_steps.is_empty() {
+                if !prior_steps.is_empty() {
                     prompt.push_str(&format!(
                         "\nActions and observations so far (round {round}/{MAX_AGENT_ROUNDS}): {}\nInspect the fresh screenshot and emit the next <actions> or done \"...\" if finished.",
                         prior_steps.join(" -> ")
@@ -10661,6 +10703,22 @@ impl Session {
     // A finished freehand batch needs one fresh, independent inspection.
     // An extra worker turn before that inspection both costs a round trip
     // and can draw over work that was already correct.
+    // Use what the selected model actually planned, even if speech phrased
+    // the request differently. A mixed task needs the full planning loop.
+    fn model_illustration(&self, actions: &[ActionCommand]) -> bool {
+        self.attached.is_none()
+            && self.s.private_target.is_none()
+            && !self.s.settings.grounded_targets
+            && self.desktop.target.as_ref().is_some_and(|t| {
+                self.origin == Some(target_id(t)) && is_paint_process(&t.process_name)
+            })
+            && drawing_goal(&self.turn_request, true)
+            && actions.len() >= 3
+            && actions
+                .iter()
+                .all(|a| matches!(a, ActionCommand::Stroke { .. }))
+    }
+
     fn can_review_canvas_now(&self) -> bool {
         self.live
             && self.model_turn
@@ -10682,7 +10740,7 @@ impl Session {
                 .turn_log
                 .front()
                 .is_some_and(|row| row.commands_executed >= 3)
-            && drawing_request(&self.turn_request)
+            && (drawing_request(&self.turn_request) || self.flow.illustration)
     }
 
     fn verify_work_with_critic(&mut self, claimed_summary: String) {
@@ -10721,13 +10779,14 @@ impl Session {
         let previous_origin = model.remote_origin.clone();
         let plan_summary = format_plan_steps_summary(&self.s.active_plan_steps);
         let focused_sketch = route == ProviderRoute::ChatGptCodex
-            && paint_sketch(
-                &request_text,
-                self.desktop
-                    .target
-                    .as_ref()
-                    .map(|t| t.process_name.as_str()),
-            );
+            && (self.flow.illustration
+                || paint_sketch(
+                    &request_text,
+                    self.desktop
+                        .target
+                        .as_ref()
+                        .map(|t| t.process_name.as_str()),
+                ));
         let provider_client = self.provider_client.clone();
         let standby = self
             .reviewer_standby
@@ -11477,6 +11536,7 @@ impl Session {
                 return;
             }
             if let SafetyDecision::Block { reason } = decision {
+                self.stage(TurnStage::PolicyBlocked);
                 if self.s.mode == AgentMode::Guide && reason == "Guide mode never injects OS input"
                 {
                     let action = match &cmd {
@@ -11500,6 +11560,7 @@ impl Session {
             }
             if let Some(reply) = extract_spoken_reply(&cmd) {
                 if matches!(cmd, AskUser { .. }) {
+                    self.stage(TurnStage::ModelAsked);
                     self.round_saw_done = true;
                     self.round_saw_ask_user = true;
                 } else if matches!(cmd, Done { .. }) {
@@ -11514,6 +11575,7 @@ impl Session {
                             self.round_had_canvas_mutation,
                         ) || (unchecked_plan && self.round < MAX_AGENT_ROUNDS))
                     {
+                        self.stage(TurnStage::DoneDeferred);
                         self.round_steps.push(if unchecked_plan {
                             "Premature done deferred — planned checklist still has incomplete steps"
                                 .into()
@@ -11560,6 +11622,7 @@ impl Session {
                         }
                     }
                     self.round_saw_done = true;
+                    self.stage(TurnStage::DoneReported);
                     self.pending_done_summary = Some(reply.to_owned());
                 }
                 // Never publish a model's success claim before every action succeeds.
@@ -12114,6 +12177,7 @@ impl Session {
             Err(reason) => return self.cancel_turn(reason),
         };
         let prompt_id = confirmation.prompt_id;
+        self.stage(TurnStage::ConfirmationRequested);
         self.hooks.await_approval_display(prompt_id);
         self.s.pending_confirmation = Some(confirmation);
         self.desktop.pending = Some(Pending {
@@ -13482,7 +13546,7 @@ pub(crate) fn build_antigravity_full_prompt_for_tier(
         input.push_str(&format!("\n{}: {}", message.role, message.content));
     }
     input.push_str(&format!("\nUser request: {request_text}"));
-    if round > 1 && !prior_steps.is_empty() {
+    if !prior_steps.is_empty() {
         input.push_str(&format!(
             "\nActions and observations so far (round {round}/{MAX_AGENT_ROUNDS}): {}\nInspect the fresh screenshot carefully. If ANY part of the goal is unfinished, partial, or still needs drawing/erasing/fixing, emit the next <actions> WITHOUT done. Emit standalone done \"...\" (no other actions) ONLY once visually verified complete.",
             prior_steps.join(" -> ")
@@ -13603,6 +13667,9 @@ oval: cx cy rx ry. ink: same but dark shaded small ellipse (radii 2..64). A line
 Compose a finished illustration. Strong silhouette, expressive pose, varied dark and light detail, natural proportions. Build foreground first. Use exact common endpoints. Leave no accidental gaps or lines across other parts. For creatures give the face space, shaded pupils and nose, distinct muzzle, lively expression, layered ears, articulated paws and a tapered two-sided tail if visible. Avoid stacked empty ovals, stick limbs and mismatched features. Use sym, ink and mirror to spend coordinates on character. Respect any style the user specifies."#;
 
 fn drawing_request(request: &str) -> bool {
+    drawing_goal(request, false)
+}
+fn drawing_goal(request: &str, paths_planned: bool) -> bool {
     let lead = split_leading_live_clause(request, &InstantContext::default());
     let goal = match lead.as_ref() {
         Some((ActionCommand::LaunchApp { target }, rest))
@@ -13623,14 +13690,25 @@ fn drawing_request(request: &str) -> bool {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| !w.is_empty())
         .collect();
-    words
+    let asks_for_art = words
         .iter()
         .any(|w| matches!(*w, "draw" | "sketch" | "doodle"))
+        || (words.iter().any(|w| matches!(*w, "make" | "create" | "do"))
+            && words
+                .iter()
+                .any(|w| matches!(*w, "drawing" | "picture" | "illustration" | "portrait")));
+    (paths_planned || asks_for_art)
         && !words.iter().any(|w| {
             matches!(
                 *w,
                 "then"
-                    | "and"
+                    | "upload"
+                    | "switch"
+                    | "launch"
+                    | "copy"
+                    | "post"
+                    | "print"
+                    | "paste"
                     | "after"
                     | "before"
                     | "erase"
@@ -13658,13 +13736,14 @@ fn drawing_request(request: &str) -> bool {
         && !s.contains("n't")
         && !s.contains("n’t")
 }
+fn is_paint_process(p: &str) -> bool {
+    matches!(
+        p.to_ascii_lowercase().as_str(),
+        "mspaint.exe" | "mspaint" | "paint.exe" | "paint"
+    )
+}
 fn paint_sketch(request: &str, app: Option<&str>) -> bool {
-    app.is_some_and(|p| {
-        matches!(
-            p.to_ascii_lowercase().as_str(),
-            "mspaint.exe" | "mspaint" | "paint.exe" | "paint"
-        )
-    }) && drawing_request(request)
+    app.is_some_and(is_paint_process) && drawing_request(request)
 }
 
 fn explicit_followup(text: &str) -> Option<&str> {
@@ -15595,8 +15674,61 @@ mod tests {
     }
 
     #[test]
+    fn model_strokes_can_trigger_review_without_a_specific_voice_phrase() {
+        let mut s = pending_triple_click();
+        let app = ForegroundTarget {
+            hwnd: 9,
+            pid: 7,
+            creation_time_100ns: 56,
+            title: "Canvas".into(),
+            process_name: "mspaint.exe".into(),
+        };
+        s.origin = Some(target_id(&app));
+        s.desktop.target = Some(app);
+        s.turn_request = "Give me a lovely little puppy please".into();
+        let mut paths = vec![
+            ActionCommand::Stroke {
+                points: vec![(10, 10), (20, 20)]
+            };
+            3
+        ];
+        assert!(!drawing_request(&s.turn_request));
+        assert!(s.model_illustration(&paths));
+        assert!(!s.model_illustration(&paths[..2]));
+        for req in [
+            "draw it in Blender",
+            "sketch it and save",
+            "open a browser and draw a graph",
+            "draw then print it",
+        ] {
+            s.turn_request = req.into();
+            assert!(!s.model_illustration(&paths), "{req}");
+        }
+        s.turn_request = "Give me a lovely little puppy please".into();
+        paths.push(ActionCommand::Press {
+            combo: "enter".into(),
+        });
+        assert!(!s.model_illustration(&paths));
+        paths.pop();
+        s.desktop.target.as_mut().unwrap().pid += 1;
+        assert!(!s.model_illustration(&paths));
+    }
+
+    #[test]
     fn completed_sketch_routes_to_one_independent_review_without_skipping_requirements() {
         assert!(paint_sketch("draw a dog", Some("mspaint.exe")));
+        assert!(paint_sketch(
+            "Open Paint and draw a dog",
+            Some("mspaint.exe")
+        ));
+        assert!(paint_sketch(
+            "Please create a picture of a dog and a puppy",
+            Some("mspaint.exe")
+        ));
+        assert!(!paint_sketch(
+            "Draw a dog and upload it",
+            Some("mspaint.exe")
+        ));
         assert!(!paint_sketch("how do I draw a dog?", Some("mspaint.exe")));
         assert!(!paint_sketch("draw a dog and save it", Some("mspaint.exe")));
         assert!(!paint_sketch("draw a dog", Some("browser.exe")));
@@ -17339,11 +17471,13 @@ mod tests {
         let launch = parse_action_line("launch notepad").unwrap();
         assert!(matches_transition(
             &launch,
-            desktop.target.as_ref().unwrap()
+            desktop.target.as_ref().unwrap(),
+            None
         ));
         assert!(!matches_transition(
             &parse_action_line("launch calc").unwrap(),
-            desktop.target.as_ref().unwrap()
+            desktop.target.as_ref().unwrap(),
+            None
         ));
         let mut session = actor();
         let mut window = desktop.target.unwrap();
@@ -18421,6 +18555,41 @@ mod tests {
         assert!(session.plan.is_empty() && session.task.is_none() && !session.s.busy);
         assert_eq!(session.s.turn_log[0].commands_executed, 1);
         assert!(session.s.status_message.contains(NO_WINDOW));
+    }
+
+    #[test]
+    fn compound_paint_preserves_the_goal_and_recognizes_the_registered_executable() {
+        let (cmd, goal) =
+            split_leading_live_clause("Open Paint and draw a dog", &InstantContext::default())
+                .unwrap();
+        assert_eq!(goal, "draw a dog");
+        let prompt = build_antigravity_full_prompt(
+            1,
+            "Open Paint and draw a dog",
+            &["Window verified, continue drawing".to_owned()],
+            None,
+            None,
+            "",
+            &[],
+        );
+        assert!(prompt.contains("Window verified, continue drawing"));
+        let app = ForegroundTarget {
+            hwnd: 7,
+            pid: 4,
+            creation_time_100ns: 5,
+            title: "Untitled".into(),
+            process_name: "mspaint.exe".into(),
+        };
+        assert!(!matches_transition(&cmd, &app, None));
+        assert!(!matches_transition(&cmd, &app, Some("other")));
+        assert_eq!(
+            actor().resolve_transition(&cmd, Some(&app)),
+            LaunchResolution::Pending
+        );
+        assert!(
+            matches_transition(&cmd, &app, Some("MSPaint")),
+            "a verified Paint launch must match mspaint.exe"
+        );
     }
 
     #[test]

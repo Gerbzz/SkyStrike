@@ -3698,6 +3698,11 @@ pub enum LaunchResolution {
 }
 
 impl LaunchReceipt {
+    /// Trusted executable selected by the launch index for this receipt.
+    pub fn resolved_exe_stem(&self) -> Option<&str> {
+        self.resolved_exe_stem.as_deref()
+    }
+
     fn is_new(&self, target: WindowIdentity) -> bool {
         target.hwnd != 0
             && target.pid != 0
@@ -3743,6 +3748,10 @@ impl LaunchReceipt {
 
     // Count candidates even while an unrelated window still has focus.
     pub fn resolve(&self, app: &str) -> LaunchResolution {
+        // No amount of polling can recover provenance for a handleless launch.
+        if self.spawned_pid.is_none() {
+            return LaunchResolution::UnprovenHandleless;
+        }
         #[cfg(windows)]
         {
             use std::path::Path;
@@ -3796,6 +3805,18 @@ fn top_level_windows() -> Result<Vec<(isize, u32)>, String> {
     Ok(windows)
 }
 
+// The search index may suggest approximate matches for launching. Only a
+// matching catalog name can supply an alternate executable for later input.
+#[cfg(any(windows, test))]
+fn verified_launch_stem(query: &str, app: &crate::app_index::ResolvedLaunch) -> Option<String> {
+    let name = query.trim().trim_end_matches(':');
+    let stem = app.exe_stem.as_deref()?.trim();
+    (!stem.is_empty()
+        && !name.is_empty()
+        && (app.display_name.trim().eq_ignore_ascii_case(name) || stem.eq_ignore_ascii_case(name)))
+    .then(|| stem.to_owned())
+}
+
 // Prefer an exact installed-app match for common protocol shortcuts. A fuzzy
 // near-match must never redirect a protocol to another application.
 #[cfg(any(windows, test))]
@@ -3847,7 +3868,9 @@ impl WinInputInjector {
                 .as_ref()
                 .map(|r| r.launch_target.as_str())
                 .unwrap_or(clean.as_str());
-            let resolved_exe_stem = resolved.as_ref().and_then(|r| r.exe_stem.clone());
+            let resolved_exe_stem = resolved
+                .as_ref()
+                .and_then(|r| verified_launch_stem(&clean, r));
 
             let file = HSTRING::from(effective_target);
             let mut info = SHELLEXECUTEINFOW {
@@ -6176,6 +6199,29 @@ mod tests {
     }
 
     #[test]
+    fn launch_alias_requires_the_actual_catalog_name_before_follow_up() {
+        let app = crate::app_index::ResolvedLaunch {
+            launch_target: "mspaint.exe".into(),
+            display_name: "Paint".into(),
+            exe_stem: Some("mspaint".into()),
+        };
+        assert_eq!(
+            verified_launch_stem("PAINT", &app).as_deref(),
+            Some("mspaint")
+        );
+        assert_eq!(verified_launch_stem("pant", &app), None);
+        assert_eq!(
+            verified_launch_stem(
+                "paint",
+                &crate::app_index::ResolvedLaunch {
+                    display_name: "Paint Studio".into(),
+                    ..app
+                }
+            ),
+            None
+        );
+    }
+    #[test]
     fn installed_protocol_alias_is_exact_and_retains_shell_fallback() {
         let fixture = |name: &str| {
             Some(crate::app_index::ResolvedLaunch {
@@ -6268,6 +6314,28 @@ mod tests {
             spawned_pid: Some(22),
             resolved_exe_stem: Some("chrome".to_string()),
         };
+        assert_eq!(receipt.resolved_exe_stem(), Some("chrome"));
+        let window = WindowIdentity {
+            hwnd: 5,
+            pid: 22,
+            creation_time_100ns: 501,
+        };
+        assert_eq!(
+            receipt.resolve_candidates([window]),
+            LaunchResolution::Verified(window)
+        );
+        for unrelated in [
+            WindowIdentity { pid: 23, ..window },
+            WindowIdentity {
+                creation_time_100ns: 499,
+                ..window
+            },
+        ] {
+            assert_eq!(
+                receipt.resolve_candidates([unrelated]),
+                LaunchResolution::Pending
+            );
+        }
         assert!(receipt.process_matches_target("chrome.exe", "google"));
         assert!(receipt.process_matches_target("CHROME.EXE", "google"));
         assert!(!receipt.process_matches_target("notepad.exe", "google"));

@@ -462,13 +462,15 @@ fn quiet_recheck_distinguishes_new_controls_and_bounds_observation_scrolls() {
     assert!(review(&mut s, now_epoch_ms() + 1));
     s.event(Event::VisionCaptured(s.turn, frame, None, false));
     let scroll = |x, dx, dy| ActionCommand::Scroll { x, y: None, dx, dy };
-    for dy in [-5, -1, 1, 5] {
+    for dy in [-600, -360, -5, -1, 1, 5, 120, 600] {
         assert!(s.distinct_proposal(&scroll(None, 0, dy)));
     }
     for cmd in [
         scroll(None, 0, 0),
         scroll(None, 0, 6),
         scroll(None, 0, -6),
+        scroll(None, 0, 601),
+        scroll(None, 0, -720),
         scroll(None, 1, 1),
         scroll(Some(99), 0, 1),
         click(),

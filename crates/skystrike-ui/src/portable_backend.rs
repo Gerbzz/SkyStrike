@@ -912,6 +912,9 @@ pub mod input {
     }
 
     impl LaunchReceipt {
+        pub fn resolved_exe_stem(&self) -> Option<&str> {
+            None
+        }
         pub fn resolve(&self, _app: &str) -> LaunchResolution {
             LaunchResolution::UnprovenHandleless
         }

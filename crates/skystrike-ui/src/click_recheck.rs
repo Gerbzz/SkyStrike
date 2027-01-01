@@ -22,6 +22,16 @@ pub(in super::super) struct Recheck {
     phase: Phase,
 }
 
+// The planner can express ticks, but Windows consumes WHEEL_DELTA units.
+// Accept the parser's "scroll down" form too. Never expand the 5-tick limit.
+fn review_scroll_delta(dy: i32) -> Option<i32> {
+    match dy.unsigned_abs() {
+        1..=5 => Some(dy * 120),
+        120 | 240 | 360 | 480 | 600 => Some(dy),
+        _ => None,
+    }
+}
+
 impl Recheck {
     fn repeats(&self, cmd: &ActionCommand, elements: &[UiElement]) -> bool {
         use ActionCommand::*;
@@ -193,7 +203,7 @@ impl Session {
         })
     }
 
-    pub(super) fn accept_recheck(&mut self, commands: Vec<ActionCommand>) {
+    pub(super) fn accept_recheck(&mut self, mut commands: Vec<ActionCommand>) {
         self.clear_task_queue();
         if !self.recheck_context_ok()
             || self
@@ -207,7 +217,7 @@ impl Session {
             );
             return;
         }
-        let [cmd] = commands.as_slice() else {
+        let [cmd] = commands.as_mut_slice() else {
             self.stop_unconfirmed_click(
                 "I couldn't isolate a safe next step after that click.".into(),
             );
@@ -219,6 +229,11 @@ impl Session {
                 truncate_preview(question, 220)
             ));
             return;
+        }
+        if let ActionCommand::Scroll { dy, .. } = cmd
+            && let Some(delta) = review_scroll_delta(*dy)
+        {
+            *dy = delta;
         }
         if !self.distinct_proposal(cmd) {
             self.stop_unconfirmed_click(
@@ -252,7 +267,7 @@ impl Session {
                 y: None,
                 dx: 0,
                 dy,
-            } => (1..=5).contains(&dy.unsigned_abs()) && r.prior.is_some(),
+            } => review_scroll_delta(*dy).is_some() && r.prior.is_some(),
             Click {
                 button: MouseButton::Left,
                 count: 1,
@@ -354,6 +369,25 @@ impl Session {
 mod tests {
     use super::super::tests::quiet_button;
     use super::*;
+
+    #[test]
+    fn recheck_normalizes_ticks_once_and_accepts_the_normal_parser() {
+        for (line, delta) in [
+            ("scroll down", -360),
+            ("scroll up", 360),
+            ("scroll 0 -5", -600),
+            ("scroll 0 1", 120),
+        ] {
+            let ActionCommand::Scroll { dy, .. } = parse_action_line(line).unwrap() else {
+                panic!("expected scroll")
+            };
+            assert_eq!(review_scroll_delta(dy), Some(delta));
+            assert_eq!(review_scroll_delta(delta), Some(delta));
+        }
+        for dy in [0, -6, 119, 121, 601, -720, i32::MIN, i32::MAX] {
+            assert_eq!(review_scroll_delta(dy), None);
+        }
+    }
 
     fn point(x: i32, y: i32) -> ActionCommand {
         ActionCommand::Click {

@@ -186,6 +186,49 @@ fn command_audio(samples: &[i16]) -> std::borrow::Cow<'_, [i16]> {
     std::borrow::Cow::Owned(out)
 }
 
+// Only a quiet, changing speech envelope merits extra gain. Require multiple
+// 20 ms voiced frames, quiet context, and variation inside the active region.
+// Ignore clicks, DC, constant tones, steady hiss and severely quantized input.
+fn quiet_command_gain(samples: &[i16]) -> Option<i16> {
+    if !(4800..=96000).contains(&samples.len()) {
+        return None;
+    }
+    let peak = samples.iter().map(|s| s.unsigned_abs()).max()?;
+    if !(32..=2048).contains(&peak) {
+        return None;
+    }
+    let mut strong = 0;
+    let mut quiet = 0;
+    let mut voiced = 0;
+    let mut medium = 0;
+    let scale = f64::from(peak).powi(2);
+    for chunk in samples.as_chunks::<320>().0 {
+        let power = chunk.iter().map(|&s| f64::from(s).powi(2)).sum::<f64>() / (320. * scale);
+        if power < 0.0004 {
+            quiet += 1;
+        }
+        if (0.001..0.008).contains(&power) {
+            medium += 1;
+        }
+        if power >= 0.01 {
+            strong += 1;
+            let crossings = chunk
+                .windows(2)
+                .filter(|w| (w[0] < 0) != (w[1] < 0))
+                .count();
+            if (3..=72).contains(&crossings) {
+                voiced += 1;
+            }
+        }
+    }
+    (quiet >= 4 && strong >= 6 && medium >= 3 && voiced >= 5 && voiced * 2 >= strong)
+        .then_some((8192 / peak).min(16) as i16)
+}
+
+fn amplify_command(samples: &[i16], gain: i16) -> Vec<i16> {
+    samples.iter().map(|x| x.saturating_mul(gain)).collect()
+}
+
 /// Guards against autoregressive decoder repetition loops (e.g. Moonshine repeating
 /// `"open open open open open..."` on trailing noise/silence).
 pub fn collapse_decoder_repetition(text: &str) -> String {
@@ -887,11 +930,40 @@ impl LocalMultiEngineRecognizer {
         &mut self,
         samples: &[i16],
     ) -> Result<TranscriptionOutput, VoiceError> {
-        if self.actual_engine() == SpeechEngineKind::ParakeetV3 {
-            self.transcribe_16k_pcm16(&command_audio(samples))
-        } else {
-            self.transcribe_16k_pcm16(samples)
+        if self.actual_engine() != SpeechEngineKind::ParakeetV3 {
+            return self.transcribe_16k_pcm16(samples);
         }
+        // Very quiet commands otherwise miss both the gain and edge alignment
+        // thresholds. Do not change the original VAD timing or shared PCM.
+        let boosted = if samples.iter().all(|s| s.unsigned_abs() <= 256) {
+            quiet_command_gain(samples).map(|gain| amplify_command(samples, gain))
+        } else {
+            None
+        };
+        let window = command_audio(boosted.as_deref().unwrap_or(samples));
+        let mut output = self.transcribe_16k_pcm16(&window)?;
+        if output.text.trim().is_empty()
+            && output.engine_used == SpeechEngineKind::ParakeetV3
+            && let Some(gain) = quiet_command_gain(samples)
+        {
+            // One local retry, using the original margins and all internal gaps.
+            // Never retry errors, replace recognized text or change engines.
+            let retry = amplify_command(samples, gain);
+            if *window != retry {
+                let alternate = self.transcribe_16k_pcm16(&retry)?;
+                output.stt_ms += alternate.stt_ms;
+                self.last_transcribe_ms = Some(output.stt_ms as u32);
+                if alternate.text.split_whitespace().count() >= 2
+                    || alternate
+                        .text
+                        .trim_matches(|c: char| !c.is_alphanumeric())
+                        .eq_ignore_ascii_case("stop")
+                {
+                    output.text = alternate.text;
+                }
+            }
+        }
+        Ok(output)
     }
 
     pub fn transcribe_16k_pcm16(
@@ -933,6 +1005,106 @@ impl LocalMultiEngineRecognizer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quiet_command_retries_once_only_after_blank_on_modulated_voice() {
+        struct Mock(Vec<&'static str>);
+        impl SkyStrikeSpeechEngine for Mock {
+            fn kind(&self) -> SpeechEngineKind {
+                SpeechEngineKind::ParakeetV3
+            }
+            fn transcribe_pcm16(
+                &mut self,
+                _: &[i16],
+                _: Option<&str>,
+            ) -> Result<String, VoiceError> {
+                Ok(self.0.remove(0).to_owned())
+            }
+        }
+        let run = |pcm: &[i16], texts| {
+            let mut r = LocalMultiEngineRecognizer::new(SpeechEngineConfig::default());
+            r.loaded = Some((SpeechEngineKind::ParakeetV3, Box::new(Mock(texts))));
+            r.transcribe_command(pcm).unwrap().text
+        };
+        let wave = |levels: &[i16]| -> Vec<i16> {
+            (0..16_000)
+                .map(|k| {
+                    (f32::from(levels[(k / 320) % levels.len()]) * (k as f32 * 0.09).sin()) as i16
+                })
+                .collect()
+        };
+        let voice = wave(&[0, 50, 1000, 400, 0]);
+        assert_eq!(run(&voice, vec!["", "scroll up"]), "scroll up");
+        assert_eq!(run(&voice, vec!["", "click"]), "");
+        assert_eq!(run(&voice, vec!["", ""]), "");
+        assert_eq!(run(&voice, vec!["keep going"]), "keep going");
+        let mut click = vec![0; 16_000];
+        click[7500] = 500;
+        let hiss: Vec<i16> = (0_u32..16000)
+            .map(|i| ((i.wrapping_mul(2654435761) >> 23) as i16) - 256)
+            .collect();
+        for pcm in [
+            wave(&[0]),
+            wave(&[100]),
+            wave(&[0, 0, 4, 9]),
+            hiss,
+            click,
+            vec![124; 16_000],
+        ] {
+            assert_eq!(quiet_command_gain(&pcm), None);
+            assert_eq!(run(&pcm, vec![""]), "");
+        }
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "requires cached Parakeet V3 and offline Windows synthesis"]
+    fn quiet_command_synthetic() {
+        let root = PathBuf::from(std::env::var_os("SKYSTRIKE_SPEECH_TEST_MODELS").unwrap());
+        ensure_ort_initialized(&root, AcceleratorMode::Auto).unwrap();
+        let mut rec = LocalMultiEngineRecognizer::new(SpeechEngineConfig {
+            models_root: root,
+            ..Default::default()
+        });
+        for phrase in [
+            "Open Paint and draw a dog.",
+            "Scroll down.",
+            "Don't stop drawing.",
+        ] {
+            let (rate, speech) = crate::tts::synthesize_text_to_pcm16(phrase, None).unwrap();
+            let speech = crate::wasapi::resample_mono_i16(&speech, rate, 16000);
+            let peak = speech.iter().map(|x| x.unsigned_abs()).max().unwrap();
+            for level in [1000, 200, 80, 40] {
+                let mut pcm = vec![0_i16; 8000];
+                pcm.extend(
+                    speech
+                        .iter()
+                        .map(|x| (i32::from(*x) * level / i32::from(peak)) as i16),
+                );
+                pcm.extend(vec![0_i16; 5400]);
+                let first = rec.transcribe_16k_pcm16(&command_audio(&pcm)).unwrap();
+                let stereo: Vec<_> = pcm.iter().flat_map(|&x| [x, -x]).collect();
+                assert!(stereo.as_chunks::<2>().0.iter().all(|s| s[0] + s[1] == 0));
+                let recovered = crate::wasapi::downmix_i16_to_mono_i16(&stereo, 2);
+                assert_eq!(recovered, pcm);
+                let again = rec.transcribe_command(&recovered).unwrap();
+                assert_eq!(again.engine_used, SpeechEngineKind::ParakeetV3);
+                let normal = |s: &str| {
+                    s.chars()
+                        .filter(|c| c.is_alphanumeric())
+                        .flat_map(char::to_lowercase)
+                        .collect::<String>()
+                };
+                assert_eq!(normal(&again.text), normal(phrase), "level {level}");
+                eprintln!(
+                    "synthetic {phrase} peak {level}: {:?} adjusted {:?} gain {:?}",
+                    first.text,
+                    again.text,
+                    quiet_command_gain(&pcm)
+                );
+            }
+        }
+    }
 
     #[test]
     fn stable_low_noise_is_not_mistaken_for_voice_at_both_edges() {

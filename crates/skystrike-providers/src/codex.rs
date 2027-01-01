@@ -685,8 +685,6 @@ pub async fn run_hardened_codex_turn_with_effort(
     run_hardened_codex_turn_with_vision(binary_path, model, prompt, effort, None).await
 }
 
-/// Runs one hardened `codex exec` turn with an optional real JPEG screenshot passed via `--image`.
-/// The temporary screenshot file is stored in a private per-turn directory and deleted on drop.
 /// A single-use worker waiting for stdin. No conversation, image, or instruction is
 /// sent during staging. Only a matching, authorized request can claim the worker.
 /// Dropping the ticket, cancelling a turn or reaching the deadline kills the child.
@@ -776,11 +774,41 @@ impl PreparedExec {
 }
 
 impl CodexStandby {
+    const ACTION_IDLE: Duration = Duration::from_secs(5);
+    const SPEECH_IDLE: Duration = Duration::from_secs(15);
+    const CLAIM_TIMEOUT: Duration = Duration::from_secs(3);
+
     pub fn prepare(
         binary: PathBuf,
         model: String,
         effort: Option<crate::ReasoningEffort>,
         vision: bool,
+    ) -> Self {
+        Self::reserve(binary, model, effort, vision, Self::ACTION_IDLE)
+    }
+
+    /// Leave room for a longer utterance and local transcription. The longer
+    /// idle limit applies only to an empty process, never to a cached frame.
+    pub fn prepare_for_speech(
+        binary: PathBuf,
+        model: String,
+        effort: Option<crate::ReasoningEffort>,
+        vision: bool,
+    ) -> Self {
+        Self::reserve(binary, model, effort, vision, Self::SPEECH_IDLE)
+    }
+
+    /// A failed or expired reservation no longer blocks a new speech lead-in.
+    pub fn is_expired(&self) -> bool {
+        self.claim.is_closed()
+    }
+
+    fn reserve(
+        binary: PathBuf,
+        model: String,
+        effort: Option<crate::ReasoningEffort>,
+        vision: bool,
+        idle: Duration,
     ) -> Self {
         let (claim, rx) =
             tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<PreparedExec>>();
@@ -791,7 +819,7 @@ impl CodexStandby {
                 PreparedExec::new(path, &model, effort, guard)
             });
             if let Ok(Ok(child)) = ready.await
-                && let Ok(Ok(reply)) = tokio::time::timeout(Duration::from_secs(5), rx).await
+                && let Ok(Ok(reply)) = tokio::time::timeout(idle, rx).await
             {
                 let _ = reply.send(child);
             }
@@ -799,13 +827,18 @@ impl CodexStandby {
         Self { claim }
     }
 
-    async fn take(self) -> Option<PreparedExec> {
+    async fn take(self) -> Result<Option<PreparedExec>, ProviderError> {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        self.claim.send(tx).ok()?;
-        tokio::time::timeout(Duration::from_millis(250), rx)
+        if self.claim.send(tx).is_err() {
+            return Ok(None);
+        }
+        // Process creation on Windows can exceed 250 ms. Once claimed, wait
+        // for that launch instead of competing with it by starting another.
+        // On timeout dropping rx disposes of any late, still-empty child.
+        tokio::time::timeout(Self::CLAIM_TIMEOUT, rx)
             .await
-            .ok()?
-            .ok()
+            .map(|result| result.ok())
+            .map_err(|_| ProviderError::Transport("Codex startup timed out".into()))
     }
 }
 
@@ -941,7 +974,7 @@ pub async fn run_codex_timed(
     }
     let run = async {
         let mut staged = match standby {
-            Some(ticket) => ticket.take().await,
+            Some(ticket) => ticket.take().await?,
             None => None,
         };
         let mut worker = if let Some(mut warm) = staged.take()
@@ -1080,8 +1113,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn offline_planner_streams_before_exit_and_fails_closed_on_bad_terminal() {
+    fn isolated_planner_binary() -> (TempImageGuard, PathBuf) {
         // Compile our own inert fixture. Never discover or invoke an installed provider.
         let dir = TempImageGuard::reserve().unwrap();
         let bin = dir
@@ -1096,6 +1128,96 @@ mod tests {
             .status()
             .unwrap();
         assert!(status.success());
+        (dir, bin)
+    }
+
+    #[tokio::test]
+    async fn offline_startup_claim_waits_for_one_worker_without_relaunching() {
+        let (_dir, bin) = isolated_planner_binary();
+        let staged = CodexStandby::prepare(bin.clone(), "test-gpt".into(), None, true);
+        let (claim, rx) =
+            tokio::sync::oneshot::channel::<tokio::sync::oneshot::Sender<PreparedExec>>();
+        let server = tokio::spawn(async move {
+            // Simulate CreateProcess returning after the old 250 ms cutoff.
+            let reply = rx.await.unwrap();
+            tokio::time::sleep(Duration::from_millis(420)).await;
+            let worker = staged.take().await.unwrap().unwrap();
+            assert!(!worker.image.as_ref().unwrap().file_path.exists());
+            assert!(reply.send(worker).is_ok());
+        });
+        let frame = crate::VisionAttachment::new(b"synthetic".to_vec(), 1, 1);
+        let mut milestones = vec![];
+        let result = run_codex_timed(
+            &bin,
+            "test-gpt",
+            "approved",
+            None,
+            Some(&frame),
+            Some(CodexStandby { claim }),
+            |_| {},
+            |m| milestones.push(m),
+        )
+        .await
+        .unwrap();
+        server.await.unwrap();
+        assert_eq!(result.served_model.as_deref(), Some("test-gpt"));
+        assert_eq!(
+            milestones,
+            [CodexMilestone::Reused, CodexMilestone::InputWritten]
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "wall-clock test of empty speech and ordinary reservations across an eight-second utterance"]
+    async fn offline_speech_ticket_outlives_ordinary_action_ticket() {
+        let (_dir, bin) = isolated_planner_binary();
+        let normal = CodexStandby::prepare(bin.clone(), "test-gpt".into(), None, true);
+        let speech = CodexStandby::prepare_for_speech(bin.clone(), "test-gpt".into(), None, true);
+        // A stalled claim must time out without starting a competing process,
+        // delivering bytes or keeping a receiver alive for a late child.
+        let (claim, rx) = tokio::sync::oneshot::channel();
+        let stalled = run_codex_timed(
+            &bin,
+            "test-gpt",
+            "approved",
+            None,
+            None,
+            Some(CodexStandby { claim }),
+            |_| panic!("unexpected output"),
+            |_| panic!("unexpected dispatch"),
+        );
+        let (_, result) = tokio::join!(tokio::time::sleep(Duration::from_secs(8)), stalled);
+        assert!(
+            matches!(result, Err(ProviderError::Transport(reason)) if reason == "Codex startup timed out")
+        );
+        assert!(rx.await.unwrap().is_closed());
+        assert!(normal.is_expired());
+        assert!(normal.take().await.unwrap().is_none());
+        assert!(!speech.is_expired());
+        let frame = crate::VisionAttachment::new(b"synthetic".to_vec(), 1, 1);
+        let mut milestones = vec![];
+        let result = run_codex_timed(
+            &bin,
+            "test-gpt",
+            "approved",
+            None,
+            Some(&frame),
+            Some(speech),
+            |_| {},
+            |m| milestones.push(m),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result.served_model.as_deref(), Some("test-gpt"));
+        assert_eq!(
+            milestones,
+            [CodexMilestone::Reused, CodexMilestone::InputWritten]
+        );
+    }
+
+    #[tokio::test]
+    async fn offline_planner_streams_before_exit_and_fails_closed_on_bad_terminal() {
+        let (_dir, bin) = isolated_planner_binary();
         let frame = crate::VisionAttachment::new(b"synthetic".to_vec(), 1, 1);
         let stage = || CodexStandby::prepare(bin.clone(), "test-gpt".into(), None, true);
         for (request, warm) in [
@@ -1152,7 +1274,7 @@ mod tests {
                 assert!(r.is_err())
             }
         }
-        let mut claimed = stage().take().await.unwrap();
+        let mut claimed = stage().take().await.unwrap().unwrap();
         assert!(!claimed.matches(&bin, "other", None, true));
         assert!(!claimed.matches(&bin, "test-gpt", None, false));
         assert!(!claimed.matches(&bin, "test-gpt", Some(crate::ReasoningEffort::Low), true));

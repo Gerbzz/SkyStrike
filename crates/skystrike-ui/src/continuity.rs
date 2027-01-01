@@ -27,6 +27,7 @@ pub(super) fn click_bound(
 #[derive(Default)]
 pub(super) struct Flow {
     pub(super) sketch: Option<sketch_layers::Canvas>,
+    pub(super) illustration: bool,
     pub(super) first_stroke_sent: bool,
     pub(super) hud_at_submit: Option<(isize, WindowIdentity)>,
     pub(super) local_follow: bool,
@@ -316,7 +317,11 @@ impl Session {
         self.round_had_canvas_mutation = false;
         self.original_elements = self.s.latest_ui_elements.clone();
         self.pending_zoom_crop = None;
-        self.discard_speech_frame();
+        // A window transition invalidates every old pixel. An empty worker
+        // has no screen or prompt and can still serve this same utterance.
+        self.invalidate_speech_pixels();
+        self.flow.illustration = false;
+        self.flow.sketch = None;
         self.flow.pin = self.origin;
         self.round_steps.push(note.to_owned());
         if self.round >= MAX_AGENT_ROUNDS {

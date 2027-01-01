@@ -745,6 +745,29 @@ impl StreamingResampler {
     }
 }
 
+// Some USB interfaces expose the two polarities of one balanced microphone.
+// Averaging those channels destroys speech. Select the same (left) polarity
+// across packets only when the summed signal nearly cancels for a full block.
+fn stereo_source(frames: impl Iterator<Item = (f64, f64)>) -> Option<usize> {
+    let (mut left, mut right, mut sum) = (0., 0., 0.);
+    let mut n = 0;
+    for (l, r) in frames {
+        left += l * l;
+        right += r * r;
+        sum += (l + r) * (l + r);
+        n += 1;
+    }
+    if left > 1e-10 && right < left * 0.01 {
+        Some(0)
+    } else if right > 1e-10 && left < right * 0.01 {
+        Some(1)
+    } else if n >= 32 && sum < (left + right) * 0.005 {
+        Some(0)
+    } else {
+        None
+    }
+}
+
 fn downmix_f32_to_mono_i16_into(interleaved: &[f32], channels: u16, out: &mut Vec<i16>) {
     out.clear();
     let ch = (channels as usize).max(1);
@@ -759,25 +782,23 @@ fn downmix_f32_to_mono_i16_into(interleaved: &[f32], channels: u16, out: &mut Ve
         }
         return;
     }
-    if ch == 2 {
-        let mut e0 = 0.0_f64;
-        let mut e1 = 0.0_f64;
-        for frame in interleaved.as_chunks::<2>().0 {
-            e0 += f64::from(frame[0]) * f64::from(frame[0]);
-            e1 += f64::from(frame[1]) * f64::from(frame[1]);
-        }
-        if e0 > 1e-10 && e1 < e0 * 0.01 {
-            for frame in interleaved.as_chunks::<2>().0 {
-                out.push((frame[0].clamp(-1.0, 1.0) * 32767.0).round() as i16);
-            }
-            return;
-        }
-        if e1 > 1e-10 && e0 < e1 * 0.01 {
-            for frame in interleaved.as_chunks::<2>().0 {
-                out.push((frame[1].clamp(-1.0, 1.0) * 32767.0).round() as i16);
-            }
-            return;
-        }
+    if ch == 2
+        && let Some(k) = stereo_source(
+            interleaved
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|f| (f64::from(f[0]), f64::from(f[1]))),
+        )
+    {
+        out.extend(
+            interleaved
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|f| (f[k].clamp(-1., 1.) * 32767.).round() as i16),
+        );
+        return;
     }
     let inv = 1.0 / (ch as f32);
     for frame in interleaved.chunks_exact(ch) {
@@ -810,25 +831,17 @@ fn downmix_i16_to_mono_i16_into(interleaved: &[i16], channels: u16, out: &mut Ve
     }
     let frames = interleaved.len() / ch;
     out.reserve(frames);
-    if ch == 2 {
-        let mut e0 = 0_u128;
-        let mut e1 = 0_u128;
-        for frame in interleaved.as_chunks::<2>().0 {
-            e0 += (i64::from(frame[0]) * i64::from(frame[0])) as u128;
-            e1 += (i64::from(frame[1]) * i64::from(frame[1])) as u128;
-        }
-        if e0 > 0 && e1 * 100 < e0 {
-            for frame in interleaved.as_chunks::<2>().0 {
-                out.push(frame[0]);
-            }
-            return;
-        }
-        if e1 > 0 && e0 * 100 < e1 {
-            for frame in interleaved.as_chunks::<2>().0 {
-                out.push(frame[1]);
-            }
-            return;
-        }
+    if ch == 2
+        && let Some(k) = stereo_source(
+            interleaved
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|f| (f64::from(f[0]), f64::from(f[1]))),
+        )
+    {
+        out.extend(interleaved.as_chunks::<2>().0.iter().map(|f| f[k]));
+        return;
     }
     for frame in interleaved.chunks_exact(ch) {
         let sum: i32 = frame.iter().map(|&s| i32::from(s)).sum();
@@ -853,6 +866,24 @@ fn downmix_i32_to_mono_i16_into(interleaved: &[i32], channels: u16, out: &mut Ve
     }
     let frames = interleaved.len() / ch;
     out.reserve(frames);
+    if ch == 2
+        && let Some(k) = stereo_source(
+            interleaved
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|f| (f64::from(f[0]), f64::from(f[1]))),
+        )
+    {
+        out.extend(
+            interleaved
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|f| (f[k] >> 16) as i16),
+        );
+        return;
+    }
     for frame in interleaved.chunks_exact(ch) {
         let sum: i64 = frame.iter().map(|&s| i64::from(s)).sum();
         let avg = sum / (ch as i64);
@@ -871,10 +902,29 @@ fn downmix_i24_to_mono_i16_into(bytes: &[u8], channels: u16, out: &mut Vec<i16>)
     }
     let frames = bytes.len() / stride;
     out.reserve(frames);
+    let unpack = |s: &[u8]| i32::from_le_bytes([0, s[0], s[1], s[2]]) >> 8;
+    if ch == 2
+        && let Some(k) = stereo_source(
+            bytes
+                .as_chunks::<6>()
+                .0
+                .iter()
+                .map(|f| (f64::from(unpack(f)), f64::from(unpack(&f[3..])))),
+        )
+    {
+        out.extend(
+            bytes
+                .as_chunks::<6>()
+                .0
+                .iter()
+                .map(|f| (unpack(&f[3 * k..]) >> 8) as i16),
+        );
+        return;
+    }
     for frame in bytes.chunks_exact(stride) {
         let mut sum: i64 = 0;
         for sample in frame.as_chunks::<3>().0 {
-            let v = i32::from_le_bytes([0, sample[0], sample[1], sample[2]]) >> 8;
+            let v = unpack(sample);
             sum += i64::from(v);
         }
         let avg = sum / (ch as i64);
@@ -2647,6 +2697,37 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn stereo_cancellation_and_single_channel_preserve_quiet_waveforms() {
+        let mono: Vec<i16> = (0..320)
+            .map(|k| (128.0 * (k as f32 * 0.12).sin()) as i16)
+            .collect();
+        for pair in [0, 1, 2] {
+            let samples: Vec<_> = mono
+                .iter()
+                .flat_map(|&x| match pair {
+                    0 => [x, -x],
+                    1 => [0, x],
+                    _ => [x, 0],
+                })
+                .collect();
+            assert_eq!(downmix_i16_to_mono_i16(&samples, 2), mono);
+            let floats: Vec<_> = samples.iter().map(|&x| f32::from(x) / 32767.).collect();
+            assert_eq!(downmix_f32_to_mono_i16(&floats, 2), mono);
+            let words: Vec<_> = samples.iter().map(|&x| i32::from(x) << 16).collect();
+            let bytes: Vec<_> = words
+                .iter()
+                .flat_map(|x| x.to_le_bytes().into_iter().skip(1))
+                .collect();
+            let mut out = Vec::new();
+            downmix_i32_to_mono_i16_into(&words, 2, &mut out);
+            assert_eq!(out, mono);
+            downmix_i24_to_mono_i16_into(&bytes, 2, &mut out);
+            assert_eq!(out, mono);
+        }
+        assert_eq!(downmix_i16_to_mono_i16(&[128, -128], 2), [0]);
     }
 
     #[test]
