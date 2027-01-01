@@ -596,6 +596,13 @@ impl WinInputInjector {
         Ok(facts)
     }
 
+    #[cfg(windows)]
+    pub(crate) fn check_tab_window(&self, window: WindowIdentity) -> bool {
+        self.window == Some(window)
+            && check_uipi_integrity(window.hwnd).is_ok_and(|r| r.allowed)
+            && self.foreground(window.hwnd).is_ok()
+    }
+
     fn ensure_safe(&self) -> Result<(), String> {
         if self.safety.is_aborted() {
             return Err(self.safety.abort_message().into());
@@ -3783,7 +3790,7 @@ impl LaunchReceipt {
 }
 
 #[cfg(windows)]
-fn top_level_windows() -> Result<Vec<(isize, u32)>, String> {
+pub(crate) fn top_level_windows() -> Result<Vec<(isize, u32)>, String> {
     use windows::{
         Win32::{
             Foundation::{HWND, LPARAM},
@@ -3942,10 +3949,72 @@ fn is_window_cloaked(hwnd: windows::Win32::Foundation::HWND) -> bool {
     hr.is_ok() && cloaked != 0
 }
 
+/// Return only real application windows, including minimized ones. Resolve process
+/// identity before using any caption. A page can include "Chrome" in its title.
 #[cfg(windows)]
-fn find_visible_hwnds_by_title(
-    title_needle: &str,
-) -> Result<Vec<(windows::Win32::Foundation::HWND, String, bool)>, String> {
+pub fn browser_windows() -> Result<Vec<(BoundPrivateWindow, String)>, String> {
+    use windows::Win32::UI::WindowsAndMessaging::GetClassNameW;
+    let mut result = Vec::new();
+    for (hwnd, title, _) in visible_candidates(None)? {
+        let mut buf = [0u16; 128];
+        let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+        if n <= 0
+            || !matches!(
+                String::from_utf16_lossy(&buf[..n as usize]).as_str(),
+                "Chrome_WidgetWin_1" | "MozillaWindowClass"
+            )
+        {
+            continue;
+        }
+        if let Some(w) = crate::uia_worker::window_identity(hwnd.0 as isize)
+            && skystrike_core::instant::is_browser_app(&w.process_name)
+            && !title.trim().is_empty()
+        {
+            result.push((w, title));
+        }
+    }
+    Ok(result)
+}
+
+/// Return just the registered browser name. Never execute a registry command line.
+#[cfg(windows)]
+pub fn default_browser_name() -> Option<String> {
+    use windows::{
+        Win32::UI::Shell::{ASSOCF_IS_PROTOCOL, ASSOCSTR_EXECUTABLE, AssocQueryStringW},
+        core::{PWSTR, w},
+    };
+    let mut buf = [0u16; 2048];
+    let mut len = buf.len() as u32;
+    unsafe {
+        AssocQueryStringW(
+            ASSOCF_IS_PROTOCOL,
+            ASSOCSTR_EXECUTABLE,
+            w!("https"),
+            None,
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut len,
+        )
+    }
+    .ok()
+    .ok()?;
+    let path = String::from_utf16(buf.get(..len.checked_sub(1)? as usize)?).ok()?;
+    let stem = std::path::Path::new(&path).file_stem()?.to_str()?;
+    skystrike_core::instant::is_browser_app(stem).then(|| stem.to_ascii_lowercase())
+}
+
+#[cfg(windows)]
+type VisibleCandidates = Vec<(windows::Win32::Foundation::HWND, String, bool)>;
+
+#[cfg(windows)]
+fn find_visible_hwnds_by_title(title_needle: &str) -> Result<VisibleCandidates, String> {
+    if title_needle.trim().is_empty() {
+        return Err("Empty window title".into());
+    }
+    visible_candidates(Some(title_needle.trim()))
+}
+
+#[cfg(windows)]
+fn visible_candidates(title: Option<&str>) -> Result<VisibleCandidates, String> {
     use windows::Win32::Foundation::{HWND, LPARAM, RECT};
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GWL_EXSTYLE, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
@@ -3993,12 +4062,8 @@ fn find_visible_hwnds_by_title(
         BOOL(1)
     }
 
-    let clean = title_needle.trim();
-    if clean.is_empty() {
-        return Err("Empty window title".into());
-    }
     let mut state = Search {
-        needle_lower: clean.to_ascii_lowercase(),
+        needle_lower: title.unwrap_or_default().to_ascii_lowercase(),
         own_pid: std::process::id(),
         found: Vec::new(),
     };
@@ -4114,17 +4179,44 @@ fn focus_window_by_title(injector: &WinInputInjector, title: &str) -> Result<(),
     #[cfg(windows)]
     {
         use windows::Win32::UI::WindowsAndMessaging::{
-            IsIconic, SW_RESTORE, SetForegroundWindow, ShowWindow,
+            BringWindowToTop, GetForegroundWindow, IsIconic, SW_RESTORE, SetForegroundWindow,
+            ShowWindow,
         };
-        let hwnd = find_focusable_hwnd_by_title(title)?;
+        let hwnd = if let Some(bound) = &injector.named_window
+            && skystrike_core::instant::is_browser_app(&bound.process_name)
+            && window_title_for_hwnd(bound.hwnd).as_deref() == Some(title)
+        {
+            windows::Win32::Foundation::HWND(bound.hwnd as _)
+        } else {
+            find_focusable_hwnd_by_title(title)?
+        };
         injector.check_named_window(hwnd.0 as isize)?;
         unsafe {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
             injector.check_named_window(hwnd.0 as isize)?;
-            if !SetForegroundWindow(hwnd).as_bool() {
-                return Err(format!("SetForegroundWindow denied for '{title}'"));
+            if GetForegroundWindow() != hwnd
+                && !SetForegroundWindow(hwnd).as_bool()
+                && GetForegroundWindow() != hwnd
+            {
+                if injector
+                    .named_window
+                    .as_ref()
+                    .is_some_and(|w| skystrike_core::instant::is_browser_app(&w.process_name))
+                {
+                    injector.check_named_window(hwnd.0 as isize)?;
+                    let _ = BringWindowToTop(hwnd);
+                    injector.check_named_window(hwnd.0 as isize)?;
+                    if GetForegroundWindow() != hwnd
+                        && !SetForegroundWindow(hwnd).as_bool()
+                        && GetForegroundWindow() != hwnd
+                    {
+                        return Err("Windows could not activate that browser. Select its taskbar button and try again.".into());
+                    }
+                } else {
+                    return Err(format!("SetForegroundWindow denied for '{title}'"));
+                }
             }
         }
         Ok(())

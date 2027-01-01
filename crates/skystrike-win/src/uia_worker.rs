@@ -2041,7 +2041,7 @@ unsafe fn read_i32_safearray(ptr: *mut windows::Win32::System::Com::SAFEARRAY) -
 /// cross-process COM RPC per node), falling back to `GetRuntimeId()` only if cached retrieval
 /// fails or is unavailable.
 #[cfg(windows)]
-fn cached_runtime_id(
+pub(crate) fn cached_runtime_id(
     el: &windows::Win32::UI::Accessibility::IUIAutomationElement,
 ) -> Option<Vec<i32>> {
     use windows::Win32::System::Variant::{VT_ARRAY, VT_BYREF, VT_I4};

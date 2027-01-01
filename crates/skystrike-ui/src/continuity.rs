@@ -26,6 +26,8 @@ pub(super) fn click_bound(
 
 #[derive(Default)]
 pub(super) struct Flow {
+    #[cfg(all(windows, not(feature = "portable-backend")))]
+    pub(super) browser: visible_browser::State,
     pub(super) sketch: Option<sketch_layers::Canvas>,
     pub(super) illustration: bool,
     pub(super) first_stroke_sent: bool,

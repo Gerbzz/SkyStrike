@@ -9,6 +9,9 @@ mod click_review;
 mod continuity;
 #[path = "sketch_layers.rs"]
 mod sketch_layers;
+#[cfg(all(windows, not(feature = "portable-backend")))]
+#[path = "visible_browser.rs"]
+mod visible_browser;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -2581,6 +2584,8 @@ struct Loaded {
     silero: Option<SileroNeuralVad>,
 }
 enum Event {
+    #[cfg(all(windows, not(feature = "portable-backend")))]
+    TabsInspected(u64, Result<skystrike_win::visible_tabs::Review, String>),
     PostClickProbe(u64, Arc<AtomicBool>),
     ReviewTargetLost(u64),
     Reflex(u64, FrameTicket, crate::reflex::Query, Option<(i32, i32)>),
@@ -5692,6 +5697,10 @@ impl Session {
                 );
                 self.s.session_cost_display = self.wave_c.formatted_spend();
             }
+            #[cfg(all(windows, not(feature = "portable-backend")))]
+            Event::TabsInspected(id, result) if id == self.turn && self.s.busy => {
+                self.review_tabs(result)
+            }
             Event::ReviewTargetLost(id) if id == self.turn && self.s.busy => {
                 self.stage(TurnStage::TargetChanged);
                 self.report_focus_loss();
@@ -8236,6 +8245,36 @@ impl Session {
         self.flow.hud_at_submit = None;
         self.origin = Some(target);
         self.desktop.poll(&mut self.s);
+        // A standalone focus request has no control to locate. Foreground HWND,
+        // PID, process creation time and caption have already matched. Never
+        // skip the fresh UI tree when any subsequent input can follow.
+        if self.live
+            && !self.model_turn
+            && self.plan.is_empty()
+            && self.s.mode == AgentMode::Drive
+            && matches!(
+                self.desktop.transition,
+                Some((ActionCommand::FocusWindow { .. }, _))
+            )
+            && self.desktop.target.as_ref().is_some_and(|t| {
+                target_id(t) == target && skystrike_core::instant::is_browser_app(&t.process_name)
+            })
+            && self
+                .desktop
+                .named
+                .as_ref()
+                .is_some_and(|w| w.identity() == target)
+        {
+            self.desktop.transition = None;
+            self.stage(TurnStage::WindowVerified);
+            self.s.turn_log[0].commands_executed += 1;
+            self.work_verified_ok = true;
+            self.finish(
+                "Verified the existing browser window is active.".into(),
+                true,
+            );
+            return;
+        }
         self.desktop.refreshing = self.desktop.request(target.hwnd);
         if self.desktop.refreshing.is_none() {
             self.finish(
@@ -9243,6 +9282,10 @@ impl Session {
             return;
         }
         self.pending_deictic_target = None;
+        #[cfg(all(windows, not(feature = "portable-backend")))]
+        if self.direct_browser(text, direct) {
+            return;
+        }
         if continuity::typing_question(text) {
             self.spoken_reply_override = Some("What exact text should I type?".into());
             self.finish("Typing question. No text entered.".into(), true);
@@ -9640,7 +9683,7 @@ impl Session {
                     "click" => PolicyAction::Click { at: cursor },
                     "type" | "select" => PolicyAction::Text,
                     "scroll" | "scroll_to" | "seek" => PolicyAction::Scroll { at: cursor },
-                    "back" | "refresh" | "switch_tab" | "close_tab" | "close" => {
+                    "back" | "refresh" | "switch_tab" | "close_tab" | "close" | "keep_tabs" => {
                         PolicyAction::FocusWindow
                     }
                     "observe" | "options" | "scan" | "wait_for" => PolicyAction::ReadOnly,
@@ -11781,6 +11824,15 @@ impl Session {
                 self.plan.pop_front();
                 continue;
             }
+            #[cfg(all(windows, not(feature = "portable-backend")))]
+            if visible_browser::batch(&cmd) {
+                if !matches!(decision, SafetyDecision::RequireConfirm { .. }) {
+                    self.cancel_turn("Browser tab approval unavailable.");
+                    return;
+                }
+                self.inspect_tabs();
+                return;
+            }
             if let BrowserAct { op, target, .. } = &cmd
                 && op == "seek"
             {
@@ -11870,6 +11922,18 @@ impl Session {
                         return;
                     }
                 },
+                #[cfg(all(windows, not(feature = "portable-backend")))]
+                FocusWindow { title } if !private && self.flow.browser.chosen.is_some() => {
+                    let chosen = self.flow.browser.chosen.take().unwrap();
+                    if !skystrike_win::uia_worker::same_window(chosen.identity())
+                        || skystrike_win::uia_worker::window_title_for_hwnd(chosen.hwnd).as_ref()
+                            != Some(title)
+                    {
+                        self.cancel_turn("The browser window changed. Repeat the request.");
+                        return;
+                    }
+                    Some(chosen)
+                }
                 FocusWindow { title } if !private => match resolve_focus_window(title) {
                     Ok(window) => Some(window),
                     Err(e) => {
@@ -12339,6 +12403,11 @@ impl Session {
                 return;
             }
         }
+        #[cfg(all(windows, not(feature = "portable-backend")))]
+        if visible_browser::batch(&p.action) && !self.approve_tabs() {
+            self.cancel_turn(DRIFT);
+            return;
+        }
         let approved = safety::is_coordinate_gesture(&p.action).then_some(p.targets);
         self.mark_recheck_approval(&p.action);
         self.execute(p.action, baselines, approved);
@@ -12594,6 +12663,12 @@ impl Session {
                         })
                         .abort_handle(),
                     );
+                }
+                #[cfg(all(windows, not(feature = "portable-backend")))]
+                ActionCommand::BrowserAct { ref op, .. }
+                    if op.trim().eq_ignore_ascii_case("keep_tabs") =>
+                {
+                    self.apply_tabs(step_id);
                 }
                 ActionCommand::BrowserAct { op, target, value } => {
                     if matches!(

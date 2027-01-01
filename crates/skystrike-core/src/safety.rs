@@ -357,6 +357,17 @@ impl SafetyGate {
         }
         if let ActionCommand::BrowserAct { op, target, .. } = cmd {
             let op_norm = op.trim().to_ascii_lowercase();
+            if op_norm == "keep_tabs" {
+                if mode != AgentMode::Drive {
+                    return SafetyDecision::Block {
+                        reason: "Tab review requires Drive".into(),
+                    };
+                }
+                return SafetyDecision::RequireConfirm {
+                    tier: RiskTier::Tier3Critical,
+                    reason: "Review protected tabs before closing the others.".into(),
+                };
+            }
             if matches!(op_norm.as_str(), "download" | "deliver" | "revolve") {
                 if !matches!(mode, AgentMode::Drive | AgentMode::DryRun) {
                     return SafetyDecision::Block {
@@ -1036,6 +1047,12 @@ pub fn classify_risk(cmd: &ActionCommand) -> (RiskTier, String) {
         }
         ActionCommand::BrowserAct { op, target, value } => {
             let op_norm = op.trim().to_ascii_lowercase();
+            if op_norm == "keep_tabs" {
+                return (
+                    RiskTier::Tier3Critical,
+                    "Close multiple browser tabs".into(),
+                );
+            }
             if matches!(op_norm.as_str(), "download" | "deliver" | "revolve") {
                 return (RiskTier::Tier3Critical, "Reviewed file handoff".into());
             }

@@ -377,3 +377,59 @@ fn spoken_browser_navigation_with_parakeet() {
         }
     }
 }
+
+#[test]
+#[ignore = "Requires cached Parakeet, Silero and Windows offline speech synthesis"]
+fn spoken_browser_selection_with_parakeet() {
+    use skystrike_voice::{
+        neural_vad::{HybridVoiceDetector, SileroNeuralVad},
+        vad::VadSignal,
+    };
+    let root = std::path::PathBuf::from(std::env::var_os("SKYSTRIKE_SPEECH_TEST_MODELS").unwrap());
+    ensure_ort_initialized(&root, AcceleratorMode::Auto).unwrap();
+    let mut rec = LocalMultiEngineRecognizer::new(SpeechEngineConfig {
+        models_root: root.clone(),
+        engine: SpeechEngineKind::ParakeetV3,
+        ..Default::default()
+    });
+    rec.warmup_active_engine().unwrap();
+    let mut vad = HybridVoiceDetector::for_commands();
+    vad.attach_silero(SileroNeuralVad::load(&root.join("vad/silero_vad_v4.onnx"), 0.45).unwrap());
+    let words = |s: &str| {
+        s.to_lowercase()
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+    };
+    for phrase in [
+        "Open up my browser.",
+        "Open up the other browser that's already open.",
+        "Close all the browser tabs except Harbor and Forest.",
+    ] {
+        let (hz, raw) = synthesize_text_to_pcm16(phrase, None).unwrap();
+        let wave = resample_mono_i16(&raw, hz, 16_000);
+        for gain in [1, 10] {
+            vad.reset();
+            let mut audio = vec![0; 8000];
+            audio.extend(wave.iter().map(|s| s / gain));
+            audio.extend(vec![0; 32_000]);
+            let mut actions = vec![];
+            for frame in audio.chunks(320) {
+                for event in vad.feed(frame) {
+                    if let VadSignal::SpeechEnd { pcm } = event {
+                        let start = std::time::Instant::now();
+                        let out = rec.transcribe_command(&pcm).unwrap();
+                        assert_eq!(out.engine_used, SpeechEngineKind::ParakeetV3);
+                        println!(
+                            "Synthetic {phrase:?} 1/{gain} -> {:?}, decode {} ms",
+                            out.text,
+                            start.elapsed().as_millis()
+                        );
+                        actions.push(words(&out.text));
+                    }
+                }
+            }
+            assert_eq!(actions, [words(phrase)], "{phrase} gain 1/{gain}");
+        }
+    }
+}

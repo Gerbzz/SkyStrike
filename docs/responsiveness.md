@@ -172,3 +172,29 @@ cargo test --locked -p skystrike-win --lib -- isolated_page_outline_scroll_and_r
 ```
 
 The audio test synthesizes four requests at two amplitudes and requires a single correct command for each clip. The browser fixture dispatches the parsed commands via Chromium on a disposable page. It uses 100 CSS pixels per wheel detent, measures the current scroll position, and waits for the browser to finish scrolling before sending a reversal. Neither test records the microphone or dispatches operating-system input.
+
+## Existing browser windows and reviewed tab cleanup on Windows
+
+In Drive, a final spoken or typed command such as “Open up my browser” first checks visible and minimized application windows. The executable and window class identify browser candidates. The active candidate wins for a plain request. “Open the other browser that's already open” excludes the current one and forbids launching. An ambiguous choice asks for clarification. For a standalone focus operation, matching foreground handle, process, start time and caption completes the request. Follow-up input still requires fresh control evidence.
+
+In a standard horizontal Chrome or Edge window, try “Close all browser tabs except Calendar and News” with two distinctive title fragments. SkyStrike requires one match per name. Check the listed tabs and number of other tabs in this window. Press physical F8 only to accept the list. The operation can discard unsaved work. For long titles the confirmation pairs each unique requested phrase with its one-based tab position. SkyStrike declines the batch if the complete review cannot fit. The feature supports up to eight keep names and 32 closures per review. It can decline grouped or pinned tabs and unsupported layouts.
+
+The native implementation stays in browser controls outside the document. It compares the full tab order, title and runtime identifiers, then uses the verified tab Close button. A cancellation, lost foreground, changed list, ambiguous match, missing control or unconfirmed close stops the batch. There is no retry with a keyboard shortcut. Closures already verified remain in effect. The hidden browser pool is separate. No selected model or account configuration changes are needed.
+
+### Reproducing the checks
+
+In PowerShell at the repository root, compile the two native test binaries. The harness uses local files and a disposable desktop with temporary browser data. It never switches the interactive desktop. The UI test checks the restore, confirmation and stale-focus refusal when Windows denies foreground activation. The Windows library test exercises the actual tab controls in isolation, using the fixture process identity and simulated cancellation. It does not validate microphone input or a user's physical approval on an active desktop.
+
+```powershell
+foreach ($name in 'skystrike-ui','skystrike-win') {
+    $built = cargo test --locked -p $name --lib --no-run --message-format=json |
+        ForEach-Object { $_ | ConvertFrom-Json } |
+        Where-Object { $_.executable -and $_.profile.test -and $_.target.name -eq $name.Replace('-','_') }
+    if ($LASTEXITCODE -ne 0 -or @($built).Count -ne 1) { throw "Test build failed" }
+    foreach ($browser in 'chrome','edge') {
+        & ./scripts/test-visible-tabs.ps1 -Probe $built.executable -Variant $browser
+    }
+}
+```
+
+With the local speech models available, run `cargo test --locked -p skystrike-ui --test speech_commands -- spoken_browser_ --ignored --nocapture --test-threads=1`. The two tests use offline synthetic speech at full and reduced volume. Report decode time separately from endpointing, approval, tab-strip inspection and closure verification.

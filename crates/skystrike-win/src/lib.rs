@@ -38,6 +38,8 @@ pub mod browser_pool;
 pub mod capture;
 pub mod conpty_terminal;
 pub mod contained_process;
+#[cfg(windows)]
+pub mod visible_tabs;
 pub use app_names as ff_app_names;
 #[path = "ff_win_displays.rs"]
 pub mod displays;
