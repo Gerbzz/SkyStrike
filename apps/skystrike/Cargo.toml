@@ -17,6 +17,7 @@ portable-backend = ["skystrike-ui/portable-backend"]
 [dependencies]
 eframe.workspace = true
 egui.workspace = true
+log.workspace = true
 serde_json.workspace = true
 skyproto.workspace = true
 skystrike-core.workspace = true
