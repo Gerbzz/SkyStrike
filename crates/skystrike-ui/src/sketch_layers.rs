@@ -21,6 +21,36 @@ impl Canvas {
         placement: continuity::Placement,
         frame: VisionGeometry,
     ) -> Option<Self> {
+        // Native calls have already passed schema and complete-batch validation.
+        let native = plan
+            .trim_start()
+            .starts_with(['{', '['])
+            .then(|| serde_json::from_str::<serde_json::Value>(plan).ok())
+            .flatten();
+        let envelope = native.as_ref().and_then(|root| {
+            let call = root
+                .get("tool_calls")
+                .unwrap_or(root)
+                .get(0)
+                .unwrap_or(root);
+            let call = call.get("function").unwrap_or(call);
+            if call.get("name")?.as_str()? != "draw_paths" {
+                return None;
+            }
+            let args = call.get("arguments").or_else(|| call.get("args"))?;
+            let parsed;
+            let value = if let Some(s) = args.as_str() {
+                parsed = serde_json::from_str::<serde_json::Value>(s).ok()?;
+                &parsed
+            } else {
+                args
+            };
+            Some(format!(
+                "<actions>\n{}\n</actions>",
+                value.get("paths")?.as_str()?
+            ))
+        });
+        let plan = envelope.as_deref().unwrap_or(plan);
         let mut bounds = None;
         for line in plan
             .trim()
@@ -172,8 +202,13 @@ fn trim_back(points: &[Point], front: &[Point]) -> Option<Vec<Point>> {
         .then_some(result)
 }
 
-pub(super) fn compose(request: &str, process: Option<&str>, cmds: &mut [ActionCommand]) -> usize {
-    if !paint_sketch(request, process) || cmds.len() > 96 {
+pub(super) fn compose(request: &str, cmds: &mut [ActionCommand]) -> usize {
+    if !drawing_request(request)
+        || cmds.len() > 96
+        || !cmds
+            .iter()
+            .all(|cmd| matches!(cmd, ActionCommand::Stroke { .. }))
+    {
         return 0;
     }
     let lower = request.to_ascii_lowercase();
@@ -233,13 +268,10 @@ mod tests {
     use super::*;
     #[test]
     fn repair_uses_a_standalone_fit_and_only_hints_for_same_view() {
-        let (_, body) = PAINT_REPAIR_PROMPT
-            .split_once("Example syntax only:\n")
-            .unwrap();
+        let example = "<actions>\ncurve fit 200 300 800 900 300 600 500 700 700 600\noval same 400 400 50 65\n</actions>";
         let parse = |text: &str| {
             parse_planner_response_in_space(text, CoordinateSpace::Norm1000, 1280, 960)
         };
-        let (example, _) = body.split_once("\nUse loop").unwrap();
         assert!(matches!(parse(example),Ok(PlannerResponse::Actions(v)) if v.len()==2));
         #[cfg(all(windows, not(feature = "portable-backend")))]
         let layout = continuity::Placement {
@@ -304,20 +336,17 @@ mod tests {
         ActionCommand::Stroke { points }
     }
     #[test]
-    fn launch_then_paint_clips_only_occluded_arcs_before_the_input_gate() {
+    fn freehand_batch_clips_only_occluded_arcs_before_the_input_gate() {
         let goal = "Open Paint and draw a dog";
-        assert!(paint_sketch(goal, Some("mspaint.exe")));
-        assert!(paint_sketch(
-            "Open up Paint, then sketch a bird.",
-            Some("paint.exe")
-        ));
+        assert!(drawing_request(goal));
+        assert!(drawing_request("Open up Paint, then sketch a bird."));
+        assert!(drawing_request("Open Blender and draw a dog"));
         for s in [
-            "Open Blender and draw a dog",
             "open Paint and draw a dog and save it",
             "open Paint and type hello",
             "open Paint and draw a 3D model in Blender",
         ] {
-            assert!(!paint_sketch(s, Some("mspaint.exe")), "{s}")
+            assert!(!drawing_request(s), "{s}")
         }
         let front = outline(vec![
             (-110, 10),
@@ -338,7 +367,7 @@ mod tests {
         let detail = outline(vec![(-62, 30), (-60, 35), (-58, 30), (-60, 28), (-62, 30)]);
         let prior = vec![front.clone(), back.clone(), detail.clone()];
         let mut cmds = prior.clone();
-        assert_eq!(compose(goal, Some("mspaint.exe"), &mut cmds), 1);
+        assert_eq!(compose(goal, &mut cmds), 1);
         assert_eq!(cmds[0], front);
         assert_eq!(
             cmds[1],
@@ -351,12 +380,13 @@ mod tests {
             ])
         );
         assert_eq!(cmds[2], detail);
-        for (s, app) in [
-            ("draw overlapping rings", "mspaint.exe"),
-            ("draw a dog", "blender.exe"),
+        for s in [
+            "draw overlapping rings",
+            "draw a wireframe diagram",
+            "draw a 3D object",
         ] {
             let mut c = prior.clone();
-            assert_eq!(compose(s, Some(app), &mut c), 0);
+            assert_eq!(compose(s, &mut c), 0);
             assert_eq!(c, prior);
         }
     }
@@ -402,7 +432,7 @@ curve same 309 529 249 496 210 442 165 460 196 555 302 595
             panic!()
         };
         let mut after = before.clone();
-        let n = compose("open Paint and draw a dog", Some("mspaint.exe"), &mut after);
+        let n = compose("open Paint and draw a dog", &mut after);
         assert_eq!(before.len(), 12);
         assert_eq!(before.len(), after.len());
         assert_eq!(&before[3..8], &after[3..8], "nested facial features");

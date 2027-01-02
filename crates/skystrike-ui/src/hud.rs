@@ -80,6 +80,10 @@ const LISTENING_EXPANDED_HEIGHT: f32 = 420.0;
 const DRAWER_EXPANDED_HEIGHT: f32 = 580.0;
 const MIN_VIEWPORT_HEIGHT: f32 = 268.0;
 
+#[path = "quick_setup.rs"]
+mod quick_setup;
+use quick_setup::SetupStep;
+
 /// Checks the Windows "Show animations in Windows" accessibility preference
 /// (`SPI_GETCLIENTAREAANIMATION`), returning `true` when reduced motion is preferred.
 fn prefers_reduced_motion() -> bool {
@@ -115,7 +119,7 @@ const FIRST_TRY_CHIPS: &[(&str, &str)] = &[
         "Do you see the plus button?",
         "Points to a control on your screen and speaks back",
     ),
-    ("Scroll down", "Instant local action with zero latency"),
+    ("Scroll down", "Scroll the active window in Drive mode"),
     (
         "What's on my screen?",
         "Explains your active window in plain English",
@@ -787,6 +791,7 @@ pub struct SkyStrikeApp {
     private_target: Option<String>,
 
     // Voice Companion composer & command evaluation
+    setup_step: Option<SetupStep>,
     composer_input: String,
     provider_key_input: String,
     switcher: Option<Switcher>,
@@ -916,6 +921,12 @@ impl SkyStrikeApp {
         if capture {
             capture_state(&mut state, demo);
         }
+        let setup_step = ((capture && demo == DemoState::Onboarding)
+            || (live
+                && !state.settings.onboarding_completed
+                && !state.onboarding_dismissed
+                && !state.text_only))
+            .then_some(SetupStep::Model);
         let mode = state.mode;
         let permission = state.permission;
         let theme = config.initial_theme.unwrap_or(state.theme);
@@ -1004,6 +1015,7 @@ impl SkyStrikeApp {
 
         let mut app = Self {
             view,
+            setup_step,
             theme,
             mode,
             permission,
@@ -1483,7 +1495,7 @@ impl SkyStrikeApp {
             Some(DRAWER_EXPANDED_HEIGHT)
         } else if self.switcher == Some(Switcher::Brain) || self.palette_open || self.about_open {
             Some(PICKER_EXPANDED_HEIGHT)
-        } else if self.switcher == Some(Switcher::Listening) {
+        } else if self.switcher == Some(Switcher::Listening) || self.setup_step.is_some() {
             Some(LISTENING_EXPANDED_HEIGHT)
         } else {
             None
@@ -1800,7 +1812,24 @@ impl eframe::App for SkyStrikeApp {
                 self.last_cursor_style_sync = Some(snap.cursor_style);
             }
             let aborted = self.safety_hooks.is_aborted();
-            let caption_banner = desired_caption_banner(&snap, aborted);
+            let mut caption_banner = desired_caption_banner(&snap, aborted);
+            // Keep the user's transcript steady. Show progress next to the phase.
+            if !aborted
+                && snap.busy
+                && !snap.active_plan_steps.is_empty()
+                && snap.pending_confirmation.is_none()
+                && !snap.last_transcript.trim().is_empty()
+                && let Some(banner) = &mut caption_banner
+                && matches!(banner.header.as_str(), "Working" | "Thinking" | "Verifying")
+            {
+                let total = snap.active_plan_steps.len();
+                let done = snap
+                    .active_plan_steps
+                    .iter()
+                    .filter(|st| st.completed)
+                    .count();
+                banner.header = format!("{} · {}/{}", banner.header, (done + 1).min(total), total);
+            }
             if caption_banner != self.last_caption_banner_sync {
                 self.overlay.set_caption_banner(caption_banner.clone());
                 self.last_caption_banner_sync = caption_banner;
@@ -2237,6 +2266,11 @@ impl SkyStrikeApp {
         }
 
         let compact_height = available.height() < 252.0;
+        let show_setup = self.setup_step.is_some()
+            && !self.history_open
+            && s.pending_confirmation.is_none()
+            && !s.busy
+            && !s.speaking;
         let spacious_height = available.height() >= 480.0
             && !self.history_open
             && s.pending_confirmation.is_none()
@@ -2260,7 +2294,11 @@ impl SkyStrikeApp {
 
             self.render_command_pill(ui, p, &glass, s, compact_height);
 
-            if !compact_height && !self.history_open && s.pending_confirmation.is_none() {
+            if !show_setup
+                && !compact_height
+                && !self.history_open
+                && s.pending_confirmation.is_none()
+            {
                 self.render_workspace_utility_strip(ui, p, &glass, s);
             }
 
@@ -2282,7 +2320,7 @@ impl SkyStrikeApp {
                 !turn.action_summary.is_empty() && self.dismissed_answer_turn_id != Some(turn.id)
             });
 
-            let setup = (s.setup_visible() && !(compact_height && has_answer_card))
+            let setup = (!show_setup && s.setup_visible() && !(compact_height && has_answer_card))
                 || s.voice_setup.is_downloading();
             if setup {
                 self.render_voice_setup_strip(ui, p, &glass, s);
@@ -2305,6 +2343,10 @@ impl SkyStrikeApp {
                         return;
                     }
 
+                    if show_setup {
+                        self.render_quick_setup(ui, p, &glass, s);
+                    }
+
                     if has_answer_card && let Some(turn) = s.turn_log.front() {
                         self.render_answer_card(ui, p, &glass, turn, compact_height);
                     } else if !s.busy && !s.listening && s.pending_confirmation.is_none() {
@@ -2319,7 +2361,7 @@ impl SkyStrikeApp {
                         self.render_first_try_chips(ui, p, &glass);
                     }
 
-                    if spacious_height && s.turn_log.len() <= 2 {
+                    if !show_setup && spacious_height && s.turn_log.len() <= 2 {
                         ui.add_space(12.0);
                         self.render_spacious_session_overview(ui, p, &glass, s);
                     }
@@ -2926,19 +2968,25 @@ impl SkyStrikeApp {
                         ui.painter().circle_filled(dot_rect.center(), 3.5, dot_col);
                     }
 
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(status_text)
-                                .font(font_semibold(13.0))
-                                .color(p.text),
-                        )
-                        .truncate(),
-                    );
-
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if stop_pill_button(ui, p, "Stop (Esc)").clicked() {
+                        // Reserve the safety action before laying out arbitrary status text.
+                        if stop_pill_button(ui, p, "Stop")
+                            .on_hover_text("Stop now or press Esc twice")
+                            .clicked()
+                        {
                             self.session.send(LiveSessionCommand::StopAll);
                         }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(&status_text)
+                                        .font(font_semibold(13.0))
+                                        .color(p.text),
+                                )
+                                .truncate(),
+                            )
+                            .on_hover_text(status_text);
+                        });
                     });
                 });
 
@@ -3100,9 +3148,23 @@ impl SkyStrikeApp {
                 .stroke(Stroke::new(1.0, glass.border))
                 .corner_radius(CornerRadius::same(14))
                 .min_size(Vec2::new(0.0, 28.0));
-                if ui.add(chip).on_hover_text(tip).clicked() {
+                let draft = self.setup_step.is_some();
+                if ui
+                    .add_enabled(!draft || self.composer_input.is_empty(), chip)
+                    .on_hover_text(if draft {
+                        "Place in the input box for review"
+                    } else {
+                        tip
+                    })
+                    .clicked()
+                {
                     self.close_switcher();
-                    self.submit_prompt(prompt);
+                    if draft {
+                        self.composer_input = prompt.to_owned();
+                        self.focus_composer = true;
+                    } else {
+                        self.submit_prompt(prompt);
+                    }
                 }
             }
         });
@@ -4112,7 +4174,7 @@ impl SkyStrikeApp {
                 p.accent,
                 p.accent_ink,
                 p.accent,
-                "Fastest & most accurate English engine — immune to repeat loops. Auto-punctuated local recognition.",
+                "Local speech recognition with automatic punctuation. Use the microphone test to check your setup.",
                 "Use Parakeet V3",
             ),
             SpeechEngineKind::Moonshine => (
@@ -5561,6 +5623,11 @@ impl SkyStrikeApp {
     ) {
         studio_card(ui, p, "Listening", |ui| {
             self.listening_menu(ui, p, s);
+            if quiet_pill_button(ui, p, "Review quick setup", false).clicked() {
+                self.history_open = false;
+                self.setup_step = Some(SetupStep::Model);
+                self.view = StudioView::Workspace;
+            }
             let hidden = (s.text_only || s.onboarding_dismissed) && !s.voice_setup.is_ready();
             if hidden {
                 ui.add_space(4.0);
@@ -10240,8 +10307,8 @@ mod tests {
                         "CPU",
                         "118 ms",
                         "Recommended",
-                        "Fastest & most accurate English engine",
-                        "immune to repeat loops",
+                        "Local speech recognition",
+                        "automatic punctuation",
                         "Moonshine Base",
                         "CPU Lightweight Fallback",
                         "CPU lightweight fallback",

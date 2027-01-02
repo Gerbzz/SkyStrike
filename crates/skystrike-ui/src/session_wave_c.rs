@@ -1011,8 +1011,6 @@ impl SessionWaveCEngine {
             let id = format!("s{}", idx + 1);
             let lower = desc.to_ascii_lowercase();
             let profile = if lower.contains("terminal")
-                || lower.contains("blender")
-                || lower.contains("bpy")
                 || lower.contains("cargo")
                 || lower.contains("command")
                 || lower.contains("script")
@@ -1584,6 +1582,64 @@ impl SessionWaveCEngine {
         for call in validated {
             let before = out.len();
             match call.canonical_name.as_str() {
+                "window" => {
+                    let op = call.arguments["op"].as_str()?;
+                    let target = call.arguments["target"].as_str()?;
+                    let command =
+                        skystrike_core::parser::parse_action_line(&format!("{op} {target}"))
+                            .ok()?;
+                    if !matches!(
+                        &command,
+                        ActionCommand::LaunchApp { .. }
+                            | ActionCommand::FocusWindow { .. }
+                            | ActionCommand::SwitchMonitor { .. }
+                    ) {
+                        return None;
+                    }
+                    out.push(command);
+                }
+                "control" => {
+                    let id = usize::try_from(call.arguments["id"].as_u64()?).ok()?;
+                    out.push(if let Some(text) = call.arguments.get("text") {
+                        ActionCommand::TypeElement {
+                            id,
+                            text: text.as_str()?.to_owned(),
+                        }
+                    } else {
+                        ActionCommand::ClickElement { id }
+                    });
+                }
+                "draw_paths" => {
+                    let paths = call.arguments["paths"].as_str()?;
+                    let response = skystrike_core::parser::parse_planner_response_in_space(
+                        &format!("<actions>\n{paths}\n</actions>"),
+                        skystrike_core::CoordinateSpace::Norm1000,
+                        mw as u32,
+                        mh as u32,
+                    )
+                    .ok()?;
+                    let skystrike_core::parser::PlannerResponse::Actions(actions) = response else {
+                        return None;
+                    };
+                    if actions.is_empty() || actions.len() > 96 {
+                        return None;
+                    }
+                    for cmd in actions {
+                        let ActionCommand::Stroke { mut points } = cmd else {
+                            return None;
+                        };
+                        for (x, y) in &mut points {
+                            *x = x.checked_add(monitor_rect[0])?;
+                            *y = y.checked_add(monitor_rect[1])?;
+                            if !(monitor_rect[0]..monitor_rect[2]).contains(x)
+                                || !(monitor_rect[1]..monitor_rect[3]).contains(y)
+                            {
+                                return None;
+                            }
+                        }
+                        out.push(ActionCommand::Stroke { points });
+                    }
+                }
                 "browser" if call.arguments["op"] == "show" => {
                     let url = call.arguments["target"].as_str()?;
                     skystrike_core::safety::validate_open_url(url).ok()?;
@@ -1994,6 +2050,12 @@ pub async fn execute_browser_action(
         });
     }
 
+    let (name, scope) = if matches!(op_lower.as_str(), "click" | "type" | "select" | "options") {
+        skystrike_core::browser_commands::scoped_target(&target)
+            .ok_or("Expected one safe control label and optional group")?
+    } else {
+        (target.as_str(), None)
+    };
     let action = match op_lower.as_str() {
         "new_tab" => PoolBrowserAction::CreateTab {
             url: target.clone(),
@@ -2005,18 +2067,18 @@ pub async fn execute_browser_action(
             tab_id: TabId(target.clone()),
         },
         "click" => PoolBrowserAction::ClickNamed {
-            name: target.clone(),
-            scope: None,
+            name: name.to_owned(),
+            scope: scope.map(str::to_owned),
         },
         "type" => PoolBrowserAction::TypeNamed {
-            name: target.clone(),
+            name: name.to_owned(),
             text: value.clone().unwrap_or_default(),
-            scope: None,
+            scope: scope.map(str::to_owned),
         },
         "select" => PoolBrowserAction::SelectNamed {
-            name: target.clone(),
+            name: name.to_owned(),
             option: value.clone().unwrap_or_default(),
-            scope: None,
+            scope: scope.map(str::to_owned),
         },
         "scroll" => {
             let mut parts = target.split(',');
@@ -2038,8 +2100,8 @@ pub async fn execute_browser_action(
             ignore_cache: false,
         },
         "options" => PoolBrowserAction::ListSelectOptions {
-            name: target.clone(),
-            scope: None,
+            name: name.to_owned(),
+            scope: scope.map(str::to_owned),
         },
         other => return Err(format!("unsupported CDP browser op '{other}'")),
     };

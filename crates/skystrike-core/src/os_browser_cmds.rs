@@ -22,6 +22,19 @@ use std::sync::OnceLock;
 use regex_automata::meta::Regex;
 use serde::{Deserialize, Serialize};
 
+/// Optional explicit group for CDP named actions. Never infer a group from
+/// the page or treat an unrecognized group as an unscoped request.
+pub fn scoped_target(target: &str) -> Option<(&str, Option<&str>)> {
+    let s = target.trim();
+    if let Some((scope, name)) = s.strip_prefix("in ").and_then(|v| v.split_once(" > ")) {
+        if name.contains(" > ") || clean_name(scope).is_none() || clean_name(name).is_none() {
+            return None;
+        }
+        return Some((name.trim(), Some(scope.trim())));
+    }
+    clean_name(s).map(|_| (s, None))
+}
+
 /// Maximum UTF-16 code unit length allowed for typed field text.
 pub const MAX_FIELD_TEXT_LEN: usize = 5_000;
 

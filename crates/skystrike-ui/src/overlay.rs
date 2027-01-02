@@ -829,16 +829,12 @@ pub fn compute_unified_top_bar_layout_ex(
     }
 
     let height = 38;
-    let max_bar_w = if show_confirm {
-        (mon_w - 24.0).clamp(220.0, 1180.0)
-    } else {
-        (mon_w - 32.0).clamp(220.0, 1040.0)
-    };
+    let max_bar_w = (mon_w.min(fb_w) - 24.).min(if show_confirm { 1180. } else { 500. });
 
     // Pre-paginate the reply text so multi-page Pokémon replies extend hold lifetime cleanly
     // before fading out (leaving single-page replies at exact `CAPTION_BANNER_LIFETIME_S`).
     let drawer_fs = 12.4_f32;
-    let max_drawer_w = (mon_w - 48.0).clamp(240.0, 540.0);
+    let max_drawer_w = (mon_w.min(fb_w) - 24.0).min(540.0);
     let drawer_pad_x = 18.0_f32;
     let drawer_accent_pad = 8.0_f32;
     let drawer_text_max_w = (max_drawer_w - drawer_pad_x * 2.0 - drawer_accent_pad).max(120.0);
@@ -879,12 +875,28 @@ pub fn compute_unified_top_bar_layout_ex(
     };
 
     let pad_l = 6.0_f32;
-    let pad_r = 14.0_f32;
+    let pad_r = 12.0_f32;
     let btn_gap = 6.0_f32;
     let grip_w = 16.0_f32;
-    let talk_w = 88.0_f32;
+    // Reserve space for Stop and the complete physical approval hint before
+    // fitting any secondary status. The talk hit target stays in the same slot.
+    let tight = max_bar_w < if show_confirm { 365. } else { 280. };
+    let icon_only = show_confirm && max_bar_w < 260.;
+    let talk_w = if icon_only {
+        28.
+    } else if tight {
+        56.
+    } else {
+        72.
+    };
     let show_stop = active || show_pill;
-    let stop_w = 114.0_f32;
+    let stop_w = if icon_only {
+        40.
+    } else if tight {
+        56.
+    } else {
+        88.
+    };
 
     let mut cursor = pad_l;
     let grip_rel = (cursor, cursor + grip_w);
@@ -904,13 +916,13 @@ pub fn compute_unified_top_bar_layout_ex(
 
     let confirm_rel = if show_confirm {
         cursor += btn_gap;
-        let min_status_tail = 88.0_f32;
+        let min_status_tail = if tight { pad_r } else { 88.0 };
         let max_confirm_cap = confirm_width(mon_w.round().max(0.0) as u32) as f32;
         let avail_confirm_w =
-            (max_bar_w - cursor - min_status_tail).clamp(100.0, max_confirm_cap.max(100.0)) as i32;
+            (max_bar_w - cursor - min_status_tail).clamp(78.0, max_confirm_cap.max(100.0)) as i32;
         let max_chars = ((avail_confirm_w - 20) / 7).max(8) as usize;
         let label = format_confirm_indicator_label(confirmation_context, max_chars);
-        let confirm_w = (label.chars().count() as i32 * 7 + 20).clamp(100, avail_confirm_w) as f32;
+        let confirm_w = (label.chars().count() as i32 * 7 + 20).clamp(78, avail_confirm_w) as f32;
         let start = cursor;
         cursor += confirm_w;
         Some((start, cursor))
@@ -931,7 +943,7 @@ pub fn compute_unified_top_bar_layout_ex(
     let body_fs = 12.6_f32;
 
     let phase_raw = resolve_top_bar_phase_label(banner_with_alpha, listening, active, status_label);
-    let max_phase_w = (max_bar_w - cursor - pad_r).clamp(48.0, 140.0);
+    let max_phase_w = (max_bar_w - cursor - pad_r).clamp(0.0, 140.0);
     let phase_label = truncate_vector_text(&phase_raw, phase_fs, max_phase_w);
     let phase_x_rel = cursor;
     cursor += measure_vector_text(&phase_label, phase_fs);
@@ -977,7 +989,9 @@ pub fn compute_unified_top_bar_layout_ex(
         }
     }
 
-    let bar_w = (cursor + pad_r).clamp(180.0, max_bar_w);
+    // Avoid moving the microphone and Stop as short phase labels change.
+    let minimum = if show_stop { 296.0_f32 } else { 204.0_f32 };
+    let bar_w = (cursor + pad_r).max(minimum).min(max_bar_w);
     let bar_w_i = bar_w.round() as i32;
     let (left, top) = if let Some((ax, ay)) = custom_anchor {
         let min_x = fb_x.round() as i32 + 8;
@@ -2634,10 +2648,11 @@ fn draw_unified_top_bar(
         let ink = overlay_tokens::STRIKE_ORANGE_INK;
         let ink_paint = paint_rgba(ink);
         let cy = by + bh * 0.5;
+        let label = if bw < 40. { "" } else { label };
         let label_fs = fit_label(label, bw - 23., 11.6);
         let label_w = measure_vector_text(label, label_fs);
         let icon_w = 9.0_f32;
-        let icon_gap = 6.0_f32;
+        let icon_gap = if label.is_empty() { 0.0 } else { 6.0 };
         let content_x = bx + (bw - (icon_w + icon_gap + label_w)) * 0.5;
 
         if listening {
@@ -2709,7 +2724,11 @@ fn draw_unified_top_bar(
             };
             pixmap.stroke_path(&spath, &sb, &stroke, Transform::identity(), None);
         }
-        let stop_label = &stop_label();
+        let stop_label = &if sw < 70. {
+            localized(Pill::PillStop).to_owned()
+        } else {
+            stop_label()
+        };
         let stop_fs = fit_label(stop_label, sw - 10., 11.2);
         let stop_tw = measure_vector_text(stop_label, stop_fs);
         draw_vector_text(
@@ -2744,7 +2763,7 @@ fn draw_unified_top_bar(
     }
 
     // 6. Hairline divider between interactive controls and live status/reply readout
-    {
+    if !layout.phase_label.is_empty() {
         let mut pb = PathBuilder::new();
         pb.move_to(layout.controls_divider_x, y + 9.0);
         pb.line_to(layout.controls_divider_x, y + h - 9.0);
@@ -2760,7 +2779,7 @@ fn draw_unified_top_bar(
     }
 
     // 7. Phase status dot + phase label
-    {
+    if !layout.phase_label.is_empty() {
         let (dot_cx, dot_cy) = layout.status_dot_center;
         let dot_col = if listening {
             [0xF5, 0x9E, 0x0B, 0xFF]
@@ -5761,6 +5780,41 @@ mod tests {
                 .all(|px| px[3] == 0),
             "reusable pixmap must clear cleanly to transparent when scene empties"
         );
+    }
+
+    #[test]
+    fn compact_hud_keeps_controls_inside_every_supported_monitor() {
+        for width in [220., 260., 280., 320., 390., 768., 1280.] {
+            for confirm in [false, true] {
+                let layout = compute_unified_top_bar_layout(
+                    (0., 0., width, 480.),
+                    true,
+                    true,
+                    true,
+                    confirm,
+                    Some("An intentionally oversized request that should stay reviewable"),
+                    "THINKING",
+                    None,
+                )
+                .unwrap();
+                let bar = layout.container;
+                assert!(bar.left >= 0 && bar.right <= width as i32);
+                let stop = layout.stop_button.unwrap();
+                assert!(layout.talk_button.right < stop.left && stop.right <= bar.right);
+                assert_eq!(
+                    layout.hit_test(stop.left + 2, stop.top + 2),
+                    OverlayAction::StopClicked
+                );
+                assert_eq!(layout.confirm_button.is_some(), confirm);
+                if let Some(badge) = layout.confirm_button {
+                    assert!(badge.left > stop.right && badge.right <= bar.right);
+                    assert_eq!(
+                        layout.hit_test(badge.left + 3, badge.top + 2),
+                        OverlayAction::None
+                    );
+                }
+            }
+        }
     }
 
     #[test]

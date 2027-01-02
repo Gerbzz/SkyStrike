@@ -394,7 +394,9 @@ impl SafetyGate {
                 return SafetyDecision::Block { reason };
             }
             if matches!(op_norm.as_str(), "click" | "type" | "select")
-                && is_irreversible_control(target)
+                && (is_irreversible_control(target)
+                    || crate::browser_commands::scoped_target(target)
+                        .is_some_and(|(label, _)| is_irreversible_control(label)))
             {
                 return irreversible_decision(target);
             }
@@ -1057,7 +1059,9 @@ pub fn classify_risk(cmd: &ActionCommand) -> (RiskTier, String) {
                 return (RiskTier::Tier3Critical, "Reviewed file handoff".into());
             }
             if matches!(op_norm.as_str(), "click" | "type" | "select")
-                && is_irreversible_control(target)
+                && (is_irreversible_control(target)
+                    || crate::browser_commands::scoped_target(target)
+                        .is_some_and(|(label, _)| is_irreversible_control(label)))
             {
                 return (
                     RiskTier::Tier3Critical,

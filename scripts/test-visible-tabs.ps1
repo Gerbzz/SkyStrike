@@ -14,7 +14,7 @@ New-Item -ItemType Directory $here|Out-Null
 $exe=if($Variant -eq 'edge'){'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'}else{'C:\Program Files\Google\Chrome\Application\chrome.exe'}
 $files=foreach ($x in 'Alpine','Harbor','Lantern','Forest','Museum') {
  $p=Join-Path $here "$x.html"
- Set-Content -LiteralPath $p -Value "<title>SkyFixture $x</title><div role='tablist'><span role='tab'>Counterfeit</span></div>"
+ Set-Content -LiteralPath $p -Value "<title>SkyFixture $x</title><div role='tablist'><span role='tab'>Counterfeit</span></div><main><h1>Results</h1><a href='#ocean'>Ocean chart</a><p>Chart overview</p><div style='height:5000px'></div><a href='#below'>Below fold</a></main>"
  ([uri]$p).AbsoluteUri
 }
 if(-not ('TabFixture' -as [type])){ Add-Type -TypeDefinition @'

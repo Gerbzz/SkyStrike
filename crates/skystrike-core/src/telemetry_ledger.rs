@@ -679,11 +679,10 @@ pub struct JsonlLedger {
 #[serde(rename_all = "snake_case")]
 pub enum TurnStage {
     FrameCaptured,
-    SketchPlanner,
-    SketchSpeechIgnored,
-    SketchRetry,
-    SketchRepair,
-    SketchVerified,
+    AmbientSpeechIgnored,
+    PlanRetry,
+    CorrectionRequested,
+    ReviewPassed,
     WorkerStarted,
     WorkerReused,
     PromptWritten,

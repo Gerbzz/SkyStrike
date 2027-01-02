@@ -201,7 +201,7 @@ fn bare_domain_url(lower: &str) -> Option<String> {
         .map(|()| candidate)
 }
 
-fn encode_query_component(input: &str) -> String {
+pub fn encode_query_component(input: &str) -> String {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
     let trimmed = input.trim();
     let mut out = String::with_capacity(trimmed.len().saturating_mul(2));

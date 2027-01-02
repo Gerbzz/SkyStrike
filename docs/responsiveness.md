@@ -30,7 +30,7 @@ An editor with an unavailable offscreen property must still be the approved, ena
 * The HUD keeps the last completed transcript. Stop can still interrupt an active task. Dictation, launches, questions and compound utterances wait for the final speech segment instead of committing an early partial. The unquoted, short voice shortcut `type in …` strips one recognizer-added terminal period for simple words. Quoted content and typed punctuation remain literal. Speech recognition can still mishear audio.
 * A verified app transition retires steps for the old window. An application launch may take up to 12 seconds. Visible browser requests use the normal desktop where possible. The app can ask the planner once to move work out of an isolated tab. Ambiguity can require clarification.
 * Daily `stages-*.jsonl` entries contain a timestamp, turn and stage. They indicate capture, sketch planning, provider failure and rejected input without storing spoken words, screenshots, paths or labels. A captured frame alone does not prove provider receipt.
-* In Paint, asking to open the application and draw can use the same focused instructions as a direct drawing request after the window is verified. `mirror` after a fitted path reflects it about its local horizontal midpoint. The compact prompt asks for foreground contours first. For simple sketches in Paint, an overlapping later stroke can be shortened to its one visible arc. Nested detail and ambiguous split arcs are preserved. Deliberate overlaps, diagrams and some other styles are excluded. This heuristic depends on the planner placing foreground paths first and cannot judge artistic quality. Normal input gates and independent result review remain in effect.
+* For repeated shapes, `mirror` after a fitted path reflects it about its local horizontal midpoint. In simple freehand work, a later stroke that overlaps an earlier foreground contour can be shortened to its single visible arc. Nested detail and ambiguous split arcs are preserved. Deliberate overlaps, diagrams and some other styles are excluded. This heuristic depends on the planner placing foreground paths first and cannot judge artistic quality. Normal input gates and independent result review remain in effect.
 * For a rotationally symmetric 3D object, the planner can supply `browser revolve "mm" "0 12 2 14 60 9 65 10"` via the shared file handoff. The numbers are height and radius in millimeters. The tool accepts 3 to 48 pairs, first height zero, then increasing heights up to 4,000 mm with positive radii of 0.1 to 1,000 mm. It creates a closed, smoothed OBJ in meters in Downloads after explicit review, with a content-derived name and no overwrite. The app never runs model-supplied code. Import and appearance in a 3D application require a separate observation.
 
 ## How models can use the tools
@@ -118,7 +118,7 @@ The fixture takes the Guide transcript through the instant parser and production
 
 The local stage ledger records microphone interruptions, missing or filtered transcripts, skipped stale results, focus handoffs and plan error categories without adding transcript text, titles, screenshots or audio.
 
-## Timing selected-model Paint turns
+## Timing a selected-model turn using Paint as a test case
 
 Use a blank Paint canvas with a freehand brush selected and check the requested model in the run inspector. In Drive, an eligible speech turn can reserve an empty isolated Codex process during recognition. It receives no user text or screen until the normal checks pass. Reuse requires matching executable, model, effort and vision mode. An unused worker expires after 15 seconds for speech and five seconds for other actions. Once claimed, startup has a three-second upper bound. A late launch does not start a competing worker. This hides some process startup time and does not preload the hosted model.
 
@@ -147,7 +147,7 @@ The local stage ledger distinguishes waiting for a window, timeout, ambiguous or
 
 For stereo capture, a missing or phase-cancelled channel can be isolated before mixing. The Parakeet command path can adjust a very quiet, changing speech envelope. A blank result allows at most one additional local decode with the same recognizer if the audio qualifies. Existing nonempty transcripts are never replaced. Real microphone quality cannot be reconstructed from the stage ledger.
 
-After a click with uncertain results the same-window review accepts one bounded discovery scroll when the original control is known. One to five signed ticks and matching Windows wheel deltas use the same dispatch units. Repeated activation, mixed-axis scrolling and greater distances remain blocked. A stroke-only batch in the bound Paint window can proceed directly to an independent review when all checklist items are complete. The original goal, permission checks, selected model and verification requirements remain in force.
+After a click with uncertain results the same-window review accepts one bounded discovery scroll when the original control is known. One to five signed ticks and matching Windows wheel deltas use the same dispatch units. Repeated activation, mixed-axis scrolling and greater distances remain blocked. A stroke-only batch in the bound window can proceed directly to an independent review when all checklist items are complete. The original goal, permission checks, selected model and verification requirements remain in force.
 
 Additional offline checks on Windows use the same speech model directory as above.
 
@@ -226,10 +226,30 @@ The reference stream closes with the microphone. SkyStrike checks the default ou
 
 For an offline check with `SKYSTRIKE_SPEECH_TEST_MODELS` set, run `cargo test --locked -p skystrike-ui --test speech_commands -- speaker_reference_conflicting_commands --ignored --nocapture --test-threads=1`. Two installed English voices simulate conflicting commands. The test compares unfiltered playback, delayed and reflected playback, and overlapping instructions through Silero and Parakeet. It uses no real microphone or speaker endpoint. The `skystrike-voice` tests cover packet boundaries, stale reference state and missing devices separately.
 
-### Following a drawing request through Paint
+### Finishing a multi-step request
 
-After a verified launch, the focused ChatGPT Codex planner gets the remaining illustration request and a fresh view of Paint. The independent reviewer retains the whole original instruction. A bare completion claim or another launch cannot finish the drawing. If a complete reply has unusable drawing syntax, SkyStrike can request one fresh plan from the same verified model. The retry checks the original window and placement first. A reviewed correction can only add strokes or ask a question. A trailing completion claim after strokes is discarded and the fresh result still needs review.
+After a verified launch or focus change, SkyStrike can retain the rest of the request for the selected planner. It binds that work to the new window. The reviewer sees the original goal. A bare completion claim cannot stand in for an outstanding action. A malformed response can cost one additional planning request before dispatch, provided the same window and frame are still valid. A successful effect is never replayed by that retry. After an uncertain click the next step depends on evidence from the current controls and page. Old coordinates and the unexecuted part of a stale plan are discarded.
 
-While that drawing is active, unrelated narration in hands-free mode can be ignored. Say “Stop” to interrupt immediately or address SkyStrike directly for a new instruction. A direct request, explicit follow-up or push-to-talk turn is still handled. Moving the window or taking over the desktop can stop the task. Interrupted drawing work is never replayed automatically.
+During active work, hands-free mode can filter unrelated narration. Use Stop to interrupt. Addressing SkyStrike directly or using push-to-talk can submit a new instruction. Manual takeover or a changed window can stop the task. The stage ledger distinguishes `ambient_speech_ignored`, `plan_retry`, `correction_requested` and `review_passed`. Dispatch by itself does not prove that a visual goal was met.
 
-The local stage ledger distinguishes `sketch_speech_ignored`, `sketch_retry`, `sketch_repair` and `sketch_verified` without storing speech or screen content. A sent stroke does not establish visual success. To check recognition offline, run `cargo test --locked -p skystrike-ui --test speech_commands -- paint_spoken_handoff_with_a_pause --ignored --nocapture --test-threads=1` with the speech models set up as above. Use the `paint_` tests in `skystrike-win` and `skystrike-ui` for installed-name resolution and simulated session checks. None of these tests measures the artistic quality of a fresh hosted-model response.
+For freehand work, a correction can reuse a validated canvas reference only in the same view. It still needs a complete plan and independent review. The selected model supplies the paths. The application launcher can resolve real product names and spelling variations, but the drawing planner and recovery use the same rules across applications and subjects.
+
+### Quick setup and the floating HUD
+
+Open **Settings → Voice & Models → Listening → Review quick setup** to revisit the model, voice and controls steps. Examples put text in the composer for review. The steps leave the model, microphone and action permissions up to you. The overlay shows progress during a turn and keeps Stop accessible in narrow layouts.
+
+### Visible web research
+
+A request such as “In my browser, look up ocean currents on Google, read a result and summarize it” can use the following shared tools. No single verb sets a fixed task duration.
+
+* `browser search "ocean currents"` proposes opening an encoded query through the default browser. The model can choose Google, Bing, DuckDuckGo or Brave. Search sends the query to the engine. SkyStrike requires a contiguous phrase from the request and rejects certain private or URL-like inputs. Those checks cannot guarantee that a query is public.
+* `browser follow "Ocean currents explained"` requires a unique visible link in a known document. SkyStrike checks the result, document identity and position against a fresh accessibility snapshot before the ordinary guarded click. A changed link can require a new observation. If approval was already requested, a changed target invalidates that approval.
+* The model can compare up to three recent excerpts from this turn on the same browser window and model route. These are untrusted text. A previous excerpt cannot authorize a click. Browser accessibility settings, page structure and whether the model actually chooses these tools affect the outcome.
+* The separate isolated browser supports scoped control names such as `in South > Details` for pages with duplicate labels. It can inspect form options, select, type and recheck the page. Its downloads and file copies still need the normal policy checks.
+
+Run the two local browser checks below on Windows with Chromium available. The first uses browser geometry and synthetic model output. The second checks the isolated browser. The disposable desktop procedure above also checks Windows accessibility on local Chrome and Edge pages. These tests send no hosted inference requests.
+
+```powershell
+cargo test --locked -p skystrike-ui --lib -- browser_result_receiver_rejects_drift --ignored --nocapture --test-threads=1
+cargo test --locked -p skystrike-win --lib -- isolated_page_outline_scroll_and_recheck --ignored --nocapture --test-threads=1
+```

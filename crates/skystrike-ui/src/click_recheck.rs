@@ -292,7 +292,7 @@ impl Session {
                 {
                     return false;
                 }
-                Anchor::for_click(r.window, cmd, els, false).is_some()
+                Anchor::for_click(r.window, cmd, els).is_some()
                     || (r.prior.is_none()
                         && matches!(cmd, Click { .. })
                         && !els.iter().any(|e| {
@@ -337,15 +337,20 @@ impl Session {
             // A scroll can leave keyboard focus on the originally clicked
             // control. Enter or Space would activate it without a click.
             if self.origin == Some(r.window)
-                && matches!(cmd,ActionCommand::Press{combo} if combo.split('+').any(|k|matches!(k.trim().to_ascii_lowercase().as_str(),"enter"|"return"|"space"|"spacebar"|"numpadenter")))
-                && self.desktop.focused.as_ref().is_none_or(|f| {
-                    r.prior.as_ref().is_none_or(|c| {
-                        f.runtime_id == c.runtime_id
-                            || f.name.trim().eq_ignore_ascii_case(c.name.trim())
-                    }) || !matches!(f.control_type.as_str(), "Edit" | "ComboBox" | "Document")
-                        || f.is_password
-                        || !f.is_enabled
-                })
+                && activation_key(cmd)
+                && self
+                    .desktop
+                    .focused
+                    .as_ref()
+                    .and_then(|f| safety::verified_focus(f, &self.s.latest_ui_elements))
+                    .is_none_or(|f| {
+                        r.prior.as_ref().is_none_or(|c| {
+                            f.runtime_id == c.runtime_id
+                                || f.name.trim().eq_ignore_ascii_case(c.name.trim())
+                        }) || !matches!(f.control_type.as_str(), "Edit" | "ComboBox" | "Document")
+                            || f.is_password
+                            || !f.is_enabled
+                    })
             {
                 return false;
             }
@@ -497,7 +502,7 @@ mod tests {
         s.plan.push_back(scroll.clone());
         assert!(s.guard_next_step(&scroll));
         s.desktop.focused = Some(button.clone());
-        for combo in ["enter", "space", "shift+return"] {
+        for combo in ["enter", "space", "shift+return", "{ret}", "spacebar"] {
             assert!(!s.guard_next_step(&ActionCommand::Press {
                 combo: combo.into()
             }));

@@ -50,8 +50,7 @@ impl Session {
             let after = &self.s.latest_ui_elements;
             let diff = SemanticDiff::between(&self.original_elements, after, None, None);
             if probe.started.elapsed() >= Duration::from_millis(20)
-                && (anchor.wider_change(after, &diff)
-                    || anchor.changed(after, &diff)
+                && (anchor.should_refresh_now(after, &diff)
                     || anchor.focused_editor(self.desktop.focused.as_ref(), after))
             {
                 probe.wake.store(true, Ordering::Release);
@@ -87,7 +86,6 @@ impl Anchor {
         window: WindowIdentity,
         cmd: &ActionCommand,
         elements: &[UiElement],
-        browser: bool,
     ) -> Option<Self> {
         let hit = match cmd {
             ActionCommand::Click {
@@ -121,8 +119,7 @@ impl Anchor {
         let page = matches!(
             hit.control_type.to_ascii_lowercase().as_str(),
             "button" | "hyperlink" | "link" | "menuitem" | "tabitem"
-        ) && (browser
-            || hit.is_checked.is_none() && hit.is_selected.is_none() && hit.is_expanded.is_none());
+        );
         let editor = matches!(hit.control_type.as_str(), "Edit" | "Document" | "ComboBox");
         if hit.is_password
             || !hit.is_enabled
@@ -162,11 +159,53 @@ impl Anchor {
     pub(super) fn page(&self) -> bool {
         self.page
     }
+    // A tab or menu may switch state before its page adds any children.
+    // Both the early probe and the post-dispatch poll use this condition.
+    // Waking a wait never marks the task complete or dispatches input.
+    pub(super) fn should_refresh_now(&self, after: &[UiElement], diff: &SemanticDiff) -> bool {
+        self.changed(after, diff)
+            || self.label_changed(after, diff)
+            || self.wider_change(after, diff)
+    }
+
+    // UIA reports a change of accessible name as removal and addition.
+    // A reused node elsewhere on the page must not satisfy this test.
+    fn label_changed(&self, after: &[UiElement], diff: &SemanticDiff) -> bool {
+        let before = &self.control;
+        if !self.page || diff.focus_changed || diff.status != DiffStatus::Complete {
+            return false;
+        }
+        let mut matches = after.iter().filter(|e| e.runtime_id == before.runtime_id);
+        let Some(now) = matches.next() else {
+            return false;
+        };
+        matches.next().is_none()
+            && now.is_enabled
+            && !now.is_password
+            && now.bounds == before.bounds
+            && now.control_type == before.control_type
+            && !now.name.trim().is_empty()
+            && now.name.trim() != before.name.trim()
+            && diff.changes.iter().any(|c| {
+                c.change == SemanticChangeKind::Removed
+                    && c.runtime_id == before.runtime_id
+                    && c.control_type == before.control_type
+                    && c.name == before.name
+            })
+            && diff.changes.iter().any(|c| {
+                c.change == SemanticChangeKind::Added
+                    && c.runtime_id == now.runtime_id
+                    && c.control_type == now.control_type
+                    && c.name == now.name
+            })
+    }
+
     pub(super) fn wider_change(&self, after: &[UiElement], diff: &SemanticDiff) -> bool {
         if !self.page || diff.focus_changed || diff.status != DiffStatus::Complete {
             return false;
         }
         let mut new_nodes = 0;
+        let mut actionable = false;
         for c in &diff.changes {
             if c.change != SemanticChangeKind::Added
                 || c.name.trim().is_empty()
@@ -174,12 +213,19 @@ impl Anchor {
             {
                 continue;
             }
-            let Some(el) = after
-                .iter()
-                .find(|e| e.runtime_id == c.runtime_id && e.name == c.name && !e.is_password)
-            else {
+            let mut nodes = after.iter().filter(|e| e.runtime_id == c.runtime_id);
+            let Some(el) = nodes.next() else {
                 continue;
             };
+            if nodes.next().is_some()
+                || el.name != c.name
+                || el.control_type != c.control_type
+                || el.is_password
+                || !contains(el.bounds, el.center().0, el.center().1)
+                || el.runtime_id == self.control.runtime_id
+            {
+                continue;
+            }
             let kind = el.control_type.to_ascii_lowercase();
             if matches!(
                 kind.as_str(),
@@ -193,9 +239,14 @@ impl Anchor {
             ) && !contains(self.control.bounds, el.center().0, el.center().1)
             {
                 new_nodes += 1;
+                actionable |= kind != "text" && el.is_enabled;
+                if actionable && new_nodes >= 2 {
+                    return true;
+                }
             }
         }
-        new_nodes >= 2
+        // Unrelated live text (clock, ticker, counters) is not navigation.
+        false
     }
 
     fn changed(&self, after: &[UiElement], diff: &SemanticDiff) -> bool {
@@ -227,15 +278,42 @@ impl Anchor {
             .any(|(a, b)| matches!((a,b),(Some(x),Some(y)) if x!=y))
     }
 
+    fn same_activation(&self, el: &UiElement) -> bool {
+        el.runtime_id == self.control.runtime_id
+            || (!self.control.name.trim().is_empty()
+                && el.control_type == self.control.control_type
+                && el
+                    .name
+                    .trim()
+                    .eq_ignore_ascii_case(self.control.name.trim()))
+    }
+
+    pub(super) fn repeats_with_focus(
+        &self,
+        cmd: &ActionCommand,
+        elements: &[UiElement],
+        focused: Option<&UiElement>,
+    ) -> bool {
+        if !self.editor && activation_key(cmd) {
+            return focused
+                .and_then(|el| safety::verified_focus(el, elements))
+                .is_none_or(|el| self.same_activation(el));
+        }
+        self.repeats(cmd, elements)
+    }
+
     pub(super) fn repeats(&self, cmd: &ActionCommand, elements: &[UiElement]) -> bool {
         use ActionCommand::*;
         match cmd {
             Click { x, y, .. } | DoubleClick { x, y } | RightClick { x, y } => {
                 contains(self.control.bounds, *x, *y)
+                    || elements
+                        .iter()
+                        .any(|el| contains(el.bounds, *x, *y) && self.same_activation(el))
             }
             ClickElement { .. } | InvokeElement { .. } | TypeElement { .. } => {
                 target_element(cmd, elements).is_some_and(|e| {
-                    e.runtime_id == self.control.runtime_id
+                    self.same_activation(e)
                         || contains(self.control.bounds, e.center().0, e.center().1)
                 })
             }
@@ -247,17 +325,35 @@ impl Anchor {
     }
 }
 
+fn activation_key(cmd: &ActionCommand) -> bool {
+    matches!(cmd, ActionCommand::Press { combo } if combo.split('+').any(|key| {
+        matches!(
+            skystrike_core::parser::canonical_key_name(key).as_str(),
+            "enter" | "space" | "numpadenter"
+        )
+    }))
+}
+
 pub(super) fn changed_target(
     window: WindowIdentity,
     cmd: &ActionCommand,
     prior: &[UiElement],
     current: &[UiElement],
 ) -> bool {
-    let Some(old) = Anchor::for_click(window, cmd, prior, false) else {
-        return false;
-    };
-    Anchor::for_click(window, cmd, current, false)
-        .is_none_or(|new| !same_plan_element(&old.control, &new.control))
+    let old = Anchor::for_click(window, cmd, prior);
+    let new = Anchor::for_click(window, cmd, current);
+    match (old, new) {
+        (Some(old), Some(new)) => {
+            !same_plan_element(&old.control, &new.control)
+                || old.control.is_selected != new.control.is_selected
+                || old.control.is_checked != new.control.is_checked
+                || old.control.is_expanded != new.control.is_expanded
+        }
+        // A previously blank area may now be covered by a different button.
+        (None, Some(_)) => matches!(cmd, ActionCommand::Click { .. }),
+        (Some(_), None) => true,
+        (None, None) => false,
+    }
 }
 
 // Keep the plan visible in the local run inspector without copying typed
@@ -317,10 +413,12 @@ impl Session {
             self.accept_recheck(commands);
             return;
         }
+        if !self.resolve_web_actions(&mut commands) {
+            return;
+        }
         // A premature trailing done adds no artwork. Keep a valid batch
         // of correction strokes and still require independent visual review.
-        if self.flow.paint.planning
-            && let Some((ActionCommand::Done { .. }, paths)) = commands.split_last()
+        if let Some((ActionCommand::Done { .. }, paths)) = commands.split_last()
             && !paths.is_empty()
             && paths
                 .iter()
@@ -328,7 +426,7 @@ impl Session {
         {
             commands.pop();
         }
-        if self.skip_empty_artwork(&commands) {
+        if self.reject_invalid_followup(&commands) {
             return;
         }
         self.flow.illustration = self.model_illustration(&commands);
@@ -337,14 +435,7 @@ impl Session {
             && self.s.private_target.is_none()
             && matches!(self.s.mode, AgentMode::Drive | AgentMode::DryRun)
         {
-            let n = sketch_layers::compose(
-                &self.turn_request,
-                self.desktop
-                    .target
-                    .as_ref()
-                    .map(|app| app.process_name.as_str()),
-                &mut commands,
-            );
+            let n = sketch_layers::compose(&self.turn_request, &mut commands);
             if n > 0 {
                 self.run_evidence(
                     self.turn,
@@ -439,15 +530,7 @@ impl Session {
         if self.desktop.target.as_ref().map(target_id) != Some(target) {
             return None;
         }
-        Anchor::for_click(
-            target,
-            cmd,
-            &self.s.latest_ui_elements,
-            self.desktop
-                .target
-                .as_ref()
-                .is_some_and(|t| skystrike_core::instant::is_browser_app(&t.process_name)),
-        )
+        Anchor::for_click(target, cmd, &self.s.latest_ui_elements)
     }
     pub(super) fn uncertain_click(&mut self, status: u8, message: String) {
         let left = outline(self.plan.iter());
@@ -522,16 +605,14 @@ impl Session {
         receipt: Option<&VerificationReceipt>,
     ) -> bool {
         let page = diff.is_some_and(|d| anchor.wider_change(&self.s.latest_ui_elements, d));
+        let changed = diff.is_some_and(|d| anchor.changed(&self.s.latest_ui_elements, d));
+        let renamed = diff.is_some_and(|d| anchor.label_changed(&self.s.latest_ui_elements, d));
         let focused = anchor
             .focused_editor(self.desktop.focused.as_ref(), &self.s.latest_ui_elements)
             && diff.is_some_and(|d| d.status == DiffStatus::Complete && !d.focus_changed)
             && matches!(receipt, Some(VerificationReceipt::AppliedUnverified { .. }));
-        let visual = anchor.reacted
-            && anchor.page
-            && diff.is_some_and(|d| d.status == DiffStatus::Complete && !d.focus_changed);
         if !self.review_allowed(anchor.window)
-            || (!visual
-                && !focused
+            || (!focused
                 && !matches!(
                     receipt,
                     Some(VerificationReceipt::AppliedUnverified {
@@ -539,15 +620,12 @@ impl Session {
                         ..
                     })
                 ))
-            || !(visual
-                || focused
-                || page
-                || diff.is_some_and(|d| anchor.changed(&self.s.latest_ui_elements, d)))
+            || !(focused || page || changed)
         {
-            // A quiet page is inconclusive. Only re-open the original goal
-            // after a valid post-dispatch snapshot of the same control.
+            // A changed local patch could be hover feedback. A renamed
+            // button could be a loading state. Both merit a fresh look,
+            // with no authority to repeat the click or claim completion.
             if anchor.page
-                && !anchor.reacted
                 && matches!(receipt, Some(VerificationReceipt::AppliedUnverified { .. }))
                 && diff.is_some_and(|d| d.status == DiffStatus::Complete && !d.focus_changed)
                 && self
@@ -557,17 +635,23 @@ impl Session {
                     .filter(|e| e.runtime_id == anchor.control.runtime_id)
                     .count()
                     == 1
-                && self
-                    .s
-                    .latest_ui_elements
-                    .iter()
-                    .any(|e| same_plan_element(&anchor.control, e))
+                && (renamed
+                    || self
+                        .s
+                        .latest_ui_elements
+                        .iter()
+                        .any(|e| same_plan_element(&anchor.control, e)))
                 && self.quiet_review(
                     anchor.window,
                     anchor.control.center(),
                     Some(anchor.control.clone()),
                 )
             {
+                if renamed {
+                    self.round_steps.push(
+                        "The clicked control changed its label. Check for progress on the fresh screen. Do not activate it again.".into(),
+                    );
+                }
                 self.flow.last_click = self.desktop.reviewed_click.replace(anchor);
                 return true;
             }
@@ -580,8 +664,6 @@ impl Session {
             "The intended editor has keyboard focus. Use plain type for requested text without clicking again"
         } else if page {
             "Page content changed"
-        } else if visual {
-            "The target area reacted"
         } else {
             "The clicked control changed state"
         };

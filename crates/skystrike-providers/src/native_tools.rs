@@ -877,9 +877,27 @@ pub fn desktop_tool_declarations(
 
     let mut tools = vec![
         func(
+            "window",
+            "Standalone: focus an existing window by title, launch a single installed app by name, or inspect monitor number 1..8. Observe the result before more input.",
+            json!({"op":{"type":"string","enum":["focus","launch","monitor"]},"target":{"type":"string","minLength":1,"maxLength":160}}),
+            &["op", "target"],
+        ),
+        func(
+            "control",
+            "Standalone: activate a current visible numbered control by its one-based id. Supply text only to type in a named editable field.",
+            json!({"id":{"type":"integer","minimum":1,"maximum":10000},"text":{"type":"string","maxLength":4096}}),
+            &["id"],
+        ),
+        func(
+            "draw_paths",
+            "One complete freehand batch only. Supply newline-separated fitted paths with fit then same, coordinates 0..1000. No markup or other actions.",
+            json!({"paths":{"type":"string","minLength":1,"maxLength":16384}}),
+            &["paths"],
+        ),
+        func(
             "browser",
-            "Standalone step. show opens a URL in the visible default browser. seek searches the current window by keywords. open starts an isolated browser. scan, wait_for (exact visible label), scroll_to and click use that isolated page. download takes a public URL and known SHA-256. deliver takes a Downloads data filename and new Documents subpath. revolve takes target mm and numeric height/radius pairs in value for a new OBJ. File changes require user review.",
-            json!({"op":{"type":"string","enum":["show","seek","open","scan","wait_for","scroll_to","click","download","deliver","revolve"]},"target":{"type":"string","minLength":1},"value":{"type":"string"}}),
+            "Standalone step. show opens a URL in the visible default browser. search opens a visible public search (target=query or target=engine and value=query). follow activates a unique current page link by exact label. seek searches the current window by keywords. open starts an isolated browser. scan, wait_for, scroll_to, click, options, type and select use that isolated page. Label or in Group > Label as target. type and select require value. download takes a public URL and known SHA-256. deliver takes a Downloads data filename and new Documents subpath. revolve takes target mm and numeric height/radius pairs in value for a new OBJ. File changes require user review.",
+            json!({"op":{"type":"string","enum":["show","search","follow","seek","open","scan","wait_for","scroll_to","click","options","type","select","download","deliver","revolve"]},"target":{"type":"string","minLength":1},"value":{"type":"string"}}),
             &["op", "target"],
         ),
         func(
@@ -1425,6 +1443,53 @@ fn validate_single_call(
 
     // Enforce tool-specific invariants.
     match canonical {
+        "window" | "control" | "draw_paths" => {
+            let target = obj
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let path = obj.get("paths").and_then(Value::as_str).unwrap_or_default();
+            let valid = match canonical {
+                "window" => {
+                    matches!(obj["op"].as_str(), Some("launch" | "focus" | "monitor"))
+                        && !target.trim().is_empty()
+                        && target.len() <= 480
+                        && !target.chars().any(char::is_control)
+                }
+                "control" => {
+                    motor != MotorTargetMode::Grounded
+                        && obj["id"].as_u64().is_some_and(|n| (1..=10000).contains(&n))
+                        && obj.get("text").is_none_or(|v| {
+                            v.as_str().is_some_and(|s| {
+                                !s.is_empty() && s.len() <= 4096 && !s.chars().any(char::is_control)
+                            })
+                        })
+                }
+                _ => {
+                    motor != MotorTargetMode::Grounded
+                        && !path.trim().is_empty()
+                        && path.len() <= 16384
+                        && path.lines().count() <= 96
+                        && path.lines().all(|s| {
+                            matches!(
+                                s.split_whitespace().next(),
+                                Some(
+                                    "curve" | "stroke" | "sym" | "loop" | "oval" | "ink" | "mirror"
+                                )
+                            )
+                        })
+                        && !path.contains(['<', '>'])
+                }
+            };
+            if batch_len != 1 || !valid {
+                return Err(SingleCallError {
+                    code: INVALID_TOOL_ARGS_CODE,
+                    message:
+                        "Expected one bounded desktop step compatible with the targeting mode."
+                            .into(),
+                });
+            }
+        }
         "browser" => {
             let op = obj.get("op").and_then(Value::as_str).unwrap_or_default();
             let valid = |s: &Value| {
@@ -1432,17 +1497,22 @@ fn validate_single_call(
                     !s.trim().is_empty() && s.len() <= 512 && !s.chars().any(char::is_control)
                 })
             };
-            let extra = matches!(op, "download" | "deliver" | "revolve");
+            let extra = matches!(op, "download" | "deliver" | "revolve" | "type" | "select");
             if batch_len != 1
                 || !matches!(
                     op,
                     "show"
+                        | "search"
+                        | "follow"
                         | "open"
                         | "scan"
                         | "wait_for"
                         | "scroll_to"
                         | "click"
                         | "seek"
+                        | "options"
+                        | "type"
+                        | "select"
                         | "download"
                         | "deliver"
                         | "revolve"
@@ -1453,7 +1523,7 @@ fn validate_single_call(
                         .is_none_or(|s| s.chars().count() > 128))
                 || !obj.get("target").is_some_and(valid)
                 || match obj.get("value") {
-                    Some(v) => !extra || !valid(v),
+                    Some(v) => (!extra && op != "search") || !valid(v),
                     None => extra,
                 }
             {

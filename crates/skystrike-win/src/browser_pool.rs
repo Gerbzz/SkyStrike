@@ -3673,6 +3673,33 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(hits["result"]["value"], 1);
+        // Duplicate names are common in search results. Count actual deliveries
+        // inside a private, unnetworked renderer, independent of planner claims.
+        receiver.send_command("Runtime.evaluate",json!({"expression":r#"window.picks=[];document.body.innerHTML=`<section><h2>North</h2><button>Details</button></section><section><h2>South</h2><button>Details</button></section>`; document.querySelectorAll("button").forEach(b=>b.onclick=()=>{picks.push(b.previousElementSibling.textContent);b.innerText="Reading";});scrollTo(0,0)"#})).await.unwrap();
+        let ambiguous = s
+            .dispatch_named_isolated("click", "Details", None, None)
+            .await;
+        assert!(!ambiguous.is_ok_and(|r| r.ok));
+        let start = std::time::Instant::now();
+        let (name, scope) =
+            skystrike_core::browser_commands::scoped_target("in South > Details").unwrap();
+        let hit = s
+            .dispatch_named_isolated("click", name, scope, None)
+            .await
+            .unwrap();
+        assert!(hit.ok);
+        let actual = receiver
+            .send_command(
+                "Runtime.evaluate",
+                json!({"expression":"window.picks","returnByValue":true}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(actual["result"]["value"], json!(["South"]));
+        println!(
+            "Scoped control, actual deliveries [South], elapsed {:.1}ms",
+            start.elapsed().as_secs_f64() * 1e3
+        );
         s.tabs.get_mut(&id).unwrap().origin = "https://example.org".into();
         assert!(s.outline("export").await.is_err());
         assert!(s.wait_for_label("Archive ready").await.is_err());

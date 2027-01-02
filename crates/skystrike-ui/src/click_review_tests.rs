@@ -655,7 +655,7 @@ fn visible_route_is_independent_of_research_keyword() {
     }
 }
 #[test]
-fn blender_instruction_does_not_split_during_live_drive_or_reuse_paint() {
+fn blender_instruction_does_not_split_during_live_drive() {
     let mut s = fixture();
     s.s.busy = false;
     let out = TranscriptionOutput {
@@ -669,8 +669,8 @@ fn blender_instruction_does_not_split_during_live_drive_or_reuse_paint() {
     assert!(
         matches!(split_leading_live_clause(&out.text,&s.instant),Some((ActionCommand::LaunchApp{target},rest)) if target=="Blender" && rest=="draw a 3D bat")
     );
-    assert!(!paint_sketch("draw a bat in Blender", Some("mspaint.exe")));
-    assert!(paint_sketch("draw a bat", Some("mspaint.exe")));
+    assert!(drawing_request("draw a bat in Blender"));
+    assert!(drawing_request("draw a bat"));
 }
 #[test]
 fn focus_loss_clears_queued_input_and_cancellation_invalidates_recovery() {
@@ -810,6 +810,138 @@ fn stale_coordinates_do_not_adopt_a_new_target_at_the_same_position() {
     let mut moved = old.clone();
     moved[0].bounds[0] += 1;
     assert!(changed_target(window, &click(), &old, &moved));
+    assert!(changed_target(window, &click(), &[], &old));
+    let mut toggled = old.clone();
+    toggled[0].is_checked = Some(true);
+    for cmd in [click(), ActionCommand::ClickElement { id: 1 }] {
+        assert!(changed_target(window, &cmd, &old, &toggled));
+    }
+}
+
+#[test]
+fn menu_expansion_and_tab_selection_wake_review_before_page_children_arrive() {
+    for role in ["MenuItem", "TabItem"] {
+        let mut s = fixture();
+        let mut el = control(1);
+        el.control_type = role.into();
+        el.is_checked = None;
+        el.is_expanded = (role == "MenuItem").then_some(false);
+        el.is_selected = (role == "TabItem").then_some(false);
+        s.s.latest_ui_elements = vec![el];
+        s.original_elements = s.s.latest_ui_elements.clone();
+        s.desktop.click_anchor = s.click_anchor(&click());
+        s.wave_c.arm_post_action_verifier(
+            &s.original_elements,
+            s.desktop.target.as_ref().map(target_window_info).as_ref(),
+            None,
+        );
+        s.wave_c.mark_action_complete();
+        s.uncertain_click(1, "sent".into());
+        let anchor = s
+            .desktop
+            .pending_observation
+            .as_ref()
+            .unwrap()
+            .review
+            .as_ref()
+            .unwrap();
+        assert!(anchor.page());
+        if role == "MenuItem" {
+            s.s.latest_ui_elements[0].is_expanded = Some(true);
+        } else {
+            s.s.latest_ui_elements[0].is_selected = Some(true);
+        }
+        let after = &s.s.latest_ui_elements;
+        let d = SemanticDiff::between(&s.original_elements, after, None, None);
+        assert!(anchor.should_refresh_now(after, &d));
+        assert!(review(&mut s, now_epoch_ms() + 1));
+        assert_eq!(s.s.turn_log[0].commands_executed, 1);
+        assert!(s.plan.is_empty() && !s.work_verified_ok && !s.checking_click());
+    }
+}
+
+#[test]
+fn changed_label_and_hover_only_get_one_bounded_fresh_observation() {
+    for rename in [true, false] {
+        let mut s = quiet_button();
+        let anchor = s
+            .desktop
+            .pending_observation
+            .as_mut()
+            .unwrap()
+            .review
+            .as_mut()
+            .unwrap();
+        anchor.reacted = !rename;
+        if rename {
+            s.s.latest_ui_elements[0].name = "Preparing file".into();
+        }
+        let after = &s.s.latest_ui_elements;
+        let d = SemanticDiff::between(&s.original_elements, after, None, None);
+        assert_eq!(anchor.should_refresh_now(after, &d), rename);
+        assert!(review(&mut s, now_epoch_ms() + 1));
+        assert!(s.checking_click() && s.plan.is_empty() && !s.work_verified_ok);
+        assert_eq!(s.s.turn_log[0].commands_executed, 1);
+        assert!(!s.distinct_proposal(&click()));
+        assert!(!s.can_recheck(s.origin.unwrap()));
+    }
+}
+
+#[test]
+fn reflow_cannot_replay_a_click_by_coordinate_number_or_keyboard() {
+    let s = page_fixture();
+    let anchor = s.desktop.click_anchor.as_ref().unwrap();
+    let mut button = s.s.latest_ui_elements[0].clone();
+    button.bounds = [100, 100, 200, 120];
+    let mut editor = control(3);
+    editor.control_type = "Edit".into();
+    editor.is_checked = None;
+    for remounted in [false, true] {
+        if remounted {
+            button.runtime_id.push(8);
+        }
+        let now = vec![button.clone(), editor.clone()];
+        let at_button = ActionCommand::Click {
+            x: 130,
+            y: 111,
+            button: MouseButton::Left,
+            count: 1,
+        };
+        assert!(anchor.repeats(&at_button, &now));
+        assert!(anchor.repeats(&ActionCommand::ClickElement { id: 1 }, &now));
+        assert!(!anchor.repeats(&ActionCommand::ClickElement { id: 2 }, &now));
+        for key in ["enter", "shift+return", "{ret}", "spacebar"] {
+            let cmd = ActionCommand::Press { combo: key.into() };
+            assert!(anchor.repeats_with_focus(&cmd, &now, Some(&button)));
+            assert!(anchor.repeats_with_focus(&cmd, &now, None));
+            assert!(!anchor.repeats_with_focus(&cmd, &now, Some(&editor)));
+        }
+    }
+}
+
+#[test]
+fn shifting_counters_and_ambiguous_nodes_do_not_prove_page_navigation() {
+    let s = page_fixture();
+    let anchor = s.desktop.click_anchor.as_ref().unwrap();
+    let progress = |after: &[UiElement]| {
+        let d = SemanticDiff::between(&s.original_elements, after, None, None);
+        anchor.should_refresh_now(after, &d)
+    };
+    let mut after = s.original_elements.clone();
+    for id in [11, 12] {
+        let mut el = control(id);
+        el.control_type = "Text".into();
+        el.is_checked = None;
+        after.push(el);
+    }
+    assert!(!progress(&after));
+    after[1].control_type = "Button".into();
+    assert!(progress(&after));
+    after.push(after[1].clone());
+    assert!(!progress(&after));
+    after.pop();
+    after[1].bounds = [1, 1, 1, 1];
+    assert!(!progress(&after));
 }
 
 #[test]

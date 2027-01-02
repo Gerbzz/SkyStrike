@@ -622,6 +622,9 @@ impl StreamingProviderClient {
                 d["name"].as_str(),
                 Some(
                     "click"
+                        | "window"
+                        | "control"
+                        | "draw_paths"
                         | "browser"
                         | "text"
                         | "key"
@@ -639,12 +642,12 @@ impl StreamingProviderClient {
             declarations.retain(|d| {
                 !matches!(
                     d["name"].as_str(),
-                    Some("move" | "drag" | "scroll" | "annotate")
+                    Some("move" | "drag" | "scroll" | "annotate" | "control" | "draw_paths")
                 )
             });
             "Use visible labels in target.query. Never provide pointer coordinates."
         } else {
-            "Function coordinates are fractions in [0,1]."
+            "Pointer coordinates are fractions in [0,1]. Only draw_paths uses fitted 0..1000 units."
         };
         let system = format!(
             "{system}\nUse only supplied native functions for desktop actions. {target_hint} Use a standalone finish call for completion. Never mix functions and markup."
@@ -2310,6 +2313,9 @@ mod tests {
                     && http.contains("\"tools\":")
                     && http.contains("\"click\"")
                     && http.contains("\"browser\"")
+                    && http.contains("\"control\"")
+                    && http.contains("\"window\"")
+                    && http.contains("\"draw_paths\"")
                     && http.contains("\"stream\":false")
             );
             if served == "other" {
