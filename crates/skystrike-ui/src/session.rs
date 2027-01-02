@@ -406,7 +406,78 @@ pub fn load_user_settings_from(path: &Path) -> UserSettings {
                 && (p.route != ProviderRoute::AzureOpenAi || valid_azure(p.base_url.as_deref()))
         });
     }
+    repair_cloud_consent_mojibake(&mut settings.cloud_consent_destinations);
     settings
+}
+
+/// Repairs UTF-8 consent destination entries that were re-encoded through Windows-1252
+/// (e.g. PowerShell `Set-Content` turning `" · "` into `" Â· "` or `" Ã‚Â· "`).
+fn repair_cloud_consent_mojibake(destinations: &mut Vec<String>) {
+    let mut normalized = Vec::with_capacity(destinations.len());
+    for entry in destinations.drain(..) {
+        let repaired = repair_cp1252_utf8_destination(&entry);
+        if !normalized.contains(&repaired) {
+            normalized.push(repaired);
+        }
+    }
+    *destinations = normalized;
+}
+
+fn repair_cp1252_utf8_destination(entry: &str) -> String {
+    if entry.contains(" · ") {
+        return entry.to_string();
+    }
+    let mut candidate = entry.to_string();
+    for _ in 0..4 {
+        let Some(next) = decode_cp1252_utf8_layer(&candidate) else {
+            break;
+        };
+        candidate = next;
+        if candidate.contains(" · ") {
+            return candidate;
+        }
+    }
+    entry.to_string()
+}
+
+fn decode_cp1252_utf8_layer(input: &str) -> Option<String> {
+    let mut bytes = Vec::with_capacity(input.len());
+    for ch in input.chars() {
+        let b = match ch {
+            '\u{0000}'..='\u{00FF}' => ch as u8,
+            '\u{20AC}' => 0x80,
+            '\u{201A}' => 0x82,
+            '\u{0192}' => 0x83,
+            '\u{201E}' => 0x84,
+            '\u{2026}' => 0x85,
+            '\u{2020}' => 0x86,
+            '\u{2021}' => 0x87,
+            '\u{02C6}' => 0x88,
+            '\u{2030}' => 0x89,
+            '\u{0160}' => 0x8A,
+            '\u{2039}' => 0x8B,
+            '\u{0152}' => 0x8C,
+            '\u{017D}' => 0x8E,
+            '\u{2018}' => 0x91,
+            '\u{2019}' => 0x92,
+            '\u{201C}' => 0x93,
+            '\u{201D}' => 0x94,
+            '\u{2022}' => 0x95,
+            '\u{2013}' => 0x96,
+            '\u{2014}' => 0x97,
+            '\u{02DC}' => 0x98,
+            '\u{2122}' => 0x99,
+            '\u{0161}' => 0x9A,
+            '\u{203A}' => 0x9B,
+            '\u{0153}' => 0x9C,
+            '\u{017E}' => 0x9E,
+            '\u{0178}' => 0x9F,
+            _ => return None,
+        };
+        bytes.push(b);
+    }
+    let decoded = String::from_utf8(bytes).ok()?;
+    (decoded.len() < input.len()).then_some(decoded)
 }
 
 fn valid_server(url: &str) -> bool {
@@ -19790,6 +19861,45 @@ mod tests {
         let failed_closed = load_user_settings_from(&path);
         assert_eq!(failed_closed.mode, AgentMode::DryRun);
         assert_eq!(failed_closed.permission, PermissionMode::Auto);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn load_user_settings_from_self_heals_cp1252_mojibake_cloud_consents() {
+        let path = std::env::temp_dir().join(format!(
+            "skystrike-mojibake-settings-{}-{}.json",
+            std::process::id(),
+            now_epoch_ms()
+        ));
+        let raw = serde_json::json!({
+            "mode": "drive",
+            "permission": "auto",
+            "cloud_consent_destinations": [
+                "antigravity_cli Â· stdio://antigravity-acp",
+                "chatgpt Ã‚Â· stdio://codex-app-server",
+                "gemini_cli Ãƒâ€šÃ‚Â· stdio://gemini-acp",
+                "claude_code Ã\u{0082}Â· stdio://claude-code-acp",
+                "ollama Â· http://127.0.0.1:11434 Â· llama3 â†’ api.example.com",
+                "antigravity_cli · stdio://antigravity-acp",
+                "unrelated-entry-without-separator"
+            ]
+        })
+        .to_string();
+        std::fs::write(&path, raw).unwrap();
+
+        let loaded = load_user_settings_from(&path);
+        assert_eq!(
+            loaded.cloud_consent_destinations,
+            vec![
+                "antigravity_cli · stdio://antigravity-acp",
+                "chatgpt · stdio://codex-app-server",
+                "gemini_cli · stdio://gemini-acp",
+                "claude_code · stdio://claude-code-acp",
+                "ollama · http://127.0.0.1:11434 · llama3 → api.example.com",
+                "unrelated-entry-without-separator",
+            ]
+        );
 
         let _ = std::fs::remove_file(&path);
     }
