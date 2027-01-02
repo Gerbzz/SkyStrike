@@ -2515,6 +2515,10 @@ mod tests {
             ProviderRoute::LmStudio,
         ] {
             let raw = r#"{"tool_calls":[{"name":"browser","id":"c1","arguments":{"op":"seek","target":"export"}}]}"#;
+            let tab = raw.replace("seek", "activate_tab");
+            assert!(
+                matches!(engine.try_decode_native_tool_json(route,"test",&tab,[0,0,640,480]).as_deref(),Some([ActionCommand::BrowserAct{op,target,value:None}]) if op=="activate_tab" && target=="export")
+            );
             let wait = raw.replace("seek", "wait_for");
             assert!(
                 matches!(engine.try_decode_native_tool_json(route,"test",&wait,[0,0,640,480]).as_deref(),Some([ActionCommand::BrowserAct{op,target,value:None}]) if op=="wait_for" && target=="export")

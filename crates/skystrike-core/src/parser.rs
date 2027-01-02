@@ -176,7 +176,7 @@ plan \"step 1 | step 2 | step 3\" | step_done N | monitor N
 click X Y [left|right|middle] [xN] | click_norm X Y | double_click X Y | right_click X Y | move X Y | drag X1 Y1 X2 Y2 | stroke X1 Y1 X2 Y2 X3 Y3 ...
 click_el #N (prefer listed UIA #N) | type \"text\" | type #N \"text\" | press KEY[+KEY] (ctrl+l, enter, alt+tab) | scroll [X Y] DX DY (whole ticks, -5 down, +5 up, max 20 per axis. For page bottom use press end, top press home)
 invoke \"name\" | focus \"title\" | open_url \"https://...\" | launch \"app\" | wait MS | set_volume 0..100 | zoom X Y [W H] | look \"reason\"
-terminal \"cmd\" | browser search|follow|open|new_tab|switch_tab|close_tab|click|type|select|scroll|scroll_to|back|refresh|options|observe|wait_for \"target\" [\"val\"] | ground_click \"label\" [left|right|middle] [xN] | game_hold \"w+shift\" MS | game_look DX DY [steps]
+terminal \"cmd\" | browser search|follow|activate_tab|open|new_tab|switch_tab|close_tab|click|type|select|scroll|scroll_to|back|refresh|options|observe|wait_for \"target\" [\"val\"] | ground_click \"label\" [left|right|middle] [xN] | game_hold \"w+shift\" MS | game_look DX DY [steps]
 say \"short reply\" | ask \"question\" | done \"summary\"
 
 Rules:
@@ -1555,6 +1555,7 @@ pub fn parse_action_line_in_space(
                     | "seek"
                     | "search"
                     | "follow"
+                    | "activate_tab"
                     | "download"
                     | "deliver"
                     | "revolve"
@@ -1571,7 +1572,7 @@ pub fn parse_action_line_in_space(
                 ));
             }
             let (target, value) = match op.as_str() {
-                "search" | "follow" => {
+                "search" | "follow" | "activate_tab" => {
                     let valid = |s: &String| {
                         let t = unquote(s);
                         !t.trim().is_empty() && t.len() <= 512 && !t.chars().any(char::is_control)

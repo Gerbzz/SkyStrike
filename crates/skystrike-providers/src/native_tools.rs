@@ -896,8 +896,8 @@ pub fn desktop_tool_declarations(
         ),
         func(
             "browser",
-            "Standalone step. show opens a URL in the visible default browser. search opens a visible public search (target=query or target=engine and value=query). follow activates a unique current page link by exact label. seek searches the current window by keywords. open starts an isolated browser. scan, wait_for, scroll_to, click, options, type and select use that isolated page. Label or in Group > Label as target. type and select require value. download takes a public URL and known SHA-256. deliver takes a Downloads data filename and new Documents subpath. revolve takes target mm and numeric height/radius pairs in value for a new OBJ. File changes require user review.",
-            json!({"op":{"type":"string","enum":["show","search","follow","seek","open","scan","wait_for","scroll_to","click","options","type","select","download","deliver","revolve"]},"target":{"type":"string","minLength":1},"value":{"type":"string"}}),
+            "Standalone step. show opens a URL in the visible default browser. search opens a visible public search (target=query or target=engine and value=query). follow activates a unique current page link by exact label. activate_tab selects a visible horizontal browser tab by its exact title. seek searches the current window by keywords. open starts an isolated browser. scan, wait_for, scroll_to, click, options, type and select use that isolated page. Label or in Group > Label as target. type and select require value. download takes a public URL and known SHA-256. deliver takes a Downloads data filename and new Documents subpath. revolve takes target mm and numeric height/radius pairs in value for a new OBJ. File changes require user review.",
+            json!({"op":{"type":"string","enum":["show","search","follow","activate_tab","seek","open","scan","wait_for","scroll_to","click","options","type","select","download","deliver","revolve"]},"target":{"type":"string","minLength":1},"value":{"type":"string"}}),
             &["op", "target"],
         ),
         func(
@@ -1504,6 +1504,7 @@ fn validate_single_call(
                     "show"
                         | "search"
                         | "follow"
+                        | "activate_tab"
                         | "open"
                         | "scan"
                         | "wait_for"

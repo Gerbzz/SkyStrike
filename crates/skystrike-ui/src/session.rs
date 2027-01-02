@@ -12969,6 +12969,9 @@ impl Session {
         } else {
             None
         };
+        #[cfg(all(windows, not(feature = "portable-backend")))]
+        let verify_browser_tab = self.flow.visible_link.is_some()
+            && target_element(&cmd, &elements).is_some_and(|e| e.control_type == "TabItem");
         let early_probe = self.desktop.click_anchor.is_some();
         self.desktop.click_progress = click_receipt.clone();
         let observation = Arc::new(AtomicU8::new(0));
@@ -12980,6 +12983,26 @@ impl Session {
                         // Give React/Electron/browser editors a moment after typing to enable
                         // their Send/Submit button before clicking or pressing Enter.
                         tokio::time::sleep(Duration::from_millis(post_type_settle_ms)).await;
+                    }
+                    #[cfg(all(windows, not(feature = "portable-backend")))]
+                    if verify_browser_tab {
+                        let window = target.ok_or_else(|| WinError::Aborted(DRIFT.into()))?;
+                        let item = target_element(&cmd, &elements)
+                            .cloned()
+                            .ok_or_else(|| WinError::Aborted(DRIFT.into()))?;
+                        let verified = tokio::time::timeout(
+                            Duration::from_millis(500),
+                            tokio::task::spawn_blocking(move || {
+                                skystrike_win::visible_tabs::verify_tab(window, &item)
+                            }),
+                        )
+                        .await;
+                        if !matches!(verified, Ok(Ok(Ok(())))) {
+                            return Err(WinError::Aborted(
+                                "Could not confirm the current browser tab. No click was sent."
+                                    .into(),
+                            ));
+                        }
                     }
                     let points = [
                         click_point(&cmd, target_element(&cmd, &elements)),

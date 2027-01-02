@@ -597,7 +597,7 @@ mod tests {
         assert_eq!(all.len(), 1);
         let (bound, title) = all.pop().unwrap();
         assert!(bound.pid == pid && title.starts_with("SkyFixture "));
-        writeln!(file, "{}", tools::web::fixture_link_check(bound.hwnd)).unwrap();
+        writeln!(file, "{}", tools::web::fixture_link_check(bound.identity())).unwrap();
         let id = bound.identity();
         let labels = vec!["Harbor".to_owned(), "Forest".to_owned()];
         let preview = Review::inspect(id, &labels).unwrap();

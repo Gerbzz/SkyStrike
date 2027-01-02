@@ -111,6 +111,7 @@ pub(in super::super) fn observation(
             .count();
         let group = match (page, doc.is_some(), link(e), e.control_type.as_str()) {
             (_, _, _, "Document") => 0,
+            (false, true, _, "TabItem") if matches > 0 => 1,
             (true, _, _, _) if matches > 0 => 1,
             (false, true, _, _) => 4,
             (_, _, true, _) | (_, _, _, "Heading" | "Text") => 2,
@@ -277,7 +278,8 @@ fn follow(
 }
 
 #[cfg(all(test, windows, not(feature = "portable-backend")))]
-pub(in super::super) fn fixture_link_check(hwnd: isize) -> String {
+pub(in super::super) fn fixture_link_check(window: WindowIdentity) -> String {
+    let hwnd = window.hwnd;
     use skystrike_win::uia_worker::capture_uia_elements_for_hwnd as capture;
     let label = "Ocean chart";
     let screen = [-32000, -32000, 32000, 32000];
@@ -291,10 +293,31 @@ pub(in super::super) fn fixture_link_check(hwnd: isize) -> String {
         {
             let text = observation(&next, Some(screen), "Read the ocean chart");
             assert!(text.contains(label));
+            let name = "SkyFixture Harbor";
+            let tab = tab_id(&next, screen, name).unwrap_or_else(|| {
+                panic!(
+                    "Tab missing {:?}",
+                    next.iter()
+                        .filter(|e| e.control_type == "TabItem")
+                        .map(|e| (&e.name, e.bounds, e.is_enabled, e.is_password))
+                        .collect::<Vec<_>>()
+                )
+            });
+            let item = &next[tab - 1];
+            skystrike_win::visible_tabs::verify_tab(window, item).unwrap();
+            assert_eq!(
+                visible_target(elements, &next, screen, name, true),
+                Some(ActionCommand::ClickElement { id: tab })
+            );
+            assert!(observation(&next, Some(screen), "Select Harbor").contains(name));
+            assert!(tab_id(&next, screen, "Counterfeit").is_none());
+            let mut fake = item.clone();
+            fake.runtime_id.push(-1);
+            assert!(skystrike_win::visible_tabs::verify_tab(window, &fake).is_err());
             assert!(result_id(&next, screen, "Counterfeit").is_none());
             assert!(result_id(&next, screen, "Below fold").is_none());
             return format!(
-                "UIA browser link stable across two reads, {} elements, {} ms",
+                "UIA browser link and native tab stable across two reads, {} elements, {} ms",
                 next.len(),
                 start.elapsed().as_millis()
             );
@@ -323,8 +346,74 @@ pub(in super::super) fn fixture_link_check(hwnd: isize) -> String {
     }
 }
 
+// Only a complete, visible horizontal tab above the document is eligible.
+// A page-owned ARIA tab, partial title or unreadable browser strip is insufficient.
+fn tab_id(elements: &[UiElement], screen: Rect, title: &str) -> Option<usize> {
+    let doc = document(elements, screen)?;
+    let name = folded(title);
+    if doc.runtime_id.is_empty() || name.is_empty() || !safe_label(title) {
+        return None;
+    }
+    let mut tabs = elements.iter().enumerate().filter(|(_, e)| {
+        e.control_type == "TabItem" && e.bounds[3] <= doc.bounds[1] && folded(&e.name) == name
+    });
+    let (index, tab) = tabs.next()?;
+    let [l, t, r, b] = tab.bounds;
+    // Reject a collapsed or partially visible tab. Especially avoid an X
+    // or media button in the middle of an unusually narrow tab.
+    if tabs.next().is_some()
+        || !safe_label(&tab.name)
+        || l < screen[0]
+        || t < screen[1]
+        || r > screen[2]
+        || b > screen[3]
+        || r.saturating_sub(l) < b.saturating_sub(t).saturating_mul(2).max(72)
+        || elements
+            .iter()
+            .filter(|e| e.runtime_id == tab.runtime_id)
+            .count()
+            != 1
+        || elements
+            .iter()
+            .any(|e| e.control_type == "Button" && within(e.bounds, tab.center()))
+    {
+        return None;
+    }
+    resolve_numbered_target(index + 1, elements)?;
+    Some(index + 1)
+}
+
+fn visible_id(elements: &[UiElement], screen: Rect, name: &str, tab: bool) -> Option<usize> {
+    if tab {
+        tab_id(elements, screen, name)
+    } else {
+        result_id(elements, screen, name)
+    }
+}
+
+fn visible_target(
+    original: &[UiElement],
+    latest: &[UiElement],
+    screen: Rect,
+    name: &str,
+    tab: bool,
+) -> Option<ActionCommand> {
+    if !tab {
+        return follow(original, latest, screen, name);
+    }
+    let id = tab_id(original, screen, name)?;
+    if tab_id(latest, screen, name)? != id
+        || !same_plan_element(document(original, screen)?, document(latest, screen)?)
+        || !same_plan_element(&original[id - 1], &latest[id - 1])
+        || original[id - 1].is_selected != latest[id - 1].is_selected
+    {
+        return None;
+    }
+    Some(ActionCommand::ClickElement { id })
+}
+
 fn visible_action(cmd: &ActionCommand) -> bool {
-    matches!(cmd, ActionCommand::BrowserAct{op,..} if matches!(op.as_str(),"search"|"follow"))
+    matches!(cmd, ActionCommand::BrowserAct{op,..} if matches!(op.as_str(),"search"|"follow"|"activate_tab"))
 }
 
 impl Session {
@@ -335,15 +424,16 @@ impl Session {
             })
     }
 
-    fn bound_link(&self, label: &str) -> Option<ActionCommand> {
+    fn bound_link(&self, label: &str, tab: bool) -> Option<ActionCommand> {
         if !self.browser_target_current() {
             return None;
         }
-        follow(
+        visible_target(
             &self.original_elements,
             &self.s.latest_ui_elements,
             self.last_vision?.monitor_rect,
             label,
+            tab,
         )
     }
 
@@ -361,7 +451,7 @@ impl Session {
             // as a moved window. The stale click itself is never replayed.
             self.recover_geometry();
         } else {
-            self.cancel_turn("The result or browser changed. No link was clicked.");
+            self.cancel_turn("The result or browser changed. No click was sent.");
         }
     }
 
@@ -381,7 +471,7 @@ impl Session {
             return true;
         }
         let current = resolve_numbered_target(id, &self.original_elements)
-            .and_then(|e| self.bound_link(&e.name));
+            .and_then(|e| self.bound_link(&e.name, e.control_type == "TabItem"));
         if !matches!(cmd,ActionCommand::ClickElement{id:actual} if *actual==id)
             || current.as_ref() != Some(cmd)
         {
@@ -418,11 +508,12 @@ impl Session {
         };
         let action = match op.as_str() {
             "search" => search(&self.turn_request, target, value.as_deref()),
-            "follow" if value.is_none() => {
-                let bound = self.bound_link(target);
+            "follow" | "activate_tab" if value.is_none() => {
+                let tab = op == "activate_tab";
+                let bound = self.bound_link(target, tab);
                 if bound.is_none()
                     && self.last_vision.is_some_and(|v| {
-                        result_id(&self.original_elements, v.monitor_rect, target).is_some()
+                        visible_id(&self.original_elements, v.monitor_rect, target, tab).is_some()
                     })
                 {
                     self.stale_link(false);
@@ -435,6 +526,8 @@ impl Session {
         let Some(action) = action else {
             let reason = if op == "search" {
                 "Use a public query from the original request with a supported search engine."
+            } else if op == "activate_tab" {
+                "I couldn't confirm one matching horizontal tab in this window. No click was sent."
             } else {
                 "I couldn't confirm one matching link in the current browser. No click was sent."
             };
@@ -614,6 +707,37 @@ mod tests {
     }
 
     #[test]
+    fn existing_tab_rejects_page_impostors_collapsed_tabs_and_changed_targets() {
+        let mut original = page();
+        original.push(element(5, "TabItem", "Harbor", [-880, 300, -620, 340]));
+        assert_eq!(tab_id(&original, SCREEN, "Harbor"), None);
+        original.push(element(6, "TabItem", "Harbor", [-880, 12, -620, 50]));
+        assert_eq!(tab_id(&original, SCREEN, "Harbor"), Some(6));
+        assert_eq!(tab_id(&original, SCREEN, "Har"), None);
+        assert_eq!(
+            visible_target(&original, &original, SCREEN, "Harbor", true),
+            Some(ActionCommand::ClickElement { id: 6 })
+        );
+        for rect in [
+            [-879, 12, -619, 50],
+            [-880, 12, -834, 50],
+            [-1025, 12, -680, 50],
+        ] {
+            let mut changed = original.clone();
+            changed[5].bounds = rect;
+            assert!(visible_target(&original, &changed, SCREEN, "Harbor", true).is_none());
+        }
+        for hazard in [
+            element(7, "TabItem", "Harbor", [-620, 12, -420, 50]),
+            element(8, "Button", "Close", [-769, 13, -740, 45]),
+        ] {
+            let mut changed = original.clone();
+            changed.push(hazard);
+            assert_eq!(tab_id(&changed, SCREEN, "Harbor"), None);
+        }
+        assert!(parse_action_line(r#"browser activate_tab "Harbor" "X""#).is_err());
+    }
+    #[test]
     fn selected_model_steps_use_normal_safety_review_and_retire_stale_suffixes() {
         let mut state = LiveSessionSnapshot::new(std::env::temp_dir(), None, None, false);
         state.tts_muted = true;
@@ -677,6 +801,14 @@ mod tests {
                 .evaluate(AgentMode::Guide, &commands[0]),
             SafetyDecision::Block { .. }
         ));
+        session
+            .original_elements
+            .push(element(5, "TabItem", "Harbor", [-760, 12, -520, 50]));
+        session.s.latest_ui_elements = session.original_elements.clone();
+        let mut tabs = vec![parse_action_line(r#"browser activate_tab "Harbor""#).unwrap()];
+        assert!(session.resolve_web_actions(&mut tabs));
+        assert_eq!(tabs, vec![ActionCommand::ClickElement { id: 5 }]);
+        assert!(session.check_visible_link(&tabs[0], false));
         let mut isolated = vec![parse_action_line(r#"browser scan "guide""#).unwrap()];
         assert!(session.resolve_web_actions(&mut isolated));
         assert!(session.flow.visible_link.is_none());
@@ -802,7 +934,7 @@ mod tests {
         assert!(note.contains("Ferry times"));
         js(tab, "document.body.style.paddingTop='90px';true").await;
         s.s.latest_ui_elements = read(tab).await;
-        assert!(s.bound_link("Ferry times").is_none());
+        assert!(s.bound_link("Ferry times", false).is_none());
         assert_eq!(js(tab, "hits.length").await, 0);
         s.original_elements = s.s.latest_ui_elements.clone();
         let raw = r#"{"tool_calls":[{"name":"browser","id":"one","arguments":{"op":"follow","target":"Ferry times"}}]}"#;

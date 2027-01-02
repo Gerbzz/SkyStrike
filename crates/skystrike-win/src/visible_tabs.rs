@@ -219,6 +219,29 @@ impl Strip {
     }
 }
 
+/// Confirm a proposed TabItem against the browser process's native strip.
+/// Do not treat an ARIA tab, renamed tab or duplicate title as a browser tab.
+pub fn verify_tab(window: WindowIdentity, item: &skystrike_core::UiElement) -> Result<(), String> {
+    if item.control_type != "TabItem"
+        || !item.is_enabled
+        || item.is_password
+        || item.runtime_id.is_empty()
+    {
+        return Err(CHANGED.into());
+    }
+    with_uia(window.hwnd, |a, e| {
+        let tabs = Strip::open(window, a, e)?.read()?.0;
+        let requested = title(&item.name).to_lowercase();
+        let mut matched = tabs
+            .iter()
+            .filter(|tab| tab.title.to_lowercase() == requested);
+        if matched.next().is_none_or(|t| t.id != item.runtime_id) || matched.next().is_some() {
+            return Err(CHANGED.into());
+        }
+        Ok(())
+    })
+}
+
 pub struct Review {
     window: WindowIdentity,
     tabs: Vec<Tab>,
