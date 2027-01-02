@@ -76,10 +76,7 @@ strip = true
 debug = 0
 
 [profile.release.package.tiny-skia]
-opt-level = 3
-
-[profile.release.package.ort]
-opt-level = 3
+opt-level = "s"
 
 [profile.release.package.image]
-opt-level = 3
+opt-level = "s"

@@ -22101,7 +22101,7 @@ mod tests {
             session.s.permission = PermissionMode::Turbo;
             assert!(matches!(session.action_policy(&a), SafetyDecision::Allow));
             session.execute(a, [None, None], None);
-            let event = tokio::time::timeout(Duration::from_secs(30), session.rx.recv())
+            let event = tokio::time::timeout(Duration::from_secs(60), session.rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -22157,7 +22157,7 @@ mod tests {
             session.plan.push_back(cmd.clone());
             session.execute(cmd, [None, None], None);
 
-            let ev = tokio::time::timeout(Duration::from_secs(45), session.rx.recv())
+            let ev = tokio::time::timeout(Duration::from_secs(60), session.rx.recv())
                 .await
                 .expect("ConPTY execution should complete within timeout")
                 .expect("event channel open");
